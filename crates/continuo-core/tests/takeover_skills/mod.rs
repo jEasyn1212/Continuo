@@ -1,6 +1,7 @@
 //! A machine that already has skills is imported and taken over (docs/m1-interfaces.md §12.18):
 //! what was imported is replaced where it is, no second copy stays, whatever differs from the
 //! import stops the preview by name, and a revert brings back every byte and permission.
+mod shared;
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -499,9 +500,8 @@ fn an_import_names_the_linked_directory_it_will_not_read_through() {
         let e = result.unwrap_err();
         let details = e.details.clone().unwrap();
         assert_eq!(e.code, "out_of_scope", "{e}");
-        assert!(e.message.starts_with(&format!("{link} is a symbolic link")));
-        assert_eq!(details["link"], link);
-        assert!(details["next"].as_str().unwrap().contains("real directory"));
+        assert_eq!(details["path"], link);
+        assert!(details["reason"].as_str().unwrap().contains("链接"));
         let shown = format!("{} {details}", e.message);
         assert!(!shown.contains(a.home.to_str().unwrap()), "{shown}");
         assert!(!shown.contains("elsewhere"), "{shown}");

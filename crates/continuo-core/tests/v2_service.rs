@@ -1056,6 +1056,7 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
                 &Changeset {
                     changes: vec![change],
                     reverts: None,
+                    links: Vec::new(),
                 },
             )
             .unwrap_err();

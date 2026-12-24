@@ -334,6 +334,7 @@ fn a_staged_file_that_cannot_go_away_does_not_keep_the_others_from_going_back() 
         let e = h.writer.recover(&h.lock).unwrap_err();
         assert_eq!(e.code, "journal_pending", "{e}");
         assert_eq!(e.details.unwrap()["paths"], serde_json::json!([staged]));
+        assert_eq!(h.writer.unfinished().unwrap(), [staged.clone()]);
         let now = state(&h.root);
         let first = &batch.changes[0].path;
         assert_eq!(now.get(first), old.get(first));
@@ -342,6 +343,7 @@ fn a_staged_file_that_cannot_go_away_does_not_keep_the_others_from_going_back() 
     let report = h.writer.recover(&h.lock).unwrap();
     assert_eq!(report.action, Recovery::RolledBack);
     assert_eq!(state(&h.root), old);
+    assert!(h.writer.unfinished().unwrap().is_empty());
 }
 
 /// A new directory that somebody else put a file of the batch into stays with that file, and so

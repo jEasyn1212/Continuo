@@ -2,11 +2,11 @@
 //! they go after 30 days, however few writes followed and although one of them could still be
 //! rolled back. Only a takeover that was not given back, and what drift compares, keep them.
 use super::*;
+use crate::stored;
 use continuo_core::v2::{
     contract::{NodeState, Receipt},
     writer::Writer,
 };
-use std::time::{Duration, SystemTime};
 
 const WRITER: &str = ".config/continuo/state/writer";
 const DESK: &str = "sets/desk.toml";
@@ -14,11 +14,7 @@ const DESK: &str = "sets/desk.toml";
 impl Device {
     /// Everything the writer has stored was written `days` ago.
     fn age(&self, days: u64) {
-        let then = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
-        for entry in fs::read_dir(self.home.join(WRITER)).unwrap() {
-            let file = fs::File::open(entry.unwrap().path()).unwrap();
-            file.set_modified(then).unwrap();
-        }
+        stored::age(self.svc.env().paths(), days);
     }
     /// Rounds without news until one clears nothing: each removes a limited number.
     fn cleared(&self) {

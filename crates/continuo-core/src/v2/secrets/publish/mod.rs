@@ -31,18 +31,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod give_up;
 mod import;
 mod model;
 mod reader;
+mod record;
 mod restore;
 mod review;
 mod sealing;
 mod service;
 mod transaction;
+pub(crate) use give_up::GiveUp;
 use model::*;
 pub(super) use reader::Reader;
+pub(crate) use record::{is_damaged, NewRecord};
 pub(crate) use sealing::Sealing;
-pub(crate) use service::list;
+pub(crate) use service::{commit, list, prepare};
 pub use service::{handler, with_local_input};
 
 #[derive(Deserialize)]
@@ -130,6 +134,11 @@ pub fn review_join(s: &Staging, r: &RecipientReview<'_>) -> Result<()> {
 
 impl<'a> Vault<'a> {
     pub fn open(env: &'a ServiceEnv) -> Result<Self> {
+        let (original, state) = record::load(env)?;
+        Self::with(env, original, state)
+    }
+
+    fn with(env: &'a ServiceEnv, original: Option<Vec<u8>>, state: State) -> Result<Self> {
         let guard = env.guard();
         let repo: Repo =
             parse(&identity::read(guard, &env.paths().repo_state(), true)?.ok_or_else(blocked)?)?;
@@ -149,11 +158,6 @@ impl<'a> Vault<'a> {
             return Err(Code::RepoMismatch.err("wrong library for this device"));
         }
         let config = identity::read(guard, &env.paths().local_toml(), true)?.map(|b| b.to_vec());
-        let original = identity::read(guard, &state_path(env), true)?.map(|b| b.to_vec());
-        let state = match &original {
-            Some(bytes) => serde_json::from_slice(bytes).map_err(|_| invalid())?,
-            None => State::default(),
-        };
         if state
             .approved
             .as_ref()
@@ -278,6 +282,7 @@ impl<'a> Vault<'a> {
                     &Changeset {
                         changes: vec![change],
                         reverts: None,
+                        links: Vec::new(),
                     },
                 )?;
             }
@@ -332,13 +337,27 @@ impl<'a> Vault<'a> {
     }
     fn require_trust(&self, head: &str, key: &Identity) -> Result<()> {
         if self.state.hold.is_some()
-            || self.state.pending.is_some()
+            || self.unsettled().is_some()
             || Some(&self.trust(head, &key.to_public().to_string())?)
                 != self.state.approved.as_ref()
         {
             return Err(blocked());
         }
         Ok(())
+    }
+
+    /// The publication whose outcome nobody knows. One the person gave up is none, once `main`
+    /// is back.
+    fn unsettled(&self) -> Option<&transaction::Attempt> {
+        let held = |p: &transaction::Attempt| self.head().map_or(true, |head| p.holds(&head));
+        self.state.pending.as_ref().filter(|p| p.open() || held(p))
+    }
+
+    pub(crate) fn idle(&self) -> Result<()> {
+        match self.unsettled() {
+            Some(open) => Err(open.unsettled()),
+            None => Ok(()),
+        }
     }
 
     /// Check the last verified remote even when main is still on an
@@ -364,10 +383,14 @@ impl<'a> Vault<'a> {
     /// After local confirmation, reopen the Vault and fetch a new plan.
     pub fn check(&self, lock: &TxLock, r: &RecipientReview<'_>) -> Result<()> {
         self.current(lock)?;
-        if self.state.pending.is_some() || r.sensitive_outgoing {
+        self.idle()?;
+        let approved = &self.state.approved;
+        if r.remote.is_none() && approved.is_some() {
+            return Err(nothing_there());
+        }
+        if r.sensitive_outgoing {
             return Err(blocked());
         }
-        let approved = &self.state.approved;
         if r.remote_list.is_none()
             && r.local_list.is_none()
             && approved.is_none()
@@ -427,6 +450,38 @@ impl<'a> Vault<'a> {
             }
         }
         Err(blocked())
+    }
+}
+
+/// The approved repository has no history, and this machine knows a recipient list from one.
+/// The list can only be checked against a history that has it, so nothing starts anew here.
+fn nothing_there() -> crate::Error {
+    Code::Blocked
+        .err("私有仓里什么都没有，而这台电脑记着以前那个私有仓的收件人名单，所以不往空仓里推。请重新设置私有仓：换回原来那个，或者换成它的一份完整副本，再同步一次")
+        .details(json!({"reason": "remote_empty", "next": "repo.remote"}))
+}
+
+/// The record of a publication whose outcome is not known. Reads nothing else.
+fn open_attempt(env: &ServiceEnv) -> Result<Option<transaction::Attempt>> {
+    Ok(record::load(env)?.1.pending)
+}
+
+/// The publication nobody knows the fate of, for `sync.status`; `stop` when only the person can
+/// go on with it.
+pub(crate) fn unfinished(env: &ServiceEnv) -> Result<Option<Value>> {
+    Ok(open_attempt(env)?.filter(|p| p.open()).map(|p| p.shown()))
+}
+
+/// Whether a round has a publication to [`settle`](Vault::settle).
+pub(crate) fn interrupted(env: &ServiceEnv) -> Result<bool> {
+    open_attempt(env).map(|open| open.is_some())
+}
+
+/// Refuse to build on `main` = `head` while it holds a publication whose outcome is not known.
+pub(crate) fn settled(env: &ServiceEnv, head: &str) -> Result<()> {
+    match open_attempt(env)?.filter(|open| open.holds(head)) {
+        Some(open) => Err(open.unsettled()),
+        None => Ok(()),
     }
 }
 

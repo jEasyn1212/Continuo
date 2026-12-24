@@ -14,6 +14,7 @@ use crate::{
         layout::single::Selection,
         library::Library,
         secrets::sealed::Opener,
+        sync::declined,
     },
     Error, Result,
 };
@@ -117,7 +118,7 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
     if staging.worktree_head(&state.repo)?.as_deref() != Some(head.as_str()) {
         // Review B N2: C4 keeping the worktree back is not an unfinished import.
         if let Some(back) = held_back(env, state)? {
-            return Err(back.refusal());
+            return Err(back.refusal(env));
         }
         return Err(Code::Blocked
             .err("the active worktree is not at the library's latest commit; run sync, or the import that stopped, again to finish it")
@@ -138,20 +139,38 @@ pub(super) struct HeldBack {
 
 impl HeldBack {
     /// What an operation that needs the active worktree at `main` answers meanwhile.
-    pub fn refusal(&self) -> Error {
-        let next = match self.ledger.held.is_empty() {
-            false => "list them with sync.held and accept or revoke each with sync.decide, or at once what one change of library code stopped (`code_changes`); local.status, local.plan and local.reclaim keep working on everything else",
+    pub fn refusal(&self, env: &ServiceEnv) -> Error {
+        let items = self.ledger.waiting(None);
+        let links = super::leaving::holding(env, self).unwrap_or_default();
+        let mut message = "changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first".to_owned();
+        let next = if !items.is_empty() {
+            "list them with sync.held and accept or revoke each with sync.decide, or at once what one change of library code stopped (`code_changes`); local.status, local.plan and local.reclaim keep working on everything else"
+        } else if links.is_empty() || self.declined(env) {
             // All of it was decided: what was refused or taken back keeps it.
-            true => "what was refused or taken back keeps the active library where it is: `declined` in sync.held lists such code, and sync.unpin with those `items` asks about it again; local.status, local.plan and local.reclaim keep working on everything else",
+            "what was refused or taken back keeps the active library where it is: `declined` in sync.held lists such code, and sync.unpin with those `items` asks about it again; local.status, local.plan and local.reclaim keep working on everything else"
+        } else {
+            message = super::leaving::held_by(env, &links);
+            "deal with each of `links` as it says, then run sync.run again"
         };
-        Code::Blocked
-            .err("changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first")
-            .details(json!({
-                "commit": self.head,
-                "checkout": self.checkout,
-                "items": self.ledger.waiting(None),
-                "next": next,
-            }))
+        let mut details = json!({
+            "commit": self.head,
+            "checkout": self.checkout,
+            "items": items,
+            "next": next,
+        });
+        if !links.is_empty() {
+            details["links"] = json!(links);
+        }
+        Code::Blocked.err(message).details(details)
+    }
+
+    /// Code was refused or taken back that connections load from the active worktree.
+    fn declined(&self, env: &ServiceEnv) -> bool {
+        let whole = active(env).and_then(|a| {
+            let staging = trusted_staging(env, &a.state);
+            declined(&staging, &a.state.repo, env.home(), &self.ledger)
+        });
+        whole.is_ok_and(|(_, whole)| !whole.is_empty())
     }
 }
 

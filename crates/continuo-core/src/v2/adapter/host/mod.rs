@@ -1,17 +1,22 @@
 //! B3 · adapter host: manifest registry, hash-pinned trust, missing-plugin / unknown-version
 //! read-only enforcement, and pre-adapter field filtering + secret handle substitution for both
 //! `import` and `render`.
+mod asks;
 pub mod filter;
 pub mod filter_view;
 mod materialize;
 pub mod probes;
+mod reach;
+mod shared;
 mod stopped;
+mod usage;
 mod version_probe;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};
 pub use filter_view::{HostView, MemNode};
 pub use materialize::MaterializeView;
 pub use probes::Probes;
+pub(in crate::v2) use reach::{read_by, readers, twice, Obstacle, Readers, TWICE};
 pub use stopped::Stopped;
 pub use version_probe::Answer;
 
@@ -94,6 +99,11 @@ impl AdapterHost {
     /// instance waits, and nothing about it is recorded.
     pub fn silent(&self, instance: &Instance) -> bool {
         instance.version.is_none() && self.probes.silent(&instance.agent)
+    }
+
+    /// The same, but the answer is still to come.
+    pub fn asking(&self, instance: &Instance) -> bool {
+        instance.version.is_none() && self.probes.asking().contains(&instance.agent)
     }
 
     /// Whether nothing of `agent` itself is on this machine: no program where Continuo looks for
@@ -217,14 +227,20 @@ impl AdapterHost {
         if found.is_empty() {
             return Ok(found);
         }
-        let version = match self.probes.ask(&adapter.info().id, guard) {
-            None => return Ok(found),
-            Some(Answer::Version(version)) => Some(version),
-            Some(Answer::Unknown | Answer::Silent(_)) => None,
+        let id = &adapter.info().id;
+        let version = match self.probes.ask(id, guard) {
+            None => None,
+            Some(Answer::Version(version)) => Some(Some(version)),
+            Some(Answer::Unknown | Answer::Silent(_)) => Some(None),
         };
         for instance in &mut found {
-            instance.version = version.clone();
-            *instance = self.prepare_instance(instance);
+            if let Some(version) = &version {
+                instance.version.clone_from(version);
+                *instance = self.prepare_instance(instance);
+            }
+            if let AdapterStatus::Available(adapter) = self.resolve(id) {
+                self.share(&adapter, instance, guard)?;
+            }
         }
         Ok(found)
     }

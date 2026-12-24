@@ -3,6 +3,7 @@ import {
   call,
   ErrorNotice,
   outcomeUnknown,
+  place,
   ServiceError,
   useAgents,
   useLocalAction,
@@ -18,8 +19,8 @@ import {
   useName,
 } from "./labels";
 import {
+  answered,
   choicesOf,
-  included,
   sourceKey,
   sourcesOf,
   unbound,
@@ -59,25 +60,25 @@ export function ReviewImport({
   const before = useRef<string | null>(null);
   const sources = useMemo(
     () => sourcesOf(instances, progress),
-    [instances, progress.excluded, progress.personas],
+    [instances, progress.excluded, progress.added, progress.personas],
   );
   const vendors = useMemo(
     () => vendorsOf(instances, progress),
-    [instances, progress.excluded, progress.vendors],
+    [instances, progress.excluded, progress.added, progress.vendors],
   );
   const devices = useFresh(
     sync ? `devices@${sync.head}@${sync.remote}` : null,
     () => call<DeviceList>("device.list"),
   );
   // The first answer tells which of the saved choices still exist; the second is the plan.
-  const place = sync && `${sync.head}@${sync.remote}`;
+  const library = sync && `${sync.head}@${sync.remote}`;
   const plan = useFresh(
-    sources.length && place
+    sources.length && library
       ? JSON.stringify([
           sources,
           vendors,
           progress.picks,
-          place,
+          library,
           !!devices.data?.recipients,
         ])
       : null,
@@ -194,7 +195,7 @@ export function ReviewImport({
         s.root === conflict.home &&
         s.native_profile === conflict.native_profile,
     );
-    const instance = included(instances, progress.excluded)[at];
+    const instance = answered(instances, progress, preview!)[at];
     if (instance)
       update((old) => ({
         personas: {
@@ -321,7 +322,7 @@ export function ReviewImport({
                   {agentNames([c.agent])}
                   {c.native_profile && ` · ${c.native_profile}`}
                 </strong>
-                <code> {c.home}</code>
+                <code> {place(c.home)}</code>
                 <p>
                   {c.kind === "shared_root"
                     ? `它的所有配置都会读这里，不能只给${useName(c.wanted ?? "")}用。`
@@ -329,7 +330,7 @@ export function ReviewImport({
                 </p>
                 <button
                   type="button"
-                  aria-label={`${c.home} ${c.kind === "shared_root" ? "改成不分用途" : "照现在的布局"}`}
+                  aria-label={`${place(c.home)} ${c.kind === "shared_root" ? "改成不分用途" : "照现在的布局"}`}
                   disabled={change.busy || plan.loading}
                   onClick={() => follow(c)}
                 >

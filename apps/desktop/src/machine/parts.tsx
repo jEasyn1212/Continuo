@@ -1,4 +1,4 @@
-import { ErrorNotice, Fold, oneLine, useShell } from "../common";
+import { byWaiting, ErrorNotice, Fold, oneLine, useShell } from "../common";
 import type { Change } from "./change";
 
 export const time = (seconds: number) =>
@@ -40,7 +40,12 @@ export function Outcome({ change }: { change: Change }) {
 
 /** `apply` after this machine's choices changed: what waits now; no file was written yet. */
 export interface Round {
-  held?: { base: string | null; candidate: string | null; new?: boolean }[];
+  held?: {
+    base: string | null;
+    candidate: string | null;
+    new?: boolean;
+    reasons?: { reason: string }[];
+  }[];
   /** Landings nobody applied or took over on this computer yet. */
   not_started?: string[];
   error?: { code: string; message: string };
@@ -57,7 +62,9 @@ export function NextStep({
 }) {
   const { openPage } = useShell();
   // What was waiting before is not of this change.
-  const waiting = apply?.held?.filter((h) => h.new !== false) ?? [];
+  const { decide: waiting, version } = byWaiting(
+    apply?.held?.filter((h) => h.new !== false),
+  );
   const going = waiting.filter((h) => h.candidate === null).length;
   return (
     <>
@@ -71,6 +78,12 @@ export function NextStep({
         <p>
           有 {waiting.length} 项等你决定
           {going > 0 && `，其中 ${going} 项接受以后会从 agent 里移除`}。
+        </p>
+      )}
+      {version.length > 0 && (
+        <p>
+          有 {version.length} 项因为 agent
+          的版本先不写，不用你决定，怎么处理见这个落点的说明。
         </p>
       )}
       {!!apply?.not_started?.length && (

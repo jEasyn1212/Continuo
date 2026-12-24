@@ -257,6 +257,33 @@ impl Takeover<'_> {
                     current,
                 )
         };
+        // A directory on record that is a link now, which nobody here made it: what is below it
+        // cannot be seen. That is not the same as gone, as it is below a link of Continuo's own.
+        let expected = |path: &Path, current: &Option<NodeState>| {
+            let node = backup.nodes.iter().find(|n| n.path == path);
+            node.is_some_and(|n| *current == n.before || as_left(n, current))
+                || fixed
+                    .iter()
+                    .any(|f| f.link == path && f.original == *current)
+                || current
+                    .as_ref()
+                    .is_some_and(|n| swap::owns(&owned, path, n))
+                || only_ours(&later, path, None, current)
+        };
+        let mut veils = BTreeSet::new();
+        for path in managed.iter().filter(|path| verify::is_link(path)) {
+            if let Ok(Some(link)) = verify::read_among(self.guard, &managed, path) {
+                if !expected(path, &Some(link)) {
+                    veils.insert(*path);
+                }
+            }
+        }
+        let look = |path: &Path| match path.ancestors().skip(1).find(|p| veils.contains(p)) {
+            Some(link) => Err(Code::OutOfScope
+                .err("a directory on record is a link now; what is behind it is not looked at")
+                .details(serde_json::json!({ "path": link }))),
+            None => verify::read_among(self.guard, &managed, path),
+        };
         // A directory of the batch that is somebody else's node now: what was in it has no
         // place to go back to, and is decided with the directory. Other permissions alone are a
         // change of the directory, not of what is in it.
@@ -266,8 +293,17 @@ impl Takeover<'_> {
         };
         let mut closed = BTreeSet::new();
         for node in backup.nodes.iter().filter(|n| is_dir(&n.before)) {
-            match verify::read_among(self.guard, &managed, &node.path) {
-                Ok(current) if current == node.before || as_left(node, &any_mode(&current)) => {}
+            let inside =
+                |n: &&store::BackedNode| n.path != node.path && n.path.starts_with(&node.path);
+            let back = || {
+                let mut all = backup.nodes.iter().filter(inside);
+                all.all(|n| look(&n.path).is_ok_and(|now| now == n.before))
+            };
+            match look(&node.path) {
+                Ok(current) if as_left(node, &any_mode(&current)) => {}
+                // Somebody put a directory where the takeover had none: the earlier one, or
+                // another in its place, which keeps all it has and gets nothing of the earlier.
+                Ok(current) if current == node.before && back() => {}
                 Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
                 _ => {
                     closed.insert(node.path.as_path());
@@ -280,7 +316,7 @@ impl Takeover<'_> {
                 if keep.contains(*dir) {
                     left.insert(node.path.clone());
                 }
-                if let Ok(current) = verify::read_among(self.guard, &managed, &node.path) {
+                if let Ok(current) = look(&node.path) {
                     changes.push(FileChange {
                         path: node.path.clone(),
                         before: current.clone(),
@@ -290,16 +326,20 @@ impl Takeover<'_> {
                 }
                 continue;
             }
-            let current = match verify::read_among(self.guard, &managed, &node.path) {
+            let current = match look(&node.path) {
                 Ok(current) => current,
-                // A special file, or a link that appeared on the way: not even readable.
+                // A special file, or a link that appeared on the way: not even readable. What is
+                // on record there stays on record.
                 Err(e) if Code::OutOfScope.is(&e) => {
                     inconsistent.push(node.path.clone());
                     continue;
                 }
                 Err(e) => return Err(e),
             };
-            let after = if current == node.before {
+            let after = if closed.contains(node.path.as_path()) {
+                inconsistent.push(node.path.clone());
+                current.clone()
+            } else if current == node.before {
                 if node_sha256(&node.before) != node.after_sha256 {
                     restored.push(node.path.clone());
                 }
@@ -335,8 +375,18 @@ impl Takeover<'_> {
                 let entry = r.entries.iter().find(|e| &e.path == path)?;
                 Some((r, entry))
             });
-            let current = verify::read_among(self.guard, &managed, path)?;
-            if active(&owned, path) == active(before, path) {
+            let same = active(&owned, path) == active(before, path);
+            let current = match look(path) {
+                Ok(current) => current,
+                Err(e) if Code::OutOfScope.is(&e) => {
+                    if !same {
+                        inconsistent.push(path.clone());
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if same {
                 // A directory made on the way to a file has no owner of its own.
                 let made = first.is_some_and(|(_, e)| e.written && e.before.is_none());
                 if !(made && current == Some(NodeState::Dir)) {
@@ -403,11 +453,16 @@ impl Takeover<'_> {
                 .err("keep may only name files the revert preview lists as changed since the takeover")
                 .details(serde_json::json!({"paths": extra, "allowed": inconsistent})));
         }
+        let mut changes = Changeset {
+            changes,
+            reverts: receipt.map(|r| r.id),
+            links: Vec::new(),
+        };
+        let landed = Ledger::load(self.paths, self.writer)?.ledger.landings;
+        let landed = landed.values().map(|l| &l.instance);
+        changes.links = self.host.links_left(landed, &changes)?;
         Ok(RevertPlan {
-            changes: Changeset {
-                changes,
-                reverts: receipt.map(|r| r.id),
-            },
+            changes,
             restored: listed(restored),
             open: inconsistent
                 .iter()
@@ -568,14 +623,25 @@ impl Takeover<'_> {
                 .cloned()
                 .collect(),
             reverts: None,
+            links: plan.changes.links.clone(),
         };
+        let confidential = Confidential::load(self.staging);
         let mut effects = redact_effects(&graded(
             &native,
             &owned,
             Effects::none(),
             transforms::derive_effects(&plan.changes, &owned),
-            &Confidential::load(self.staging),
+            &confidential,
         )?);
+        // What was encrypted since the takeover was plain text before it.
+        let plain = native.changes.iter().filter_map(|c| {
+            let mode = c.after.as_ref().filter(|_| !c.is_noop())?.mode()?;
+            let mut sources = owned.get(&c.path)?.iter().flat_map(|f| &f.sources);
+            let sealed = sources.any(|s| confidential.holds(s.kind, &s.id));
+            let file = matches!(c.after, Some(NodeState::File { .. }));
+            (sealed && file).then(|| format!("{}（{mode:04o}）", c.path.display()))
+        });
+        let plain: Vec<String> = plain.collect();
         // Giving agents back is a takeover too (review B M3): macOS verifies the device owner.
         effects.push(
             EffectKind::Takeover,
@@ -591,6 +657,12 @@ impl Takeover<'_> {
             "退回到接管之前：恢复 {} 个文件；已经导入知识库的内容不撤回",
             preview.restore_paths.len()
         )];
+        if !plain.is_empty() {
+            preview.summary.push(format!(
+                "这些文件里有现在已经加密的条目，会恢复成接管前的明文和当时的权限：{}",
+                plain.join("、")
+            ));
+        }
         if !preview.gives_back.is_empty() {
             preview.summary.push(format!(
                 "退回以后，这些落点先不自动写，同步照常；要恢复，重新应用或者重新接管：{}",
@@ -625,6 +697,7 @@ impl Takeover<'_> {
                 plan.restored.len()
             ));
         }
+        (preview.summary).extend(plan.changes.linked(self.host.user_home()));
         preview.summary.extend(
             plan.left
                 .iter()
@@ -740,6 +813,7 @@ impl Takeover<'_> {
         }
         let copies = Changeset {
             changes: copies.into_values().collect(),
+            links: Vec::new(),
             reverts: None,
         };
 

@@ -48,6 +48,14 @@ impl Drop for Json {
     }
 }
 
+/// Names of secrets with their values.
+pub(super) struct Pairs(pub Vec<(String, String)>);
+impl Drop for Pairs {
+    fn drop(&mut self) {
+        self.0.iter_mut().for_each(|(_, value)| value.zeroize());
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Writes(pub Changeset);
 impl Drop for Writes {

@@ -24,7 +24,7 @@ use crate::{
         layout::single::Selection,
         takeover::{
             self, Blocker, BlockerKind, LandingReadiness, LegacyController, ManualOnlyLegacy,
-            Takeover, TakeoverLanding, Without,
+            Takeover, TakeoverLanding, Without, NOT_YET,
         },
         writer::Writer,
     },
@@ -130,6 +130,14 @@ impl takeover::Hooks for ServiceHooks<'_> {
             readiness: LandingReadiness::Blocked {
                 reason: u.error.message,
             },
+        }));
+        // Nor one whose skills directory cannot be written.
+        out.extend(landed.unplaced.into_iter().map(|u| TakeoverLanding {
+            readiness: LandingReadiness::Blocked {
+                reason: targets::unplaced(&u.error).unwrap_or(u.error.message),
+            },
+            instance: u.instance,
+            target: u.target,
         }));
         // A folder alone is not an agent: its landing is not one to take over.
         let mut failed = landed.failed;
@@ -296,9 +304,7 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         if preview.blockers.iter().any(silent) {
             return Err(ctx.env.probes().no_answer());
         }
-        return Err(Code::Blocked
-            .err("the takeover preview is blocked; resolve every blocker and preview again")
-            .details(json!({"blockers": preview.blockers})));
+        return Err(preview.refused(NOT_YET));
     }
     let binding = preview
         .binding
@@ -444,6 +450,7 @@ pub(super) fn catch_up(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>>
         let head = staging
             .head()?
             .ok_or_else(|| Code::NotFound.err("no staging history"))?;
+        crate::v2::secrets::publish::settled(env, &head)?;
         // Only what was live or reviewed here: another tip waits for the person, as in a sync.
         if !staging.reviewed(&head) && !staging.is_trusted_tip(&head)? {
             return Err(Code::Blocked

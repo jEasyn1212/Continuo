@@ -7,13 +7,14 @@ use super::{
     checkout::{Holding, Stand},
     order::{self, Orders},
     readers::{self, Reads},
+    redacted,
     together::{layout, Together},
     Absent, Engine, Request,
 };
 use crate::{
     v2::{
         adapter::{
-            host::{HostView, Stopped},
+            host::{self, read_by, HostView, Obstacle, Stopped, TWICE},
             planner::{
                 self,
                 retire::{retire, Users},
@@ -25,15 +26,16 @@ use crate::{
             api::KeptPackage,
             digest_json,
             display::{bounded, DETAIL_LIMIT},
-            paths::physical_path,
+            paths::{link_on_the_way, physical_path},
             sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
-            EntryKind, FieldRule, FileChange, FileOp, Instance, LocalPaths, NodeState, Ownership,
-            PathScope, ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall,
+            EntryKind, FieldRule, FileChange, FileOp, Fragment, Instance, LocalPaths, NodeState,
+            Ownership, PathScope, PlanOp, ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView,
+            SkillInstall,
         },
         drift::{left, Drift, Status as DriftStatus},
         effective::{
-            self, exec, held, status::Status, status::Summary, Bound, Change, Held, Item, Landing,
-            Ledger, Loaded, Pin, Record, RecordKind, Turned,
+            self, exec, held, status::Status, status::Summary, status::Unreachable, Bound, Change,
+            Held, Item, Landing, Ledger, Loaded, Pin, Record, RecordKind, Turned,
         },
         effects::{self as fx, same_lines, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
         git::publish::Staging,
@@ -83,6 +85,9 @@ impl Versioned {
 
 pub(super) type Entries = BTreeMap<EntryKey, Versioned>;
 
+/// What landings could not write, found while this call planned or wrote.
+pub(super) type Stuck = BTreeMap<String, Vec<Obstacle>>;
+
 /// Result of a computation, ready to execute.
 pub(super) struct Planned {
     pub inverse: Option<crate::v2::contract::RepoChangeset>,
@@ -111,6 +116,9 @@ pub(super) struct Planned {
     pub given_back: BTreeSet<String>,
     /// Landings left alone because nobody applied them or took them over here yet.
     pub not_started: BTreeSet<String>,
+    pub unreachable: Vec<Unreachable>,
+    /// Per node this writes, the landings that read it.
+    pub readers: host::Readers,
 }
 
 struct Next {
@@ -175,6 +183,12 @@ struct Rendered {
     /// out of.
     left: Vec<grants::Left>,
     taken_back: BTreeMap<(PathBuf, String), Option<String>>,
+    /// Where a landing's skills are behind a link it does not follow, and no other landing
+    /// writes: a link that was there may be read elsewhere now, and nobody re-points it. The
+    /// same for what is in a directory that cannot be read or written.
+    out_of_reach: BTreeSet<PathBuf>,
+    /// Landings with such a directory, and what is in the way.
+    barred: BTreeMap<String, Obstacle>,
 }
 
 /// Only the person writes to a landing they gave back.
@@ -317,6 +331,49 @@ fn touches(changed: &BTreeSet<String>, rel: &str) -> bool {
         || changed
             .iter()
             .any(|p| p == rel || p.starts_with(&format!("{rel}/")))
+}
+
+/// Whatever is on record and may be a link into `worktree` at something `changed` names, by its
+/// path: where it leads there, or `None` when it cannot be read. One seen through another link
+/// is judged where it really is, if that is on record too.
+pub(crate) fn links_into(
+    worktree: &Path,
+    changed: &BTreeSet<String>,
+    owned: &Ownership,
+    home: &Path,
+) -> BTreeMap<PathBuf, Option<String>> {
+    let elsewhere = |path: &Path| {
+        let behind = link_on_the_way(home, path).is_some_and(|link| link != path);
+        let real = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+        behind && real().is_some_and(|real| owned.contains_key(&real))
+    };
+    let mut out = BTreeMap::new();
+    for path in owned.keys() {
+        let leads = match held::read_node(path) {
+            Ok(node) => match leads_into(worktree, changed, &node) {
+                Some(rel) => Some(rel),
+                None => continue,
+            },
+            // What cannot be read stops nobody else, but it may be such a link.
+            Err(_) if transforms::swap::linked(owned, path) => None,
+            Err(_) => continue,
+        };
+        if !elsewhere(path) {
+            out.insert(path.clone(), leads);
+        }
+    }
+    out
+}
+
+fn leads_into(
+    worktree: &Path,
+    changed: &BTreeSet<String>,
+    node: &Option<NodeState>,
+) -> Option<String> {
+    let Some(NodeState::Symlink { target }) = node else {
+        return None;
+    };
+    under(target, worktree).filter(|rel| touches(changed, rel))
 }
 
 /// Effects of moving one entry of a landing from `a` to `d`, judged from content. `read` gives
@@ -737,12 +794,14 @@ impl Engine<'_> {
     /// returned too: the person wrote them, so the round's apply record leaves them out and
     /// undoing the round never takes their text back (review B N3).
     ///
-    /// What a landing left `behind` where it was before says nothing about where it is now.
+    /// What a landing left `behind` where it was before says nothing about where it is now, nor
+    /// does a place that cannot be read.
     fn hand_edits(
         &self,
         approved: &[(Instance, ResolvedTarget)],
         candidate: &[(Instance, ResolvedTarget)],
         behind: &[left::Left],
+        owned: &Ownership,
         known: &dyn Fn(&EntryKey) -> bool,
     ) -> Result<HandEdits> {
         let mut out = HandEdits::default();
@@ -757,13 +816,20 @@ impl Engine<'_> {
             targets: candidate,
             ..drift
         };
-        for (_, t) in approved {
+        for (instance, t) in approved {
             let mut converged: Option<Converged> = None;
+            let left_skills = self.host.left_skills(instance)?;
+            let hidden = self.host.obstacles(&t.id, instance, owned, &[])?;
             for review in drift.inspect(&t.id)? {
                 let region = (review.region.path.clone(), review.region.locator.clone());
                 let elsewhere =
                     |l: &left::Left| l.place.target.id == t.id && l.regions.contains(&region);
-                if behind.iter().any(elsewhere) {
+                if behind.iter().any(elsewhere)
+                    || left_skills
+                        .as_ref()
+                        .is_some_and(|d| region.0.starts_with(d))
+                    || hidden.iter().any(|o| o.hides(&region.0))
+                {
                     continue;
                 }
                 let reason = match review.status {
@@ -1027,6 +1093,9 @@ impl Engine<'_> {
                 .iter()
                 .find(|(by, home)| by == id || home.as_ref().filter(same).is_some())
             {
+                if let Some(o) = self.host.root_obstacle(old) {
+                    return Err(self.host.barred(id, &o));
+                }
                 let (message, next) = if by == id {
                     (
                         "this landing cannot be judged on this machine now; its files stay as they are",
@@ -1058,6 +1127,8 @@ impl Engine<'_> {
         moving: &BTreeSet<EntryKey>,
         confidential: &Confidential,
         absent: &Absent,
+        pins: &BTreeSet<EntryKey>,
+        stuck: &Stuck,
         pending: Option<&BTreeMap<PathBuf, FileChange>>,
     ) -> Result<Rendered> {
         let mut out = Rendered {
@@ -1072,6 +1143,8 @@ impl Engine<'_> {
             packages: Vec::new(),
             left: Vec::new(),
             taken_back: BTreeMap::new(),
+            out_of_reach: BTreeSet::new(),
+            barred: BTreeMap::new(),
         };
         let drift = Drift {
             host: self.host,
@@ -1082,6 +1155,7 @@ impl Engine<'_> {
         };
         let mut users = Users::new(&self.writer.receipts()?);
         let mut relocated: BTreeSet<String> = BTreeSet::new();
+        let mut left_skills = BTreeSet::new();
         let mut plans = Vec::new();
         let mut scopes: Vec<PathScope> = Vec::new();
         let mut fields: Vec<FieldRule> = Vec::new();
@@ -1111,6 +1185,34 @@ impl Engine<'_> {
             }
             let mut plan = r.plan;
             let mut skills = s.rendered.skills.clone();
+            // What it installed there stays on record; but it neither writes that directory now,
+            // nor keeps the landings that do at its version. The same where it cannot be read or
+            // written; what it has elsewhere still counts for whoever shares it.
+            let left = self.host.left_skills(&s.instance)?;
+            let mut hidden = (self.host).obstacles(&s.id, &s.instance, owned, &plan.ops)?;
+            hidden.extend(stuck.get(&s.id).into_iter().flatten().cloned());
+            plan.ops.retain(|p| {
+                let path = p.op.path();
+                let away = left.as_ref().is_some_and(|dir| path.starts_with(dir))
+                    || hidden.iter().any(|o| o.hides(path));
+                if away {
+                    out.out_of_reach.insert(path.to_path_buf());
+                }
+                !away
+            });
+            if left.is_some() {
+                left_skills.insert(s.id.as_str());
+            }
+            if left.is_some() || !hidden.is_empty() {
+                let installs = |p: &PlanOp, id: &str| {
+                    matches!(p.op, FileOp::Dir { .. })
+                        && (p.sources.iter()).any(|s| s.kind == EntryKind::Skill && s.id == id)
+                };
+                skills.retain(|k| plan.ops.iter().any(|p| installs(p, &k.id)));
+            }
+            if let Some(o) = hidden.into_iter().next() {
+                out.barred.insert(s.id.clone(), o);
+            }
             drift.exclude_unmanaged(&mut plan, &mut skills)?;
             plan.ops.retain(|p| {
                 let hit = regions.contains(&(p.op.path().to_path_buf(), p.op.locator()));
@@ -1161,10 +1263,13 @@ impl Engine<'_> {
                 skills,
             });
         }
+        for p in plans.iter().flat_map(|t| &t.plan.ops) {
+            out.out_of_reach.remove(p.op.path());
+        }
         if scopes.is_empty() {
             return Ok(out);
         }
-        let view = HostView::open(&scopes, &fields)?;
+        let view = HostView::open_each(&scopes, &fields)?;
         let sources: Option<Box<dyn ReadOnlyView>> = match pending {
             Some(copies) => {
                 let skills: Vec<_> = plans.iter().flat_map(|p| p.skills.clone()).collect();
@@ -1201,13 +1306,10 @@ impl Engine<'_> {
             });
             there.extend(here.map(|s| (&s.id, &s.instance)));
             let keep = grants::Keep {
-                released: grants::Released {
-                    live: ledger,
-                    host: self.host,
-                    paths: self.lock.paths(),
-                },
+                released: grants::Released::new(ledger, self.host, self.lock.paths()),
                 owned,
                 readers: grants::Readers::new(self.host, there),
+                pins: pins.clone(),
                 read: &|path| verify::read_node(self.lock.guard(), path),
             };
             let all: Vec<_> = plans.iter().map(|p| &p.plan).collect();
@@ -1242,6 +1344,13 @@ impl Engine<'_> {
             out.taken_back = kept.taken_back;
             out.packages = retired.kept;
             out.tightened = confidential.tighten(&mut out.native, owned, Reach::Written);
+            let (here, gone): (Vec<_>, Vec<_>) = served
+                .iter()
+                .filter(|s| !absent.contains_key(&s.id) && !left_skills.contains(s.id.as_str()))
+                .partition(|s| !effective::items(&s.logical).is_empty());
+            let mut links = (self.host).links(here.iter().map(|s| &s.instance), &out.native)?;
+            links.extend((self.host).links_left(gone.iter().map(|s| &s.instance), &out.native)?);
+            out.native.links = links;
         }
         Ok(out)
     }
@@ -1329,6 +1438,82 @@ impl Engine<'_> {
         out
     }
 
+    /// Points the links Continuo made that nobody writes any more, and that read what the switch
+    /// from `h` to `c` changes, at copies of what they read now: neither does it change under
+    /// whoever still reads there, nor do they keep the worktree where it is for everybody else.
+    /// The rest is left to [`Self::isolated`]. Returns the copies.
+    fn detach(
+        &self,
+        h: &str,
+        c: &str,
+        r: &mut Rendered,
+        owned: &Ownership,
+        idle: &dyn Fn(&Path, &[Fragment]) -> bool,
+    ) -> Result<Vec<FileChange>> {
+        let (home, paths) = (self.lock.guard().home(), self.lock.paths());
+        let changed = self.staging.changed(h, c)?;
+        // Two links may lead to files of one folder: each is written once.
+        let mut copies = BTreeMap::new();
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut receipts = None;
+        for (path, rel) in links_into(self.worktree, &changed, owned, home) {
+            let planned = r.native.changes.iter().position(|c| c.path == path);
+            let settled = planned.is_some_and(|at| !r.native.changes[at].is_noop());
+            let (Some(rel), Some(link)) = (rel, link_on_the_way(home, &path)) else {
+                continue;
+            };
+            let mut fragments = owned.get(&path).cloned().unwrap_or_default();
+            if settled || link != path || !idle(&path, &fragments) {
+                continue;
+            }
+            let Some(node) = held::read_node(&path)? else {
+                continue;
+            };
+            // As Continuo made it, also where the person no longer has it managed.
+            let sha256 = node.sha256();
+            let live = fragments.iter_mut().find(|f| f.sha256.is_some());
+            let ours = match &live {
+                Some(f) => f.sha256.as_ref() == Some(&sha256),
+                None => {
+                    if receipts.is_none() {
+                        receipts = Some(self.writer.receipts()?);
+                    }
+                    let mut all = receipts.iter().flatten().flat_map(|r| &r.entries);
+                    all.any(|e| e.written && e.path == path && e.after.as_ref() == Some(&sha256))
+                }
+            };
+            let copy = match ours {
+                true => held::anything(paths, self.staging, h, &rel)?,
+                false => None,
+            };
+            let Some(copy) = copy else {
+                continue;
+            };
+            let after = NodeState::Symlink { target: copy.path };
+            if let Some(f) = live {
+                f.sha256 = Some(after.sha256());
+            }
+            r.steps.push(format!(
+                "{} 没有落点在用了，它指向知识库的检出；现在改为指向一份固定副本，读到的内容不变，以后同步也不会改变它",
+                path.display()
+            ));
+            let change = FileChange {
+                path,
+                before: Some(node),
+                after: Some(after),
+                fragments,
+            };
+            match planned {
+                Some(at) => r.native.changes[at] = change,
+                None => r.native.changes.push(change),
+            }
+            copies.extend(copy.changes.into_iter().map(|c| (c.path.clone(), c)));
+        }
+        Ok(copies.into_values().collect())
+    }
+
     /// What keeps the checkout from going from `h` to `c`: files in its way, and readers of what
     /// the switch changes that this plan does not serve something else.
     fn isolated(
@@ -1383,29 +1568,22 @@ impl Engine<'_> {
             }
         }
         // Every managed link into the worktree after the switch must be one this plan serves.
-        let mut links: BTreeMap<PathBuf, Option<NodeState>> = BTreeMap::new();
-        for path in owned.keys() {
-            match held::read_node(path) {
-                Ok(node) => {
-                    links.insert(path.clone(), node);
-                }
-                // What cannot be read stops nobody else, but it may be such a link.
-                Err(_) if transforms::swap::linked(owned, path) => {
-                    hold(path, "读不了，它可能是链到知识库目录的链接");
-                }
-                Err(_) => {}
-            }
-        }
+        let mut links = links_into(self.worktree, &changed, owned, self.lock.guard().home());
         for c in &r.native.changes {
-            links.insert(c.path.clone(), c.after.clone());
+            match leads_into(self.worktree, &changed, &c.after) {
+                Some(rel) => links.insert(c.path.clone(), Some(rel)),
+                None => links.remove(&c.path),
+            };
         }
-        for (path, node) in &links {
-            if let Some(NodeState::Symlink { target }) = node {
-                if let Some(rel) = under(target, self.worktree) {
-                    if touches(&changed, &rel) && !worktree_sources.contains(target) {
-                        hold(path, "这个链接还指着知识库目录里现在的版本");
-                    }
-                }
+        for (path, rel) in &links {
+            let served = |rel: &String| {
+                worktree_sources.contains(&self.worktree.join(rel))
+                    && !r.out_of_reach.contains(path)
+            };
+            match rel {
+                Some(rel) if served(rel) => {}
+                Some(_) => hold(path, "这个链接还指着知识库目录里现在的版本"),
+                None => hold(path, "读不了，它可能是链到知识库目录的链接"),
             }
         }
         for driver in self.hooks.drivers()? {
@@ -1422,7 +1600,11 @@ impl Engine<'_> {
 
     /// `write: false` is for reads: held copies a plan needs and this machine does not have are
     /// not created, only read from memory (an encrypted package must not reach the disk here).
-    pub(super) fn compute(&self, request: &Request, write: bool) -> Result<Planned> {
+    /// `stuck` is what an attempt of this call could not write.
+    pub(super) fn compute(&self, request: &Request, write: bool, stuck: Stuck) -> Result<Planned> {
+        let mut stuck = stuck;
+        // Entries that wait with another landing they share a place with.
+        let mut waits_with: BTreeMap<EntryKey, String> = BTreeMap::new();
         let paths = self.lock.paths();
         let Loaded {
             ledger: mut l,
@@ -1576,7 +1758,7 @@ impl Engine<'_> {
             detail: "这个落点换了目录：写到新的目录，这里的移除".into(),
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
-        let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &known)?;
+        let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &owned, &known)?;
 
         // Classify.
         let mut tiers = Tiers::default();
@@ -1724,12 +1906,13 @@ impl Engine<'_> {
                     let mut details = e.details.clone().unwrap_or_else(|| serde_json::json!({}));
                     details["item"] = serde_json::json!(k.to_string());
                     if stand.asks(k) {
+                        let reason = details["reason"].as_str().map(str::to_owned);
                         let why = match hand.keys.get(k) {
                             Some(Reason::Effect { .. }) => {
                                 "现在判断不了它在这台电脑上的样子（agent 不在，或者版本认不出）"
                             }
                             Some(_) => "它在 agent 的文件里被手改过，要先决定留哪一份",
-                            None => &e.message,
+                            None => reason.as_deref().unwrap_or(&e.message),
                         };
                         details["holding"] = serde_json::json!([Holding::item(k, why)]);
                     }
@@ -1744,6 +1927,23 @@ impl Engine<'_> {
                         first.map_or(e.clone(), |k| named(k, e))
                     })?;
                 }
+                // A released value may still be in what the person edited where `k` is written.
+                let now = pairs.iter().chain(&approved_rendered);
+                let readers = grants::Readers::new(self.host, now.map(|(i, t)| (&t.id, i)));
+                let released = grants::Released::new(&l, self.host, self.lock.paths());
+                let read = |path: &Path| verify::read_node(self.lock.guard(), path);
+                let unsure = |k: &EntryKey| {
+                    let here = |path: &Path, f: &Fragment| {
+                        grants::connection(f).as_ref() == Some(&k.id)
+                            && readers.of(path, Some(f)).contains(&k.target)
+                    };
+                    let unsure = match k.slot {
+                        Slot::Mcp => released.unsure(&owned, &read, here),
+                        _ => None,
+                    };
+                    let item = serde_json::json!({ "item": k.to_string() });
+                    unsure.map(|unsure| unsure.refuses(item))
+                };
                 let mut accept = |k: &EntryKey| -> Result<()> {
                     let h = l
                         .held(k)
@@ -1770,10 +1970,25 @@ impl Engine<'_> {
                     if let Some(e) = hand.obstacles.get(k) {
                         return Err(e.clone());
                     }
+                    if h.class == Class::Pause || hand.keys.contains_key(k) {
+                        if let Some(e) = unsure(k) {
+                            return Err(e);
+                        }
+                    }
                     if h.class == Class::Pause {
-                        return Err(Code::Blocked.err(
+                        let unknown = |e: &&Effect| e.kind == EffectKind::Unknown;
+                        let why = redacted(&h.effects)
+                            .0
+                            .iter()
+                            .find(unknown)
+                            .map(|e| serde_json::json!({ "reason": e.detail }));
+                        let e = Code::Blocked.err(
                             "the effect of this change could not be determined; it stays paused",
-                        ));
+                        );
+                        return Err(match why {
+                            Some(details) => e.details(details),
+                            None => e,
+                        });
                     }
                     if let Some(why) = unopened.get(&k.target) {
                         return Err(Code::Blocked.err(why.clone()));
@@ -1850,10 +2065,13 @@ impl Engine<'_> {
                 {
                     return Err(waits_for_person(&change.key.target));
                 }
-                // The version on record is the last one Continuo wrote for.
+                // Taking back is the person's way out, so it does not wait for a version: it is
+                // written for the one on record, the last one Continuo wrote for.
                 let landings = r.changes.iter().map(|c| l.landings.get(&c.key.target));
-                let mut landings = landings.flatten();
-                if let Some(s) = landings.find_map(|a| self.hooks.stopped(&a.instance)) {
+                let mut unwritable = landings
+                    .flatten()
+                    .filter(|a| self.host.stopped(&a.instance).is_some());
+                if let Some(s) = unwritable.find_map(|a| self.hooks.stopped(&a.instance)) {
                     return Err(self.host.refusal(&s));
                 }
                 if *repository {
@@ -1923,6 +2141,27 @@ impl Engine<'_> {
                 }
             }
         }
+
+        // No round writes `path` for any of its `readers`, and the agents that may still read it
+        // can be told.
+        let idle = |path: &Path, recorded: &[Fragment]| {
+            let region = (path.to_path_buf(), None);
+            let place = behind.iter().find(|b| b.regions.contains(&region));
+            let readers = || recorded.iter().flat_map(|f| &f.readers);
+            let managed = recorded.iter().any(|f| f.sha256.is_some());
+            let mut rest = readers().map(|id| by_hand.contains(id) || !l.landings.contains_key(id));
+            let mut agents = (place.iter().map(|b| &b.place))
+                .chain(readers().filter_map(|id| l.landings.get(id)));
+            (place.is_some() || !managed || rest.all(|rests| rests))
+                && agents.all(|landing| self.hooks.judged(landing))
+        };
+
+        // What stays at an earlier version once this is applied.
+        let pins: BTreeSet<EntryKey> = (l.pins.iter())
+            .filter(|p| !pins_removed.contains(&p.key))
+            .chain(&undo_pins)
+            .map(|p| p.key.clone())
+            .collect();
 
         // Render the mixed state until no new entry is frozen, then check the worktree.
         let mut holding = Vec::new();
@@ -2035,9 +2274,48 @@ impl Engine<'_> {
                     &moving_keys,
                     &confidential,
                     &absent,
+                    &pins,
+                    &stuck,
                     (!write).then_some(&copies),
                 )?;
                 forgotten.record(&mut rendered.native, &owned);
+                // A landing with a place that cannot be read or written now waits as a whole.
+                // Whoever has the same place does too, and nobody else.
+                let mut barred = rendered.barred.clone();
+                let mut unwritable = None;
+                let mut again = false;
+                for (change, o) in self.host.unwritable(&rendered.native) {
+                    for id in read_by(change, &owned) {
+                        let known = stuck.entry(id.clone()).or_default();
+                        if !known.contains(&o) {
+                            known.push(o.clone());
+                            again = true;
+                        }
+                        barred.entry(id.clone()).or_insert_with(|| o.clone());
+                        unwritable = Some((id, o.clone()));
+                    }
+                }
+                for k in &moving_keys {
+                    let Some(o) = barred.get(&k.target) else {
+                        continue;
+                    };
+                    let Request::Round { .. } = request else {
+                        return Err(self.host.barred(&k.target, o));
+                    };
+                    let kind = EffectKind::Unknown;
+                    if tiers.add(k, Reason::Effect { kind }) {
+                        let effects = content.entry(k.clone()).or_default();
+                        effects.push(kind, None, self.host.words(o));
+                        again = true;
+                    }
+                }
+                if again {
+                    continue;
+                }
+                // Not something a landing can go without, like a secret to take out of a file.
+                if let Some((id, o)) = unwritable {
+                    return Err(self.host.barred(&id, &o));
+                }
                 let derived = Self::derived(
                     &rendered.native,
                     &owned,
@@ -2050,6 +2328,11 @@ impl Engine<'_> {
                     for (tid, kind, id) in &rendered.dropped {
                         for k in keys_for(tid, *kind, id, |k| moving_keys.contains(k)) {
                             added |= tiers.add(&k, Reason::HandEdit);
+                        }
+                    }
+                    for tid in rendered.left.iter().flat_map(|left| &left.strangers) {
+                        for k in moving_keys.iter().filter(|k| &k.target == tid) {
+                            added |= tiers.add(k, Reason::HandEdit);
                         }
                     }
                     for tid in &rendered.blocked {
@@ -2086,8 +2369,26 @@ impl Engine<'_> {
                                 .err("the approved state cannot be planned; nothing was applied")
                                 .details(serde_json::json!({ "conflicts": rendered.conflicts })));
                         }
+                        // Whoever has the same place as a landing that waits, waits with it.
+                        let waits = targets.iter().find_map(|t| {
+                            let why = match rendered.barred.get(t) {
+                                Some(o) => self.host.words(o),
+                                None => unopened.get(t)?.clone(),
+                            };
+                            Some((t, format!("和 {t} 共用同一个位置，它现在停着：{why}")))
+                        });
                         for k in hit {
-                            added |= tiers.add(k, reason.clone());
+                            let Some((with, why)) = &waits else {
+                                added |= tiers.add(k, reason.clone());
+                                continue;
+                            };
+                            waits_with.insert(k.clone(), (*with).clone());
+                            let kind = EffectKind::Unknown;
+                            if tiers.add(k, Reason::Effect { kind }) {
+                                let effects = content.entry(k.clone()).or_default();
+                                effects.push(kind, None, why.clone());
+                                added = true;
+                            }
                         }
                     }
                     for (k, effects) in &derived {
@@ -2115,7 +2416,8 @@ impl Engine<'_> {
                     let moves = |(t, kind, id): &(String, EntryKind, String)| {
                         !keys_for(t, *kind, id, |k| moving_keys.contains(k)).is_empty()
                     };
-                    left.remains || left.holds.iter().any(moves)
+                    let arrives = |k: &EntryKey| left.strangers.contains(&k.target);
+                    moving_keys.iter().any(arrives) || left.holds.iter().any(moves)
                 }) {
                     return Err(left.error.clone());
                 } else if !rendered.conflicts.is_empty() {
@@ -2143,11 +2445,23 @@ impl Engine<'_> {
                         !keys_for(t, *kind, id, |k| moving_keys.contains(k)).is_empty()
                     })
                 {
-                    return Err(Code::ExternalChange
-                        .err(
-                            "the native file was edited by hand; resolve that edit before applying",
-                        )
-                        .details(serde_json::json!({ "next": transforms::BY_RECLAIM })));
+                    let details = serde_json::json!({ "next": transforms::BY_RECLAIM });
+                    // A released value may still be in what the person edited.
+                    let moves = |_: &Path, f: &Fragment| {
+                        let server = grants::connection(f);
+                        let mut keys = moving_keys.iter().filter(|k| k.slot == Slot::Mcp);
+                        server.is_some_and(|server| keys.any(|k| k.id == server))
+                    };
+                    let released = grants::Released::new(&l, self.host, self.lock.paths());
+                    let read = |path: &Path| verify::read_node(self.lock.guard(), path);
+                    return Err(match released.unsure(&owned, &read, moves) {
+                        Some(unsure) => unsure.refuses(details),
+                        None => Code::ExternalChange
+                            .err(
+                                "the native file was edited by hand; resolve that edit before applying",
+                            )
+                            .details(details),
+                    });
                 } else if !rendered.blocked.is_empty()
                     && moving_keys
                         .iter()
@@ -2158,7 +2472,7 @@ impl Engine<'_> {
                 }
                 break Some((served, rendered, moving, derived, copies));
             };
-            let Some((served, rendered, moving, derived, copies)) = result else {
+            let Some((served, mut rendered, moving, derived, copies)) = result else {
                 continue;
             };
             let mut then = approved.clone();
@@ -2181,6 +2495,10 @@ impl Engine<'_> {
                     continue;
                 }
                 if let (Some(h), Some(c)) = (&head, &w) {
+                    let copies = self.detach(h, c, &mut rendered, &owned, &idle)?;
+                    if write && !copies.is_empty() {
+                        self.write_copies(copies)?;
+                    }
                     let kept =
                         self.isolated(h, c, &rendered, &served, &approved_rendered, &owned)?;
                     if !kept.is_empty() {
@@ -2273,12 +2591,17 @@ impl Engine<'_> {
                 }
             }
         }
-        // One nobody applied that the layout dropped leaves nothing behind.
-        next.landings.retain(|id, _| {
-            commit.is_none()
-                || !not_started.contains(id)
+        // One nobody writes that the layout dropped goes; something is behind only when a
+        // takeover was given back without it.
+        next.landings.retain(|id, landing| {
+            let stays = commit.is_none()
+                || !by_hand.contains(id)
                 || desired_ids.contains(id.as_str())
-                || missing.contains(id)
+                || missing.contains(id);
+            if !stays {
+                left.push(landing.place());
+            }
+            stays
         });
         // Whoever was written here goes on being written, under the name and at the place it has
         // now; one that is only missing for the moment keeps its place.
@@ -2312,9 +2635,29 @@ impl Engine<'_> {
                 }
             }
         }
+        // A credential's record goes with its connection, unless the credential stays behind in
+        // what a person edited; then it goes once that is gone. Everybody who reads the file has
+        // one, also without the connection.
+        let released = grants::Released::new(&l, self.host, self.lock.paths());
+        let readers = grants::Readers::live(self.host, &next);
+        let read = |path: &Path| verify::read_node(self.lock.guard(), path);
+        let moving_away: BTreeSet<String> = moving.keys().map(EntryKey::to_string).collect();
+        next.released.retain(|key, _| {
+            let here = |(target, id): (&str, &str)| {
+                let mut all = recorded
+                    .iter()
+                    .flat_map(|(p, all)| all.iter().map(move |f| (p, f)));
+                all.any(|(path, f)| {
+                    f.sha256.is_some()
+                        && grants::server(f) == Some(id)
+                        && readers.of(path, Some(f)).contains(target)
+                })
+            };
+            !moving_away.contains(key) && key.split_once(":mcp:").is_some_and(here)
+                || released.lingers(key, &owned, &rendered.native, &read)
+        });
         let mut moved = Vec::new();
         for (k, target) in &moving {
-            next.released.remove(&k.to_string());
             let from = approved.get(k);
             let served_item = next
                 .landings
@@ -2334,6 +2677,25 @@ impl Engine<'_> {
                     grants.insert((k.target.clone(), k.id.clone(), s));
                 }
             }
+        }
+        // Places that cannot be read or written now. A landing that is left out is planned as it
+        // was approved, so the same place may be known from both; one row says it.
+        let mut places = match &commit {
+            Some(c) => self.hooks.unreachable(c)?,
+            None => Vec::new(),
+        };
+        for (id, o) in &rendered.barred {
+            let path = self.host.shown(&o.at);
+            if places.iter().any(|u| (&u.target, &u.path) == (id, &path)) {
+                continue;
+            }
+            let its = served.iter().find(|s| &s.id == id);
+            places.push(Unreachable {
+                target: id.clone(),
+                agent: its.map_or_else(String::new, |s| s.instance.agent.clone()),
+                path,
+                reason: o.why.clone(),
+            });
         }
         // Frozen entries: the first approved version stays the base, the candidate follows.
         let mut held_list = Vec::new();
@@ -2361,6 +2723,9 @@ impl Engine<'_> {
                             Reason::Effect { .. } | Reason::Off | Reason::Summary | Reason::Pinned
                         )
                     };
+                    let paused = tiers.class(k) == Class::Pause;
+                    let of = |id: &String| places.iter().find(|u| &u.target == id);
+                    let place = || of(&k.target).or_else(|| of(waits_with.get(k)?));
                     held_list.push(Held {
                         key: k.clone(),
                         class: tiers.class(k),
@@ -2375,6 +2740,7 @@ impl Engine<'_> {
                         effects,
                         loads: stand.asks(k),
                         unloads: stand.asks(k) && desired.get(k).is_none_or(|v| reads(v).is_none()),
+                        unreachable: paused.then(place).flatten().cloned(),
                     });
                 }
                 next.held = held_list.clone();
@@ -2565,9 +2931,17 @@ impl Engine<'_> {
                 summary.push(format!("{verb} {}", path.display()));
             }
         }
+        summary.extend(rendered.native.linked(self.host.user_home()));
         summary.extend(rendered.tightened.iter().cloned());
         summary.extend(rendered.steps.iter().cloned());
         let _ = sha256_hex;
+        let readers = host::readers(&rendered.native, &owned);
+        // A file with another name is read as before; it is in the way of a change only.
+        let waits = |id: &str| {
+            let mut all = held_list.iter();
+            all.any(|h| h.key.target == id && h.class == Class::Pause)
+        };
+        places.retain(|u| u.reason != TWICE || waits(&u.target));
         Ok(Planned {
             inverse,
             method,
@@ -2594,6 +2968,8 @@ impl Engine<'_> {
             held: held_list,
             given_back,
             not_started,
+            unreachable: places,
+            readers,
         })
     }
 
@@ -2699,6 +3075,7 @@ impl Engine<'_> {
             &Changeset {
                 changes,
                 reverts: None,
+                links: Vec::new(),
             },
         )?;
         Ok(())

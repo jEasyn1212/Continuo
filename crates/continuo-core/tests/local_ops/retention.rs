@@ -1,14 +1,11 @@
 //! The writer's stored copies past their time (docs/m1-interfaces.md §12.40): what still has a
 //! use stays whatever its age, what was cleared is offered nowhere, and who triggers it.
 use super::*;
-use continuo_core::v2::{
-    contract::{digest_json, Receipt, ReceiptEntry},
-    writer::Writer,
-};
+use crate::stored;
+use continuo_core::v2::{contract::Receipt, writer::Writer};
 use std::{
     collections::BTreeSet,
-    os::unix::fs::PermissionsExt,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 const CLAUDE: &str = "claude-code";
@@ -28,46 +25,14 @@ impl Lab {
         Writer::new(&self.local()).receipt(id).unwrap().unwrap()
     }
 
-    /// The records of `count` more applies, to an agent file no landing owns.
     fn applies(&self, count: usize) {
         let _lock = self.lock();
-        let dir = self.config().join("state/writer");
-        let path = self.home.canonicalize().unwrap().join(".filler");
-        let next = Writer::new(&self.local()).receipts().unwrap().len() + 1;
-        for seq in next..next + count {
-            let id = uuid::Uuid::new_v4().to_string();
-            let digest = |n: usize| Some(format!("{n:064x}"));
-            let data = Receipt {
-                changeset: format!("{seq:064x}"),
-                writes: 1,
-                entries: vec![ReceiptEntry {
-                    path: path.clone(),
-                    before: digest(seq - 1),
-                    after: digest(seq),
-                    backup: None,
-                    baseline: None,
-                    written: true,
-                    before_mode: None,
-                    after_mode: None,
-                    fragments: vec![],
-                }],
-                reverts: None,
-                tightens: false,
-                id: id.clone(),
-            };
-            let record = json!({"digest": digest_json(&data).unwrap(), "data": data});
-            let file = dir.join(format!("receipt-{seq:020}-{id}.json"));
-            fs::write(&file, record.to_string()).unwrap();
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        stored::applies(&self.local(), &self.home.canonicalize().unwrap(), count);
     }
 
     /// Everything written so far was written `days` ago.
     fn age(&self, days: u64) {
-        let then = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
-        for (path, _) in tree(&self.config().join("state/writer")) {
-            fs::File::open(path).unwrap().set_modified(then).unwrap();
-        }
+        stored::age(&self.local(), days);
     }
 
     fn stored(&self) -> BTreeSet<String> {

@@ -12,6 +12,7 @@ use super::{
 };
 use crate::Result;
 use fs2::FileExt;
+use serde_json::json;
 use std::{
     fs,
     io::{ErrorKind, Read, Write},
@@ -392,19 +393,13 @@ impl PathGuard {
                 Err(e) => return Err(e.into()),
             };
             if unapproved(&self.home, &prefix, &meta) {
-                let link = match prefix.strip_prefix(&self.home) {
+                let shown = match prefix.strip_prefix(&self.home) {
                     Ok(rest) => format!("~/{}", rest.display()),
                     Err(_) => prefix.display().to_string(),
                 };
                 return Err(Code::OutOfScope
-                    .err(format!(
-                        "{link} is a symbolic link; v2 does not follow a link nobody approved"
-                    ))
-                    .details(serde_json::json!({
-                        "link": link,
-                        "next": "put a real directory in its place, holding what the link \
-                                 points to, then try again; nothing was read through it",
-                    })));
+                    .err("a directory on the way is a symbolic link; v2 does not follow unapproved links")
+                    .details(json!({ "path": shown, "reason": "它是一个链接，不顺着它读写" })));
             }
             if let Ok(target) = fs::metadata(&prefix) {
                 if legacy.iter().any(|(_, id)| *id == identity(&target)) {

@@ -240,14 +240,18 @@ impl Landing {
         self.commits.get(&slot_key(slot, id)).map(String::as_str)
     }
 
-    /// Whether `now` is this landing at another directory: its entries may be the same, but
-    /// every file is written there and removed here.
+    /// Whether `now` is this landing at another directory, or with its skills in another one: its
+    /// entries may be the same, but files are written there and removed here.
     pub fn moved_to(&self, now: &Instance) -> bool {
-        (
-            &self.instance.agent,
-            &self.instance.home,
-            &self.instance.native_profile,
-        ) != (&now.agent, &now.home, &now.native_profile)
+        let at = |i: &Instance| {
+            (
+                i.agent.clone(),
+                i.home.clone(),
+                i.native_profile.clone(),
+                i.skills_home.clone(),
+            )
+        };
+        at(&self.instance) != at(now)
     }
 
     /// The same landing at the same directory.
@@ -332,6 +336,10 @@ pub struct Held {
     /// One of these that loads nothing from there any more once it is accepted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unloads: bool,
+    /// It only waits for this place to be mended: nobody has to decide. `target` is another
+    /// landing when that one has the place and this entry is shared with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<status::Unreachable>,
 }
 
 /// An entry undone on this machine: it stays at the restored version until it is unpinned,
@@ -486,11 +494,13 @@ impl Ledger {
     pub fn parse(node: &Option<NodeState>) -> Result<Ledger> {
         Ok(match node {
             Some(NodeState::File { content, .. }) => {
-                let ledger: Ledger = serde_json::from_slice(content).map_err(|_| untrusted())?;
+                let mut ledger: Ledger =
+                    serde_json::from_slice(content).map_err(|_| untrusted())?;
                 if ledger.format != FORMAT {
                     return Err(Code::InvalidFormat
                         .err("the effective ledger has an unknown format; upgrade Continuo"));
                 }
+                ledger.share_skills();
                 ledger
             }
             Some(_) => return Err(untrusted()),
@@ -499,6 +509,36 @@ impl Ledger {
                 ..Ledger::default()
             },
         })
+    }
+
+    /// A landing that reads its skills in the directory of another one has there what is approved
+    /// for that one. While its link was away the other was written without it, and it finds that
+    /// when the link is back.
+    fn share_skills(&mut self) {
+        let shares = |l: &&Landing| l.instance.skills_home.is_some();
+        if !self.landings.values().any(|l| shares(&l)) {
+            return;
+        }
+        let all: Vec<Landing> = self.landings.values().cloned().collect();
+        for landing in self.landings.values_mut().filter(|l| shares(&&**l)) {
+            let its = |o: &&Landing| {
+                o.instance.agent == landing.instance.agent
+                    && Some(&o.instance.home) == landing.instance.skills_home.as_ref()
+            };
+            let Some(owner) = all.iter().find(its) else {
+                continue;
+            };
+            for skill in &mut landing.target.skills {
+                let Some(there) = owner.target.skills.iter().find(|s| s.id == skill.id) else {
+                    continue;
+                };
+                skill.clone_from(there);
+                let key = slot_key(Slot::Skill, &skill.id);
+                if let Some(commit) = owner.commits.get(&key) {
+                    landing.commits.insert(key, commit.clone());
+                }
+            }
+        }
     }
 
     pub fn node(&self) -> Result<NodeState> {

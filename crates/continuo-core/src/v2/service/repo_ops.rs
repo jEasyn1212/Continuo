@@ -24,7 +24,7 @@ use crate::{
         },
         library::Library,
         secrets::grants::{Publication, PublicationState},
-        secrets::publish::Vault,
+        secrets::publish::{is_damaged, unfinished, Vault},
         sync,
     },
     Result,
@@ -264,6 +264,7 @@ pub(super) fn settled_head(ctx: &Ctx, active: &Active, staging: &Staging) -> Res
         .head()?
         .ok_or_else(|| Code::NotFound.err("no staging history"))?;
     check_commit_identity(staging, &head, &active.state)?;
+    crate::v2::secrets::publish::settled(ctx.env, &head)?;
     let live = staging
         .worktree_head(&active.state.repo)?
         .ok_or_else(|| Code::Blocked.err("missing active checkout"))?;
@@ -308,6 +309,19 @@ pub(super) fn settled_head(ctx: &Ctx, active: &Active, staging: &Staging) -> Res
     Ok(head)
 }
 
+/// Before a round plans anything: find out what became of a publication that was interrupted
+/// (`Vault::settle`). `main` may hold its commit, which nothing else on this machine vouches for.
+pub(super) fn settle_publication(ctx: &Ctx, lock: &TxLock) -> Result<Option<Value>> {
+    if !crate::v2::secrets::publish::interrupted(ctx.env)? {
+        return Ok(None);
+    }
+    let active = active(ctx.env)?;
+    if let Some(url) = trusted_staging(ctx.env, &active.state).remote()? {
+        approved_remote(ctx, &active.state, &url)?;
+    }
+    Vault::open(ctx.env)?.settle(lock)
+}
+
 pub(super) fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {
     let active = active(ctx.env)?;
     let staging = trusted_staging(ctx.env, &active.state);
@@ -343,11 +357,31 @@ pub(super) fn applied(
     head: &str,
     fetched_at: Option<u64>,
 ) -> Result<Value> {
+    let round = || super::effective_ops::round(ctx.env, lock, head, fetched_at);
+    let mut value = applied_by(ctx, lock, round)?;
+    value["fetched_at"] = json!(fetched_at);
+    Ok(value)
+}
+
+/// The round right after something else that a person confirmed here moved the library to
+/// `head`. Nobody asked for whatever else waits, so it goes by what holds for a scheduled sync:
+/// before the person has seen what automatic writing means the library moves on alone, and what
+/// would be written is left for the next sync.
+pub(super) fn followed(ctx: &Ctx, lock: &TxLock, head: &str) -> Result<Value> {
+    let mode = auto_apply(&active(ctx.env)?)?;
+    let status = Status::load(ctx.env.paths())?;
+    applied_by(ctx, lock, || match sync::disclosure(mode, &status) {
+        None => super::effective_ops::round(ctx.env, lock, head, None),
+        Some(_) => super::effective_ops::listed(ctx.env, lock, head),
+    })
+}
+
+fn applied_by(ctx: &Ctx, lock: &TxLock, round: impl FnOnce() -> Result<Value>) -> Result<Value> {
     let local = |e: crate::Error| match Code::GitFailed.is(&e) {
         true => Err(with(e, &json!({"reason": "local_git"}))),
         false => Ok(json!({"error":e})),
     };
-    let mut value = json!({"fetched_at":fetched_at});
+    let mut value = json!({});
     // C5 writeback detection precedes C4. This round never accepts a frozen
     // change, even when the user has just confirmed a source merge.
     match super::takeover_ops::writeback(ctx.env, lock) {
@@ -358,7 +392,10 @@ pub(super) fn applied(
     // The remote may have kept this round waiting; an agent that did not answer in time only
     // holds back its own targets.
     let settled = (ctx.env.probes()).settle(ctx.env.guard(), false, Code::PlanChanged);
-    let round = settled.and_then(|_| super::effective_ops::round(ctx.env, lock, head, fetched_at));
+    let round = match settled {
+        Ok(_) => round(),
+        Err(e) => super::effective_ops::remember(ctx.env, lock, Err(&e)).and(Err(e)),
+    };
     value["apply"] = match round {
         Ok(report) => report,
         Err(e) => local(e)?,
@@ -487,7 +524,18 @@ fn repair_needed(
     staging: &Staging,
     head: &str,
     live: &str,
+    publication: &Result<Option<Value>>,
 ) -> Result<Option<&'static str>> {
+    match publication {
+        Err(e) if is_damaged(e) => return Ok(Some("rebuild_record")),
+        Err(e) => return Err(e.clone()),
+        Ok(Some(open)) if !open["stop"].is_null() => return Ok(Some("give_up")),
+        Ok(_) => {}
+    }
+    // The next round settles it; a repair would get in its way.
+    if crate::v2::secrets::publish::settled(ctx.env, head).is_err() {
+        return Ok(None);
+    }
     match pending_import(ctx.env, &active.state, staging, head)? {
         Pending::Resumable(_) => return Ok(None),
         Pending::Foreign => {
@@ -508,6 +556,13 @@ fn repair_needed(
     Ok((!known).then_some("review_main"))
 }
 
+fn auto_apply(active: &Active) -> Result<AutoApply> {
+    match &active.local {
+        Some(local) => AutoApply::from_local_toml(&local.text),
+        None => Ok(AutoApply::Text),
+    }
+}
+
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let active = active(ctx.env)?;
     let s = trusted_staging(ctx.env, &active.state);
@@ -522,16 +577,15 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let source = super::effective_ops::current_stop(&s, &status)?;
     let url = s.remote()?;
     let (live, external) = s.external_paths(&active.state.repo)?;
-    let mode = match &active.local {
-        Some(local) => AutoApply::from_local_toml(&local.text)?,
-        None => AutoApply::Text,
-    };
+    let mode = auto_apply(&active)?;
+    let publication = unfinished(ctx.env);
+    let repair = repair_needed(ctx, &active, &s, &head, &live, &publication)?;
     Ok(json!({
         "repo_id": active.state.repo_id,
         "remote_configured": url.is_some(),
         "remote_url": url.as_deref().map(shown_remote),
-        "repair": repair_needed(ctx, &active, &s, &head, &live)?
-            .map(|action| json!({"action": action})),
+        "repair": repair.map(|action| json!({"action": action})),
+        "publication": publication.ok().flatten(),
         "disclosure": sync::disclosure(mode, &status),
         "external_paths": external.iter().take(EXTERNAL_PATHS).collect::<Vec<_>>(),
         "head": head,
@@ -556,6 +610,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "notices": status.notices,
         "paused": status.paused,
         "failure": status.failure,
+        "last_error": status.last_error,
     }))
 }
 

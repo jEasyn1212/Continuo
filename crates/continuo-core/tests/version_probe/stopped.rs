@@ -240,6 +240,7 @@ fn a_landing_recorded_with_a_version_of_old_goes_on_in_one_round() {
         let changes = Changeset {
             changes: vec![change],
             reverts: None,
+            links: Vec::new(),
         };
         writer.apply(&lock, &changes).unwrap();
     }
@@ -253,29 +254,90 @@ fn a_landing_recorded_with_a_version_of_old_goes_on_in_one_round() {
     assert_eq!(recorded(&lab, "codex")["version"], "0.177.4");
 }
 
-/// The version on record is only the last one Continuo wrote for: nothing goes back into the
-/// files of an agent it would not write for now.
+/// What asks in any case is said beside the version, so nobody is promised that it is written by
+/// itself later; and it is not.
 #[test]
-fn nothing_is_undone_or_restored_for_an_agent_without_a_version() {
+fn what_asks_anyway_says_so_while_the_version_is_missing() {
     let lab = Lab::new();
     three_agents(&lab);
     lab.take_over();
-    lab.note("To be undone.\n");
-    let record = lab.ok("sync.run", json!({}))["apply"]["record"].clone();
-    let says = lab.home.join(CODEX.says);
+    let says = lab.home.join(CLAUDE.says);
     let good = fs::read(&says).unwrap();
     fs::remove_file(&says).unwrap();
     let before = native(&lab);
-    let undo = json!({"record": record});
-    let (result, asked) = lab.confirmed("sync.undo_apply", undo.clone());
-    let e = result.unwrap_err();
-    assert_eq!(details(&e)["reason"], "version_unknown", "{e}");
-    assert!(asked.is_empty());
-    assert_eq!(native(&lab), before);
+    lab.note("Read @~/elsewhere.md first.\n");
+    let mine = |report: &Value| {
+        let held = report["held"].as_array().unwrap();
+        let mut held = held.iter().filter(|h| h["key"]["target"] == CLAUDE.agent);
+        held.next().unwrap()["reasons"].clone()
+    };
+    let version = json!({"reason": "version_unknown"});
+    let reads = json!({"reason": "effect", "kind": "external_reference"});
+    lab.ok("sync.run", json!({}));
+    assert_eq!(
+        mine(&lab.ok("sync.held", json!({}))),
+        json!([reads, version])
+    );
 
+    fs::write(&says, &good).unwrap();
+    let apply = lab.ok("sync.run", json!({}))["apply"].clone();
+    assert_eq!(mine(&apply), json!([reads]));
+    assert_eq!(native(&lab)[CLAUDE.native], before[CLAUDE.native]);
+}
+
+/// A round and its undo, as `lab` has them now.
+fn to_undo(lab: &Lab, text: &str) -> Value {
+    lab.note(&format!("{text}\n"));
+    let record = lab.ok("sync.run", json!({}))["apply"]["record"].clone();
+    assert!(native(lab).iter().all(|t| t.contains(text)));
+    json!({ "record": record })
+}
+
+/// Taking back is the person's way out: an undo writes what was there before, for the last
+/// version on record, whichever way the version is missing. Its grade is the same, nothing
+/// else is written, and what was taken back stays so when the version is there again.
+#[test]
+fn an_undo_does_not_wait_for_a_version() {
+    for reason in ["version_unknown", "version_unsupported", "no_answer"] {
+        let lab = Lab::new();
+        three_agents(&lab);
+        lab.take_over();
+        let says = lab.home.join(CODEX.says);
+        let program = lab.home.join(".local/bin").join(CODEX.program);
+        let good = fs::read(&says).unwrap();
+        let undo = to_undo(&lab, "To be undone.");
+        fs::remove_file(&says).unwrap();
+        match reason {
+            "version_unsupported" => fs::write(&says, CODEX.other).unwrap(),
+            "no_answer" => run(&program, "exit 1"),
+            _ => {}
+        }
+        // Still nothing new is written.
+        let e = lab.batch("local.plan", json!({"target": "codex"}));
+        assert_eq!(details(&e.unwrap_err())["reason"], reason);
+        lab.confirmed("sync.undo_apply", undo).0.unwrap();
+        let undone = || !native(&lab).iter().any(|t| t.contains("To be undone."));
+        assert!(undone(), "{reason}");
+        assert_eq!(recorded(&lab, "codex")["version"], "0.177.4");
+        fs::write(&says, &good).unwrap();
+        let _ = fs::remove_file(&program);
+        lab.ok("sync.run", json!({}));
+        assert!(undone(), "{reason}");
+    }
+}
+
+/// Restoring a hand edit puts the library's text into the file, so it waits like an apply.
+#[test]
+fn nothing_is_restored_for_an_agent_without_a_version() {
+    let lab = Lab::new();
+    three_agents(&lab);
+    lab.take_over();
+    to_undo(&lab, "To be undone.");
+    let says = lab.home.join(CODEX.says);
+    let good = fs::read(&says).unwrap();
+    let before = native(&lab);
     let file = lab.home.join(".codex/AGENTS.md");
     fs::write(&file, before[1].replace("To be undone.", "By hand.")).unwrap();
-    fs::write(&says, &good).unwrap();
     let status = lab.ok("local.status", json!({}));
     let region = row(&status["targets"], "codex")["regions"][0]["region"].clone();
     let mut restore = json!({"action": "restore"});
@@ -291,6 +353,5 @@ fn nothing_is_undone_or_restored_for_an_agent_without_a_version() {
 
     fs::write(&says, &good).unwrap();
     lab.confirmed("local.reclaim", restore).0.unwrap();
-    lab.confirmed("sync.undo_apply", undo).0.unwrap();
-    assert!(!native(&lab).iter().any(|t| t.contains("To be undone.")));
+    assert!(!agents_md(&lab).contains("By hand."));
 }

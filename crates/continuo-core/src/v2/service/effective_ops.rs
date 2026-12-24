@@ -24,7 +24,7 @@ use crate::{
         },
         effective::{
             exec,
-            status::{SourceStop, Status},
+            status::{LastError, SourceStop, Status, Unreachable},
             Held, Landing, Ledger, Record,
         },
         effects::{AutoApply, EntryKey, Reason, Slot},
@@ -52,6 +52,8 @@ struct ServiceHooks<'a> {
     local: Option<String>,
     /// Per commit already resolved, the landings an encrypted entry stopped and why.
     unopened: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
+    /// Those of them with a place that cannot be read or written.
+    unreachable: RefCell<BTreeMap<String, Vec<Unreachable>>>,
     /// Per commit already resolved, the landings its layout has that are not rendered here.
     absent: RefCell<BTreeMap<String, Absent>>,
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
@@ -75,12 +77,20 @@ impl Hooks for ServiceHooks<'_> {
             Some(selection) => {
                 let landed =
                     targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
+                let rows = landed.unplaced.iter().filter_map(targets::unreachable);
+                self.unreachable
+                    .borrow_mut()
+                    .insert(commit.to_owned(), rows.collect());
+                let unplaced = landed.unplaced.into_iter().map(|u| {
+                    let why = targets::unplaced(&u.error).unwrap_or(u.error.message);
+                    (u.target.id, why)
+                });
+                let unopened = landed.unopened.into_iter();
                 self.unopened.borrow_mut().insert(
                     commit.to_owned(),
-                    landed
-                        .unopened
-                        .into_iter()
+                    unopened
                         .map(|u| (u.target.id, u.error.message))
+                        .chain(unplaced)
                         .collect(),
                 );
                 self.absent
@@ -105,6 +115,14 @@ impl Hooks for ServiceHooks<'_> {
             .get(commit)
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn unreachable(&self, commit: &str) -> Result<Vec<Unreachable>> {
+        if !self.unreachable.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        let known = self.unreachable.borrow();
+        Ok(known.get(commit).cloned().unwrap_or_default())
     }
 
     fn absent(&self, commit: &str) -> Result<Absent> {
@@ -193,6 +211,7 @@ fn engine<T>(
         selection,
         local,
         unopened: RefCell::default(),
+        unreachable: RefCell::default(),
         absent: RefCell::default(),
         resolved,
         takeover: load_state(env.paths())?,
@@ -260,6 +279,55 @@ pub(super) fn follow(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<()
 /// it is `new`: not waiting before this round, or waiting for another version. `left` is what
 /// landings that are gone left behind and nobody took away yet.
 fn reported(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    run: impl FnOnce(&Engine) -> Result<sync::Report>,
+) -> Result<Value> {
+    let out = report(env, lock, run);
+    let kept = remember(env, lock, out.as_ref());
+    out.and_then(|report| kept.map(|()| report))
+}
+
+/// What a round could not write, for `sync.status`: a round nobody waits for says it nowhere
+/// else.
+pub(super) fn remember(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    round: std::result::Result<&Value, &crate::Error>,
+) -> Result<()> {
+    let mut status = Status::load(env.paths())?;
+    let at = now();
+    let last = match round {
+        Err(e) => Some(LastError {
+            at,
+            code: e.code.clone(),
+            message: e.message.clone(),
+            details: e.details.clone(),
+            landings: Vec::new(),
+        }),
+        Ok(report) => {
+            let rows = report["unreachable"].clone();
+            let landings: Vec<Unreachable> = serde_json::from_value(rows).unwrap_or_default();
+            let each = landings
+                .iter()
+                .map(|l| format!("{}（{}：{}）", l.target, l.path, l.reason));
+            let each: Vec<String> = each.collect();
+            (!each.is_empty()).then(|| LastError {
+                at,
+                code: Code::Blocked.as_str().to_owned(),
+                message: format!("这些落点这次没有更新，别的照常：{}", each.join("；")),
+                details: None,
+                landings,
+            })
+        }
+    };
+    match status.remember(last) {
+        true => status.save(lock),
+        false => Ok(()),
+    }
+}
+
+fn report(
     env: &ServiceEnv,
     lock: &TxLock,
     run: impl FnOnce(&Engine) -> Result<sync::Report>,

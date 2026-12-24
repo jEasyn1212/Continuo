@@ -16,7 +16,7 @@ use crate::{
     format_v1,
     v2::{
         adapter::{
-            host::{AdapterStatus, HostView},
+            host::{read_by, AdapterStatus, HostView},
             planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
             transforms::{self, marked, swap},
         },
@@ -27,6 +27,7 @@ use crate::{
             ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
         },
         diff::Differ,
+        drift::left,
         effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
         effects::{self as fx, EntryKey, Reason, Slot},
         import::batch as import_batch,
@@ -258,6 +259,16 @@ pub struct TakeoverPreview {
     /// Where the permanent backup of every batch is kept.
     #[serde(default)]
     pub backup_root: PathBuf,
+}
+
+impl TakeoverPreview {
+    /// `what`, and each blocker in the words of the person.
+    pub(in crate::v2) fn refused(&self, what: &str) -> crate::Error {
+        let why: Vec<&str> = self.blockers.iter().map(|b| b.detail.as_str()).collect();
+        Code::Blocked
+            .err(format!("{what}：{}", why.join("；")))
+            .details(serde_json::json!({ "blockers": self.blockers }))
+    }
 }
 
 /// Internal computed plan ready for execution under `TxLock`. Never serialized or debug-dumped
@@ -766,7 +777,7 @@ impl Takeover<'_> {
             }
             if let Some(stopped) = self.host.stopped(&landing.instance) {
                 let (kind, then) = match stopped.reason {
-                    Reason::NoAnswer => (BlockerKind::AgentSilent, ""),
+                    Reason::NoAnswer | Reason::Asking => (BlockerKind::AgentSilent, ""),
                     _ => (BlockerKind::AdapterReadOnly, "改好以后重新预览。"),
                 };
                 let (what, next) = (stopped.what, stopped.next);
@@ -1296,6 +1307,10 @@ impl Takeover<'_> {
         ) {
             Ok(outcome) => outcome,
             Err(err) => {
+                let ledger = Ledger::load(self.paths, self.writer)?.ledger;
+                let released = grants::Released::new(&ledger, self.host, self.paths);
+                let read = |path: &Path| read_node(self.guard, path);
+                let err = released.edited(&real_owned, &read, err);
                 let kind = if Code::ExternalChange.is(&err) {
                     BlockerKind::HandEdit
                 } else {
@@ -1606,6 +1621,7 @@ impl Takeover<'_> {
         let mut native_changeset = Changeset {
             changes,
             reverts: None,
+            links: Vec::new(),
         };
         // What an earlier takeover wrote and was released since stays released.
         let loaded_ledger = Ledger::load(self.paths, self.writer)?;
@@ -1615,13 +1631,10 @@ impl Takeover<'_> {
             .collect();
         there.extend(logical_landings.iter().map(|(id, l)| (id, &l.instance)));
         let keep = grants::Keep {
-            released: grants::Released {
-                live,
-                host: self.host,
-                paths: self.paths,
-            },
+            released: grants::Released::new(live, self.host, self.paths),
             owned: &real_owned,
             readers: grants::Readers::new(self.host, there),
+            pins: live.pins.iter().map(|p| p.key.clone()).collect(),
             read: &|path| read_node(self.guard, path),
         };
         let all: Vec<_> = target_plans.iter().map(|p| &p.plan).collect();
@@ -1651,6 +1664,8 @@ impl Takeover<'_> {
         manual_steps.extend(tightened.iter().cloned());
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
+        let instances = logical_landings.values().map(|l| &l.instance);
+        native_changeset.links = self.host.links(instances, &native_changeset)?;
         let mut taken = loaded_ledger.ledger.clone();
         taken.landings.extend(logical_landings.clone());
         let entries = between(
@@ -1715,6 +1730,20 @@ impl Takeover<'_> {
                 ));
             }
         }
+        // What the writer would refuse is said now, not after the person confirmed.
+        for (change, o) in self.host.unwritable(&native_changeset) {
+            if blockers.iter().any(|b| b.path.as_ref() == Some(&o.at)) {
+                continue;
+            }
+            let readers = read_by(change, &real_owned);
+            let only = readers.first().filter(|_| readers.len() == 1);
+            blockers.push(blocker(
+                BlockerKind::HandEdit,
+                only.map(String::as_str),
+                Some(o.at.clone()),
+                format!("{}：{}", o.at.display(), o.why),
+            ));
+        }
 
         if !blockers.is_empty() {
             return Ok(self.blocked_computed(
@@ -1741,6 +1770,7 @@ impl Takeover<'_> {
         next_ledger.checkout = Some(commit.clone());
 
         let mut ledger_changes = Vec::new();
+        let mut moved = Vec::new();
         for (tid, landing) in &logical_landings {
             let prev_items = loaded_ledger
                 .ledger
@@ -1766,8 +1796,12 @@ impl Takeover<'_> {
                 });
             }
             next_ledger.start(tid, &landing.instance);
-            next_ledger.landings.insert(tid.clone(), landing.clone());
+            let old = next_ledger.landings.insert(tid.clone(), landing.clone());
+            let old = old.filter(|old| old.moved_to(&landing.instance));
+            moved.extend(old.map(|old| old.place()));
         }
+        let recorded = left::after(&real_owned, &native_changeset);
+        left::keep(&mut next_ledger, moved, &recorded, self.host);
         next_ledger.held.clear();
         next_ledger.records.push(Record {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1981,6 +2015,7 @@ impl Takeover<'_> {
                 r.targets.join("、")
             )));
         }
+        summary.extend(native_changeset.linked(self.host.user_home()));
         summary.extend(tightened);
 
         let preview = TakeoverPreview {

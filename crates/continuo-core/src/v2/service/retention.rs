@@ -4,10 +4,11 @@
 //! A copy goes when it is 30 days old, 50 applies have followed it, and it is none of these:
 //! * the backup of a write `local.rollback` can still undo, and the ledger copy that needs;
 //! * what `local.takeover_revert` reads while its batch has not been given back;
-//! * the copy a hand edit is compared with now.
+//! * the copy a hand edit is compared with now;
+//! * the copy that says which released secret may still be in a file somebody edited.
 //!
 //! One with text of an encrypted entry goes after 30 days: neither the count nor a rollback
-//! keeps it, only the other two do.
+//! keeps it, only the other three do.
 //!
 //! It runs after an operation that writes, after every sync round whatever came of it, and
 //! after the first operation of an opened App. The operation is over by then: a failure, or
@@ -22,7 +23,7 @@ use crate::{
     v2::{
         contract::{receipt::tightened, Caller, FragmentSource, LocalPaths, Origin, Receipt},
         effective::{self, held, Ledger, KEEP_RECORDS},
-        secrets::sealed::Confidential,
+        secrets::{grants, sealed::Confidential},
         takeover::store,
         writer::{Side, Writer},
     },
@@ -88,6 +89,8 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
         .map(|r| r.id.as_str())
         .collect();
     let stored = writer.copies()?;
+    let live = Ledger::load(paths, &writer)?.ledger;
+    let known = grants::Released::new(&live, &env.adapters(), paths).copies(&writer.ownership()?);
     let history = History {
         receipts: &receipts,
         aged: &aged,
@@ -96,6 +99,7 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
         paths,
         ledger: effective::ledger_path(paths),
         records: &records,
+        known: &known,
     };
     let (mut out, old) = history.unneeded(&ordinary, &batches);
     if !old.is_empty() {
@@ -124,6 +128,7 @@ struct History<'a> {
     ledger: PathBuf,
     /// The ledger and the other [`records`].
     records: &'a [PathBuf],
+    known: &'a grants::Copies,
 }
 
 impl<'a> History<'a> {
@@ -150,7 +155,8 @@ impl<'a> History<'a> {
     /// Copies nothing needs, oldest first, and those of receipts 30 days old that stay for now
     /// unless they hold encrypted text. `ordinary` are the receipts `local.rollback` would undo
     /// from their own copies, `batches` the receipts of takeovers that can still be given back:
-    /// what a revert reads is in neither list, and neither is what drift compares.
+    /// what a revert reads is in neither list, and neither is what drift compares or what tells
+    /// a released secret in a file now.
     fn unneeded(
         &self,
         ordinary: &BTreeSet<&str>,
@@ -227,8 +233,13 @@ impl<'a> History<'a> {
                     };
                     list.push((r, index, Side::Before));
                 }
-                if left(&e.baseline) && newest[e.path.as_path()] != here {
-                    let list = if spent { &mut out } else { &mut old };
+                let copy = (r.id.clone(), e.path.clone());
+                let stays = newest[e.path.as_path()] == here || self.known.now.contains(&copy);
+                if left(&e.baseline) && !stays {
+                    let list = match spent && !self.known.later.contains(&copy) {
+                        true => &mut out,
+                        false => &mut old,
+                    };
                     list.push((r, index, Side::After));
                 }
             }
@@ -359,6 +370,7 @@ mod tests {
             paths: &paths,
             ledger: "/ledger".into(),
             records: &[],
+            known: &grants::Copies::default(),
         };
         let found = history.rendered(&Confidential::of(&["notes/lamp"]));
         let has = |r: &Receipt, side| found.contains(&(r.id.as_str(), 0, side));
@@ -454,6 +466,7 @@ mod tests {
             paths: &paths,
             ledger: effective::ledger_path(&paths),
             records: &records(&paths),
+            known: &grants::Copies::default(),
         };
         let (out, _) = history.unneeded(&BTreeSet::from(["0"]), &[]);
         out.iter()

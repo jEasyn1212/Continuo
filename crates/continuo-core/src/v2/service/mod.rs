@@ -28,6 +28,7 @@ mod installs;
 mod leaving;
 mod library_ops;
 mod native_ops;
+mod releases;
 mod repo_ops;
 mod retention;
 mod round_ops;
@@ -41,7 +42,7 @@ mod vars_ops;
 mod vendor_ops;
 
 use super::{
-    adapter::host::{AdapterHost, Probes},
+    adapter::host::{probes::Want, AdapterHost, Probes},
     contract::{
         authorize_with, catalog::Confirm, catalog::Operation, error::Code, is_id, is_sha256,
         operation, Caller, Confirmation, ConfirmationBinding, Effects, LegacyDirs, LocalPaths,
@@ -94,7 +95,20 @@ pub struct ServiceEnv {
     round_wait: Duration,
     network: Option<Duration>,
     probes: Probes,
+    page: bool,
 }
+
+/// What a page reads to show where things stand. Asking an agent for its version can take
+/// seconds, and these also hold the lock everyone else waits for.
+const SHOWN: [&str; 7] = [
+    "adapter.list",
+    "library.list",
+    "library.read",
+    "local.scan",
+    "local.status",
+    "secret.list",
+    "sync.held",
+];
 
 impl ServiceEnv {
     /// Default layout: `<home>/.config/continuo`.
@@ -121,6 +135,7 @@ impl ServiceEnv {
             round_wait: ROUND_WAIT,
             network: None,
             probes: Probes::default(),
+            page: false,
         })
     }
 
@@ -137,6 +152,22 @@ impl ServiceEnv {
     #[doc(hidden)]
     pub fn with_programs_in(mut self, shared: impl IntoIterator<Item = PathBuf>) -> Self {
         self.probes = self.probes.looking_in(shared);
+        self
+    }
+
+    /// Test seam: how long an agent may take to say its version. No environment variable,
+    /// setting or parameter does this.
+    #[doc(hidden)]
+    pub fn with_version_wait(mut self, patience: Duration) -> Self {
+        self.probes = self.probes.waiting(patience);
+        self
+    }
+
+    /// The same machine for an interface that keeps running and reads again by itself (the App,
+    /// the Web bridge). What it only shows never waits for an agent to say its version: the
+    /// answer carries `asking`, the agents it still has to come from, and is asked for again.
+    pub fn for_page(mut self) -> Self {
+        self.page = true;
         self
     }
 
@@ -166,11 +197,16 @@ impl ServiceEnv {
         }
     }
 
-    /// The same machine for one operation: agents are asked for their versions once.
+    /// The same machine for one operation: agents are asked for their versions once, and not at
+    /// all by one that only looks while the program is the one that answered before.
     fn for_operation(&self, method: &str) -> Self {
-        let writes = Service::handler_kind(method) == Some(HandlerKind::Mutate);
+        let want = match Service::handler_kind(method) {
+            Some(HandlerKind::Read) if self.page && SHOWN.contains(&method) => Want::Shown,
+            Some(HandlerKind::Read) => Want::Known { recent: self.page },
+            _ => Want::Fresh,
+        };
         Self {
-            probes: self.probes.next_operation(writes),
+            probes: self.probes.next_operation(want),
             ..self.clone()
         }
     }
@@ -333,6 +369,7 @@ impl Service {
                 super::git::control::reading(|| {
                     handlers::with_grant_host(&env, method, || {
                         Self::run(&env, caller, method, params, |m| handlers::handler(m))
+                            .map(|out| still_asking(&env, out))
                             .map_err(|e| env.adapters().explain(e))
                     })?
                 })
@@ -581,6 +618,15 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     })
 }
 
+/// `asking`: the agents an answer for a page did not wait for.
+fn still_asking(env: &ServiceEnv, mut out: Value) -> Value {
+    let asking = env.probes().asking();
+    if let (false, Some(out)) = (asking.is_empty(), out.as_object_mut()) {
+        out.insert("asking".into(), json!(asking));
+    }
+    out
+}
+
 /// Effects and summary as a person reads them: paths under the home directory start with `~`.
 /// The details keep every path as it is.
 fn readable(home: &Path, effects: &Effects, summary: &[String]) -> (Effects, Vec<String>) {
@@ -797,7 +843,8 @@ fn settled(env: &ServiceEnv) -> Result<()> {
 /// became of it, with the files somebody else changed meanwhile, which stay as they are. Only when
 /// some cannot go back either does the write stay open (`journal_pending`), and it names those. A
 /// takeover puts its own batch back and is settled by now.
-pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, cause: Error) -> Error {
+pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Error {
+    cause.details = cause.details.map(|d| shortened(env.home(), d));
     let writer = Writer::new(env.paths());
     if !env.paths().writer_state().exists() || writer.settled().is_ok() {
         return cause;
@@ -815,7 +862,7 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, cause: Error) -> Error {
         Ok((finished, report.kept))
     };
     let mut details = match &cause.details {
-        Some(details) if details.is_object() => shortened(env.home(), details.clone()),
+        Some(details) if details.is_object() => details.clone(),
         _ => json!({}),
     };
     let said = match ended() {

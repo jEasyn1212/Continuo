@@ -26,7 +26,7 @@ use super::{
 use crate::{
     v2::{
         adapter::{
-            host::HostView,
+            host::{twice, HostView, TWICE},
             planner::{PhysicalPaths, TargetPlan},
             transforms::swap,
         },
@@ -152,6 +152,11 @@ impl Found {
         if self.blockers.iter().any(|b| b.path.as_ref() == Some(&path)) {
             return;
         }
+        // Such a file is not compared at all: what helps is one of its own.
+        let detail = match twice(&path) {
+            true => format!("{}：{TWICE}", path.display()),
+            false => detail,
+        };
         self.blockers.push(blocker(
             BlockerKind::HandEdit,
             Some(target),

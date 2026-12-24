@@ -297,8 +297,9 @@ test("Why macOS did not verify the owner is told apart", () => {
 
 test("A linked directory is named, with what to do about it", () => {
   const { title, next, detail } = describeError(
-    new ServiceError("out_of_scope", "~/.claude/skills is a symbolic link", {
-      link: "~/.claude/skills",
+    new ServiceError("out_of_scope", "raw words", {
+      path: "~/.claude/skills",
+      reason: "它是一个链接，不顺着它读写",
       next: "put a real directory in its place",
     }),
   );
@@ -306,9 +307,61 @@ test("A linked directory is named, with what to do about it", () => {
   expect(title).toContain("链接");
   expect(next).toContain("普通目录");
   expect(detail).toContain("put a real directory in its place");
+  const twice = describeError(
+    new ServiceError("out_of_scope", "raw words", {
+      path: "~/.claude/CLAUDE.md",
+      reason:
+        "这个文件在别处还有一个硬链接；把它另存一份，再放回原处，就能继续",
+    }),
+  );
+  expect(twice.title).toContain(
+    "~/.claude/CLAUDE.md：这个文件在别处还有一个硬链接",
+  );
+  expect(twice.next).toBe("把它另存一份，再放回原处，就能继续。");
   expect(describeError(new ServiceError("out_of_scope", "")).title).toBe(
     ERRORS.out_of_scope[0],
   );
+});
+
+test("An operation whose push was interrupted is named, with the one step that helps", () => {
+  const { title, next } = describeError(
+    new ServiceError("blocked", "raw words", {
+      reason: "publication_unsettled",
+      operation: "library.encrypt",
+      next: "sync.run",
+    }),
+  );
+  expect(title).toContain("「整份加密」");
+  expect(next).toContain("立即同步");
+});
+
+test("Each way an interrupted push can end says what the person can do", () => {
+  const said = (details: Record<string, unknown>) => {
+    const text = describeError(
+      new ServiceError("blocked", "raw words", details),
+    );
+    expect(JSON.stringify(text.title + text.next)).not.toContain("raw words");
+    return `${text.title}。${text.next}`;
+  };
+  const reason = "publication_unsettled";
+  for (const [stop, what] of [
+    ["built_on", "没有推上去"],
+    ["taken_back", "私有仓被退回去了"],
+    ["replaced", "现在里面没有它"],
+  ]) {
+    const text = said({ reason, stop, operation: "device.approve" });
+    expect(text).toContain(what);
+    expect(text).toContain("「需要修复」");
+    expect(text).not.toContain("立即同步");
+  }
+  const undo = "要取消信任，另外移除这台设备";
+  expect(said({ reason: "publication_arrived", undo })).toContain(undo);
+  const file = "~/.config/continuo/state/secrets/device.json";
+  const damaged = said({ reason: "record_damaged", file });
+  expect(damaged).toContain(file);
+  expect(damaged).toContain("重建这份记录");
+  const denied = { publication: "unknown", reason: "push_permission" };
+  expect(said(denied)).toContain("推送权限");
 });
 
 test("An agent that is not written because of its version is named, with what to do", () => {
