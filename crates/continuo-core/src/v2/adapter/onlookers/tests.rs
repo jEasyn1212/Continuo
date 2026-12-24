@@ -32,10 +32,10 @@ impl Disk {
 
     /// What `cx`, which reads `RULES.md` and `skills`, sees of a write at `path`.
     fn meets(&self, path: &str) -> Option<(String, How)> {
-        self.with(path, &|_| false)
+        self.with(path, &|_, _| false)
     }
 
-    fn with(&self, path: &str, ours: &dyn Fn(&Path) -> bool) -> Option<(String, How)> {
+    fn with(&self, path: &str, ours: Ours<'_>) -> Option<(String, How)> {
         let scope = PathScope::new(self.at("cx")).file("RULES.md");
         let scopes = [scope.tree("skills").exclude("skills/.own")];
         let reads = Reads::of(&scopes, &[], &|_| true, ours);
@@ -52,7 +52,7 @@ fn who_reads_a_folder_by_itself_is_told_by_file() {
         let scope = PathScope::new(disk.at("cx"))
             .file("RULES.md")
             .tree("skills");
-        let reads = Reads::of(std::slice::from_ref(&scope), &[], &|_| true, &|_| false);
+        let reads = Reads::of(std::slice::from_ref(&scope), &[], &|_| true, &|_, _| false);
         vec![Onlooker::new("cx", &disk.at("cx"), vec![scope], reads)]
     };
     let of = |all: &[Onlooker]| -> Vec<String> {
@@ -125,7 +125,7 @@ fn a_whole_folder_and_one_in_it() {
     // One of ours in between: where it is matters, what it leads to is ours to mind.
     disk.link("../far", "cc/lent");
     disk.link("../../cc/lent", "cx/skills/lent");
-    let ours = |path: &Path| path.ends_with("cc/lent");
+    let ours = |path: &Path, _: &Path| path.ends_with("cc/lent");
     let lent = by("cx/skills/lent", How::Link);
     assert_eq!(disk.with("far/note.md", &ours), None);
     assert_eq!(disk.with("cc/lent", &ours), lent);
@@ -165,7 +165,7 @@ fn an_agent_shares_with_itself_only_what_both_places_declare() {
     let scopes = vec![PathScope::new(disk.at("cx"))
         .file("RULES.md")
         .tree("skills")];
-    let reads = Reads::of(&scopes, &[], &|_| true, &|_| false);
+    let reads = Reads::of(&scopes, &[], &|_| true, &|_, _| false);
     let onlooker = Onlooker::new("codex", &disk.at("cx"), scopes, reads);
     let own = BTreeSet::from(["codex"]);
     let other = BTreeSet::from(["claude-code"]);

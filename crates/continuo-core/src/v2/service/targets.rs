@@ -33,7 +33,7 @@ use crate::{
             error::Code, paths::link_on_the_way, Instance, Ownership, Receipt, RepoEntry,
             ResolvedTarget, TxLock,
         },
-        effective::{self, status::Unreachable, Ledger},
+        effective::{self, standing::Standing, status::Unreachable, Ledger},
         effects::Slot,
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
@@ -350,11 +350,11 @@ fn skills_place(
     host.own_skills(instance, env.guard())?;
     let ledger = effective_ops::ledger(env)?;
     if let Some(approved) = ledger.landings.get(id) {
-        // Nobody has written it yet, or it was given back: the person starts it where it is now.
-        let given_back = load_state(env.paths())?
-            .given_back(id, &approved.instance)
-            .is_some();
-        if ledger.started(id, &approved.instance) && !given_back {
+        // Nobody has written it yet, or it was given back and not applied since: the person
+        // starts it where it is now.
+        let taken = load_state(env.paths())?;
+        let standing = Standing::of(&ledger, &taken, id, &approved.instance);
+        if ledger.started(id, &approved.instance) && standing != Standing::GivenBack {
             same_skills(env, id, &approved.instance, instance)?;
         }
     }

@@ -2289,7 +2289,9 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 **留下的链接还指着知识库的检出**　检出一前进，那里读到的内容就跟着变，而那里已经没有落点在管。所以：
 
 - 链接还是 Continuo 当时写的那样、同步的那一轮又没有落点在写它（离开以后留下的、退回后没恢复的、选过「不再管理」的），检出前进之前先把它改指 `out/held` 里的一份副本。副本就是它现在读到的内容，以后不变，`steps` 里写一行。副本放在 Continuo 自己的目录里，只有本人能读（目录和可执行文件 0700，其他文件 0600），检出里原来是 0644 的也一样；同一台电脑上别的用户从那个链接读不到了。副本在链接还指着它的时候不清理。
-- 改不了的才留住检出：链接被人改过、要经过人自己建的链接才到得了（Continuo 不顺着链接写）、那里的 agent 现在判断不了。这时没有条目在等决定，`local.status.held_back.links` 和各个 `blocked` 的 `details.links` 逐个列出 `path`、`reason`、`next`（中文，可以直接显示），报错正文也写明。照 `next` 做完再同步一次就恢复。`links` 只在有的时候才出现，`layout.list` 的 `held_back` 也带。没有条目在等决定时，外层的 `held_back.next` 只说照 `links` 做，不再叫人去 `sync.held`。
+- 改不了的才留住检出：链接被人改过、要经过人自己建的链接才到得了（Continuo 不顺着链接写）、那里的 agent 现在判断不了。这时没有条目在等决定，`local.status.held_back.links` 和各个 `blocked` 的 `details.links` 逐个列出 `path`、`reason`、`next`（中文，可以直接显示），报错正文也写明。照 `next` 做完再同步一次就恢复。`links` 只在有的时候才出现，`layout.list` 的 `held_back` 也带。`local.status.held_back.next` 是中文，按实际情况写：有要决定的说去决定，选过保持不变的说恢复跟随，有链接挡着就说处理链接。`layout.list` 那里没有条目在等决定时，也只说照 `links` 做。
+- 要经过人自己建的链接才到得了的，不看有没有别的落点正在用同一份技能，也不看这条链接的落点自己开没开：没有哪次写入能改到它，检出一前进它就读到新内容。检出停着时，别的落点照常更新，改读 `out/held` 里的新版本。
+- 技能目录变成链接以后，只停那一处，路径写在 `links` 里；别的 agent 照常同步，`local.status` 也照常能用。
 
 ```json
 {"held_back": {"items": [], "next": "…",
@@ -3055,6 +3057,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 - `AdapterHost::left_skills(&批准时的实例)`：它批准时用的技能目录现在不是那一个了，就返回那个目录，否则是 `None`。不往里读。
 - `AdapterHost::links` 用在要写入的落点上，链接变了报 `plan_changed`。离开的落点用 `links_left`：链接还在就一样绑定和核对，已经指到别处就不带，因为要清理的都在真实目录里。同步里接受移除和整批退回用的是它。
 - 服务层只有两处判断：`targets::skills_place`（能不能写，不能就带 `path` 和 `reason` 报错）和 `targets::unplaced`（从错误里取出给人看的那一句）。别的「技能目录现在写不了」也从这两处走，报错带上这两个字段，就会只停那一个落点，进 `local.status.unavailable` 和 `sync.held` 的 `pause`。
+- 批准过的落点，技能目录换了就停下来说明原因，不跟着写。整批退回以后又单独应用过的一样；退回后还没应用的不管，人从现在的样子重新开始。
 - `Landing::moved_to` 把 `skills_home` 算进去：技能目录换了就是换了地方，原来那个地方照 §12.21 留在生效清单的 `left` 里。同一个根先后用过两个技能目录，记成两处，各管各的路径。
 - `takeover::verify::read_among` 读到链接后面的路径时报 `out_of_scope`，不再当成「不在」。`local.status` 查旧工具写回时跳过读不到的那一个文件，已有的报警留着。
 
@@ -3178,6 +3181,8 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 - 相关条目多一个 `visibility_expansion` 效果，写明是谁、经哪个文件读到，等人确认，不自动写。技能的链接不变、只是背后内容换新的，也算。
 - 确认过一次（`sync.decide`、`local.apply` 或接管），生效清单的 `told` 记下「谁、经哪个文件、读到哪里」，以后同样的不再问。链接换了指向、撤掉以后又出现，重新问。
 - 它的链接直接指进知识库文件夹的（照抄 Continuo 给别人建的技能链接，或说明文件链到 `notes/` 里的文字），等着确认的条目写的是「它已经读到新内容，不等这里确认」：确认只决定别的落点用不用新版本。脚本、动态命令这类本来就要确认的改动也一样点名。知识库文件夹还不能前进时，写「那个文件夹一更新，它就读到新内容」。
+- 因为别的原因在等的条目（比如来了脚本），等待列表里同样写明还有谁会读到，说过的也再写；确认框里只要本来就有要确认的事，也一起写上。只剩「说过的人会读到」时不为它单独再问。
+- Continuo 自己建的链接不往后跟：指到知识库的，由上面「留下的链接」那一节保证内容不变。算不算自己的，看两样：路径在归属记录里（技能目录被人挪走、原处留了链接的，按 agent 叫它的那个路径找），而且链接现在的内容和记录一致；记录里已经没有内容的（选过「不再管理」），要有一条写入回执当时把它记成了 Continuo 的。退回接管时放回去的人自己的链接，回执里也有那次写入，但不算。被人改指别处的就是人自己的链接，照上面的规则问。
 - 没有东西要写、也没有条目在等时不检查。同一个 agent 的两个落点本来就共用的位置（Codex 的 `~/.agents/skills`）不算。
 
 **限制**
@@ -3185,7 +3190,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 - 只认文件系统上的共用。跳过的 agent 在自己的说明文件里用 `@路径` 引用别人的文件，不在内。
 - **它的链接直接指进知识库文件夹时，确认拦不住它**：同步先更新这个文件夹，要确认的条目让别的落点改读留存的旧版本，它却直接读到新内容，没确认的脚本也在内。同步页会说明，但没有挡住。普通文字、又没有别的原因要问时，直接写入，也不会提它。没有落点在用的内容没有条目可以附说明，不会提示。
 
-**用例**：`v2_import_layout` 的 `looking_on`（同一个文件、同一份技能、只剩配置、后来才变成链接、直接读着知识库、单独应用），`adapter::onlookers` 单测，`not_installed`（`the_person_may_go_on_without_…`、`which_blockers_may_be_passed_over`、`what_an_agent_got_earlier_stays_…`）。
+**用例**：`v2_import_layout` 的 `looking_on`（同一个文件、同一份技能、只剩配置、后来才变成链接、直接读着知识库、单独应用；`moved`：目录挪走或链接改指别人以后，该问的问、不该问的不问，只停那一处），`adapter::onlookers` 单测，`not_installed`（`the_person_may_go_on_without_…`、`which_blockers_may_be_passed_over`、`what_an_agent_got_earlier_stays_…`）。
 
 ### 12.38 每个落点的状态，和共用一个位置的落点（`m1-not-started`）
 
@@ -3269,6 +3274,16 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 
 一次写入的回执已经落盘、只差删掉日志时，后来的改动是普通的手改，不算第二种。
 
+接管和整批退回也一样：切换的回执写着已完成，就按已完成收尾，不再看文件。接管补记这一批并标成在用，整批照样能退回，旧工具写回来照样报警；退回就算退完。回执以后有人改过文件，按普通的手改处理。
+
+接管或退回没做成、正在自己复原时又被打断，同样自己收尾：
+
+- 切换的回执写着已退回，就按已退回收尾。接管没做成的，这一批标成已退回、旧入口恢复；退回没做成的，接管照旧在用，可以再退。
+- 还没有这份回执，但文件都已经写回去了（写入回执里有一份 `reverts` 指着那次写入），只把剩下的检出和记录补完，不再撤第二遍，也不说「有外部改动」。这时真有文件被改过，只列那一个。
+- 批次已经标成「退回未完成」、上一次的切换记录还留着，再退一次会先收掉它：有回执照回执写的结果，没有才看那次写入还算不算数。收到一半又断，下次接着收。
+
+收尾只读这一次自己的那份切换回执（按编号认，编号不同的切换记录不碰）。别的旧回执坏了不挡；自己的坏了就停下，什么都不动，报错写出文件名，放回完好的那一份就能接着收。
+
 | 停下来的是 | 在哪里看 | 用什么收 |
 |---|---|---|
 | 接管或整批退回，备份已经建好 | `local.status.takeover.revert_incomplete`，`local.takeover_revert_preview` | `local.takeover_revert`，改过的文件放进 `keep` 或 `restore` |
@@ -3298,7 +3313,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 
 `interrupted` 是 `{method, changed}`：是哪一步中断的，`changed` 是被改过的文件数。写入还停在半路时在 `local.status` 报错的 `details` 里，因为这时列出来的落点说不准；文件都收好了、只差接管的记录时，状态照常列出，`interrupted` 在里面。没有中断就没有这一项。
 
-**用例**：`v2_writer` 的 `writer_keeping`（子进程在每个写入步骤真的退出，每次再配上几种外部改动）；`v2_c5` 的 `a_revert_stopped_after_any_write_goes_on`、`a_takeover_stopped_after_any_write_can_be_given_back`（每写完一个文件断一次，有外部改动和没有的各一遍，改的是写过的和还没写到的都有，改过的文件轮流留着和换回）、`a_changed_file_goes_back_when_the_person_says_so`（换回的那次自己也在每次写入后断一遍）；`v2_service` 的 `an_interrupted_write_…` 两条（谁能确认、摘要过期、目录被挪走）；`v2_c4::exit_11_…` 的 c 段。界面用例用 `CONTINUO_TEST_HALFWAY=<第几次写入>:<文件>` 让 CLI 固定停在那一次写入之后，等文件被删掉再继续；这个变量只在带 `test-halfway` 特性的构建里有，发布构建编译不了这个特性。
+**用例**：`v2_writer` 的 `writer_keeping`（子进程在每个写入步骤真的退出，每次再配上几种外部改动）；`v2_c5` 的 `a_revert_stopped_after_any_write_goes_on`、`a_takeover_stopped_after_any_write_can_be_given_back`（每写完一个文件断一次，有外部改动和没有的各一遍，改的是写过的和还没写到的都有，改过的文件轮流留着和换回）、`a_takeover_stopped_before_its_batch_is_on_record_is_in_force`、`a_revert_stopped_before_it_is_on_record_is_through`（文件写完到批次记下之间，每个写入点断一次，回执以后再各加一遍手改）、`a_failed_takeover_stopped_while_going_back_is_undone`、`a_failed_revert_stopped_while_going_back_leaves_the_takeover_in_force`（没做成、复原的最后一段每个写入点断一次，有手改和没有的各一遍）、`a_batch_marked_with_a_closed_attempt_is_given_back`、`only_a_damaged_receipt_of_its_own_stops_the_recovery`、`the_journal_of_another_switch_is_left_alone`、`a_changed_file_goes_back_when_the_person_says_so`（换回的那次自己也在每次写入后断一遍）；`v2_service` 的 `an_interrupted_write_…` 两条（谁能确认、摘要过期、目录被挪走）；`v2_c4::exit_11_…` 的 c 段。界面用例用 `CONTINUO_TEST_HALFWAY=<第几次写入>:<文件>` 让 CLI 固定停在那一次写入之后，等文件被删掉再继续；这个变量只在带 `test-halfway` 特性的构建里有，发布构建编译不了这个特性。
 
 ### 12.41 发布时断线：下一轮同步自己了结（`m1-settle-publish`）
 

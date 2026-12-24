@@ -99,19 +99,14 @@ fn names_of_file(_: &Metadata) -> u64 {
     1
 }
 
-/// How many names the file at `path` has; 0 when there is none.
-pub fn names_at(path: &Path) -> u64 {
-    fs::symlink_metadata(path).map_or(0, |meta| match meta.is_file() {
-        true => names_of_file(&meta),
-        false => 1,
-    })
-}
+/// Whether the link on record at a path, which now leads to the second one, is one Continuo
+/// keeps: what it leads to does not change under its reader. One somebody pointed elsewhere is not.
+pub type Ours<'a> = &'a dyn Fn(&Path, &Path) -> bool;
 
-/// `enter`: whether a place may be looked at. `ours`: links Continuo keeps, which it points
-/// elsewhere itself when what they lead to changes.
+/// `enter`: whether a place may be looked at.
 struct Walk<'a> {
     enter: &'a dyn Fn(&Path) -> bool,
-    ours: &'a dyn Fn(&Path) -> bool,
+    ours: Ours<'a>,
     out: Reads,
     left: usize,
     listed: HashSet<Id>,
@@ -162,12 +157,12 @@ impl Walk<'_> {
                     how = How::Link;
                 }
                 hops += 1;
+                let to = fs::read_link(&next).ok()?;
                 // Also under the agent's own name for it: the folder it is in may have moved.
-                let ours = (self.ours)(&next) || next == path && (self.ours)(through);
+                let ours = (self.ours)(&next, &to) || next == path && (self.ours)(through, &to);
                 if hops > HOPS || ours {
                     return None;
                 }
-                let to = fs::read_link(&next).ok()?;
                 if to.is_absolute() {
                     at = PathBuf::from("/");
                 }
@@ -250,7 +245,7 @@ impl Reads {
         scopes: &[PathScope],
         more: &[PathBuf],
         enter: &dyn Fn(&Path) -> bool,
-        ours: &dyn Fn(&Path) -> bool,
+        ours: Ours<'_>,
     ) -> Self {
         let mut walk = Walk {
             enter,

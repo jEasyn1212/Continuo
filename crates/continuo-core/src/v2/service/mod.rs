@@ -856,9 +856,8 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Err
         let report = end_writes(env, lock)?;
         let finished = match switch {
             Some(switch) => writer
-                .switch_receipts()?
-                .iter()
-                .any(|r| r.switch.id == switch.id && r.outcome == SwitchOutcome::Completed),
+                .switch_receipt(&switch.id)?
+                .is_some_and(|r| r.outcome == SwitchOutcome::Completed),
             None => matches!(report.action, Recovery::Completed { .. }),
         };
         Ok((finished, report.kept))

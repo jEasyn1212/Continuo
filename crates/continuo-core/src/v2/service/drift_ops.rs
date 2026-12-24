@@ -51,10 +51,10 @@ struct Inputs {
     unavailable: Vec<(String, Error)>,
     /// By landing, the skills left out because the library's version cannot be read.
     unreadable: BTreeMap<String, Vec<Value>>,
-    /// While C4 holds the active worktree back, the entries and the links it waits on: the
-    /// fragments are judged against what this machine has live, the effective ledger's landings
-    /// (review B N2).
-    held_back: Option<(Vec<String>, Vec<Holding>)>,
+    /// While C4 holds the active worktree back, the entries and the links it waits on, and what
+    /// helps: the fragments are judged against what this machine has live, the effective ledger's
+    /// landings (review B N2).
+    held_back: Option<(Vec<String>, Vec<Holding>, String)>,
 }
 
 /// The skills no version of the library can be read of, as the last round left them waiting:
@@ -81,11 +81,10 @@ impl Inputs {
                     Err(e) => unavailable.push((target.id, e)),
                 }
             }
+            let links = leaving::holding(ctx.env, &live.back)?;
+            let next = live.back.until(ctx.env, !links.is_empty());
             return Ok(Self {
-                held_back: Some((
-                    live.back.ledger.waiting(None),
-                    leaving::holding(ctx.env, &live.back)?,
-                )),
+                held_back: Some((live.back.ledger.waiting(None), links, next)),
                 unreadable: waiting_unread(&live.back.ledger),
                 active: live.active,
                 host,
@@ -102,8 +101,8 @@ impl Inputs {
             let ledger = effective_ops::ledger(ctx.env)?;
             let taken = load_state(ctx.env.paths())?;
             for r in &mut resolved {
-                let given_back = taken.given_back(&r.target.id, &r.instance).is_some();
-                r.keep(&ledger, given_back);
+                let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
+                r.keep(&ledger, standing == Standing::GivenBack);
             }
             let unreadable = resolved.iter().filter(|r| !r.unreadable.is_empty());
             let unreadable = unreadable.map(|r| {
@@ -282,16 +281,13 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "next": "these files hold encrypted content; the next local.apply makes them readable by their owner only again",
         });
     }
-    if let Some((items, links)) = &inputs.held_back {
+    if let Some((items, links, next)) = &inputs.held_back {
         out["held_back"] = json!({
             "items": items,
-            "next": format!("the active library stays at the version this machine approved, every other entry is shown as it is live; {}", ledger.settle(None)),
+            "next": next,
         });
         if !links.is_empty() {
             out["held_back"]["links"] = json!(links);
-            if items.is_empty() {
-                out["held_back"]["next"] = json!(leaving::BY_LINKS);
-            }
         }
     }
     // C5: the live takeover batch, an unfinished revert and legacy write-back. A sync records

@@ -83,3 +83,20 @@ pub(crate) fn noticed(
     }
     out
 }
+
+/// Who else reads what an entry of a landing of `agent` that still waits would be written to, at
+/// `path`. Who reads it from the library's folder is no matter of that ([`effect_straight`]).
+pub(crate) fn along(
+    path: &Path,
+    agent: &str,
+    onlookers: &[Onlooker],
+    library: &Path,
+) -> Vec<Effect> {
+    let writers = BTreeSet::from([agent]);
+    let reads = |o: &Onlooker| {
+        let seen = o.meets(path, &writers)?;
+        let straight = seen.place.starts_with(library);
+        (!straight).then(|| effect(path, &agent_name(&o.agent), &seen, None))
+    };
+    onlookers.iter().filter_map(reads).collect()
+}
