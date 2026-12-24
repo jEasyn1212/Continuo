@@ -3,7 +3,7 @@
 use crate::{
     lab::{Machine, Pair},
     mainline::{connect, furnish, import, imported, Library, DESK},
-    record::{changed, walk, Case, Node, Tree},
+    record::{and_empty, changed, walk, Case, Node, Tree},
 };
 use serde_json::{json, Value};
 use std::{fs, os::unix::fs::symlink, path::PathBuf};
@@ -175,6 +175,92 @@ fn everything_is_taken_over_at_once_or_not_at_all() {
     a.ok("local.takeover_revert", json!({"batch": taken["batch_id"]}));
     case.tree("all of it is given back", &original, &a.agents());
     neighbours.untouched(&mut case);
+}
+
+/// As soon as `first` is written the person makes the folders `made`, and `folder` closes: nothing
+/// shows beforehand that the write will stop there.
+fn close_after(first: PathBuf, made: Vec<PathBuf>, folder: PathBuf) {
+    let was = fs::read(&first).unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..600_000 {
+            if fs::read(&first).map_or(true, |now| now != was) {
+                for dir in &made {
+                    fs::create_dir_all(dir).unwrap();
+                    crate::lab::chmod(dir, 0o700);
+                }
+                return crate::lab::chmod(&folder, 0o555);
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    });
+}
+
+/// Claude Code is written, then the folder of Hermes closes: what is in there can neither be
+/// written nor put back. The rest goes back at once, and that once the folder is open again and
+/// the person gives the batch back. Empty folders of the person stay, also one made meanwhile,
+/// which they are asked about; those made for the takeover go.
+#[test]
+fn a_folder_that_closes_halfway_is_put_back_when_it_opens() {
+    let mut case = Case::new("G4-halfway");
+    for (what, own, meanwhile) in [
+        (
+            "empty folders before",
+            vec![".agents/skills", ".hermes/mine", ".claude/mine"],
+            vec![],
+        ),
+        (
+            "a folder made meanwhile",
+            vec![],
+            vec![".agents", ".agents/skills", ".agents/skills/mine"],
+        ),
+    ] {
+        let step = |said: &str| format!("{what}: {said}");
+        let pair = Pair::new();
+        let a = &pair.a;
+        furnish(&pair);
+        for folder in &own {
+            fs::create_dir_all(a.home.join(folder)).unwrap();
+        }
+        let original = a.agents();
+        connect(&pair);
+        import(a, &original);
+        let plan = preview(a);
+        let made = meanwhile.iter().map(|dir| a.home.join(dir)).collect();
+        let (first, hermes) = (a.home.join(".claude/CLAUDE.md"), a.home.join(".hermes"));
+        a.meanwhile(move || close_after(first, made, hermes));
+        let stopped = a.call("local.takeover", plan);
+        case.refused(&step("it stops"), "journal_pending", stopped);
+        let original = and_empty(&original, &meanwhile);
+        let torn = changed(&original, &a.agents());
+        assert!(!torn.is_empty(), "{what}");
+        // Folders where the takeover makes its own are nobody's it knows: it waits with all of it.
+        if meanwhile.is_empty() {
+            let elsewhere = torn.iter().find(|path| !path.starts_with("~/.hermes"));
+            case.fact(&step("the others are back"), json!(null), json!(elsewhere));
+        }
+        a.chmod(".hermes", 0o755);
+        let status = a.ok("local.status", json!({}));
+        let open = &status["takeover"]["revert_incomplete"]["batch_id"];
+        // Given back; what somebody made in a folder of the takeover is named and stays.
+        let mut with = json!({"batch": open});
+        let shown = a.ok("local.takeover_revert_preview", with.clone());
+        let theirs = json!(Vec::from_iter(meanwhile.last().map(|dir| a.home.join(dir))));
+        case.fact(
+            &step("it asks about"),
+            theirs,
+            shown["external_conflicts"].clone(),
+        );
+        if !meanwhile.is_empty() {
+            with["keep"] = shown["external_conflicts"].clone();
+        }
+        with["plan"] = a.ok("local.takeover_revert_preview", with.clone())["plan"].clone();
+        a.ok("local.takeover_revert", with);
+        case.tree(&step("as before"), &original, &a.agents());
+
+        let taken = a.ok("local.takeover", preview(a));
+        a.ok("local.takeover_revert", json!({"batch": taken["batch_id"]}));
+        case.tree(&step("taken over and given back"), &original, &a.agents());
+    }
 }
 
 /// P16 in docs/acceptance-m1.md: a landing that is said to be paused is written all the same.

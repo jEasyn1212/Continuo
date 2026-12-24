@@ -49,7 +49,7 @@
 | 有不能接管的，整体停在预览 | `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally` | | |
 | 列出旧工具的手动入口和停用办法 | 同上（5 个入口）；页面 `machine/machine` 的 “Taking over is one page…” | | |
 | 旧标记被写回：报警，暂停相关落点 | Codex 正文：`v2_c4_wiring::legacy_write_back_after_a_takeover_is_reported_and_never_overwritten`、`v2_c4_wiring::local_ops::write_back_is_recorded_by_a_sync_only_and_once`；七个落点、技能软链指回旧仓、`.my-hub-generated` 重新出现：`m1::takeover::what_an_earlier_tool_writes_back_is_reported_and_stops_only_that_landing` | 报警和说明都对；说是暂停的落点，后台和保存后的自动应用仍会写它（P16） | G5 |
-| 分别让三家写入失败：字节、链接、旧入口都回到原样，任务仓的合并驱动没变 | `m1::takeover::everything_is_taken_over_at_once_or_not_at_all`（分别把三家的目录设成只读；任务仓的驱动、自动记忆目录也在比对里） | | G4 |
+| 三家里有一家写不了，或者写到最后、写到一半才失败：字节、链接、旧入口都回到原样，任务仓的合并驱动没变 | `m1::takeover::everything_is_taken_over_at_once_or_not_at_all`（确认期间分别把三家的目录设成只读，写之前就拦下，什么都没写；三家都写过以后最后一处写不进去，全部退回；任务仓的驱动、自动记忆目录也在比对里）；`m1::takeover::a_folder_that_closes_halfway_is_put_back_when_it_opens`（写完 Claude 才关掉 Hermes 的目录：能退的先退，目录开回来再退回一次就和接管前一样，人自己的空文件夹都在） | | G4 |
 | 整批退回后每个文件和接管前一样 | `v2_c4_wiring::three_agents…`、`takeover_skills::…given_back`、`v2_sealed::rollback_and_takeover_give_back_the_original_files`、`machine/takeover.real` | | |
 
 ### ② App 改共用正文 5 处，工作正文 3 处
@@ -160,7 +160,7 @@
 |---|---|---|---|
 | 1. 一页预览；有一项不行就整体停住；自动记忆不读不写 | `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally`；自动记忆目录设成谁打开就失败：`m1::takeover::everything_is_taken_over…` | | G4 |
 | 2. 一次确认，执行前重新复核，变了就重来 | `v2_c4_wiring::three_agents…`；`m1::stale::a_takeover_is_void_when_a_file_changes_meanwhile` | | G15 |
-| 3a. 三家分别写失败，整批恢复，再恢复旧入口 | `m1::takeover::everything_is_taken_over…` | | G4 |
+| 3a. 三家分别写不了，写之前就拦下；写到一半、写到最后一步才失败，整批恢复，再恢复旧入口 | `m1::takeover::everything_is_taken_over…`、`m1::takeover::a_folder_that_closes_halfway…` | | G4 |
 | 3b. 退回遇外改 | `machine/takeover.real` | | |
 | 3c. 接管后旧标记再出现 | `m1::takeover::what_an_earlier_tool_writes_back…` | P16 | G5 |
 
@@ -173,15 +173,15 @@
 | G1 | 主线：甲首次导入 → 接管 → 改一条 → 推；乙全新 HOME 用口令恢复 → 选布局 → 写入 → 改一条推回 → 甲收到。两边每个受管文件比对字节，加密条目和待批技能一起带上 | `crates/continuo-core/tests/m1/mainline.rs` | 已过，Codex 带密钥的那条也过了 |
 | G2 | 同样的输入走 App、Web、CLI、MCP，各用一份相同的 HOME 副本，比返回和文件；目录里每个会写的操作，MCP、Web、后台都只拿到 `needs_local_confirmation` | `crates/continuo-cli/tests/m1_interfaces.rs`、`apps/desktop/src/m1.real.test.tsx` | 已过 |
 | G3 | 改共用和工作正文前后，比整个 HOME；走 App 的两个命令 | `apps/desktop/src/m1.real.test.tsx` | 已过 |
-| G4 | 一次接管 7 个落点、自有技能、第三方快照、MCP；确认期间分别让三家的目录变成只读，写之前就拦下、点名目录、什么都没写；三家都写过以后最后一处写不进去，整批回到原样；假任务仓的驱动和自动记忆哨兵不变 | `m1/takeover.rs` | 已过 |
+| G4 | 一次接管 7 个落点、自有技能、第三方快照、MCP；确认期间分别让三家的目录变成只读，写之前就拦下、点名目录、什么都没写；三家都写过以后最后一处写不进去，整批回到原样；写完第一家才关掉另一家的目录，开回来以后退得干净；假任务仓的驱动和自动记忆哨兵不变 | `m1/takeover.rs` | 已过 |
 | G5 | 接管后旧标记写回：另两家、软链指回旧仓、`.my-hub-generated` | `m1/takeover.rs` | 已过；其中「暂停的落点不写」按现状记着，等 P16 |
 | G6 | 七个落点各回滚一次，比字节和权限位，含技能和 MCP | `m1/files.rs` | 已过 |
 | G7 | `apply` 写到一半真的杀掉进程，下一次调用恢复 | `m1/killed.rs` | 已过 |
 | G8 | 一边删一边改，两种选法各走一遍，两台电脑结果相同 | `m1/conflicts.rs` | 已过 |
 | G9 | 两台电脑：脚本和 MCP 命令先冻结，经软链读到的仍是旧字节；A→B→C 两轮，每轮新进程；批准后生效；撤回后对方再改先问 | `m1/freeze.rs` | 已过 |
 | G10 | 假密钥扫描：走完主线和几次被拒的操作后，扫两边所有 git 对象、状态目录、四个入口的输出；先提交后删除的推送被拒 | `m1/secrets.rs` | 已过 |
-| G11 | 换地址、换命令：Codex、Hermes、本地命令型；换布局；密钥发布新值，含推上去了却没收到回音、下一轮才核对出来的；批准、撤销设备，换恢复口令，确认新名单；还有连接在用的密钥移除不了 | `m1/connections.rs` | 已过 |
-| G12 | 工作树已前进而回执没写成；切换链接时杀进程 | `m1/killed.rs` | 已过 |
+| G11 | 换地址、换命令：Codex、Hermes、本地命令型；换布局；密钥发布新值，含推上去了却没收到回音、下一轮才核对出来的；批准、撤销设备，换恢复口令，确认新名单；还有连接在用的密钥移除不了；换回原来的布局，以前的放行重新算数，确认框写明 | `m1/connections.rs` | 已过 |
+| G12 | 工作树已前进而回执没写成；切换链接时杀进程；连续两次没写成就停，别的操作成功不重新计数 | `m1/killed.rs` | 已过 |
 | G13 | 三家各收回一次；收回共用正文后另外 4 处更新；会让更多 agent 看到时先问；还原一条时只列它自己的效果 | `m1/reclaim.rs` | 已过 |
 | G14 | 分级逐项：同一正文两种用法、权限头、执行位、导入路径、依赖、未知效果 | `m1/grading.rs` | 已过 |
 | G15 | 预览后真的改文件或内容再确认：接管、切布局、撤回一条 | `m1/stale.rs` | 已过 |
