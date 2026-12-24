@@ -41,6 +41,20 @@ export type RegionStatus =
   | "pending_review"
   | "blocked";
 /** `local.status`: the managed fragments of each landing. Digests only, never contents. */
+export interface OwnPlace {
+  path: string;
+  /** The key or the marked part inside the file; without it the whole file or folder. */
+  locator?: string;
+  /** The entries that would go there. */
+  items: string[];
+  /** The person gave it back to the agent. */
+  returned: boolean;
+  /** `declined`: the person chose the agent's; `found`: no round looked at it since. */
+  state: "waiting" | "declined" | "found";
+  /** One sentence, ready to be shown. */
+  why: string;
+  next: string;
+}
 export interface LocalStatus {
   targets: {
     /** What a person has to change in a file first, ready to be shown. */
@@ -59,6 +73,8 @@ export interface LocalStatus {
     not_started?: boolean;
     /** Skills left out here because their `SKILL.md` cannot be read. */
     unreadable?: { id: string; why: string }[];
+    /** Places where the agent has something of its own, which nothing replaces unasked. */
+    own?: OwnPlace[];
     /** Nothing is written because of the version of the agent; nothing else is wrong. */
     stopped?: Stopped;
   }[];
@@ -201,11 +217,14 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
     count("edited", "conflict", "deleted", "blocked") +
     local.unavailable.length;
   if (trouble) return { tone: "warn", text: `有 ${trouble} 处要先处理` };
-  if (stopped.length)
+  const asking = stopped.filter((t) => t.stopped!.reason === "asking").length;
+  if (stopped.length > asking)
     return {
       tone: "warn",
-      text: `有 ${stopped.length} 个 agent 因为版本的原因先不写`,
+      text: `有 ${stopped.length - asking} 个 agent 因为版本的原因先不写`,
     };
+  if (asking)
+    return { tone: "unknown", text: `正在问 ${asking} 个 agent 的版本` };
   const known = count(
     "clean",
     "converged",

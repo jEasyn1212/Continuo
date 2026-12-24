@@ -612,7 +612,7 @@ sequenceDiagram
 | C4 接线 | `local.apply` 写的回执里带生效清单节点。之后只要 C4 的轮次、决定或撤回改写过清单，这张回执就不能逐字节回滚 | 已落实：`Writer::rollback_plan_except` 和 `grants::rollback_plan_except` 跳过清单节点。原生回滚一律不动 `out/held/` 下的副本：副本按内容寻址，可能被后来的落点共用，删掉文件还会留下空目录，下次核验会当成被改动（回收由上面 `out/held/` 那一行负责：只要落点不再引用，副本就按回执核验后清掉）。`local.rollback` 从下一张写清单的回执的备份里取出这次 apply 写下的清单，核对摘要，把它改过的落点退回 apply 之前的样子，套到当前清单上；冻结项、钉住项、记录和 `applied` 属于后来的轮次，原样保留，之后仍先问本机。原生文件照旧按回执逐字节核对，被轮次改过就返回 `external_change`。清单没被改写时走原来的完整逆操作。用例 `a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round` |
 | C4 接线 | HOME 经过符号链接时（macOS 临时目录 `/var` → `/private/var`），`local.apply` 用写入时的路径记所有权，C4 的规划器用解析后的物理路径查记录，于是把 `local.apply` 写的受管块当成「本机没有记录」，报 `blocked` | 已落实：`ServiceEnv::new` 和 `with_paths` 先把 HOME 规范成物理路径（`contract::paths::physical_path`：最深的已存在前缀做规范化，不存在的尾部原样保留），写入器、规划器、C4、C5 用同一种写法记录和比对；旧目录防护另加上物理写法（`LegacyDirs::with_physical`）。服务报出的路径因此都是物理路径。`v2_c4_wiring` 改回经符号链接的临时 HOME；`v2_smoke`、`v2_service`、`v2_contract` 按物理路径比对，冒烟用例检查同步库里两种写法都不出现 |
 | C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 已落实：`local.apply` 照 C4 轮次和 C5 接管的做法，把 `${skill_dir:ID}` 展开到该提交的已核实副本（`held::skill`），原生配置里跑的是副本，不是活动工作树；缺的副本和清单同批写入，落点记下 `bound`。引用了本落点没装的技能时返回 `blocked`，什么都不写。下一轮看到的版本相同，不再冻结。用例 `a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round` |
-| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，有时限（见 §12.27）。（2026-12-23 起在三处找程序，链接看最终文件，见 §12.30。）启动检查与 Hermes 共用：属主是本人或 root、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
+| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实（先后顺序后来改了：以正在用的程序为准，见 §12.27）：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，有时限（见 §12.27）。（2026-12-23 起在三处找程序，链接看最终文件，见 §12.30。）启动检查与 Hermes 共用：属主是本人或 root、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
 | C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | 已落实：`v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`（三家、临时 HOME、虚构配置、假的 `codex` 启动器）和 `legacy_write_back_after_a_takeover_is_reported_and_never_overwritten` |
 | 第二批审查 B M3 | 能自开伪终端的进程（`pty.fork`、`script`、`expect`）可以让自己的 pty 成为控制终端并处在前台，于是 CLI 的本机确认可以被脚本化；Tauri 的 `api_confirm` 收到的 `binding` 也来自 webview。上面 A6 那一行的 D1 部分只覆盖了别的程序接到 stdin 上的伪终端 | 已落实（§12.11）：按效果分档，高风险确认在 `contract::authorize` 里走 macOS 系统验证（Touch ID 或登录密码），只对这一个绑定摘要有效、一次性；CLI 高风险不再问 y；App 的 `api_confirm` 先由 Rust 弹原生对话框显示自己算出的摘要，webview 只能发起；MCP、Web、后台、批处理永远只拿到 `needs_local_confirmation`。剩余风险见 §9 |
 | 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | 已落实（§12.18）：和库里一致的目录直接换；不一致的逐个文件给出 `path` 和原因 |
@@ -635,6 +635,8 @@ sequenceDiagram
 | 撤除复核（§12.21） | 条目的移除还在等决定时，人直接删掉了整个技能目录：`sync.decide` 返回 `external_change`，要用 `local.reclaim` 把目录和文件逐个恢复再接受。走得完，但步骤多，应当按「已经不在」直接接受 | 以后；不挡 M1 |
 | `m1-fast-lock` 测量 | 保存一条内容仍然慢：300 条笔记的库要 1 到 1.8 秒 CPU，磁盘忙时要等 7 到 13 秒。git 只占约 6%，其余是每次保存都把整个库写成几份临时文件再删掉（导出、提交前检查、应用时各一份），库越大越慢 | M1 不做。以后减少这几份副本，要动保存流程 |
 | `m1-probe-limit` 复核 | 用 nvm、fnm 装的 agent 找不到程序，要人自己在 `~/.local/bin` 放一个指向它的链接，每换一次 Node 版本就要重放。以后直接去认它们的目录（`~/.nvm/versions/node/*/bin`、fnm 的 `node-versions/*/installation/bin`），同时装着几个版本时怎么选要先定好 | 以后；M1 靠提示里的链接 |
+| `m1-settle-publish` 复核 | **断线期间挡得偏宽**：操作推到一半断了网，联网核对之前，保存、导入、应用都停着，和那次操作无关的也不行。要只挡相关的，得像「申请加入」那样把那个提交放在 `main` 旁边，`main` 不动。这一版不做：正在加密的条目以前同步过的，期间的修改会带着明文推出去，这一条必须单独挡住；普通推送先走一步，原来的提交就再也推不上去，所以要先了结再推；了结后还要多合一次，多一处冲突。现在等不及的可以放弃那次操作（§12.41），不联网也行 | 以后单独做 |
+| `m1-settle-publish` 复核 | **原来的私有仓没了，在一个新的空仓里接着用**：现在同步停在 `remote_empty`（§12.41），只能换回原来的仓或它的完整副本，再批准一次空仓没有用。以后在 App 里做：把本机的完整历史推进新的空仓。手工走通过的步骤是：批准新仓（`repo.remote`）；用 git 把暂存区的 `main` 原样推进新仓；同步一次，停在 `device.confirm_recipient`；核对名单后恢复。做进 App 时有两条要求：要机主确认；推之前照旧扫描全部要推出去的历史，里面有明文密钥就不推 | 以后；M1 靠提示说明做不到 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
@@ -670,6 +672,12 @@ sequenceDiagram
 - **未持锁的外部写入者**：换掉或删除一个**已有**的节点时，写入器在锁内复核 `before` 到动手之间，没拿锁的外部程序（agent 自己、编辑器）仍可能插进来写，只能事后由回读和漂移检测发现（A3）。往空位上放新节点没有这个空档（§12.17）。
 - **写到一半时目录被挪走**：已落实（§12.39）：放回去接着恢复，或者由人在 `local.recover` 里收掉，那个目录不再动。
 - **目录和非目录互换**：第一批全部阻断。现在登记过的技能目录和软链可以互换（§12.17），接管时和库里一致的现有技能也可以（§12.18）；其余（目录和普通文件、来历不明的目录或链接）照旧是 `Unknown` 效果、`blocked`。
+- **断线那次操作的本地提交对象丢了**（例如手工清理过隔离区的 Git 对象）：隔离区的 `main` 指着一个读不出来的提交，同步、保存和 `sync.repair` 都做不了，§12.41 的几条出路也用不上。已经推送的内容不受影响，只能换个目录重新加入。旧版也是这样。
+- **收尾那一瞬间远端又被改，堵不住**（§12.41）：加密和发布在删明文原件、清草稿之前，都再问一次远端有没有那个提交。问完到动手之间，如果有人正好强推，把那个提交从远端去掉，原件照样会删，远端也没有密文了。再多问一次只能把这段时间缩短。内容不会丢：密文提交还在本机知识库的 `main` 里，这台电脑能解开。碰上以后是这样的：
+  - 看到的现象：同步一直报 `push_rejected`，说远端的历史接不上；条目照常能读、能保存，只是推不出去。先别清理或重新加入知识库，本机这份可能是唯一的一份。
+  - 找回来：把本机的历史重新送回私有仓，不用强推。在别处克隆私有仓：`git clone <私有仓地址> 找回 && cd 找回`；取本机这份：`git fetch ~/.config/continuo/staging main`；合并：`git merge -m "找回加密提交" FETCH_HEAD`；最后 `git push origin HEAD:main`。之后点一次同步就恢复，后来存的内容也会推上去。别人在这期间推过别的，也照这样做。
+  - 不要用 `git pull` 代替中间两步：它会把本机路径写进合并说明，下一次同步的检查会拒绝（`scan_rejected`）。合并时说同一条有冲突（对方改过那份明文），留密文、删明文，对方改的字以后在 App 里补进去。
+  - 用例：`v2_net_lock` 的 `what_the_remote_lost_right_afterwards_is_still_here`。
 - **非 Unix 平台**：直接阻断（A3、`ScopedView`）。
 - **软链配置**：`CLAUDE.md` 是软链（my-hub、my-core 常见布置）时导入跳过、物化 `blocked`；`~/.config/continuo` 被 dotfiles 链出去时 `PathGuard` 拒绝。认链接和接管归 C5。
 - **凭据规则既会漏也会误伤**：`redact` 和 A5 的扫描都按形状匹配，示例令牌、文档里的样例串会被拦；没覆盖到的格式会漏。用户手工 `git push` 不受这些保护。
@@ -686,13 +694,13 @@ sequenceDiagram
 - **终端的 y 只证明有个终端**：D1 已只认本会话的控制终端且在前台（§12.4），但自开伪终端的脚本（包括在终端里跑的 agent 会话）仍能回低风险确认（改文字、切布局、删除、还原）的 y。高风险确认不问 y，改由 macOS 验证机主（§12.11）。
 - **macOS 验证证明的是机主，不是意图**（审查 B M3）：能远程操控这台 Mac 的桌面、又知道登录密码（或录了指纹）的人能通过验证；系统框只显示操作名、确认码、摘要第一行和高风险效果的种类计数（§12.12），人要自己核对确认码和终端或 App 里显示的一致。它信任 macOS 的 LocalAuthentication 本身。非 macOS 上没有这一步，高风险一律不能确认，只能到 Mac 上做。
 - **系统验证的次数限制只防反复弹框，不是权限**（§12.11）：次数记在本机的 `state/owner-checks.json`。以你的身份运行的程序能改或删掉这个文件，也能不经过 Continuo 自己弹出系统验证框，这两样都拦不住；验证本身仍要本人通过。反过来，程序故意弹三次又取消，也能让你等 5 分钟才能做高风险操作；到期只放行一次，它一直抢，你就一直等。所以提示里写的是先找出并停掉那个程序，不要为了解除限制去通过它弹的框。低风险操作不受影响。等待时间按开机以来的时间算，改系统时钟没有用；重启以后分不清关机了多久，按开机满 5 分钟算到期。
-- **装了几份 agent 时，认的可能不是正在用的那一份**（§12.27、§12.30）：Continuo 不看 PATH，只找三处。平时用的在 nvm 里（比如 3.5.0），而 Homebrew 或全局 npm 里还留着一份旧的（比如 2.0.1），认到的就是旧的那份，按旧版本的格式写。写之前显示的版本是它认到的版本，对不上就在 `~/.local/bin` 放一个指向正在用的那份的链接，那里最先找。Codex 另有一条：主目录里有它的 npm 包，就先读包里的版本，再看程序。
+- **装了几份 agent 时，认的可能不是正在用的那一份**（§12.27、§12.30）：Continuo 不看 PATH，只找三处。平时用的在 nvm 里（比如 3.5.0），而 Homebrew 或全局 npm 里还留着一份旧的（比如 2.0.1），认到的就是旧的那份，按旧版本的格式写。写之前显示的版本是它认到的版本，对不上就在 `~/.local/bin` 放一个指向正在用的那份的链接，那里最先找。
 - **测试构建带替身**：`cargo test` 编出的 `target/debug/continuo` 带 `owner::testing` 替身（默认拒绝，设了 `CONTINUO_TEST_OWNER_AUTH=pass` 才放行）。它只是调试产物：`cargo build` 会重新编出不带替身的版本，release 构建带上替身无法编译（§12.11）。不要把测试编出的二进制当工具用。它能认出来：`system.version` 的 `owner_auth` 是 `test-double`（普通构建是 `macos`，非 macOS 是 `unavailable`），CLI 第一次确认前在 stderr 打一行警告（§12.12）。
 - **确认文本是转义过的**（§12.12）：名字里的控制字符、换行、方向和不可见字符都显示成 `\x1b`、`\n`、`\u{202e}` 这样的转义，过长截断。看起来怪的名字就是名字本身怪，不要当成 Continuo 自己的提示。预览和列表这类读接口（如 `sync.held`、接管预览）的 JSON 仍是原文，网页按文本显示，不是确认面。
 - **GitHub 仓库的身份每次都重新核实**：按仓库 ID 批准的远端，每次取回和推送前都用 `gh` 查一遍，查不成就不取回、不应用、不推送，也不沿用上一次的结论。`details.reason` 说明原因：`remote_unreachable`（连不上、超时、限流或 GitHub 出错，`git_failed`，稍后重试）、`remote_unverified`（回答无法识别，`git_failed`；没有 HTTP 状态、也看不出是连接失败的都算这一类）、`github_cli_missing`（没有找到能用的 `gh`，`blocked`，去安装）、`github_login`（没登录或登录失效，`blocked`，去登录）、`repository_not_visible`（仓库不存在，或当前账号看不到，`blocked`）。变成公开或换了 ID 仍是 `blocked`。批准时查不到、由人声明是私有仓的远端没有 ID 可比，只在 `gh` 明确说它是公开仓或给出了 ID 时停下，其余情况由后面的 Git 访问决定成败。请人声明时，确认文本写出查不到的原因。
 - **到哪里找 `git` 和 `gh`**：都由 `V/programs.rs` 找，不要直接写程序名去起。先按 PATH，再看 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`，因为从 Finder 打开的 App 和 launchd 任务的 PATH 里只有系统目录。不启动登录 shell，不读 shell 配置。找到后用绝对路径起，子进程的 PATH 带上同样的目录，写成 `!gh …` 的 Git 凭据助手也就找得到。程序、它所在的目录、链接指向的目录，必须属于本人或 root，别人不能写；不合格的跳过，接着找下一处。macOS 的 `admin` 组可写不算别人，Homebrew 的目录就是这样。
 - **读操作会排队**：`library.list / read / preview`、`adapter.list`、`sync.held`、`compose.preview`、`layout.preview_switch / preview_vars`、`local.plan / status / receipts / rollback_preview / reclaim_preview / takeover_preview / takeover_revert_preview` 要拿全机唯一的独占锁，同时发起时一个接一个跑，负载高时后面的要等几秒。读之间共享锁暂不做：很多写入函数靠 `&TxLock` 证明自己是唯一的写入者，要逐个核对。
-- **联网时持数据锁的操作**：`sync.run` 联网时不持 `TxLock`（见下一条）。冻结项的 `sync.decide` 不联网，只拿数据锁，和一轮同步的联网部分可以同时进行。源冲突的 `sync.resolve` 不同，它拿两把锁，并且持着数据锁核对远端、推送；这一轮不拆。仍然全程持锁的有 `repo.remote`、`repo.join`、`sync.resolve`、`sync.rebuild`、`sync.repair`、`import.batch_commit`，以及发布或删除密钥、申请或批准或撤销设备、建恢复口令、`library.encrypt`。它们先写待发布记录或改写基线和 `main`，再提交、推送、收尾，中间不能插进别的提交。单条 git 命令最长 60 秒（问远端头 20 秒），网络慢时读操作会等满 10 秒后报 `busy`。上次申请加入中断后，`sync.run` 会先持锁核对那次申请，这是它唯一持锁联网的情况。`recovery.create` 请人输入口令之前那次取回（§12.23）也拿两把锁，问口令时两把都放开。`vendor.update` 不联系知识库的私有仓，只拿数据锁，不等同步；没有预览过就直接更新时，会持着数据锁下载。
+- **联网时持数据锁的操作**：`sync.run` 联网时不持 `TxLock`（见下一条）。冻结项的 `sync.decide` 不联网，只拿数据锁，和一轮同步的联网部分可以同时进行。源冲突的 `sync.resolve` 不同，它拿两把锁，并且持着数据锁核对远端、推送；这一轮不拆。仍然全程持锁的有 `repo.remote`、`repo.join`、`sync.resolve`、`sync.rebuild`、`sync.repair`、`import.batch_commit`，以及发布或删除密钥、申请或批准或撤销设备、建恢复口令、`library.encrypt`。它们先写待发布记录或改写基线和 `main`，再提交、推送、收尾，中间不能插进别的提交。单条 git 命令最长 60 秒（问远端头 20 秒），网络慢时读操作会等满 10 秒后报 `busy`。上次的发布（加密、密钥、设备、恢复口令、批量导入）推送时断了，`sync.run` 会先持锁核对并了结它（§12.41），这是它唯一持锁联网的情况。`recovery.create` 请人输入口令之前那次取回（§12.23）也拿两把锁，问口令时两把都放开。`vendor.update` 不联系知识库的私有仓，只拿数据锁，不等同步；没有预览过就直接更新时，会持着数据锁下载。
 - **`sync.run` 的五步**（`service/round_ops.rs`，全程持轮次锁）：①持数据锁，恢复、前置检查，记下已批准的远端和可信基线；②不持锁，核实仓库身份、问远端头、把新提交取到 `refs/continuo/fetched`，有新提交时再核实一次身份和远端头，变了就丢弃；③持数据锁（等锁超过 3 秒就放开锁，回到②末尾再核实一次，连续三次都等太久则报 `busy`）、不联网，按这时的本机头和基线重新判断，合并、应用，定下要推的提交；④不持锁，再问远端头、核实身份，核对本机 Git 设置，紧接着推送 `<提交号>^{commit}`，并用 `--force-with-lease=refs/heads/main:<基线>`（首推为空）让推送自己核对旧值；⑤持数据锁，把基线推进到推送的那个提交。②期间基线或批准变了 → `plan_changed`；③④之间远端被推进、倒退、删除或抢先新建 → `push_rejected`，远端保持原样，下一轮再判断。Git 的回报要正好是这一个来源、目标的一条更新才算数，否则去查远端头，不直接写基线。推送已经开始、又没得到明确回答的（取消、超时、断线），查到已推才算推了，其余一律报 `details.publication = "unknown"`，因为远端可能收完了还没移动 `main`，下一轮从远端头认出来，不重推；只有推送没开始或远端明确拒绝才报 `not_published`。`sync.resolve` 同样。
 - **传输进程和轮次锁**：和远端通信的 Git 由一段很短的 `/bin/sh` 看护启动。看护进程拿着 `sync-round.lock` 的描述符等 Git 结束，Git 和它启动的程序（HTTP、ssh、凭据程序）都拿不到；数据锁从不外传。服务活着时照旧在回收子进程后显式解锁；服务被杀后，锁随 Git 结束而放开，比原时限多 5 秒还没结束，看护就清理整个传输进程组并放开锁。Git 自己也带同样的时限（`/usr/bin/perl` 在启动它之前设好闹钟；HTTP 的下级程序另有同样长的无数据时限），服务和看护都被强杀时它到点自己结束，这段时间锁已经放开。传输途中新启动的凭据缓存进程不占锁，正常结束时留着，只有到时限或 Git 被信号终止时随进程组一起清掉；用户原本就在跑的不在这个组里，不受影响。`gh` 不继承，它和 Git 共用同一套有上限的执行：边跑边读输出，读到结尾也算在 10 秒里，超时清理整个进程组；没有剩余时间或已取消时不启动。
 - **Git 设置**：每次问远端头之前和推送之前，读全部作用域的 `url.*`、`remote.<批准的地址>.*`、`http.*` 和 `core.sshCommand`。推送地址只能有一个并且等于批准的地址；指向别处的 `url`、`pushurl`、`vcs`、`insteadOf`、`pushInsteadOf`，写在 staging 里的代理或 ssh 命令，以及给网络地址指定的 `uploadpack`、`receivepack`，都报 `blocked`，`details.reason = "git_settings"`，`details.setting` 是设置名。用户自己全局配置里的代理和 ssh 命令照用。
@@ -1124,7 +1132,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 - **M2 reclaim 之后能直接同步**：
   - `Staging::commit_confirmed`：父提交本身已识别（活动检出、已审核提交或可信远端提交）时，reclaim 的提交和 `refs/continuo/reviewed` 在同一个 `update-ref --stdin` 事务里推进。父提交没被识别时照旧只推进 `main`，reclaim 不替没审过的历史背书。
   - `local.reclaim` 提交后在同一事务里跑一轮 C4，生效清单、所有权记录和活动工作树随之推进；返回值里的 `apply` 就是这轮的报告。
-  - C4 的 B8 判断（`hand_edits`）：如果一个区域的原生字节已经等于候选落点的渲染结果，算收敛，不算手改。`transforms::check_owned` 对「有记录、当前内容已等于本次要写的内容」的区域放行，只更新所有权。没有记录的区域照旧 `blocked`，留给 C5。
+  - C4 的 B8 判断（`hand_edits`）：如果一个区域的原生字节已经等于候选落点的渲染结果，算收敛，不算手改。`transforms::check_owned` 对「有记录、当前内容已等于本次要写的内容」的区域放行，只更新所有权。没有记录的区域不写，只停那一条，等人决定（§12.40）。
   - CLI 增加 `continuo sync repair --action …` 和 `continuo sync rebuild [--path …]`。
   - 用例：`a_reclaimed_hand_edit_syncs_without_repair_or_holds`（单机 reclaim 后零冻结、区域干净；`sync` 直接推送，零冻结，也不需要 repair）和 `a_reclaim_on_one_device_auto_applies_on_the_other`（审查 A 的另一条路径：A 收回后推送，B 自动应用成普通文字）。
 - **M4 重复应用零写入**：
@@ -1236,6 +1244,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 按这台电脑的这个账户算：记录在账户自己主目录的 `~/.config/continuo/state/owner-checks.json`，把 HOME 指到别处也还是这一份。App 和 CLI 共用。演练用的临时 HOME 如果真的弹出了系统验证框，也会写这一份。
   - 时间用开机以来的时间（含睡眠），改系统时钟不影响；重启后按开机满 5 分钟算到期。
   - 记录坏了、认不出，就从现在起停 5 分钟，到期自己恢复。说的是「记录坏过，不知道之前有几次」，不说「连续 3 次没有通过」，详情多一项 `damaged: true`。
+  - 弹框开着时次数文件被移走，再取消，按第一次算。上一版写的次数文件（格式 1、`failures / boot / at / id` 四项齐全、没有多余的）当作没有记录，不停 5 分钟；差一点都照旧算坏。
   - 读写不了时返回 `reason: "owner_count_unreadable"`，`file` 是真出问题的那一个：`owner-checks.json`，或锁文件 `owner-checks.lock`。锁文件被占着时另报 `reason: "owner_count_busy"`，最多等 5 秒，`next` 写怎么查是谁占着。锁文件必须是普通文件，打开时不等待，换成管道也不会卡住。
   - 界面显示还要等多久，可以再试，不会让人改去终端做。
   - 用例：`attempts` 单测；`v2_owner` 的 `three_dialogs_in_a_row_that_do_not_pass_are_followed_by_a_pause`、`what_never_became_a_dialog_does_not_count`、`a_dialog_counts_unless_macos_says_there_was_none`；`v2_smoke::a_new_process_does_not_bring_the_dialog_back`；Tauri `after_three_refusals_no_dialog_comes_up_for_a_while`。
@@ -1526,7 +1535,7 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 ```
 
 - `name` 来自适配器清单。库里带的适配器 `source: "library"`、`trusted: false`，只列名字，不会运行。
-- `support`：`supported`、`unsupported`（能导入，不能写）、`unknown`（没读到版本号）、`no_answer`（装着，但这次没答上来，再读一次就好，见 §12.27）。
+- `support`：`supported`、`unsupported`（能导入，不能写）、`unknown`（没读到版本号）、`asking`（页面还在等它答，见 §12.27）、`no_answer`（装着，但这次没答上来，再读一次就好，见 §12.27）。
 - `landings` 是当前布局里的落点。同一个 agent 只有一个落点时，标题就是 agent 名；有几个时加上组合标题或 profile，如「Claude Code · 工作」；还分不清再加 ID。
 - 没有库时也能用，`layout` 为 `null`，`landings` 为空。
 
@@ -1624,7 +1633,8 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `repo_id` | 这个库的 ID，和 `repo.join` 返回的相同 |
 | `remote_configured` | 有没有配置远端 |
 | `remote_url` | 给人看的远端地址，没有就是 `null`。去掉了用户名、口令、查询参数和片段；本机目录只写「本机目录」；认不出来的写「无法识别的地址」 |
-| `repair` | `null` 或 `{action}`，`action` 直接交给 `sync.repair`：`review_main`（本机历史有没审过的提交）、`resume_import`（导入记录和历史对不上，但能回到那次导入）、`abandon`（回不去，只能放弃）、`normalize_paths`（技能文件名要改成标准写法，能改才提示）。导入只是中断了、重跑同一次导入就能接上时是 `null` |
+| `repair` | `null` 或 `{action}`，`action` 直接交给 `sync.repair`：`review_main`（本机历史有没审过的提交）、`resume_import`（导入记录和历史对不上，但能回到那次导入）、`abandon`（回不去，只能放弃）、`normalize_paths`（技能文件名要改成标准写法，能改才提示）、`give_up` 和 `rebuild_record`（§12.41）。导入只是中断了、重跑同一次导入就能接上时是 `null` |
+| `publication` | `null` 或 `{operation, title, stop}`：推送时断了、还没核对完的操作，见 §12.41 |
 | `disclosure` | `null` 或字符串数组：还没确认过的「自动应用」首次告知，确认用 `sync.acknowledge {kind: "disclosure"}` |
 | `external_paths` | 工作树里没审过的改动，最多列 200 个路径；总数看 `external_changes` |
 
@@ -1725,15 +1735,18 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | 操作 | 参数 | 返回 |
 |---|---|---|
 | `local.takeover_preview` | `replace_links?`（§12.18） | 原有字段；`resources[]` 每项加 `diff`、`truncated?`；顶层加 `backup_root`、`replaced_links`、`kept_links` |
-| `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, already_restored, kept, backup_path, legacy_entries_to_restore, legacy_entries_manual, gives_back, fixed_links}` |
-| `local.takeover_revert` | `batch`，另加 `keep?`、`plan?` | 原有字段加 `kept_paths`、`apply`（退回后的那一轮，§12.29） |
+| `local.takeover_revert_preview` | `batch`、`keep?`、`restore?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, restorable, replaced, taken_back, already_restored, kept, backup_path, legacy_entries_to_restore, legacy_entries_manual, gives_back, fixed_links}` |
+| `local.takeover_revert` | `batch`，另加 `keep?`、`restore?`、`plan?` | 原有字段加 `kept_paths`、`replaced`、`apply`（退回后的那一轮，§12.29） |
 
 - 批次里每个文件按现在的内容分三类：
   - `restore_paths`：还是接管后的样子，或者接管后只由 Continuo 自己写过（同步轮次、`local.apply` 改写的，按回执逐次对得上），这次恢复；接管后 Continuo 新装的文件也在这里，会撤掉；
   - `already_restored`：已经是接管前的样子，不再写；上次退回写到一半停了时，已经写回去的也在这里；
-  - `external_conflicts`：两者都不是，**不会覆盖**。
-- 有不一致的文件时 `ready` 是 `false`，`plan` 为空，执行返回 `external_change` 和 `paths`。两种办法：把文件改回接管前或接管后的内容；或者把它的路径放进 `keep`，保留现状，其余照常恢复。
+  - `external_conflicts`：两者都不是，人没有点名以前**不会覆盖**。
+- 有不一致的文件时 `ready` 是 `false`，`plan` 为空，执行返回 `external_change` 和 `paths`。三种办法：把文件改回接管前或接管后的内容；把它的路径放进 `keep`，留现在的，其余照常恢复；或者放进 `restore`，换回接管前的。
 - `keep` 只收 `external_conflicts` 里列出的路径（可以写 `~/…`），多一个都返回 `invalid_params`，`details.allowed` 是可选的那些。`keep` 计入摘要：带 `keep` 重新预览一次，拿到新的 `plan` 再执行。
+- `restore` 只收 `restorable` 里列出的路径，也不能和 `keep` 重复，否则同样是 `invalid_params` 加 `details.allowed`。`restorable` 是 `external_conflicts` 的一部分：现在和接管前都是文件、链接或者不存在，而且所在的文件夹还在。文件夹、合并驱动、已经放手的文件不在里面，只能留着或者自己改回去。`restore` 同样计入摘要。
+- 选了 `restore` 的文件在预览的 `replaced` 里；执行结果的 `replaced` 是 `[{path, backup}]`，`backup` 是换掉的内容在本机的备份文件，原来就没有文件时为空。预览以后文件又被改了，绑定失效，返回 `plan_changed` 或 `confirmation_stale`，不会覆盖新的改动。
+- `taken_back`：上次写到一半停了，确认以后要先恢复成那次写入以前样子的文件。摘要里也逐个写出来，预览本身不动它们。
 - `kept` 除了 `keep` 里的文件，还包括因为里面有东西而删不掉的目录。
 - `external_conflicts` 也会列出：内容变了的合并驱动程序或配置；接管建的目录里后来多出的文件；接管后 Continuo 写过、之后又被别人改过或已经放手的文件。
 - **`退回未完成`**（`revert_incomplete` 不为空）可以重试，用的是同样两个操作和同一个 `batch`。没退完之前，新的接管会被挡住。成功后标记、报警和暂停一起清掉。
@@ -1811,7 +1824,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 - 链接换目录：路径上的链接必须是本机登记过的，目标没被改过。新目录权限 700，里面的文件从批准过的副本逐个写入。计划和写入都不会顺着旧链接去读写它指向的地方。
 - 目录换链接：目录里的每个文件、子目录和链接都必须是本机登记过的，字节和权限都没变。多出文件、内容变了、有特殊文件都不换（Finder 留下的 `.DS_Store` 除外，见 §12.21），并说出是哪个：`local.plan`、`local.apply` 返回 `external_change`，`details.paths` 列出路径；同步轮次把这条留着等决定，`sync.decide` 返回 `blocked`，`details.conflicts` 里是 `unowned_removal` 和路径。
-- 其他互换（目录和普通文件、没登记过的目录或链接）照旧是 `Unknown`，阻断。
+- 其他互换照旧是 `Unknown`，阻断；位置上是没登记过的内容时按 §12.40 处理。
 
 **怎么写**：目录本身是一条变更，里面每个节点各是一条变更，全部在同一个写入器事务里，备份、日志、恢复都走原来的流程。`NodeState` 多了一种 `dir_mode`，带目录的权限位，只有核对过的互换才用它，这样整个目录能按原权限恢复；摘要不变，旧回执照常能用。
 
@@ -1865,7 +1878,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 ### 12.18 接管时已有的技能
 
-本机装 Continuo 之前就有的技能，导入后可以直接接管。以前 `local.takeover_preview` 返回 `unknown_effect`，有现成技能的电脑都接管不了。没有新操作；`local.takeover_preview` 和 `local.takeover` 多一个可选参数 `replace_links`，见下面的「链接」。`local.plan` 和 `local.apply` 在接管前仍然不碰没登记过的目录，返回 `blocked`。
+本机装 Continuo 之前就有的技能，导入后可以直接接管。以前 `local.takeover_preview` 返回 `unknown_effect`，有现成技能的电脑都接管不了。没有新操作；`local.takeover_preview` 和 `local.takeover` 多一个可选参数 `replace_links`，见下面的「链接」。`local.apply` 也能换掉没登记过的目录，要本机确认，见 §12.40。
 
 **要安装技能的位置上已经有东西**（`takeover::skills`）
 
@@ -2510,15 +2523,27 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 | 没答上来 | `probe_failed`，`details.agents = {agent: "timeout" \| "failed"}` | 这个 agent 的落点这次不写，其余照常 |
 
 - **找到了程序但不能用**（断掉的链接、别人能改、没有执行权限），就是 `Unknown`，三家都一样：不拿 npm 目录里的旧包顶上，那不一定是现在用的那份。
-- **Claude Code**：先照 §12.30 找到 `claude`，看它真正在哪。npm 装的是一个链接，指进包 `@anthropic-ai/claude-code`，读那个包的 `package.json`，不启动程序，全局目录在哪都行（包括 Homebrew 的 npm）。原生安装是单个可执行文件，运行 `claude --version`，条件和 Codex 一样，临时目录另设成 `CLAUDE_CONFIG_DIR`。一个程序都找不到，才看主目录下两个 npm 目录里的包：从 npm 换到原生安装后旧包可能还在，不能拿它当现在的版本。清单范围是 `>=1.0, <3.0`，1.x 和 2.x 都能写。
-- 原生安装的 `claude` 很久没用时，第一次启动可能要将近 2 秒，会赶上时限，按「没答上来」处理，下一次就好。
+- **以正在用的程序为准，三家一样**（`m1-probe-limit-2`）。先照 §12.30 找到程序，看它真正在哪：
+  - **Claude Code、Codex**：npm 装的是一个链接，指进包 `@anthropic-ai/claude-code` 或 `@openai/codex`，读那个包的 `package.json`，不启动程序，全局目录在哪都行（包括 Homebrew 的 npm）。单个可执行文件就运行 `--version`，条件和 §12.30 一样，临时目录另设成 `CLAUDE_CONFIG_DIR` 或 `CODEX_HOME`。
+  - **Hermes**：有程序就运行 `hermes --version`，条件一样，临时目录另设成 `HERMES_HOME`。它多半从源码装，`~/.hermes/hermes-agent` 里的版本文件和程序差一个小版本是常事，所以程序指进这个目录时也问程序，不看那些文件；程序的版本受支持就能写、能接管。
+  - 一个程序都找不到，才看主目录下的安装目录（两个 npm 目录里的包，或 `~/.hermes/hermes-agent`）。换过安装方式以后旧包、旧目录可能还在，程序在就不看它们；程序没答上来也不拿它们顶上。以前 Codex 和 Hermes 是先看安装目录，留着的旧包会盖过正在用的程序。
+  - Claude Code 的清单范围是 `>=1.0, <3.0`，1.x 和 2.x 都能写。
+- `0.22.5+19732.ga428f53` 这样带构建信息的，按 `0.22.5` 判断，后面是哪次构建不算另一个版本；`-rc.1` 这样的预发布仍然认不出。
 - 版本变了就停，即使重算出来的计划一样。绑定的内容没有改。
 - 从头就没答上来的 agent：它自己的改动不能接受、不能写入、不能接管（`probe_failed`，接管预览的阻断类型是 `agent_silent`），不会弹确认。别的 agent 照常。它在生效清单里的记录保持原样。
 - `sync.run`：它的改动冻结，类别是暂停，原因见下面「先不写入的三种原因」；下一轮就恢复。取回远端之后、应用之前会再核对一次版本。
 - 密钥放行：答不上来时算「待配置」，但已放行的记录不动。
 - 预览和执行是两次调用时，执行那次没问到就报 `probe_failed`，不报「计划变了」。
-- 时限：只读操作 2 秒，会写的操作 8 秒（本机锁等 10 秒）。
+- 时限：读和写都是 10 秒。源码装的 Hermes 在忙的电脑上要将近 3 秒，它答完版本还会看有没有更新，断网时可能更慢。时限到了才停掉它：答案那一行已经完整印出来的，照样算数；只印了半行的，算没答上来。
 - `local.scan` 的实例带 `no_answer: true`；`adapter.list` 的 `support` 是 `no_answer`。
+
+**页面不等，程序没变就不再问**（`adapter::host::asks`，`m1-probe-limit-2`）
+
+- 同一时间，一个程序只问一次，别的操作等同一个答案。会写的操作例外：它要在自己开始之后问到的，所以等前一次问完，再问一次。
+- 问到的版本记在内存里，不落盘。程序没变，只读操作就不再问。「没变」看的是程序文件本身；它启动的是 `~/.hermes/hermes-agent` 里的代码时，还看那里 Git 的当前提交、标签和几个版本文件。只有自己带着全部代码的可执行文件，和这种 Git 装的 Hermes 能记住。别的启动脚本、volta 和 asdf 的转发程序、不是 Git 目录的安装，看不出变没变，每次都问。没答上来的也不记。
+- 会写的操作从不用记住的答案，写入之前照旧现问。
+- App 和 Web（`ServiceEnv::for_page`）的 `local.scan`、`local.status`、`adapter.list`、`library.list`、`library.read`、`secret.list`、`sync.held` 只用来显示，不等答案，也就不会占着本机锁：还没问到的 agent 先标成正在问，别的照常。结果最外层的 `asking` 列出还在问的 agent，`stopped.reason` 是 `asking`，实例带 `asking: true`，`support` 是 `asking`。页面隔 1 秒再读，直到没有 `asking`；刚问到的答案（包括没答上来）10 秒内的下一次读都用它。`sync.status` 本来就不问版本。
+- 命令行和 MCP 等到有答案为止，不会看到 `asking`。同步一轮、写入和接管的结果里也没有它。
 
 探测本身还修了两处：启动器已经成功退出，但管道的另一端还被别的进程拿着时，已经读到的版本不再丢掉；启动器正在被写入（Linux 的 `ETXTBSY`，更新时会这样）时，在时限内等它写完。
 
@@ -2537,10 +2562,14 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 - `sync.run`：`apply.stopped = [{target, agent, reason, what, next, version?}]`，没有就不出现；它的条目在 `apply.held` 里，`reason` 相同。
 - `sync.held`：同样的 `stopped`。
 - `local.status`：`targets[].stopped`。
-- `local.plan`、`local.apply`、`sync.decide`、`local.reclaim`、撤回：报上表的错误，`message` 是 `what`，`details` 是同一份，不弹确认，什么都没写。这一条先于「有条目在等决定」。
+- `local.plan`、`local.apply`、`sync.decide`、`local.reclaim`：报上表的错误，`message` 是 `what`，`details` 是同一份，不弹确认，什么都没写。这一条先于「有条目在等决定」。
 - App 对这些条目不给任何按钮，只在上面写一次怎么办；终端把同样的话写到 stderr。
 
-版本恢复以后，下一轮同步就写入，不用等两轮。停着的时候，生效清单里留着最后一次认得出的版本。Continuo 升级、支持的范围变了，也按这次问到的版本判断，不受清单里旧记录的影响。
+**回滚和撤回是例外**　`local.rollback` 和 `sync.undo_apply` 不等版本：它们写回的是这台电脑上原来就有的内容，不带进新东西，是人发现写坏了以后的退路。版本出问题的时候往往正是需要退回的时候，这时拦住，人就只能自己改文件。按生效清单里记着的版本（最后一次写它时认得出的）写，确认的档位、绑定和手改的保护都不变，仍要人自己发起；撤回过的内容，版本恢复以后也不会自动写回来。`local.reclaim` 的「换回库里的」会写进库里现在的内容，和应用一样要等版本。
+
+**App 的说法**：因为版本停着的条目不算进「等你确认」的数量，在「等你处理」里单独一块，没有按钮。没应用过或已退回接管的落点，写「改好以后也不会自动写，要你自己应用或者接管」。条目除了版本还有别的原因（带命令、`@` 引用、新连接、固定过等，在同一个 `reasons` 里），写「之后会先问你」，不写「自动写入」。
+
+版本恢复以后，只差版本的条目下一轮同步就写入，不用等两轮。停着的时候，生效清单里留着最后一次认得出的版本。Continuo 升级、支持的范围变了，也按这次问到的版本判断，不受清单里旧记录的影响。
 
 volta、asdf 的提示写的是链到真正的程序（`volta which`、`asdf which` 能看到在哪）。它们的转发程序在这里问不出版本；已经链到转发程序的，提示会直接说出来。
 
@@ -2558,7 +2587,7 @@ volta、asdf 的提示写的是链到真正的程序（`volta which`、`asdf whi
 - 上面说的「再问一遍」只管一次 `Service::call` 之内。App 里「看预览」和「点确认」是两次调用，这之间版本变了怎么办，见上面的口径。
 - 有连接用到密钥的 agent 没答上来的那一轮，其他 agent 里用到密钥的连接改动也会先冻结为「待配置」，下一轮恢复。
 
-**用例**：`v2_c4_wiring::version_probe`（可编排的假 codex，指定第几次启动变慢、失败、占住管道或换版本；`stopped` 是三家各三种原因、每个操作说法一致、一轮恢复）、`v2_c3::an_agent_that_does_not_answer_leaves_every_release_on_record`、`version_probe` 的单测。
+**用例**：`v2_c4_wiring::version_probe`（可编排的假 codex，指定第几次启动变慢、失败、占住管道或换版本；`stopped` 是三家各三种原因、每个操作说法一致、一轮恢复）、`v2_c3::an_agent_that_does_not_answer_leaves_every_release_on_record`、`version_probe` 和 `asks` 的单测（3 秒、9 秒才答，一直不答，答了一半，源码装的整段输出，并发只问一次，提交变了才再问）、`v2_c4_wiring::version_probe::a_slow_agent_keeps_no_page_waiting`。
 
 ### 12.28 App 自己的后台检查（`checking.rs`）
 
@@ -2605,7 +2634,7 @@ volta、asdf 的提示写的是链到真正的程序（`volta which`、`asdf whi
 
 **怎么恢复**　只有两种，都要本机确认并且成功：
 
-- `local.apply` 这个落点。效果里多一条 `layout_change`，所以 MCP 和后台只会得到 `needs_local_confirmation`；内容已经一样、一个文件都不用写时也算成功。原文还在时照现有规则：技能目录被占就 `blocked`，文字会提示出现两遍。
+- `local.apply` 这个落点。效果里多一条 `layout_change`，所以 MCP 和后台只会得到 `needs_local_confirmation`；内容已经一样、一个文件都不用写时也算成功。原文还在时，被占着的技能目录、同名连接在确认里写明，先备份再换（§12.40）；手写的文字不动，会提示出现两遍。
 - 再接管一次（`local.takeover`），原文先备份再换掉。
 
 取消、失败、预览都不恢复。
@@ -2991,7 +3020,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 | 已退回 | 整批退回时还给了人，之后没有再应用 | 接管状态的 `given_back` 有它，并且生效清单的 `resumed` 没说这次退回已经结束 |
 | 记录不见 | 接管过的痕迹还在（清单、回执、备份任一处），`state/takeover/state.json` 却没有了 | 不记，每次现查；全机一起停 |
 
-「等决定」（`held`）和「保持不变」（`pins`）是条目的状态，只有已开始的落点才有。文件归谁（`Ownership`）从写入回执算出来，不参与判断能不能写。
+「等决定」（`held`）和「保持不变」（`pins`）是条目的状态，只有已开始的落点才有。要写的位置上有 agent 自己的内容时，那一条也在这两个状态里：先等决定，人选了不要就是保持不变（§12.40）。文件归谁（`Ownership`）从写入回执算出来，不参与判断能不能写。
 
 **每种操作以后**　空格是不变，也不写它的文件。
 
@@ -2999,8 +3028,9 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 |---|---|---|---|
 | `local.apply` 成功 | → 已开始 | 已开始 | → 已开始，`resumed` 记下结束了哪一次退回 |
 | `local.takeover` 成功 | → 已开始 | 已开始 | → 已开始，同上 |
-| `local.takeover_revert` 成功（这一批里的） | → 已退回 | → 已退回 | |
-| `local.rollback` 退掉让它开始的那次应用 | | → 应用以前的状态：没开始或已退回；等决定、保持不变的一起清掉 | |
+| `local.takeover_revert` 成功（这一批里的） | → 已退回 | → 已退回；前一次接管还有效的仍是已开始，放回去的那几处等决定（§12.40） | |
+| `local.takeover_revert` 后面还有没退的接管 | 拒绝 | 拒绝，先退后来那次 | 拒绝 |
+| `local.rollback` 退掉让它开始的那次应用 | 拒绝 | → 应用以前的状态：没开始或已退回；等决定、保持不变的一起清掉 | 拒绝 |
 | 其他回滚、`sync.undo_apply` | 拒绝 | 已开始，全部条目都撤回了也是；被撤回的条目变成保持不变 | 拒绝 |
 | `sync.decide`、`sync.unpin` | 拒绝 | 已开始，只动条目 | 拒绝 |
 | `sync.run`、`library.*`、`import.*`、`layout.select`、`layout.set_vars` | 跳过 | 已开始，按规则写或等决定 | 跳过 |
@@ -3012,11 +3042,17 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 - 记录不见时一个落点都不写，同步照常取回、推送，`sync.run.apply.takeover_lost` 和 `local.status.takeover.lost` 为真。两条出路：从备份放回这个文件；或者重新接管，不在这一批里的落点按已退回处理。
 - 接管写的那条应用记录不能单独撤回：接管还动过记录里没有的内容（去掉的原文、换掉的目录），只撤条目会两边都没有。`sync.undo_apply` 返回 `blocked`、`details.reason = "takeover_record"`，`sync.held.records` 的那一行带 `batch`，要用 `local.takeover_revert` 整批退回。
 - 拒绝写入时 `details.reason` 是 `given_back`、`not_started` 或 `takeover_lost`。
+- 回滚看的是那次应用涉及的每个落点，不看有没有文件要改：有一个不是已开始，就拒绝，`local.receipts` 也不列它。`local.receipts`、`local.rollback_preview` 的 `targets` 是那次应用写的落点。
+- 不改文件、只改记录的回滚也是决定，后面的同步按记录写。它带一条 `layout_change`，要在本机确认；让落点回到没开始或已退回的也一样。
+- 几个落点共用文件时，`local.rollback {"target": "codex"}` 退的是最近一次写过这个文件的应用，可能是 `codex/work` 的。这时摘要和影响都写明退的是哪个落点，并且要在本机确认。
+- `sync.undo_apply` 带 `revert_repository` 时，还原的提交马上在本机走一轮，结果在 `apply`（失败时是 `apply.error`），不用先同步才能看状态。
 
-**写入前再问一次**　`Writer::apply` 自己也查：要改的区域没有一个已开始的读者，就拒绝。只有 `TxLock::by_hand` 的写入不查，它只给 `local.apply`、`local.takeover`、`local.takeover_revert`。所以以后新加的操作忘了问，也写不进去。例外有两个：
+**写入前再问一次**　`Writer::apply` 自己也查：要改的区域没有一个已开始的读者，就拒绝。只记账的写入同样要查：给没开始、已退回的落点登记它没有的内容或归属，或者让它变成已开始，都拒绝。拿掉记录、导入时登记一个空落点，不算。只有 `TxLock::by_hand` 的写入不查，它只给 `local.apply`、`local.takeover`、`local.takeover_revert`。所以以后新加的操作忘了问，也写不进去。例外有两个：
 
 - 指向检出的链接改指同一内容的固定副本，agent 读到的不变。
 - 落点离开时留下的内容（生效清单的 `left`，§12.21）。落点已经不在了，或者又加回来、还没应用，留下的那些仍可以拿走，只有 `local.apply` 和 `local.reclaim` 会这样做，都要确认。落点不在布局里时，回滚可以把拿走的放回去，还是算留下的内容，不算开始；这种回滚按布局变化要本机确认，纯文字也一样。
+
+**以前的版本留下的坏记录**　以前后台能回滚一次没改文件的应用，把已退回落点的旧内容又记回清单，之后每次同步都整轮失败。现在同步跳过它：没开始、已退回的落点，只有还在原处、和记录一样的链接会改指固定副本，别的一律不写。升级以后第一轮就恢复，不用人做什么。
 
 **几个落点共用一个位置**　Codex 的几个配置共用一个 `AGENTS.md` 和一个技能目录，那里只放得下一份内容。
 
@@ -3043,25 +3079,25 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 - `local.status.takeover.edited_copies`：`[{link, copy, files}]`，没有就是空的。`.DS_Store` 不算改动，缺了文件会补齐。
 - 再次整批退回时，预览的 `edited_copies` 列出同样的内容，没选之前 `ready: false`。选择用参数 `copies: {"<链接路径>": "edited" | "original"}`：留着现在的，或换回原来的（另建一份，改过的那份留在原处）。选择进绑定和确认摘要，只影响这一个链接，其他文件照常退。`local.takeover_revert` 没有选就返回 `blocked`，同样带 `edited_copies`。
 
-**用例**：`v2_import_layout` 的 `standing`（目录里每个会写的操作，由每种调用者对没开始和已退回的落点各试一遍，新加的操作没写进 `tries` 就失败；写入器自己拒绝；记录不见；回滚回到已退回；清掉旧决定）、`beside`（每种 `why` 照提示走到底；已经卡住的库）、`walk`（固定种子的随机操作序列，三个落点、其中两个共用文件；失败时打印走过的每一步，`CONTINUO_WALK=种子` 可以换别的种子）、`given_back::an_edited_copy…`、`repeats`，`v2_sync_wiring::a_secret_is_released_after_the_landing_is_applied`。
+**用例**：`v2_import_layout` 的 `standing`（目录里每个会写的操作，由每种调用者对没开始和已退回的落点各试一遍，新加的操作没写进 `tries` 就失败；写入器自己拒绝；记录不见；回滚回到已退回；清掉旧决定）、`beside`（每种 `why` 照提示走到底；已经卡住的库）、`walk`（固定种子的随机操作序列，三个落点、其中两个共用文件；每一步之后，在当时的样子上再试跑一轮没人看着的同步，必须能走完，然后复原；失败时打印走过的每一步，`CONTINUO_WALK=种子` 可以换别的种子）、`given_back::an_edited_copy…`、`repeats`，`v2_sync_wiring::a_secret_is_released_after_the_landing_is_applied`。
 
 ### 12.39 写到一半被打断以后（`m1-not-started`）
 
 应用、回滚、同步写入、接管、整批退回都经过同一个写入器，写第一个文件以前日志已经落盘。被打断以后分两种：
 
 - **没有别的程序改过这些文件**：下一次改动或 `sync.run` 自己收尾，不用人管。全写完了就补上记录，没写完就恢复成写入以前。
-- **有文件被改成了第三种内容，或者写到一半的目录被挪走、换掉**：自动的那一步什么都不动，等人决定。所有会改动文件的操作返回 `journal_pending`，`details.next` 指出用哪个操作。
+- **有文件被改成了第三种内容，或者写到一半的目录被挪走、换掉**：自动的那一步什么都不动，等人决定。所有会改动文件的操作返回 `journal_pending`，`details.next` 指出用哪个操作。停下的是接管或退回时，`details.status` 是「接管未完成」或「退回未完成」。
 
 一次写入的回执已经落盘、只差删掉日志时，后来的改动是普通的手改，不算第二种。
 
 | 停下来的是 | 在哪里看 | 用什么收 |
 |---|---|---|
-| 接管或整批退回，备份已经建好 | `local.status.takeover.revert_incomplete`，`local.takeover_revert_preview` | `local.takeover_revert`，改过的文件放进 `keep` |
+| 接管或整批退回，备份已经建好 | `local.status.takeover.revert_incomplete`，`local.takeover_revert_preview` | `local.takeover_revert`，改过的文件放进 `keep` 或 `restore` |
 | 其他写入 | `local.status.interrupted`，`local.recover_preview` | `local.recover` |
 
 **只读的两个预览**　不恢复、不改任何文件，按「如果已经恢复」的样子算。
 
-- `local.takeover_revert_preview`：上次已经写回去的在 `already_restored`，还没写的在 `restore_paths`，被改过的在 `external_conflicts`。选了 `keep` 才 `ready`。确认以后才真正收掉那次中断，再重新算一遍计划、和确认过的绑定核对，然后写剩下的。
+- `local.takeover_revert_preview`：上次已经写回去的在 `already_restored`，还没写的在 `restore_paths`，被改过的在 `external_conflicts`，确认以后要先恢复的在 `taken_back`。每个改过的文件都放进 `keep`（留现在的）或 `restore`（换回接管前的）才 `ready`。上次选了 `restore`、写到一半又停了的文件，会再问一次。确认以后才真正收掉那次中断，再重新算一遍计划、和确认过的绑定核对，然后写剩下的。
 - `local.recover_preview`（RA）：
 
 ```json
@@ -3075,10 +3111,115 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 | `changed` | 被别的程序改过，或者它所在的目录不在原处 | 按现在的样子留着，以后是普通的手改 |
 | `not_written` | 还没写到 | 不动 |
 
-  `complete` 为真时文件都写好了，只补记录。没有中断时只有 `{"files": []}`；中断的是接管或退回时另有 `batch` 和 `next`。
+  `complete` 为真时文件都写好了，只补记录。没有中断时只有 `{"files": []}`；中断的是接管或退回时另有 `batch`、`paths`（之后被改过、要选留着还是换回的文件）、`restorable`（其中能换回的）、`edited_copies` 和 `next`。
 
-**`local.recover`**（WA，每次都要在本机确认）　参数 `plan` 可选，是预览给的摘要；看过以后文件又变了，返回 `plan_changed`。恢复的内容里有脚本、连接这类高风险内容时要机主验证。返回 `{method, finished, restored, kept}`。没有中断返回 `not_found`；中断的是接管或退回时返回 `blocked`，带 `batch`。MCP、后台、批处理只得到 `needs_local_confirmation`。CLI 是 `continuo recover [--plan SHA256]`。
+**`local.recover`**（WA，每次都要在本机确认）　参数 `plan` 可选，是预览给的摘要；看过以后文件又变了，返回 `plan_changed`。恢复的内容里有脚本、连接这类高风险内容时要机主验证。返回 `{method, finished, restored, kept}`。没有中断返回 `not_found`；中断的是接管或退回时返回 `blocked`，带同样的几项。MCP、后台、批处理只得到 `needs_local_confirmation`。CLI 是 `continuo recover [--plan SHA256]`；中断的是接管或退回时，它打印几条可以直接照抄执行的命令（先看、留着改过的、换回改过的），参数已经填好，bash 和 zsh 都能用。
+
+已经退完的批次再退一次，`details.reason` 是 `reverted`；没做成、已经恢复原样的接管是 `rolled_back`。
 
 `local.status.interrupted` 是 `{method, changed}`，`changed` 是被改过的文件数；没有就是空。
 
-**用例**：`v2_writer` 的 `writer_keeping`（子进程在每个写入步骤真的退出，每次再配上几种外部改动）；`v2_c5` 的 `a_revert_stopped_after_any_write_goes_on`、`a_takeover_stopped_after_any_write_can_be_given_back`（每写完一个文件断一次，有外部改动和没有的各一遍）；`v2_service` 的 `an_interrupted_write_…` 两条（谁能确认、摘要过期、目录被挪走）；`v2_c4::exit_11_…` 的 c 段。界面用例用 `CONTINUO_TEST_HALFWAY=<第几次写入>:<文件>` 让 CLI 固定停在那一次写入之后，等文件被删掉再继续；这个变量只在带 `test-halfway` 特性的构建里有，发布构建编译不了这个特性。
+**用例**：`v2_writer` 的 `writer_keeping`（子进程在每个写入步骤真的退出，每次再配上几种外部改动）；`v2_c5` 的 `a_revert_stopped_after_any_write_goes_on`、`a_takeover_stopped_after_any_write_can_be_given_back`（每写完一个文件断一次，有外部改动和没有的各一遍，改过的文件轮流留着和换回）、`a_changed_file_goes_back_when_the_person_says_so`（换回的那次自己也在每次写入后断一遍）；`v2_service` 的 `an_interrupted_write_…` 两条（谁能确认、摘要过期、目录被挪走）；`v2_c4::exit_11_…` 的 c 段。界面用例用 `CONTINUO_TEST_HALFWAY=<第几次写入>:<文件>` 让 CLI 固定停在那一次写入之后，等文件被删掉再继续；这个变量只在带 `test-halfway` 特性的构建里有，发布构建编译不了这个特性。
+
+### 12.40 落点上已有 agent 自己的内容（`m1-own-copy`）
+
+知识库里的一条要写到某个位置，而那里已经有内容，这台电脑又没有写过它的记录：**只停这一条**，同一落点的其他条目、别的落点照常更新，人确认以后才换。以前这种情况让整台电脑的同步停下来。
+
+「位置」有四种：技能目录（那里放着一个文件或指向别处的链接也算）、单个文件（包括复制安装的技能里的一个文件）、受管区段、配置文件里的一条连接。归谁只看写入回执，不看内容：
+
+- 内容一模一样也要确认，不会不声不响算成 Continuo 的。
+- 文件里有 Continuo 的标记、但没有记录的（旧工具抄过去的、换过电脑的、从备份放回来的），一样处理。
+- 退回接管放回去的那份也是 agent 自己的，这时 `returned` 为真。
+- 标记不成对或重复、分不清哪一段是谁写的，也只停这一条，说明里写先删掉多余的标记。
+
+**在哪里看**　`sync.held` 里这一条多一个理由，级别是 `confirm`：
+
+```json
+{"reason": "own", "path": "<家目录>/.claude/skills/crane", "locator": "…", "returned": true}
+```
+
+`locator` 只在位置是文件里的一段或一条连接时有，`returned` 为假时省略。`effects` 里多一条 `takeover`，`detail` 写明路径和原因。几条要写进同一个位置（例如同一段里的几篇笔记）时，`with` 把它们列在一起，接受一条就是接受这几条。
+
+`local.status.targets[].own`（没有就不出现）：
+
+```json
+{"path": "…", "locator": "…", "items": ["claude-code:skill:crane"], "returned": false, "state": "waiting", "why": "…", "next": "…"}
+```
+
+| `state` | 意思 | 怎么走通 |
+|---|---|---|
+| `waiting` | 在 `sync.held` 里等决定 | `sync.decide` |
+| `declined` | 人选了留着 agent 那份 | 不用做什么；想换时 `local.apply`，或者 `sync.unpin` 以后同步一次再决定 |
+| `found` | 上次同步以后才出现，还没有列进等决定 | `sync.run`，或者 `local.apply` |
+
+**三种选择**
+
+| 人做什么 | 结果 |
+|---|---|
+| 接受（`sync.decide` 的 `accept`，或者 `local.apply` 整个落点） | 本机确认，先备份，换成知识库那份。`sync.undo_apply`、`local.rollback` 放回原来那份：文件里没有别的变化时逐字节一样 |
+| 不要（`revoke`） | 留着 agent 那份，以后不再问。知识库的这一条又有新内容时再问一次 |
+| 自己删掉 agent 那份 | 位置空出来了：还在等决定的，下一轮照普通新增处理；已经选过不要的，`sync.unpin` 以后写入 |
+
+MCP、后台、批处理不能替人接受，只得到 `needs_local_confirmation`。
+
+**接管**　没有记录的标记段会换掉，`summary` 里写明。已有的技能目录和知识库里的不一样时，照旧挡住整次接管（§12.18），提示里写两条出路：要留着它，先导入；要用知识库的，先单独应用这个落点。
+
+**接管过几次，要从最后一次开始退**　后一次接管备份的是前一次写的内容，跳着退会把后来那次也撤掉，记录却还说它有效。所以退较早的一次返回 `blocked`，`details.later` 是要先退的那一次，预览也一样。退掉后来那次，前一次还有效，落点仍是已开始；放回去的那一处按上面的规则等决定，其他内容和其他 agent 照常。
+
+**工作区没跟上最新提交时**　`local.plan`、`local.apply`、`local.takeover_preview`、`local.takeover` 的报错指出真正挡着的那一处，不再只说工作区不一致：`details` 是 `{reason: "behind", commit, cause, next}`。`cause` 是上一轮停下时的报错（`code`、`message`、`details`）；找不到原因时没有它，提示先同步一次。
+
+**用例**：`v2_import_layout` 的 `own_copy`（四种来历各配三种选择：别的设备新加了同名技能、内容一样的、读不了改好以后的、退回第二次接管以后的；应用整个落点；没有记录的标记；同名连接；复制安装的技能里的一个文件；三次接管依次退回；退回以后又改了那个目录；停下来的一轮由每个入口说清楚），`walk`（随机步骤里加了：agent 在三个 skills 目录里写、删自己的同名技能，布局里加上、去掉它，接管几次挑一次退。没经过人同意，agent 那份一个字都不能变）。
+
+### 12.41 发布时断线：下一轮同步自己了结（`m1-settle-publish`）
+
+加密、发布或移除密钥、批准或撤销设备、申请加入、建恢复口令和批量导入，都是先记下待发布的事（`state/secrets/device.json` 的 `pending`），再提交、推送、收尾。推送没有得到回答、远端又问不到时，这条记录会留下来。以前只有「申请加入」的记录有人处理，别的一直停着，`sync.repair` 也解不开。
+
+**`sync.run` 的第一步先核对它**，在判断本机历史之前，持数据锁，用的是这一轮的联网时限。人已经确认过这一个提交，所以不再问，后台和 MCP 发起的同步也能了结。
+
+| 远端的情况 | 处理 | `settled.publication` |
+|---|---|---|
+| 已经有那个提交，后面有没有别人的新提交都一样 | 只做收尾：记下名单、清草稿、删已加密的明文原件，不再推 | `published` |
+| 还停在操作之前的提交 | 把**同一个提交**再推一次。推送写明要替换的旧值，前一次迟到也不会多出一份 | `published`；远端明确拒收或检查没通过才退回，`not_published` |
+| 被别的设备推进了，没有那个提交 | 本机退回到操作之前，草稿和明文原件都还在；接着按平常的规则合并对方的改动 | `not_published` |
+| 被强推回更早的提交，或者换成了空仓 | 同样退回到操作之前，保存马上能用。远端历史不对这件事由这一轮后面的步骤照常报 `push_rejected` | `not_published`，在 `details.settled` 里 |
+| 上面三种里要退回的，但旧版已经让人在它上面存过东西 | 不自动退回，等人决定（`stop: "built_on"`）。远端没动过的不用等，照常推上去 | 没有 `settled` |
+| 本机见过它在远端，现在远端又正好退回到操作之前 | 不自动重推，等人决定（`stop: "taken_back"`） | 没有 `settled` |
+| 本机见过它在远端，现在远端没有它，也不在操作之前：退到了更早、换成了空的，或者退回以后又有别的提交 | 不收尾，也不自动退回，等人决定（`stop: "replaced"`）。明文原件、草稿和名单的记录都不动。私有仓放回去以后再同步，会接着收尾 | 没有 `settled` |
+| 换成了另一个私有仓 | 不把为旧仓确认的提交推过去；新仓里已经有就收尾，没有就退回。能解开密钥的名单要重新核对 | 同上 |
+| 问不到，或推了又没有回答 | 不下结论，记录留着，这一轮报错，下一轮再核对。能取回、只是推送没有回答的，`details.reason` 是 `push_permission`，文案说明是推送权限的问题 | 没有 `settled` |
+
+- **算推上去，只看远端现在有没有那个提交**，以前见过不算。会用掉东西的收尾（删只在本机有的明文原件、清草稿、记名单）只有 `Vault::complete` 一处，每一次收尾之前都先向远端再问一遍，那时它确实在里面才做；问不到就什么都不动，记录留着，`details.reason` 是 `publication_unfinished`（推上去了，收尾前没问到），下一轮接着收尾。问完到动手之间远端又变了的，堵不住，怎么找回来见 §9。推送刚得到回答的那一次也一样，所以比以前多问一次远端。已经保存进知识库的明文，加密以后从工作区里去掉，走的是平常的切换，那份原文在历史里还有，不在此列。
+- 本机记录写了、提交还没做就被杀，说明什么都没发出去，直接清掉记录。了结到一半被杀，下一轮从头核对，结果一样。
+- 换成空仓，断掉的操作照样退回、保存能用，但同步停在 `blocked`：`details.reason` 是 `remote_empty`，`next` 是 `repo.remote`。本机记着原来的收件人名单，空仓里没有东西可以核对，所以不推。换回原来的仓就恢复；换成它的完整副本，核对一次名单（`device.confirm_recipient`）也恢复。再批准一次空仓没有用；在空仓里重新开始还没有做（§6）。
+- 期间名单变过，就先停在 `device.confirm_recipient`。为旧名单加密的提交已经退回，不会推出去，也不会合进新历史。
+- 返回值多一个 `settled`：`{operation, title, publication, commit?, error?}`。`published` 带 `error` 是推上去了、收尾没做完（例如明文原件改过，所以没删）。了结的是加密时，和当场做完一样带 `tightened`、`not_tightened`：这次收紧成只有本人能读的原生文件，和没能收紧的（§12.14）。这一轮后面的步骤失败时，它在 `details.settled` 里。
+- 操作当时的行为也改了一处：推送没有回答、远端还停在原处时，以前立刻退回并报「下次同步会核对」，迟到的推送却可能随后到达。现在记录留着，由下一轮了结。回答丢了但当场查到已经推上，操作直接算成功。
+
+**了结之前**，`main` 上有一个不知道下落的提交，所以会在它上面再加提交或挪动 `main` 的操作都先停：保存条目、`local.reclaim`、`sync.repair`、`sync.rebuild`、批量导入和其他发布。它们返回 `blocked`，`details.reason = "publication_unsettled"`，`operation` 是断掉的操作，`next` 是 `sync.run`。原因是这个提交可能要退回，建在它上面的内容会跟着没有；带旧名单密文的提交也不能混进普通推送。联网后同步一次就解开，同一轮里普通文字照常推送。`sync.status` 的 `repair` 这时是 `null`。只是「申请加入」断了的，`main` 没有动，保存照常。这时 `secret.list` 的 `published` 按操作之前算，没收尾的密钥只在 `drafts` 里。
+
+只要远端回答了，不管它的历史接不接得上，都能判断这一个提交到没到，所以记录一定清得掉，或者写明要人决定什么。「见过它在远端」用的是可信基线（`state/git/remote.json`，本机最后一次看到的远端提交），不另存一份。远端收下以后、本机看到之前就被退回的，和从没到过分不出来，会按「还停在操作之前」再推一次。
+
+**要人决定的**　`sync.status` 多一个 `publication`：没有断掉的操作时是 `null`，否则是 `{operation, title, stop}`，`stop` 是 `null`、`built_on`、`taken_back` 或 `replaced`。`stop` 不是 `null` 时，`repair` 是 `{action: "give_up"}`；被挡住的操作 `next` 是 `sync.repair`，`details` 带 `action` 和 `stop`。`sync.repair` 加三个动作，都要本机确认，加锁以后按当时的情况重算一遍：
+
+| `action` | 做什么 | 档位 |
+|---|---|---|
+| `give_up` | 放弃断掉的操作，回到做它之前。还没核对出来的随时可以放弃，不联网也行。上面叠的提交留下：把后来改过的文件搬到操作之前的版本上，存成一个新提交；只有碰到密文的改动搬不过去，确认里逐个列出。换下来的历史放进 `refs/continuo/quarantine/<提交>`。返回 `{given_up, commit, kept, certain}` | 到场确认；`taken_back` 和 `replaced` 时要验证机主，因为等于接受远端丢过它。放弃移除设备时，确认里写明那台设备仍然受信任 |
+| `publish_again` | 只在 `taken_back` 时能用：把确认过的同一个提交再推一次。返回 `{settled}`。这时远端又变了（例如别人先推了），就不推，说明远端已经变了，`stop` 是 `replaced` | 验证机主 |
+| `rebuild_record` | 记录文件读不出来时重建，见下面 | 验证机主 |
+
+- 推上去过、现在又连不上私有仓的，不放弃也不再推：返回 `blocked`，`details.reason = "publication_unasked"`，先联网同步一次再决定。
+- 已经推上去的不能放弃：返回 `blocked`，`details.reason = "publication_arrived"`，`undo` 写明要另外做哪个相反的操作，`next` 是 `sync.run`。
+- 放弃时没有问到远端（`certain: false`），记录会留一个底。下一轮发现它其实到了，当成别的设备推来的改动收下，`settled` 是 `{publication: "published", given_up: true, commit, undo}`；名单变了的照常先核对。没到就清掉，不会再推。这期间保存和其他操作都不受影响。
+- 放弃到一半被杀，下一轮同步接着做完，不联网也能做完。
+
+**记录文件坏了**　`state/secrets/device.json` 读不出来时，用到它的操作都返回 `blocked`，`details` 是 `{reason: "record_damaged", file, next: "sync.repair", action: "rebuild_record"}`，`sync.status` 的 `repair` 也是它。重建时先把坏的那份另存成同一目录的 `device.json.damaged-<摘要前 12 位>`，再写新的：
+
+- 没推送的加密改动没人说得清是哪次操作的，从 `main` 上退回，其他没推送的内容留下；换下来的历史同样隔离。
+- 退回的加密里，可能有一份其实已经推上去了，记录坏了分不出来。这时明文原件还在工作区，远端的密文又取了回来，同步会停在这份没审过的明文上，不会把它推出去。人核对以后把原文挪到知识库文件夹外面，再同步一次就好；确认和 App 都写了这一步。
+- 名单里写着由这台电脑批准的设备，逐个列出指纹请人认可，所以要验证机主；钥匙和申请只在本机真有对应私钥时才接上。
+- 没发布的密钥草稿没有了，要重新填。
+- 名单要重新核对一次（`device.confirm_recipient`），之后同步、保存、加密都恢复。
+
+**App**　「同步」页的「需要修复」里：有断掉的操作时显示它是哪一个、为什么停着和「放弃这次操作」，`taken_back` 时多一个「再推一次」；记录坏了时显示「重建这份记录」。
+
+**用例**：`v2_net_lock` 的 `unsettled`。加密、发布密钥、信任设备、移除设备，各走推送前断、推上去但回应丢了、恢复后远端被别人改过、进程被杀四种；另有记录写了还没提交、期间换了名单、期间换了私有仓。了结都由后台同步完成，它没有办法请人确认。见过以后远端又没有了的（退到更早、退回后被别人推了别的），四种操作各走一遍，断言原件和草稿都在、名单没有提前记、记录还在、照提示能走到重做成功；推送刚得到回答远端就没了或问不到，也不删原件。`unsettled/ways_out.rs` 是上面要人决定的各种情况，每一条都照提示做到底，最后断言能保存、能再同步：远端退回更早、换成空仓、旧版断过线又在上面存过东西再升级、放弃（离线、联网、其实已经到了、做到一半）、被退回后放弃或再推一次、记录坏了。

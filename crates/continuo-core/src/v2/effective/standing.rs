@@ -5,9 +5,10 @@
 //! back. `Ledger::started` keeps the first and is set by nothing but an apply or a takeover that
 //! succeeded; the takeover state keeps the second, and `Ledger::resumed` its end. `Writer::apply` holds every change set
 //! written under the service's lock against both, so an operation that forgot to ask is refused
-//! as well. Only a write the person confirmed for the landing itself is let through
+//! as well. What only goes on record (the effective ledger, who a place belongs to) is asked for
+//! like a file: a later round writes from it. Only a write the person confirmed for the landing itself is let through
 //! ([`TxLock::by_hand`]): `local.apply`, a takeover, and giving one back.
-use super::{held, ledger_path, Landing, Ledger};
+use super::{held, items, ledger_path, Item, Landing, Ledger};
 use crate::{
     v2::{
         contract::{
@@ -198,6 +199,20 @@ fn moved<'a>(
     moved
 }
 
+/// The regions of a file that stays as it is which someone else is on record to read with
+/// `change`, each as its landings. Letting go of one writes nothing, now or later.
+fn claimed<'a>(change: &'a FileChange, before: &[Fragment]) -> Vec<(BTreeSet<&'a str>, bool)> {
+    let live = change.fragments.iter().filter(|f| f.sha256.is_some());
+    live.filter_map(|f| {
+        let was = before.iter().find(|b| b.locator == f.locator);
+        let was = was.filter(|b| b.sha256.is_some());
+        let new = |r: &String| was.is_none_or(|b| !b.readers.contains(r));
+        let readers = f.readers.iter().map(String::as_str).collect();
+        f.readers.iter().any(new).then_some((readers, false))
+    })
+    .collect()
+}
+
 fn mentions(node: Option<&NodeState>, copies: &Path) -> bool {
     let copies = copies.to_str().unwrap_or_default();
     let text = match node {
@@ -214,6 +229,69 @@ fn kept_as_it_is(change: &FileChange, copies: &Path) -> bool {
     leads(&change.before, false) && leads(&change.after, true)
 }
 
+/// The entries `landing` has approved, by version.
+fn versions(landing: &Landing) -> Result<BTreeSet<(String, String)>> {
+    let all = items(&landing.target).into_iter();
+    all.map(|((slot, id), item): (_, Item)| Ok((super::slot_key(slot, &id), item.version()?)))
+        .collect()
+}
+
+/// The landings that are not on record in `next` as in `now`: other entries, or another standing.
+fn recorded(now: &Ledger, next: &Ledger) -> Result<BTreeSet<String>> {
+    let starts = |l: &Ledger, id: &String| {
+        let at = l.started.iter().flatten().find(|(t, _)| *t == id);
+        (at.map(|(_, i)| i.clone()), l.resumed.get(id).cloned())
+    };
+    let all = [now, next].into_iter().flat_map(|l| {
+        let started = l.started.iter().flatten().map(|(id, _)| id);
+        l.landings.keys().chain(started).chain(l.resumed.keys())
+    });
+    let mut out = BTreeSet::new();
+    for id in all.collect::<BTreeSet<_>>() {
+        let has = |l: &Ledger| l.landings.get(id).map(versions).transpose();
+        if starts(now, id) != starts(next, id) || has(now)? != has(next)? {
+            out.insert(id.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The landings something else is on record of in `next`: also the same content from another
+/// commit, as when an apply finds that a round wrote it already.
+pub fn touched(now: &Ledger, next: &Ledger) -> Result<BTreeSet<String>> {
+    let mut out = recorded(now, next)?;
+    let all = now.landings.keys().chain(next.landings.keys());
+    let other = all.filter(|id| now.landings.get(*id) != next.landings.get(*id));
+    out.extend(other.cloned());
+    Ok(out)
+}
+
+/// Refuses a ledger that has a landing which is not open start by itself, or approves something
+/// of it that was not approved: the next round would write it. An import's record of a place,
+/// which approves nothing, and one that goes are neither.
+fn keeps_closed(now: &Ledger, next: &Ledger, takeover: &TakeoverState) -> Result<()> {
+    for target in recorded(now, next)? {
+        let place = next.landings.get(&target).map(|l| &l.instance);
+        let start = next.started.iter().flatten().find(|(t, _)| **t == target);
+        let Some(at) = place.or(start.map(|(_, at)| at)) else {
+            continue;
+        };
+        let was = Standing::of(now, takeover, &target, at);
+        if was == Standing::Open {
+            continue;
+        }
+        let has = |l: &Ledger| l.landings.get(&target).map(versions).transpose();
+        let (had, has) = (
+            has(now)?.unwrap_or_default(),
+            has(next)?.unwrap_or_default(),
+        );
+        if Standing::of(next, takeover, &target, at) == Standing::Open || !has.is_subset(&had) {
+            was.check(&target)?;
+        }
+    }
+    Ok(())
+}
+
 /// The writer's own question, except under a lock taken outside the service and for a write the
 /// person confirmed for the landing itself.
 pub(in crate::v2) fn guard(lock: &TxLock, writer: &Writer, changes: &Changeset) -> Result<()> {
@@ -226,14 +304,16 @@ pub(in crate::v2) fn guard(lock: &TxLock, writer: &Writer, changes: &Changeset) 
 /// Refuses `changes` when they write a landing that is not open on this machine. A region an
 /// open landing reads too is that one's to write: they share the file. What a landing left
 /// behind when it went (`Ledger::left`) may still be taken away, and a rollback may put it back
-/// as such; the person confirms both.
+/// as such; the person confirms both. So are changes that only go on record: who a place belongs
+/// to, and what the ledger says of a landing.
 pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result<()> {
     let config = paths.config_dir();
     let copies = held::root(paths);
     let native: Vec<&FileChange> = (changes.changes.iter())
-        .filter(|c| !c.is_noop() && !c.path.starts_with(config) && !kept_as_it_is(c, &copies))
+        .filter(|c| !c.path.starts_with(config) && !kept_as_it_is(c, &copies))
         .collect();
-    if native.is_empty() {
+    let record = (changes.changes.iter()).find(|c| c.path == ledger_path(paths));
+    if native.is_empty() && record.is_none_or(FileChange::is_noop) {
         return Ok(());
     }
     let owned = writer.ownership()?;
@@ -241,19 +321,22 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
         .iter()
         .flat_map(|c| {
             let recorded = owned.get(&c.path).map_or(&[][..], Vec::as_slice);
-            moved(c, recorded, &copies)
+            match c.is_noop() {
+                true => claimed(c, recorded),
+                false => moved(c, recorded, &copies),
+            }
         })
         .collect();
-    if regions.is_empty() {
+    if regions.is_empty() && record.is_none_or(FileChange::is_noop) {
         return Ok(());
     }
     let ledger = Ledger::load(paths, writer)?.ledger;
     let takeover = load_state(paths)?;
     // Where a landing is that this write brings along under a new name.
-    let next = (changes.changes.iter()).find(|c| c.path == ledger_path(paths));
-    let (next, stays) = match next {
+    let (next, stays) = match record {
         Some(change) => {
             let next = Ledger::parse(&change.after)?;
+            keeps_closed(&ledger, &next, &takeover)?;
             (next.landings, next.left)
         }
         None => (BTreeMap::new(), ledger.left.clone()),

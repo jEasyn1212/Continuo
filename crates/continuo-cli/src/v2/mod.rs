@@ -49,7 +49,8 @@ continuo vendor update ID [--branch NAME] [--commit OID [--plan SHA256]]
 continuo sync [--background]
 continuo sync status | check
 continuo sync resolve --entry KIND/ID --choice local|remote [--version SHA256]
-continuo sync repair --action review_main|resume_import|abandon|normalize_paths
+continuo sync repair --action review_main|resume_import|abandon|normalize_paths|
+                          give_up|publish_again|rebuild_record
 continuo sync remove-path-backup --commit OID
 continuo sync rebuild [--path PATH]...
 continuo unpin --item TARGET:SLOT:ID
@@ -567,9 +568,75 @@ fn diagnose(error: &Value) {
     for path in details["paths"].as_array().into_iter().flatten() {
         let _ = writeln!(err, "  unresolved {}", text(path));
     }
-    if let Some(next) = details["next"].as_str() {
+    let commands = finish_batch(details);
+    for command in &commands {
+        let _ = writeln!(err, "  {command}");
+    }
+    if let Some(next) = details["next"].as_str().filter(|_| commands.is_empty()) {
         let _ = writeln!(err, "  next: {next}");
     }
+}
+
+/// An interrupted takeover or revert is finished with `local.takeover_revert`, which has no
+/// command of its own yet: the calls, each to be run as it is printed. The parameters come from
+/// a file descriptor, because the confirmation needs the terminal on stdin.
+fn finish_batch(details: &Value) -> Vec<String> {
+    let known = |key: &str| details[key].as_array().is_some();
+    let mentioned = |v: &Value| {
+        v.as_str()
+            .is_some_and(|n| n.contains("local.takeover_revert"))
+    };
+    if !mentioned(&details["next"]) && !(details["batch"].is_string() && known("restorable")) {
+        return Vec::new();
+    }
+    let Some(batch) = details["batch"].as_str().filter(|_| known("paths")) else {
+        // `continuo recover` changes nothing then, and says which files there are to decide.
+        return match details["batch_id"].is_string() {
+            true => vec!["continuo recover".to_owned()],
+            false => Vec::new(),
+        };
+    };
+    let list = |key: &str| details[key].as_array().cloned().unwrap_or_default();
+    let (paths, restorable) = (list("paths"), list("restorable"));
+    let call = |method: &str, keep: Vec<&Value>, restore: Vec<&Value>, copies: &str| {
+        let mut params = json!({"batch": batch});
+        if !keep.is_empty() {
+            params["keep"] = json!(keep);
+        }
+        if !restore.is_empty() {
+            params["restore"] = json!(restore);
+        }
+        for copy in list("edited_copies") {
+            if let Some(link) = copy["link"].as_str() {
+                params["copies"][link] = json!(copies);
+            }
+        }
+        let quoted = params.to_string().replace('\'', r"'\''");
+        format!("continuo call {method} --input <(printf %s '{quoted}')")
+    };
+    let revert = "local.takeover_revert";
+    let keep = || paths.iter().collect::<Vec<_>>();
+    let mut out = vec![
+        "先看会改哪些文件，什么都不写：".to_owned(),
+        call(
+            "local.takeover_revert_preview",
+            keep(),
+            Vec::new(),
+            "edited",
+        ),
+    ];
+    let undecided = !paths.is_empty() || !list("edited_copies").is_empty();
+    out.push(match undecided {
+        true => "整批退回，改过的文件留着现在的样子：".to_owned(),
+        false => "整批退回：".to_owned(),
+    });
+    out.push(call(revert, keep(), Vec::new(), "edited"));
+    if !restorable.is_empty() || !list("edited_copies").is_empty() {
+        let (back, stay) = paths.iter().partition(|p| restorable.contains(p));
+        out.push("整批退回，改过的文件也换回接管以前的样子（现在的内容另存一份）：".to_owned());
+        out.push(call(revert, stay, back, "original"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -594,6 +661,53 @@ mod tests {
         }
         assert_eq!(notes(&json!({"manual_steps": ["x"]})).len(), 1);
         assert!(notes(&Value::Null).is_empty());
+    }
+
+    /// What it prints is run as it is: the parameters survive the shell.
+    #[test]
+    fn an_interrupted_batch_says_the_commands_that_finish_it() {
+        let details = json!({
+            "batch": "b1", "paths": ["/lab/it's/CLAUDE.md", "/lab/own.md"],
+            "restorable": ["/lab/it's/CLAUDE.md"],
+            "edited_copies": [{"link": "/lab/fold", "copy": "/lab/copy", "files": []}],
+            "next": "local.takeover_revert_preview for this batch, then local.takeover_revert",
+        });
+        let commands: Vec<String> = finish_batch(&details)
+            .into_iter()
+            .filter(|line| line.starts_with("continuo call "))
+            .collect();
+        let expected = [
+            (
+                "local.takeover_revert_preview",
+                json!({"batch": "b1", "copies": {"/lab/fold": "edited"},
+                "keep": ["/lab/it's/CLAUDE.md", "/lab/own.md"]}),
+            ),
+            (
+                "local.takeover_revert",
+                json!({"batch": "b1", "copies": {"/lab/fold": "edited"},
+                "keep": ["/lab/it's/CLAUDE.md", "/lab/own.md"]}),
+            ),
+            (
+                "local.takeover_revert",
+                json!({"batch": "b1", "copies": {"/lab/fold": "original"},
+                "keep": ["/lab/own.md"], "restore": ["/lab/it's/CLAUDE.md"]}),
+            ),
+        ];
+        assert_eq!(commands.len(), expected.len());
+        for (command, (method, params)) in commands.iter().zip(expected) {
+            let script = format!("continuo() {{ echo \"$2\"; cat \"$4\"; }}; {command}");
+            let ran = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output();
+            let said = String::from_utf8(ran.unwrap().stdout).unwrap();
+            let (called, given) = said.split_once('\n').unwrap();
+            assert_eq!(called, method);
+            assert_eq!(serde_json::from_str::<Value>(given).unwrap(), params);
+        }
+        // Where only the batch is known, the command that lists the rest.
+        let marked = json!({"batch_id": "b1", "paths": [], "next": "local.takeover_revert"});
+        assert_eq!(finish_batch(&marked), ["continuo recover"]);
+        assert!(finish_batch(&json!({"next": "sync.run"})).is_empty());
     }
 
     #[test]

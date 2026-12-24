@@ -10,6 +10,7 @@ mod grades;
 mod looking_on;
 mod not_installed;
 mod not_started;
+mod own_copy;
 mod repeats;
 mod standing;
 mod walk;

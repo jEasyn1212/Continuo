@@ -339,6 +339,11 @@ pub struct Held {
 }
 
 impl Held {
+    /// All it waits for is a place the agent has something of its own at ([`Reason::Own`]).
+    pub fn only_own(&self) -> bool {
+        self.reasons.iter().all(|r| r.place().is_some())
+    }
+
     /// The library's version of this skill cannot be read ([`Reason::Unreadable`]).
     pub fn unreadable(&self) -> bool {
         self.reasons.contains(&Reason::Unreadable)
@@ -401,6 +406,12 @@ pub struct Record {
     /// entries: an undo finds here where their entries go back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Landing>,
+    /// Places that held something of the agent's own until the person had the library's version
+    /// go there: an undo puts back what was there ([`own`]).
+    ///
+    /// [`own`]: crate::v2::adapter::planner::own
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<(PathBuf, Option<String>)>,
 }
 
 /// Records and backups are kept for at least the 50 newest and at least 30 days.
@@ -604,14 +615,15 @@ impl Ledger {
     }
 
     /// Entries of `target` that wait for a decision on this machine or that it undid: C4
-    /// keeps them at their approved version, and nothing else may overwrite them.
+    /// keeps them at their approved version, and nothing else may overwrite them. One that does
+    /// both is named once.
     pub fn waiting(&self, target: Option<&str>) -> Vec<String> {
-        self.held
-            .iter()
-            .map(|h| &h.key)
-            .chain(self.pins.iter().map(|p| &p.key))
+        let held = self.held.iter().map(|h| &h.key);
+        let mut seen = BTreeSet::new();
+        held.chain(self.pins.iter().map(|p| &p.key))
             .filter(|k| target.is_none_or(|t| k.target == t))
             .map(|k| k.to_string())
+            .filter(|k| seen.insert(k.clone()))
             .collect()
     }
 

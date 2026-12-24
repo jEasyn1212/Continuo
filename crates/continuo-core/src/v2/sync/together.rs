@@ -7,8 +7,11 @@
 //!   rewritten in place, never removed and then installed again.
 //! * Several landings can read one place (a skill directory, a shared text). It holds one
 //!   thing, so an entry there is accepted for all of them that wait for the same version of
-//!   it. What else those landings wait for goes on waiting. One that wants something else
+//!   it, also when none of them has it yet and it joins a text they all read. What else those
+//!   landings wait for goes on waiting. One that wants something else
 //!   there is not taken along, and the plan is refused.
+//! * A place the agent has something of its own at is given up once, as a whole: every entry
+//!   that waits for it is accepted together, whichever landing it is of.
 use super::Engine;
 use crate::{
     v2::{
@@ -75,6 +78,21 @@ impl<'a> Together<'a> {
                 users.add(&t.id, Some(&plan), &t.skills);
             }
         }
+        // A text none of them has yet joins the one they all read.
+        let newcomers = |h: &Held| -> Vec<&'a EntryKey> {
+            let new = |h: &Held| h.base.is_none() && h.candidate.is_some();
+            held.iter()
+                .filter(|o| new(h) && new(o) && h.key.slot.kind() == EntryKind::Note)
+                .filter(|o| o.key.target != h.key.target && o.candidate == h.candidate)
+                .filter(|o| (o.key.slot, &o.key.id) == (h.key.slot, &h.key.id))
+                .map(|o| &o.key)
+                .collect()
+        };
+        let joining: Vec<(&Held, Vec<&EntryKey>)> = held
+            .iter()
+            .map(|h| (h, newcomers(h)))
+            .filter(|(_, others)| !others.is_empty())
+            .collect();
         // (gives the region up, is about to write it)
         let mut handed = BTreeSet::new();
         let mut shared: BTreeMap<&EntryKey, BTreeSet<&EntryKey>> = BTreeMap::new();
@@ -101,6 +119,12 @@ impl<'a> Together<'a> {
                         .iter()
                         .any(|s| s.id == k.id && Slot::of(s.kind).contains(&k.slot))
                 };
+                for (h, others) in joining.iter().filter(|_| f.locator.is_some()) {
+                    if f.sources.iter().any(|s| s.kind == EntryKind::Note) && reads(&h.key.target) {
+                        let there = others.iter().filter(|k| reads(&k.target));
+                        shared.entry(&h.key).or_default().extend(there);
+                    }
+                }
                 for (h, twins) in waiting.iter().filter(|(h, _)| holds(&h.key)) {
                     if h.candidate.is_none() && !one_text(&h.key) {
                         continue;
@@ -161,6 +185,16 @@ impl<'a> Together<'a> {
                     .filter(|t| self.elsewhere.contains(t)),
             );
             out.extend(along.into_iter().cloned());
+            let given: BTreeSet<_> = (self.held.iter())
+                .filter(|h| out.contains(&h.key))
+                .flat_map(|h| h.reasons.iter().filter_map(Reason::place))
+                .collect();
+            for h in self.held {
+                let mut places = h.reasons.iter().filter_map(Reason::place);
+                if places.any(|p| given.contains(&p)) {
+                    out.insert(h.key.clone());
+                }
+            }
             if (whole.len(), out.len()) == before {
                 return (out, whole);
             }

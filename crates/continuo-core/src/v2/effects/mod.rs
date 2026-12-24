@@ -25,7 +25,10 @@ use crate::{
     Result,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 mod head;
 mod prose;
@@ -182,6 +185,16 @@ pub enum Reason {
     HandEdit,
     /// Both devices changed the same logical entry (C1).
     DoubleEdit,
+    /// The agent has something of its own where the entry goes: this machine has no record of
+    /// having written it, or the person gave it back (`returned`). It stays until the person
+    /// says the library's version goes there.
+    Own {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locator: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        returned: bool,
+    },
     /// The target is new, gone, or its root, agent, profile, persona or install mode changed.
     Layout,
     /// A secret this connection references is not granted on this machine (C3, 待配置).
@@ -189,6 +202,9 @@ pub enum Reason {
     /// The agent did not say its version this time, so nothing is written for it. The next round
     /// asks again.
     NoAnswer,
+    /// It is still being asked. Only what a page shows says so: nothing that writes, and no
+    /// entry that waits.
+    Asking,
     /// Continuo cannot tell which version the agent of the target has, so nothing is written for
     /// it. Says nothing about the change itself.
     VersionUnknown,
@@ -218,8 +234,16 @@ impl Reason {
     pub fn of_the_agent(&self) -> bool {
         matches!(
             self,
-            Reason::NoAnswer | Reason::VersionUnknown | Reason::VersionUnsupported
+            Reason::NoAnswer | Reason::Asking | Reason::VersionUnknown | Reason::VersionUnsupported
         )
+    }
+
+    /// The place an entry waits for because it is the agent's own.
+    pub fn place(&self) -> Option<(&PathBuf, &Option<String>)> {
+        match self {
+            Reason::Own { path, locator, .. } => Some((path, locator)),
+            _ => None,
+        }
     }
 
     pub fn class(&self) -> Class {
@@ -228,6 +252,7 @@ impl Reason {
                 kind: EffectKind::Unknown,
             }
             | Reason::NoAnswer
+            | Reason::Asking
             | Reason::VersionUnknown
             | Reason::VersionUnsupported
             | Reason::GivenBack
@@ -238,6 +263,7 @@ impl Reason {
             Reason::HandEdit | Reason::DoubleEdit | Reason::Pinned => Class::Ask,
             Reason::Effect { .. }
             | Reason::Off
+            | Reason::Own { .. }
             | Reason::Layout
             | Reason::NotGranted
             | Reason::Shared

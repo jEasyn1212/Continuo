@@ -6,7 +6,13 @@
 //   CONTINUO_TEST_CLI=DIR/debug/continuo npx vitest run src/machine/takeover.real.test.tsx
 import { existsSync, mkdirSync, readlinkSync, symlinkSync } from "node:fs";
 import path from "node:path";
-import { cleanup, screen, waitFor, within } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import {
   afterAll,
   afterEach,
@@ -112,6 +118,27 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     await waitFor(() => expect(page()).not.toContain("已退回"), LONG);
   });
 
+  /** Why the background, which cannot ask anybody, does nothing. */
+  const refusal = (method: string): string => {
+    try {
+      lab.cli("call", method);
+    } catch (failed) {
+      return JSON.parse((failed as { stdout: string }).stdout).error.code;
+    }
+    throw new Error(`${method} went through`);
+  };
+  // Only those of the preview: the page asks about local edits with radios too.
+  const radios = async () =>
+    within(await region("整批退回预览")).findAllByRole<HTMLInputElement>(
+      "radio",
+      {},
+      LONG,
+    );
+  const fate = async (file: RegExp, name: string) => {
+    const group = await screen.findByRole("group", { name: file }, LONG);
+    fireEvent.click(within(group).getByRole("radio", { name }));
+  };
+
   test("Links of an older tool go only when chosen, and come back with the batch", async (ctx) => {
     lab.use("three");
     const { operations } = lab.cli("call", "system.describe");
@@ -157,21 +184,18 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
       expect(readlinkSync(at(dir))).toBe(old);
   });
 
-  test("A file changed since the takeover stays only when chosen, one by one", async () => {
+  test("A file changed since the takeover stays or goes back as chosen, one by one", async () => {
     lab.use("taken");
     lab.put(CODEX, OTHER);
     lab.put(HERMES, OTHER);
     await machine();
     await click("预览整批退回");
-    const preview = await region("整批退回预览");
-    await within(preview).findAllByRole("checkbox", {}, LONG);
-    const boxes = () =>
-      within(preview).getAllByRole<HTMLInputElement>("checkbox");
-    expect(boxes().map((box) => box.checked)).toEqual([false, false]);
+    expect((await radios()).filter((one) => one.checked)).toHaveLength(0);
+    expect(await radios()).toHaveLength(4);
     const go = () => screen.queryByRole("button", { name: "整批退回接管前" });
     await says("上面每一处都有了决定，才能整批退回。");
     expect(go()).toBeNull();
-    await choose("checkbox", /AGENTS\.md/);
+    await fate(/AGENTS\.md/, "留现在的");
     await waitFor(
       () =>
         expect(
@@ -179,47 +203,58 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
         ).toHaveLength(1),
       LONG,
     );
-    expect(boxes()).toHaveLength(2);
+    expect((await radios()).filter((one) => one.checked)).toHaveLength(1);
     expect(go()).toBeNull();
-    await choose("checkbox", /SOUL\.md/);
+    await fate(/SOUL\.md/, "换回接管前的");
     await click("整批退回接管前");
     await answer("去确认");
     await says(/^已整批退回，恢复了/);
     expect(page()).toContain("保留现状、以后不归 Continuo 管");
-    same(lab, { [CLAUDE]: original[CLAUDE], [CODEX]: OTHER, [HERMES]: OTHER });
+    expect(page()).toMatch(/SOUL\.md 换回了接管前的.*换掉的内容在/);
+    same(lab, { ...original, [CODEX]: OTHER });
   });
 
-  test("A revert cut short says so, and is finished after deciding about the file", async () => {
-    lab.use("taken");
-    await machine();
-    await click("预览整批退回");
-    await screen.findByRole("button", { name: "整批退回接管前" }, LONG);
-    // It stops after its first write, always at the same place, and the file changes there.
-    lab.midway(HERMES, OTHER);
-    await click("整批退回接管前");
-    await answer("去确认");
-    await says("上次退回没有做完，两边的自动写入都停着");
-    expect(page()).not.toContain("已整批退回");
-    expect(lab.read(HERMES)).toBe(OTHER);
-    expect(lab.read(".config/continuo/state/writer/journal.json")).not.toBe("");
+  test.each([
+    ["留现在的", OTHER],
+    ["换回接管前的", undefined],
+  ])(
+    "A revert cut short says so, and is finished after choosing for the file: %s",
+    async (choice, left) => {
+      lab.use("taken");
+      await machine();
+      await click("预览整批退回");
+      await screen.findByRole("button", { name: "整批退回接管前" }, LONG);
+      // It stops after its first write, always at the same place, and the file changes there.
+      lab.midway(HERMES, OTHER);
+      await click("整批退回接管前");
+      await answer("去确认");
+      await says("上次退回没有做完，两边的自动写入都停着");
+      expect(page()).not.toContain("已整批退回");
+      expect(lab.read(HERMES)).toBe(OTHER);
+      const journal = ".config/continuo/state/writer/journal.json";
+      expect(lab.read(journal)).not.toBe("");
 
-    // Opened again later: it is still the first thing to settle, and nothing is chosen.
-    await machine();
-    await says("上次退回没有做完，两边的自动写入都停着");
-    const [box] = await screen.findAllByRole<HTMLInputElement>(
-      "checkbox",
-      {},
-      LONG,
-    );
-    expect(box.checked).toBe(false);
-    // What is back already, what is not and what was changed.
-    await says(/^\d+ 个已经是接管前的样子$/);
-    expect(page()).toContain("SOUL.md");
-    await choose("checkbox", /SOUL\.md/);
-    await click("整批退回接管前");
-    await answer("去确认");
-    await says(/^已整批退回，恢复了/);
-    same(lab, { ...original, [HERMES]: OTHER });
-    await waitFor(() => expect(page()).not.toContain("退回没有做完"), LONG);
-  });
+      // A sync in between writes to none of them and leaves the journal.
+      const stopped = files();
+      expect(refusal("sync.run")).toMatch(/^(journal_pending|blocked)$/);
+      expect(files()).toEqual(stopped);
+      expect(lab.read(journal)).not.toBe("");
+
+      // Opened again later: it is still the first thing to settle, and nothing is chosen.
+      await machine();
+      await says("上次退回没有做完，两边的自动写入都停着");
+      expect((await radios()).filter((one) => one.checked)).toHaveLength(0);
+      // What is back already, what goes back first, what is not and what was changed.
+      await says(/^\d+ 个已经是接管前的样子$/);
+      await says("上次写到一半停了，要先恢复这些文件");
+      expect(page()).toContain("SOUL.md");
+      expect(files()).toEqual(stopped);
+      await fate(/SOUL\.md/, choice);
+      await click("整批退回接管前");
+      await answer("去确认");
+      await says(/^已整批退回，恢复了/);
+      same(lab, { ...original, ...(left && { [HERMES]: left }) });
+      await waitFor(() => expect(page()).not.toContain("退回没有做完"), LONG);
+    },
+  );
 });

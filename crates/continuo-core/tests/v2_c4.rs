@@ -9,7 +9,7 @@ use continuo_core::{
     v2::{
         adapter::{first_party, host::AdapterHost},
         contract::{
-            authorize, sha256_hex, ApprovedBinding, Caller, Code, Confirm, Confirmation,
+            authorize, sha256_hex, ApprovedBinding, Caller, Changeset, Code, Confirm, Confirmation,
             ConfirmationBinding, EffectKind, Effects, Instance, Layer, LegacyDirs, LocalPaths,
             PathGuard, Policy, RepoBlob, RepoChangeset, RepoFileChange, ResolvedMcp, ResolvedNote,
             ResolvedOnDemand, ResolvedSkill, ResolvedTarget, SkillFile, SkillInstall, TxLock,
@@ -518,7 +518,29 @@ impl<'a> Ctx<'a> {
         let prepared = e.prepare_decide(keys).unwrap();
         let caller = Caller::app(Policy::FULL, Box::new(approved(prepared.binding.clone())));
         let proof = e.authorize(&caller, &prepared).unwrap();
-        e.commit(prepared, proof.as_ref()).unwrap()
+        let done = e.commit(prepared, proof.as_ref()).unwrap();
+        self.started();
+        done
+    }
+
+    /// Record what `Lib::standing` says: with the service only an apply starts a landing.
+    fn started(&self) {
+        let mut loaded = Ledger::load(&self.d.paths, &self.writer).unwrap();
+        let ledger = &mut loaded.ledger;
+        let written = ledger.landings.iter();
+        let written: BTreeMap<_, _> = written
+            .map(|(id, l)| (id.clone(), l.instance.clone()))
+            .collect();
+        if ledger.started.as_ref() == Some(&written) {
+            return;
+        }
+        ledger.started = Some(written);
+        let changes = vec![ledger.change(&self.d.paths, &loaded.node).unwrap()];
+        let changes = Changeset {
+            changes,
+            ..Default::default()
+        };
+        self.writer.apply(&self.lock, &changes).unwrap();
     }
 
     fn accept_all(&self) -> Report {

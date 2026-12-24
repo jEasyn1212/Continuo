@@ -134,11 +134,26 @@ const SKIPPED: State = {
   about:
     "知识库里有技能的 SKILL.md 开头读不了，所以只有它没更新，本机现有的那份不动。其他内容照常。到知识库里改好就行。",
 };
+/** Everything else of the landing goes on. */
+const OWN: State = {
+  rank: 12,
+  mark: "–",
+  text: "有内容归 agent 自己管",
+  about:
+    "知识库里有内容要放的位置上，已经有 agent 自己的一份，所以没有动它。其他内容照常。",
+};
 /** What is wrong and what to do stands below it, in the words of the service. */
 const STOPPED: State = {
   rank: 2,
   mark: "⚠",
   text: "因为版本，先不写",
+  about: "",
+};
+/** The answer comes by itself; the words of the service stand below it. */
+const ASKING: State = {
+  rank: 14,
+  mark: "…",
+  text: "正在问版本",
   about: "",
 };
 export const UNREADABLE: State = {
@@ -194,8 +209,9 @@ export function stateOf(
   }
   if (status.takeover?.lost) return LOST;
   if (givenBack(status, id)) return GIVEN_BACK;
-  if (stoppedOf(status, id)) return STOPPED;
   if (notStarted(status, id)) return NEVER;
+  const stopped = stoppedOf(status, id);
+  if (stopped) return stopped.reason === "asking" ? ASKING : STOPPED;
   const regions = regionsOf(status, id);
   const held = heldOf(status, id, waiting);
   const states = regions
@@ -207,6 +223,7 @@ export function stateOf(
     );
   if (held.length) states.push(REGIONS.pending_review);
   if (unreadableOf(status, id).length) states.push(SKIPPED);
+  if (ownOf(status, id).length) states.push(OWN);
   // Written once, and the library has nothing for it now.
   if (!states.length) return REGIONS.clean;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
@@ -248,6 +265,12 @@ export const notStarted = (
 
 const unreadableOf = (status: MachineStatus | undefined, target: string) =>
   status?.targets.find((t) => t.target === target)?.unreadable ?? [];
+
+/** Places left to the agent. Those that wait for an answer are among what waits. */
+export const ownOf = (status: MachineStatus | undefined, target: string) =>
+  (status?.targets.find((t) => t.target === target)?.own ?? []).filter(
+    (place) => place.state !== "waiting",
+  );
 
 /**
  * Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`.

@@ -147,7 +147,7 @@ impl Staging {
             .map_err(|_| Code::RepoMismatch.err("history needs one library root"))
     }
 
-    fn common_base(&self, local: &str, remote: &str) -> Result<String> {
+    pub(crate) fn common_base(&self, local: &str, remote: &str) -> Result<String> {
         if self.root_commit(local)? != self.root_commit(remote)? {
             return Err(Code::RepoMismatch.err("remote and local histories have different roots"));
         }
@@ -587,7 +587,7 @@ impl Incoming {
 }
 
 impl Staging {
-    fn reviewed_update(&self, old: &str, new: &str) -> Result<()> {
+    pub(crate) fn reviewed_update(&self, old: &str, new: &str) -> Result<()> {
         let txn = format!("update {MAIN} {new} {old}\nupdate {REVIEWED} {new}\n");
         self.run(&["update-ref", "--stdin"], Some(txn.as_bytes()))
             .map_err(|_| Code::PlanChanged.err("main changed during review"))?;

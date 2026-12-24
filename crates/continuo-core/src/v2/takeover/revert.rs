@@ -3,9 +3,10 @@
 //!
 //! Every file of the batch is judged by its bytes now, not by what an earlier attempt meant to
 //! do: still as the takeover left it (restored now), back as it was before the takeover
-//! (nothing to do), or neither. A file that is neither is never overwritten: the person puts it
-//! back, or names it in `keep` to leave it as it is and restore the rest. `keep` is part of
-//! what is confirmed. An attempt that fails is undone completely, so the batch stays what it
+//! (nothing to do), or neither. A file that is neither is never overwritten by itself: the person
+//! puts it back, names it in `keep` to leave it as it is and restore the rest, or names it in
+//! `restore` to have the earlier content back, with what it holds now in the writer's backup.
+//! Both lists are part of what is confirmed. An attempt that fails is undone completely, so the batch stays what it
 //! was and can be tried again. The permanent backup is never removed.
 //!
 //! The landings it gives back are on record before anything is written ([`store::GivenBack`]):
@@ -60,7 +61,11 @@ pub(super) struct RevertPlan {
     inconsistent: Vec<PathBuf>,
     /// Left as they are: `keep`, and directories that still hold something.
     left: BTreeSet<PathBuf>,
-    /// `inconsistent` without `keep`: the revert cannot run.
+    /// Of `inconsistent`, files the earlier content can take the place of.
+    restorable: Vec<PathBuf>,
+    /// Those the person wants it for.
+    replaced: BTreeSet<PathBuf>,
+    /// `inconsistent` without `keep` and `replaced`: the revert cannot run.
     open: Vec<PathBuf>,
     /// Active worktree commit now and after the revert.
     from: Option<String>,
@@ -258,6 +263,15 @@ impl Takeover<'_> {
         Ok(back.map(|n| n.path.clone()).collect())
     }
 
+    /// The agents' files that settling an interrupted write puts back before anything else.
+    fn taken_back(&self) -> Result<Vec<PathBuf>> {
+        let halfway = self.writer.unfinished(self.guard)?.unwrap_or_default();
+        let paths = halfway.back.changes.into_iter().map(|c| c.path);
+        Ok(listed(
+            paths.filter(|p| !p.starts_with(self.paths.config_dir())),
+        ))
+    }
+
     /// Links that lead to a copy a revert made, with what somebody edited in it since. Nothing
     /// of that is in the library.
     pub fn edited_copies(&self) -> Result<Vec<EditedCopy>> {
@@ -335,6 +349,7 @@ impl Takeover<'_> {
         let receipt = self.batch_receipt(backup)?;
         let owned = self.writer.ownership()?;
         let keep: BTreeSet<PathBuf> = keep.iter().cloned().collect();
+        let replaced = self.hooks.restore();
         let known = verify::managed(&backup.nodes);
         // Judged as it is once an interrupted write was taken back, which the revert does first.
         let halfway = self.writer.unfinished(self.guard)?;
@@ -346,6 +361,12 @@ impl Takeover<'_> {
         };
         let mut restored = Vec::new();
         let mut inconsistent = verify::verify_drivers(self.guard, &backup.drivers)?;
+        let mut restorable = Vec::new();
+        // A file or link goes back in place; a directory may hold what nobody looked at.
+        let swaps = |path: &Path, now: &Option<NodeState>, earlier: &Option<NodeState>| {
+            let place = earlier.is_none() || path.parent().is_some_and(Path::is_dir);
+            place && !is_dir(now) && !is_dir(earlier)
+        };
         let mut left = keep.clone();
         let mut changes = Vec::new();
         // A failed takeover whose transaction never completed changed no ownership record.
@@ -474,7 +495,14 @@ impl Takeover<'_> {
                 node.before.clone()
             } else {
                 inconsistent.push(node.path.clone());
-                current.clone()
+                let can = swaps(&node.path, &current, &node.before);
+                if can {
+                    restorable.push(node.path.clone());
+                }
+                match can && replaced.contains(&node.path) {
+                    true => node.before.clone(),
+                    false => current.clone(),
+                }
             };
             changes.push(FileChange {
                 path: node.path.clone(),
@@ -527,7 +555,15 @@ impl Takeover<'_> {
                 }
                 _ => {
                     inconsistent.push(path.clone());
-                    current.clone()
+                    let written = first.filter(|(_, e)| !released && e.written);
+                    let earlier =
+                        written.and_then(|(r, _)| self.writer.backed_up(&r.id, path).ok());
+                    let earlier = earlier.filter(|earlier| swaps(path, &current, earlier));
+                    if earlier.is_some() {
+                        restorable.push(path.clone());
+                    }
+                    let earlier = earlier.filter(|_| replaced.contains(path));
+                    earlier.unwrap_or_else(|| current.clone())
                 }
             };
             if !released {
@@ -580,6 +616,16 @@ impl Takeover<'_> {
                 .err("keep may only name files the revert preview lists as changed since the takeover")
                 .details(serde_json::json!({"paths": extra, "allowed": inconsistent})));
         }
+        let restorable = listed(restorable);
+        let extra: Vec<&PathBuf> = replaced
+            .iter()
+            .filter(|p| keep.contains(*p) || !restorable.contains(p))
+            .collect();
+        if !extra.is_empty() {
+            return Err(Code::InvalidParams
+                .err("restore may only name files the revert preview lists in restorable, and none that keep names")
+                .details(serde_json::json!({"paths": extra, "allowed": restorable})));
+        }
         let mut changes = Changeset {
             changes,
             reverts: receipt.map(|r| r.id),
@@ -593,11 +639,13 @@ impl Takeover<'_> {
             restored: listed(restored),
             open: inconsistent
                 .iter()
-                .filter(|p| !keep.contains(*p))
+                .filter(|p| !keep.contains(*p) && !replaced.contains(*p))
                 .cloned()
                 .collect(),
             inconsistent,
             left,
+            restorable,
+            replaced,
             from,
             to,
         })
@@ -630,7 +678,29 @@ impl Takeover<'_> {
             .batch(batch_id)
             .ok_or_else(|| Code::NotFound.err("takeover batch not found"))?;
         if !record.revertible() {
-            return Err(Code::Blocked.err("only an active takeover batch can be reverted"));
+            let (reason, why) = match record.status {
+                BatchStatus::Reverted => ("reverted", "这一批已经退回完了，不用再做什么"),
+                _ => (
+                    "rolled_back",
+                    "这次接管没有做成，文件都已经是接管以前的样子，没有要退回的",
+                ),
+            };
+            return Err(Code::Blocked
+                .err(why)
+                .details(serde_json::json!({"reason": reason})));
+        }
+        // A later takeover backed up what this one had written, so they go back in turn: this
+        // one alone would take that one's files along without its backup.
+        let after = state.batches.iter().skip_while(|b| b.batch_id != batch_id);
+        let after = after.skip(1).filter(|b| b.status == BatchStatus::Active);
+        if let Some(last) = after.last() {
+            return Err(Code::Blocked
+                .err("这次接管之后又接管过，要从最后一次开始退回。先退回后来那次，再退回这次")
+                .details(serde_json::json!({
+                    "batch_id": batch_id,
+                    "later": last.batch_id,
+                    "next": "local.takeover_revert the batch `later` first",
+                })));
         }
         Ok(())
     }
@@ -695,6 +765,8 @@ impl Takeover<'_> {
             .collect();
         scope.push(format!("batch:{}", backup.batch_id));
         scope.extend(plan.left.iter().map(|p| format!("keep:{}", p.display())));
+        let replaced = plan.replaced.iter();
+        scope.extend(replaced.map(|p| format!("restore:{}", p.display())));
         scope.extend(gives_back.iter().map(|t| format!("given_back:{t}")));
         let copies = fixed.iter().filter(|f| !plan.left.contains(&f.link));
         scope.extend(copies.map(|f| format!("copy:{}", f.copy.path.display())));
@@ -718,8 +790,9 @@ impl Takeover<'_> {
     }
 
     /// Read-only preview of giving a takeover batch back (`local.takeover_revert`), also after an
-    /// attempt that stopped. `keep` names inconsistent files to leave as they are. Never
-    /// overwrites external edits; lists every one that is not kept.
+    /// attempt that stopped. `keep` names inconsistent files to leave as they are,
+    /// [`Hooks::restore`] those to have as they were. Lists every external edit; none is
+    /// overwritten that the person did not name.
     pub fn preview_revert(&self, batch_id: &str, keep: &[PathBuf]) -> Result<RevertPreview> {
         let state = store::load_state(self.paths)?;
         self.check_revertible(&state, batch_id)?;
@@ -744,7 +817,11 @@ impl Takeover<'_> {
             .map(|f| f.link.clone())
             .collect();
         // What an interrupted revert got back already is back, although it is written once more.
-        let back = self.back_already(&backup)?;
+        // One that was changed before that attempt wrote it holds the change again first, so it
+        // is asked about once more.
+        let mut back = self.back_already(&backup)?;
+        back.retain(|p| !plan.inconsistent.contains(p));
+        let taken_back = self.taken_back()?;
         let already_restored = listed(plan.restored.iter().chain(&back).cloned());
         let restore_paths: Vec<PathBuf> = plan
             .changes
@@ -766,6 +843,9 @@ impl Takeover<'_> {
             batch_id: batch_id.to_owned(),
             ready: false,
             external_conflicts: plan.inconsistent.clone(),
+            restorable: plan.restorable.clone(),
+            replaced: plan.replaced.iter().cloned().collect(),
+            taken_back,
             already_restored,
             kept: plan.left.iter().cloned().collect(),
             plan: String::new(),
@@ -828,6 +908,22 @@ impl Takeover<'_> {
             "退回到接管之前：恢复 {} 个文件；已经导入知识库的内容不撤回",
             preview.restore_paths.len()
         )];
+        preview.summary.extend(preview.replaced.iter().map(|p| {
+            format!(
+                "被别处改过，换回接管前的，现在的内容留一份在本机备份里：{}",
+                p.display()
+            )
+        }));
+        if !preview.taken_back.is_empty() {
+            let paths: Vec<String> = (preview.taken_back.iter())
+                .map(|p| p.display().to_string())
+                .collect();
+            preview.summary.push(format!(
+                "上次写到一半停了，先把它写过的 {} 个文件恢复成那次写入以前的样子，再继续退回：{}",
+                paths.len(),
+                paths.join("、")
+            ));
+        }
         if !preview.gives_back.is_empty() {
             preview.summary.push(format!(
                 "退回以后，这些落点先不自动写，同步照常；要恢复，重新应用或者重新接管：{}",
@@ -1140,7 +1236,19 @@ impl Takeover<'_> {
             )?);
         }
         self.close_revert(lock, &mut state, &mut sync_status, &backup)?;
+        let written = match &receipt_id {
+            Some(id) => self.writer.receipt(id)?,
+            None => None,
+        };
+        let entries = written.iter().flat_map(|r| &r.entries);
+        let replaced = entries.filter(|e| plan.replaced.contains(&e.path));
+        let replaced = replaced.map(|e| Replaced {
+            path: e.path.clone(),
+            backup: (e.backup.as_ref()).map(|name| self.paths.writer_state().join(name)),
+        });
+        let replaced = replaced.collect();
         Ok(RevertReport {
+            replaced,
             batch_id: batch_id.to_owned(),
             receipt_id,
             switch_id,

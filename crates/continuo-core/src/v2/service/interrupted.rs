@@ -234,11 +234,9 @@ pub(super) fn preview(ctx: &Ctx, _: &Value) -> Result<Value> {
     let write = match locked(ctx, |lock| look(ctx.env, lock))? {
         Look::Nothing => return Ok(json!({"files": []})),
         Look::Batch(batch) => {
-            return Ok(json!({
-                "files": [],
-                "batch": batch,
-                "next": "local.takeover_revert_preview for this batch, then local.takeover_revert",
-            }))
+            let mut out = locked(ctx, |lock| takeover_ops::way_out(ctx.env, lock, &batch))?;
+            out["files"] = json!([]);
+            return Ok(out);
         }
         Look::Write(write) => write,
     };
@@ -259,7 +257,7 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         Look::Nothing => Err(Code::NotFound.err("no write was interrupted on this machine")),
         Look::Batch(batch) => Err(Code::Blocked
             .err("the interrupted write belongs to a takeover, which is given back as a whole")
-            .details(json!({"batch": batch, "next": "local.takeover_revert"}))),
+            .details(takeover_ops::way_out(ctx.env, lock, &batch)?)),
         Look::Write(write) => plan(ctx, write),
     };
     let Plan {
