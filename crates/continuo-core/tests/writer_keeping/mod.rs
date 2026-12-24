@@ -41,8 +41,9 @@ type Act = fn(&Changeset) -> Vec<PathBuf>;
 
 fn real(path: &Path) -> Option<fs::Metadata> {
     let linked = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
-    let above = path.ancestors().skip(1);
-    if above.take_while(|p| !p.ends_with("fake-agent")).any(linked) {
+    // Only what is in the agent's directory: the ones above may be links (`/var` on macOS).
+    let inside = |p: &&Path| p.ancestors().skip(1).any(|dir| dir.ends_with("fake-agent"));
+    if path.ancestors().skip(1).take_while(inside).any(linked) {
         return None;
     }
     fs::symlink_metadata(path).ok()
