@@ -87,7 +87,14 @@ export interface Unreached {
   agent: string;
   path: string;
   reason: string;
+  /** The library of this machine waits for this place as well. */
+  library?: boolean;
 }
+/** What else there is to say of a round that left such places out. */
+export const besides = (items: Unreached[]) =>
+  items.some((i) => i.library)
+    ? "知识库也先停在这台电脑确认过的版本"
+    : "别的都正常";
 /** Landings that stand still only because they share the place of another one. */
 type Standing = Pick<HeldEntry, "item" | "unreachable">;
 export const sharersOf = (entries: Standing[] = []): Unreached[] =>
@@ -122,7 +129,7 @@ export function UnreachedLandings({
   return (
     <div className="notice warn">
       <strong>
-        {held ? `${all.size} 个` : "有"}落点这次没有更新，别的都正常
+        {held ? `${all.size} 个` : "有"}落点这次没有更新，{besides(items)}
       </strong>
       <ul className="bullets">
         {items.map(({ target, path, reason }) => (

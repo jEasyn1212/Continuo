@@ -2248,6 +2248,32 @@ test("How many landings stand still is said once the list of what waits is read"
   await screen.findByText("有 2 个落点停着，没有写");
 });
 
+test("A place the library waits for as well is not said to leave the rest as usual", async () => {
+  answers["sync.status"] = status({
+    last_error: {
+      at: 1_797_000_000,
+      code: "blocked",
+      message: "raw",
+      landings: [{ ...AWAY, library: true }],
+    },
+  });
+  await open();
+  await screen.findByText(
+    "1 个落点这次没有更新，知识库也先停在这台电脑确认过的版本",
+  );
+  expect(panel()).not.toContain("别的都正常");
+  answers["sync.run"] = {
+    remote: "r",
+    pushed: true,
+    apply: { unreachable: [{ ...AWAY, library: true }] },
+  };
+  await click("立即同步");
+  expect(panel()).toContain(
+    "原因写在上面，知识库也先停在这台电脑确认过的版本。",
+  );
+  expect(panel()).not.toContain("别的都正常");
+});
+
 test("What waits for a decision is counted without what stands still", async () => {
   const other = { ...HELD, item: "codex:skill:git-flow" };
   answers["sync.status"] = status({
