@@ -68,6 +68,16 @@ fn waiting_unread(ledger: &Ledger) -> BTreeMap<String, Vec<Value>> {
     out
 }
 
+/// What lets the active worktree go on, for the person.
+fn until(items: bool, links: bool) -> &'static str {
+    match (items, links) {
+        (false, false) => "知识库文件夹停在这台电脑同意过的版本。同步一次就会跟上，别的照常",
+        (true, false) => "知识库文件夹先停在这台电脑同意过的版本，等你决定 items 里的更新：在同步页逐条接受或者不要，就会跟上。别的照常",
+        (true, true) => "知识库文件夹先停在这台电脑同意过的版本。items 里的更新等你在同步页逐条决定；links 里的链接还指着这个文件夹，照每一条写的办法处理好，再同步一次。两样都做完就会跟上，别的照常",
+        (false, true) => "知识库文件夹先停在现在的版本，因为 links 里的链接还指着它。没有要你决定的更新：照每一条写的办法处理好这些链接，再同步一次就会跟上。别的照常",
+    }
+}
+
 impl Inputs {
     fn load(ctx: &Ctx) -> Result<Self> {
         let host = ctx.env.adapters();
@@ -243,7 +253,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     if let Some((items, links)) = &inputs.held_back {
         out["held_back"] = json!({
             "items": items,
-            "next": "the active library stays at the version this machine approved until these are decided with sync.held and sync.decide; every other entry is shown as it is live",
+            "next": until(!items.is_empty(), !links.is_empty()),
         });
         if !links.is_empty() {
             out["held_back"]["links"] = json!(links);
