@@ -330,7 +330,7 @@ export function describeError(
   )
     return {
       title: "上一次写入中断了，写到一半的目录已经不在原处",
-      next: `把原来的目录放回 ${details.moved.join("、")}，再试一次。在这之前不会改动别的文件。`,
+      next: `把原来的目录放回 ${details.moved.join("、")}，然后到「同步」页同步一次。在这之前不会改动别的文件。${details.aside ? `原来的目录已经删掉、放不回来的话，把 ${String(details.aside)} 挪到别的文件夹再同步：之后按现在的文件接着退回，还缺什么会再列出来。` : ""}`,
       detail: detailOf(code, message, details),
     };
   const paths = names(details.paths);

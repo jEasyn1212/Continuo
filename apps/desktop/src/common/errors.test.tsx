@@ -58,7 +58,12 @@ test("A directory that was moved during a write is named", () => {
       new ServiceError("journal_pending", "", { paths: ["~/a"], moved }),
     );
   expect(pending(["~/.claude/skills"]).next).toContain("~/.claude/skills");
+  expect(pending(["~/.claude/skills"]).next).not.toContain("删掉");
   expect(pending([]).title).toBe(ERRORS.journal_pending[0]);
+  const aside = "~/.config/continuo/state/writer/places.json";
+  const gone = { paths: ["~/a"], moved: ["~/a"], aside };
+  const said = describeError(new ServiceError("journal_pending", "", gone));
+  expect(said.next).toContain(`把 ${aside} 挪到别的文件夹再同步`);
 });
 
 test("A write that failed halfway says what became of the files", () => {

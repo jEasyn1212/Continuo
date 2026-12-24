@@ -33,6 +33,12 @@ pub(super) fn append(_: &Path, _: bool, _: &str) -> Result<()> {
 pub(super) fn sync_parent(_: &Path) -> Result<()> {
     unsupported()
 }
+pub(super) fn make_parent(_: &Path) -> Result<()> {
+    unsupported()
+}
+pub(super) fn displaced(_: &Path) -> crate::Error {
+    Code::Blocked.err("transactional native writes require Unix")
+}
 
 impl Writer {
     pub(super) fn replace(

@@ -192,11 +192,28 @@ impl Writer {
             seq,
             receipt,
             changes: changes.clone(),
-            places: Some(places.clone()),
+            places: None,
         };
-        self.prepare(&j)?;
-        for i in execution_order(changes) {
+        self.prepare(&j, &places)?;
+        let order = execution_order(changes);
+        // The directories to be made or kept come first.
+        let dirs = order.partition_point(|&i| is_dir(&changes.changes[i].after));
+        for &i in &order[..dirs] {
             self.write_node(&j, i, None, &places)?;
+        }
+        for &i in &order[dirs..] {
+            let c = &changes.changes[i];
+            if c.before.is_none() && c.after.is_some() {
+                nodes::make_parent(&c.path)?;
+            }
+        }
+        self.checkpoint("apply", "directories")?;
+        let made = places.with_made(changes)?;
+        if made != places {
+            self.save_places(&j, &made)?;
+        }
+        for &i in &order[dirs..] {
+            self.write_node(&j, i, None, &made)?;
         }
         verify(changes, false, &[])?;
         self.checkpoint("apply", "readback")?;
@@ -393,20 +410,6 @@ impl Writer {
         Ok(owned)
     }
 
-    /// The directories of an unfinished transaction, and those that are not where they were.
-    fn places(&self, j: &Journal) -> (Places, Vec<PathBuf>) {
-        j.places
-            .as_ref()
-            .map(|p| p.resume(&self.dir))
-            .unwrap_or_default()
-    }
-
-    /// Directories an unfinished transaction wrote in that were moved or replaced since. What it
-    /// wrote may be wherever they went, so it can be neither finished nor taken back.
-    pub fn displaced(&self) -> Result<Vec<PathBuf>> {
-        Ok(self.journal()?.map_or_else(Vec::new, |j| self.places(&j).1))
-    }
-
     /// The files an unfinished transaction has changed and not put back.
     pub fn unfinished(&self) -> Result<Vec<PathBuf>> {
         let Some(j) = self.journal()? else {
@@ -436,7 +439,7 @@ impl Writer {
             });
         };
         // Files under a directory that is not the one written in say nothing about it.
-        let (places, displaced) = self.places(&j);
+        let (places, displaced) = self.places(&j)?;
         let mut paths = displaced.clone();
         let mut complete = true;
         // What is at each node that has to go back.
@@ -564,7 +567,7 @@ impl Writer {
         }
         let kept: Vec<PathBuf> = kept.into_iter().map(|i| path(i).clone()).collect();
         // One that cannot go back, or go away, does not keep the others from it.
-        let mut stuck = Vec::new();
+        let mut stuck: Vec<(PathBuf, crate::Error)> = Vec::new();
         for (tmp, node) in temps {
             let step = Step {
                 places: &places,
@@ -585,16 +588,27 @@ impl Writer {
                 receipt: j.receipt.id.clone(),
             }
         } else {
+            let mut recorded = self.saved_places(&j)?;
             for i in order.into_iter().rev() {
                 let Some(current) = undo.get(&i) else {
                     continue;
                 };
-                match self.write_node(&j, i, Some(current), &places) {
+                let c = &j.changes.changes[i];
+                // Directories go last. Once nothing of ours is left in one it made, that it is
+                // missing says nothing any more.
+                let empty = !stuck.iter().any(|(left, _)| left.starts_with(&c.path));
+                let mut forgotten = Ok(());
+                if let Some(recorded) = &mut recorded {
+                    if empty && !is_dir(&c.before) && recorded.forget(&c.path) {
+                        forgotten = self.save_places(&j, recorded);
+                    }
+                }
+                match forgotten.and_then(|()| self.write_node(&j, i, Some(current), &places)) {
                     Err(e) if e.message == INTERRUPTED => return Err(e),
                     Err(e) => {
-                        stuck.push((j.changes.changes[i].path.clone(), e));
+                        stuck.push((c.path.clone(), e));
                         // What is at the paths below a moved directory is not what was written.
-                        if !self.places(&j).1.is_empty() {
+                        if !self.places(&j)?.1.is_empty() {
                             break;
                         }
                     }

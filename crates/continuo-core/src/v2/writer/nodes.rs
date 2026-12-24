@@ -148,6 +148,13 @@ pub(super) fn append(path: &Path, start: bool, text: &str) -> Result<()> {
     Ok(file.write_all(text.as_bytes())?)
 }
 
+/// Makes the directory `path` is in, and those above it.
+pub(super) fn make_parent(path: &Path) -> Result<()> {
+    validate(path)?;
+    directory(path.parent().ok_or_else(unsafe_path)?, true)?;
+    Ok(())
+}
+
 pub(super) fn sync_parent(path: &Path) -> Result<()> {
     if let Some(dir) = directory(path.parent().ok_or_else(unsafe_path)?, false)? {
         dir.sync_all()?;
@@ -302,10 +309,9 @@ fn rename_new(_: &File, _: &CStr, _: &CStr) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOTSUP))
 }
 
-/// The directory of `path` is not where it was when it was opened, or when this transaction
-/// began. What was written into it went along.
-fn displaced(path: &Path) -> crate::Error {
-    let dir = path.parent().unwrap_or(path);
+/// Directory `dir` is not where it was when it was opened, or when this transaction began. What
+/// was written into it went along.
+pub(super) fn displaced(dir: &Path) -> crate::Error {
     Code::ExternalChange
         .err("a directory was moved or replaced while it was being written in; the journal is kept")
         .details(serde_json::json!({ "paths": [dir], "moved": [dir] }))
@@ -358,7 +364,9 @@ impl Writer {
         let tmp = name(OsStr::new(temp))?;
         let opened = id(&dir)?;
         let in_place = || match &step {
-            Some(step) if !step.places.hold(path, opened) => Err(displaced(path)),
+            Some(step) if !step.places.hold(path, opened) => {
+                Err(displaced(path.parent().unwrap_or(path)))
+            }
             _ => Ok(()),
         };
         let begin = || match step.as_ref().and_then(|step| step.begins) {

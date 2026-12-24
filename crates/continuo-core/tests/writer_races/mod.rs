@@ -545,19 +545,148 @@ fn a_replaced_directory_is_not_taken_for_the_one_written_in() {
     assert_eq!(now, old);
 }
 
-/// Rewrites where the journal says it wrote, as another version or another start of this computer
-/// left it.
-fn rewrite(h: &Home, edit: impl Fn(serde_json::Value) -> Option<serde_json::Value>) {
-    let journal = fs::read_to_string(h.journal()).unwrap();
-    let (_, data) = journal.split_once(r#","data":"#).unwrap();
-    let (rest, places) = data.rsplit_once(r#","places":"#).unwrap();
-    let places = places.strip_suffix("}}").unwrap();
-    let places = edit(serde_json::from_str(places).unwrap())
-        .map_or_else(String::new, |p| format!(r#","places":{p}"#));
-    let data = format!("{rest}{places}}}");
+/// A new skill, with its directories in the change set or made on the way.
+fn new_skill(root: &Path, listed: bool) -> Changeset {
+    let fold = root.join("skills/fold");
+    let mut changes = vec![
+        change(fold.join("SKILL.md"), None, file("ours")),
+        change(fold.join("lib/steps.md"), None, file("ours")),
+    ];
+    if listed {
+        let dir = |path: PathBuf| change(path, None, Some(NodeState::DirMode { mode: 0o755 }));
+        changes.push(dir(fold.join("lib")));
+        changes.push(dir(fold));
+    }
+    batch_of(changes)
+}
+
+/// A directory the write itself made is no different: that it is not there is not "as before"
+/// once something was written into it.
+#[test]
+fn a_directory_it_made_that_is_moved_away_is_reported() {
+    for listed in [true, false] {
+        let first = if listed { 3 } else { 1 };
+        for (step, hit) in [("temp", 1), ("fsync", 2), ("dirsync", first)] {
+            let case = format!("listed {listed}, {step} #{hit}");
+            let h = Home::new();
+            fs::create_dir(h.root.join("skills")).unwrap();
+            let old = state(&h.root);
+            let fold = h.root.join("skills/fold");
+            let went = |h: &Home| {
+                let mut now = state(&h.root);
+                // Directories nobody listed stay behind, empty.
+                now.retain(|path, _| listed || !path.starts_with(&fold));
+                assert_eq!(now, old, "{case}");
+            };
+            let plan = new_skill(&h.root, listed);
+            // While it is written in, with an empty one in its place.
+            let error = meanwhile(&h, ("node", step, hit), move_away(&fold))
+                .apply(&h.lock, &plan)
+                .unwrap_err();
+            assert_eq!(error.code, "external_change", "{case}");
+            unconfirmed(&h, &fold, &case);
+            bring_back(&fold);
+            let report = h.writer.recover(&h.lock).unwrap();
+            assert_eq!(report.action, Recovery::RolledBack, "{case}");
+            went(&h);
+
+            // After a crash, with nothing in its place.
+            let _ = fs::remove_dir_all(&fold);
+            interrupt(&h, "node", step, hit)
+                .apply(&h.lock, &plan)
+                .unwrap_err();
+            fs::rename(&fold, outside(&fold)).unwrap();
+            let moved = state(&outside(&fold));
+            unconfirmed(&h, &fold, &case);
+            assert_eq!(state(&outside(&fold)), moved, "{case}");
+            fs::rename(outside(&fold), &fold).unwrap();
+            // Going back may stop anywhere too: its own removals are no reason to stay stuck.
+            for (step, hit) in [("remove", 1), ("dirsync", 1), ("readback", 2)] {
+                let _ = interrupt(&h, "undo", step, hit).recover(&h.lock);
+            }
+            h.writer.recover(&h.lock).unwrap();
+            assert!(!h.journal().exists(), "{case}");
+            went(&h);
+            let _ = fs::remove_dir_all(&fold);
+            assert!(h.writer.apply(&h.lock, &plan).unwrap().is_some());
+        }
+    }
+}
+
+/// A directory that was deleted cannot come back. Without the record of where the write was made,
+/// recovery goes by what is at each path: what is missing there and was there before is named.
+#[test]
+fn without_the_record_a_deleted_directory_is_no_reason_to_stay_stuck() {
+    let h = Home::new();
+    let skills = h.root.join("skills");
+    fs::create_dir(&skills).unwrap();
+    fs::write(skills.join("old.md"), "before").unwrap();
+    // Nothing was moved anywhere.
+    fs::create_dir(outside(&skills)).unwrap();
+    let old = state(&h.root);
+    let mut plan = new_skill(&h.root, true);
+    let edited = change(skills.join("old.md"), file("before"), file("ours"));
+    plan.changes.push(edited);
+    let aside = |h: &Home| {
+        let file = h.writer.places_file().unwrap().unwrap();
+        fs::remove_file(file).unwrap();
+        assert!(h.writer.displaced().unwrap().is_empty());
+    };
+
+    // Only what the write made is gone.
+    interrupt(&h, "node", "readback", 5)
+        .apply(&h.lock, &plan)
+        .unwrap_err();
+    assert_eq!(fs::read(skills.join("old.md")).unwrap(), b"ours");
+    fs::remove_dir_all(skills.join("fold")).unwrap();
+    unconfirmed(&h, &skills.join("fold"), "made");
+    aside(&h);
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert_eq!(state(&h.root), old);
+
+    // So is a file that was there before.
+    interrupt(&h, "node", "readback", 5)
+        .apply(&h.lock, &plan)
+        .unwrap_err();
+    fs::remove_dir_all(&skills).unwrap();
+    unconfirmed(&h, &skills, "both");
+    aside(&h);
+    let paths = vec![skills.join("old.md")];
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::Blocked { paths });
+    fs::create_dir(&skills).unwrap();
+    fs::write(skills.join("old.md"), "before").unwrap();
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert_eq!(state(&h.root), old);
+    assert!(h.writer.apply(&h.lock, &plan).unwrap().is_some());
+}
+
+/// The `data` of one of the writer's files, and the file with other data.
+fn data(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap();
+    let (_, data) = text.split_once(r#","data":"#).unwrap();
+    data.strip_suffix('}').unwrap().to_owned()
+}
+
+fn write_data(path: &Path, data: &str) {
     let digest = sha256_hex(data.as_bytes());
-    let journal = format!(r#"{{"digest":"{digest}","data":{data}}}"#);
-    fs::write(h.journal(), journal).unwrap();
+    fs::write(path, format!(r#"{{"digest":"{digest}","data":{data}}}"#)).unwrap();
+}
+
+/// Rewrites where the record next to the journal says it wrote, as another start of this computer
+/// left it.
+fn rewrite(h: &Home, edit: impl Fn(&mut serde_json::Value)) {
+    let file = h.writer.places_file().unwrap().unwrap();
+    let mut recorded: serde_json::Value = serde_json::from_str(&data(&file)).unwrap();
+    edit(&mut recorded["places"]);
+    // Its digest is over the fields in the order of the record.
+    let (journal, places) = (&recorded["journal"], &recorded["places"]);
+    write_data(
+        &file,
+        &format!(r#"{{"journal":{journal},"places":{places}}}"#),
+    );
 }
 
 #[test]
@@ -584,29 +713,39 @@ fn a_journal_is_read_after_a_restart_and_from_an_earlier_version() {
             dir["dev"] = (dir["dev"].as_i64().unwrap() + by).into();
         }
     };
-    rewrite(&h, |mut places| {
+    rewrite(&h, |places| {
         places["device"] = (places["device"].as_i64().unwrap() + 7).into();
-        renumber(&mut places, 7);
-        Some(places)
+        renumber(places, 7);
     });
     back(&h, old);
     // Only that directory is on another one.
     let (h, old) = stopped();
-    let move_dev = |by: i64| {
-        rewrite(&h, |mut places| {
-            renumber(&mut places, by);
-            Some(places)
-        })
-    };
+    let move_dev = |by: i64| rewrite(&h, |places| renumber(places, by));
     move_dev(7);
     let paths = vec![h.root.join("skills")];
     let report = h.writer.recover(&h.lock).unwrap();
     assert_eq!(report.action, Recovery::Blocked { paths });
     move_dev(-7);
     back(&h, old);
-    // Journals of earlier versions do not say where they wrote.
-    let (h, old) = stopped();
-    rewrite(&h, |_| None);
-    assert!(h.writer.displaced().unwrap().is_empty());
-    back(&h, old);
+    // An earlier version had that in the journal itself, and one before it nowhere.
+    for said in [true, false] {
+        let (h, old) = stopped();
+        let file = h.writer.places_file().unwrap().unwrap();
+        if said {
+            let recorded = data(&file);
+            let (_, places) = recorded.split_once(r#","places":"#).unwrap();
+            let places = places.strip_suffix('}').unwrap();
+            let journal = data(&h.journal());
+            let journal = journal.strip_suffix('}').unwrap();
+            write_data(&h.journal(), &format!(r#"{journal},"places":{places}}}"#));
+        }
+        fs::remove_file(file).unwrap();
+        assert_eq!(h.writer.places_file().unwrap(), None);
+        let skills = h.root.join("skills");
+        fs::rename(&skills, outside(&skills)).unwrap();
+        let moved = h.writer.displaced().unwrap();
+        assert_eq!(moved, if said { vec![skills.clone()] } else { vec![] });
+        fs::rename(outside(&skills), &skills).unwrap();
+        back(&h, old);
+    }
 }

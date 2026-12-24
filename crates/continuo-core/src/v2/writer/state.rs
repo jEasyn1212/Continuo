@@ -39,7 +39,7 @@ pub(super) struct Journal {
     pub seq: u64,
     pub receipt: Receipt,
     pub changes: Changeset,
-    /// Where the nodes are. Journals of earlier versions do not say.
+    /// Where the nodes are, as an earlier version kept it: `None` now that it has its own file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub places: Option<Places>,
 }
@@ -119,7 +119,10 @@ fn only_tightens(changes: &Changeset) -> bool {
 }
 
 impl Writer {
-    fn load<T: DeserializeOwned + Serialize>(&self, name: &str) -> Result<Option<T>> {
+    pub(super) fn load<T>(&self, name: &str) -> Result<Option<T>>
+    where
+        T: DeserializeOwned + Serialize,
+    {
         match nodes::read(&self.dir.join(name))? {
             None => Ok(None),
             Some(NodeState::File { content, mode }) if mode & 0o111 == 0 => {
@@ -143,6 +146,14 @@ impl Writer {
             &temp,
             None,
         )
+    }
+
+    /// [`Self::save`] over an earlier one.
+    pub(super) fn save_over(&self, phase: &str, name: &str, data: &impl Serialize) -> Result<()> {
+        let path = self.dir.join(name);
+        let temp = format!(".continuo-{}.tmp", Uuid::new_v4());
+        let now = nodes::read(&path)?;
+        self.replace(phase, &path, &now, &encoded(data)?, &temp, None)
     }
 
     pub(super) fn check_pending(&self) -> Result<()> {
@@ -173,13 +184,14 @@ impl Writer {
         Ok(Some(j))
     }
 
-    pub(super) fn prepare(&self, j: &Journal) -> Result<()> {
+    pub(super) fn prepare(&self, j: &Journal, places: &Places) -> Result<()> {
         for (entry, change) in j.receipt.entries.iter().zip(&j.changes.changes) {
             if let (Some(name), Some(before)) = (&entry.backup, &change.before) {
                 self.save("backup", name, before)?;
             }
         }
         self.start_progress(j)?;
+        self.save_places(j, places)?;
         self.save("journal", "journal.json", j)
     }
 
@@ -254,6 +266,7 @@ impl Writer {
             None,
         )?;
         self.end_progress();
+        self.end_places();
         Ok(())
     }
 
