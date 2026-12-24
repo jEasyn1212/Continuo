@@ -58,6 +58,8 @@ pub(super) struct Route {
     pub display: String,
     pub fingerprint: String,
     pub before: Option<NodeState>,
+    /// The lines in which somebody wrote another value of the secret over the released one.
+    pub by_hand: Vec<usize>,
     pub owners: Vec<Fragment>,
     pub current: String,
 }

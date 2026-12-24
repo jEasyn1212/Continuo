@@ -368,6 +368,12 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         };
         format!("放在{}；{how}", places.join("、"))
     }));
+    if !route.by_hand.is_empty() {
+        let lines = found::numbers(&route.by_hand.iter().copied().collect());
+        summary.push(format!(
+            "{config} 第 {lines} 行现在是手写的密钥，这一条的其他内容没有变；放行以后密钥用知识库里现在的值"
+        ));
+    }
     let users = route.recorded();
     if users.len() > 1 {
         summary.push(format!(

@@ -296,6 +296,9 @@ impl Batch {
             }
         }
         let readers = Readers::live(&host.adapters, &result.effective.ledger);
+        let live = &result.effective.ledger;
+        let released = Released::new(live, &host.adapters, env.paths(), Some(env));
+        let mut routes = Vec::new();
         let dir = result.staging.dir().to_path_buf();
         let commit = result.head.clone();
         let mut layouts = Layouts::new(&dir, &commit);
@@ -321,6 +324,7 @@ impl Batch {
                 Some(s) => Err(about(s.error.clone(), "target", json!(s.target))),
                 None => result.route(
                     env,
+                    &released,
                     &local_binding,
                     &mut layouts,
                     (path, pointer),
@@ -330,7 +334,7 @@ impl Batch {
                 ),
             };
             match route {
-                Ok(route) => result.routes.push(route),
+                Ok(route) => routes.push(route),
                 Err(e) => {
                     let error = match everybody.len() {
                         1 => diagnostic(e),
@@ -346,6 +350,7 @@ impl Batch {
                 }
             }
         }
+        result.routes = routes;
         result.stopped = stopped;
         view.recheck()?;
         result.recheck(env)?;
@@ -545,6 +550,7 @@ impl Batch {
     fn route(
         &self,
         env: &ServiceEnv,
+        released: &Released<'_>,
         local_binding: &str,
         layouts: &mut Layouts,
         (path, pointer): At,
@@ -561,6 +567,7 @@ impl Batch {
         if let Some(differs) = differences(&live)? {
             return Err(about(reason("readers_differ"), "differs", json!(differs)));
         }
+        let active = !live.is_empty();
         let before = native(env, &path).map_err(|_| reason("native_mode"))?;
         // Landings whose live version is another one have no say in what is there.
         let index = takers.iter().position(|t| t.active).unwrap_or(0);
@@ -571,7 +578,19 @@ impl Batch {
         let owner = owners.iter().find(|f| f.locator.as_ref() == Some(&pointer));
         others.retain(|id| !bindings.get(id).is_some_and(Option::is_some));
         let known = recorded(&owners, &pointer);
-        if owner.and_then(|f| f.sha256.as_ref()) != current.as_ref()
+        let mut intact = owner.and_then(|f| f.sha256.as_ref()) == current.as_ref();
+        let mut by_hand = Vec::new();
+        // The person was faster and wrote another value of the secret there, and changed nothing
+        // else: a release writes this member anyway.
+        if let Some(f) = known.filter(|_| !intact && active) {
+            if let Found::Unsure(unsure) = released.found(&path, f, &Ok(before.clone())) {
+                if unsure.again() {
+                    intact = true;
+                    by_hand = unsure.lines().to_vec();
+                }
+            }
+        }
+        if !intact
             || known.is_some_and(|f| {
                 bindings
                     .iter()
@@ -623,6 +642,7 @@ impl Batch {
             display,
             fingerprint,
             before,
+            by_hand,
             owners,
             current: digest_json(&current)?,
         })

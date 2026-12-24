@@ -102,13 +102,13 @@ fn what_nobody_can_look_for_is_up_to_the_person() {
 }
 
 /// Types the new value of a secret.
-struct Renews;
+struct Renews(&'static str);
 impl LocalConfirmer for Renews {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
         continuo_core::v2::contract::owner::testing::approve(r)
     }
     fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
-        Some(Arc::new(Renews))
+        Some(Arc::new(Renews(self.0)))
     }
 }
 impl LocalInput for Renews {
@@ -119,8 +119,21 @@ impl LocalInput for Renews {
         unreachable!()
     }
     fn value(&self, _: &str) -> Result<Secret> {
-        Ok(Secret::new(NEW.as_bytes().to_vec()))
+        Ok(Secret::new(self.0.as_bytes().to_vec()))
     }
+}
+
+/// The library has `value` for the secret of `entry` from now on.
+pub(super) fn renew(desk: &Desk, entry: &str, value: &'static str) {
+    for (method, params) in [
+        ("secret.set", json!({ "id": desk.secret(entry) })),
+        ("secret.publish", json!({})),
+    ] {
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(Renews(value)));
+        desk.d.svc.call(&caller, method, params).unwrap();
+    }
+    desk.d.timed().unwrap();
+    desk.accept_all();
 }
 
 /// The secret has a new value since: the old one is looked for all the same.
@@ -129,15 +142,7 @@ fn a_value_that_was_replaced_since_is_still_looked_for() {
     let desk = solo();
     desk.release("codex/work", "press");
     let edited = rename(&desk.text(CONFIG));
-    for (method, params) in [
-        ("secret.set", json!({ "id": desk.press })),
-        ("secret.publish", json!({})),
-    ] {
-        let caller = Caller::cli_interactive(Policy::FULL, Box::new(Renews));
-        desk.d.svc.call(&caller, method, params).unwrap();
-    }
-    desk.d.timed().unwrap();
-    desk.accept_all();
+    renew(&desk, "press", NEW);
     desk.spare();
     lose_copies(&desk.d.home);
     write(&desk, &edited);

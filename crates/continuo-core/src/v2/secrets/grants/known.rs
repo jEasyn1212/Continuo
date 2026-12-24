@@ -1,6 +1,8 @@
-//! What was released for a connection, for looking whether any of it is still in the file. This
-//! machine's own copies say it: the file before and after each release. Where one of them is
-//! gone, the library says what its secrets are and were, as far as this device can open them.
+//! The values of a connection, for looking whether any of them is in the file. This machine's own
+//! copies say what was released: the file before and after each release. The library says what
+//! its secrets are and were: a person may have written a new value before it was released, and
+//! where a copy is gone nothing else says what was. A secret that has one version there and was
+//! released needs nothing opened.
 //! Kept in memory for one operation; none of it leaves this module but as a place in a file.
 use super::{
     found::variable,
@@ -11,24 +13,25 @@ use super::{
 use crate::v2::{
     adapter::planner::retire::removal,
     contract::{Receipt, ReceiptEntry, StructFormat},
+    git::control::read_blobs,
     secrets::publish::Reader,
 };
+use std::cell::OnceCell;
 use zeroize::Zeroizing;
 
-/// One released value.
+/// One value that is looked for.
 pub(super) struct Token {
     /// The secret it is.
     pub name: String,
     pub text: Zeroizing<String>,
-    /// The settings that had it before it was released: those are the person's own.
+    /// The settings that had it before the release: those are the person's own.
     pub own: BTreeSet<Key>,
-    /// In how many places the connection had it.
+    /// In how many places the connection has it.
     pub times: usize,
-    /// Where it was before it was released nobody knows ([`Self::bare`]).
+    /// Where it was before the release nobody knows ([`Self::bare`]).
     pub guessed: bool,
-    /// The oldest release that says what is `own`, by its receipt; the first of all receipts
-    /// when none before it says more.
-    since: usize,
+    /// The library has it since the release: only a person can have written it.
+    pub ahead: bool,
 }
 
 impl Token {
@@ -40,7 +43,7 @@ impl Token {
             own: BTreeSet::new(),
             times: 1,
             guessed: true,
-            since: 0,
+            ahead: false,
         }
     }
 }
@@ -50,6 +53,29 @@ pub(super) struct Known {
     pub tokens: Vec<Token>,
     /// Everything that was released is among them.
     pub sure: bool,
+    /// The library had yet another value, and this device cannot open it now: a person may have
+    /// written that one.
+    pub closed: bool,
+}
+
+/// What this machine kept of one release.
+struct Kept {
+    /// Which of the receipts it is.
+    at: usize,
+    /// The file before it, and where in it Continuo's own members are.
+    text: Zeroizing<String>,
+    ours: Vec<String>,
+    values: private::Pairs,
+}
+
+impl Kept {
+    /// The settings of the person that had `value` then.
+    fn own(&self, format: StructFormat, value: &str) -> BTreeSet<Key> {
+        let keys = spots(format, &self.text, value).into_iter();
+        keys.flat_map(|spot| spot.keys)
+            .filter(|key| !self.ours.iter().any(|at| key.within(at)))
+            .collect()
+    }
 }
 
 /// One time this machine put a value in the file.
@@ -138,11 +164,11 @@ impl Released<'_> {
         };
         let digest = symbolic.and_then(|v| transforms::structured::canonical_digest(v).ok());
         let writer = Writer::new(self.paths);
-        let mut out = Known::default();
+        // Newest first.
+        let mut kept: Vec<Kept> = Vec::new();
         // `None` before anything was found.
         let (mut sure, mut lost) = (None, false);
         for release in self.releases(path, &at).iter().rev() {
-            let entry = release.entry;
             let before = writer.backed_up(&release.receipt.id, path).ok().flatten();
             let before = private::Node(before);
             let Some(raw) = self.image(format, path, &at, release.sha256) else {
@@ -173,75 +199,140 @@ impl Released<'_> {
             let after = || writer.baseline(&release.receipt.id, path).ok().flatten();
             let before = private::Node(before.0.clone().or_else(after));
             let text = match &before.0 {
-                Some(NodeState::File { content, .. }) => std::str::from_utf8(content).ok(),
+                Some(NodeState::File { content, .. }) => String::from_utf8(content.clone()).ok(),
                 _ => None,
             };
-            let ours = entry.fragments.iter().filter(|g| g.sha256.is_some());
-            let ours: Vec<&String> = ours.filter_map(|g| g.locator.as_ref()).collect();
-            let own = |value: &str| -> BTreeSet<Key> {
-                let spots = spots(format, text.unwrap_or_default(), value).into_iter();
-                let keys = spots.flat_map(|spot| spot.keys);
-                keys.filter(|key| !ours.iter().any(|at| key.within(at)))
-                    .collect()
-            };
-            // A person may have put it in other places while it was there. Once the file was
-            // written without it, whatever has it later is theirs.
-            let gone = |receipt: &Receipt, value: &str, own: &BTreeSet<Key>| {
-                let wrote = |e: &ReceiptEntry| e.path == path && e.written;
-                let node = (receipt.entries.iter().any(wrote))
-                    .then(|| writer.baseline(&receipt.id, path).ok().flatten());
-                let node = private::Node(node.flatten());
-                let Some(NodeState::File { content, .. }) = &node.0 else {
-                    return false;
-                };
-                let theirs = |spot: Spot| !spot.keys.is_empty() && spot.keys.is_subset(own);
-                std::str::from_utf8(content)
-                    .is_ok_and(|text| spots(format, text, value).into_iter().all(theirs))
-            };
+            let ours = release.entry.fragments.iter();
+            let ours = ours.filter(|g| g.sha256.is_some());
+            kept.push(Kept {
+                at: release.at,
+                text: Zeroizing::new(text.unwrap_or_default()),
+                ours: ours.filter_map(|g| g.locator.clone()).collect(),
+                values: all,
+            });
+        }
+        let mut out = Known {
+            sure: sure == Some(true),
+            ..Known::default()
+        };
+        for (n, one) in kept.iter().enumerate() {
             let mut count: BTreeMap<(&String, &String), usize> = BTreeMap::new();
-            for (name, value) in &all.0 {
+            for (name, value) in &one.values.0 {
                 *count.entry((name, value)).or_default() += 1;
             }
             for ((name, value), times) in count {
-                let mut known = out.tokens.iter_mut();
-                match known.find(|t| &t.name == name && *t.text == *value) {
-                    Some(token) if release.at < token.since => {
-                        let own = own(value);
-                        let mut later = self.receipts()[release.at + 1..token.since].iter();
-                        token.since = match later.any(|r| gone(r, value, &own)) {
-                            true => 0,
-                            false => {
-                                token.own.retain(|key| own.contains(key));
-                                release.at
-                            }
-                        };
-                    }
-                    Some(_) => {}
-                    None => out.tokens.push(Token {
-                        name: name.clone(),
-                        text: Zeroizing::new(value.clone()),
-                        own: own(value),
-                        times,
-                        guessed: false,
-                        since: release.at,
-                    }),
+                let mut known = out.tokens.iter();
+                if known.any(|t| &t.name == name && *t.text == *value) {
+                    continue;
                 }
+                out.tokens.push(Token {
+                    name: name.clone(),
+                    text: Zeroizing::new(value.clone()),
+                    own: self.own(path, format, &kept[n..], value),
+                    times,
+                    guessed: false,
+                    ahead: false,
+                });
             }
         }
-        out.sure = sure == Some(true);
-        if !out.sure || lost {
-            let mut ids = symbolic.map(secret_ids).unwrap_or_default();
-            ids.extend(self.uses(f));
-            ids.extend(out.tokens.iter().map(|t| t.name.clone()));
-            let all = self.env.and_then(|env| library(env, &ids));
-            for (name, text) in all.iter().flatten() {
-                if !out.tokens.iter().any(|t| *t.text == **text) {
-                    out.tokens.push(Token::bare(name, text));
-                }
+
+        // What the library has or had as well.
+        lost |= !out.sure;
+        let mut ids = symbolic.map(secret_ids).unwrap_or_default();
+        ids.extend(self.uses(f));
+        ids.extend(out.tokens.iter().map(|t| t.name.clone()));
+        let open = || self.env.and_then(Library::open);
+        let library = self.library.get_or_init(open);
+        let mut whole = !ids.is_empty();
+        for id in &ids {
+            let known = out.tokens.iter().any(|t| &t.name == id);
+            let all = library.as_ref().and_then(|library| library.versions(id));
+            let changed = all.as_ref().is_some_and(|all| all.len() > 1);
+            if known && !lost && !changed {
+                continue;
             }
-            out.sure = all.is_some();
+            let values = (all.as_ref()).and_then(|all| library.as_ref()?.values(all));
+            let Some(values) = values else {
+                whole = false;
+                out.closed |= changed;
+                continue;
+            };
+            let places = |value: &Value| value.to_string().matches(&handle(id)).count();
+            let times = symbolic.map_or(1, places).max(1);
+            for (n, value) in values.iter().enumerate() {
+                if out.tokens.iter().any(|t| t.text == *value) {
+                    continue;
+                }
+                let own = match lost {
+                    true => BTreeSet::new(),
+                    false => self.own(path, format, &kept, value),
+                };
+                out.tokens.push(Token {
+                    name: id.clone(),
+                    text: value.clone(),
+                    own,
+                    times,
+                    guessed: lost,
+                    ahead: changed && (n == 0 || !lost),
+                });
+            }
+        }
+        if lost {
+            out.sure = whole;
         }
         out
+    }
+
+    /// The settings that had `value` before the first of the releases `kept`, newest first: what
+    /// is put there while one of them stands is none of the person's own. Once Continuo wrote
+    /// the file without any of it, whatever has it later is theirs.
+    fn own(&self, path: &Path, format: StructFormat, kept: &[Kept], value: &str) -> BTreeSet<Key> {
+        let Some(last) = kept.first() else {
+            return BTreeSet::new();
+        };
+        let (mut own, mut since) = (last.own(format, value), last.at);
+        for one in &kept[1..] {
+            if own.is_empty() {
+                break;
+            }
+            let mut later = self.receipts()[one.at + 1..since].iter();
+            if later.any(|r| self.gone(r, path, format, one, value)) {
+                break;
+            }
+            let had = one.own(format, value);
+            own.retain(|key| had.contains(key));
+            since = one.at;
+        }
+        own
+    }
+
+    /// `receipt` left neither a value of the release `one` nor `value` in the file.
+    fn gone(
+        &self,
+        receipt: &Receipt,
+        path: &Path,
+        format: StructFormat,
+        one: &Kept,
+        value: &str,
+    ) -> bool {
+        let wrote = |e: &ReceiptEntry| e.path == path && e.written;
+        let node = (receipt.entries.iter().any(wrote)).then(|| {
+            let writer = Writer::new(self.paths);
+            writer.baseline(&receipt.id, path).ok().flatten()
+        });
+        let node = private::Node(node.flatten());
+        let Some(NodeState::File { content, .. }) = &node.0 else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(content) else {
+            return false;
+        };
+        let mut all = one.values.0.iter().map(|(_, v)| v.as_str()).chain([value]);
+        all.all(|value| {
+            let own = one.own(format, value);
+            let theirs = |spot: Spot| !spot.keys.is_empty() && spot.keys.is_subset(&own);
+            spots(format, text, value).into_iter().all(theirs)
+        })
     }
 
     /// The secrets the connection `f` takes, as the landings that have or had it say.
@@ -319,36 +410,86 @@ impl Released<'_> {
     }
 }
 
-/// Every value the secrets `ids` have or had in the library. `None` when nobody can say: there
-/// are none, or this device cannot open one that it may have written here.
-fn library(env: &ServiceEnv, ids: &BTreeSet<String>) -> Option<Vec<(String, Zeroizing<String>)>> {
-    let reader = Reader::open(env).ok().filter(|_| !ids.is_empty())?;
-    let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
-    let head = staging.head().ok()??;
-    let mut out = Vec::new();
-    for id in ids {
+/// How the library writes the secret `id` where its value goes.
+pub(super) fn handle(id: &str) -> String {
+    format!("${{secret:{id}}}")
+}
+
+/// The secrets of the library as this machine has it, with everything they were.
+pub(super) struct Library<'e> {
+    env: &'e ServiceEnv,
+    staging: Staging,
+    head: String,
+    reader: OnceCell<Option<Reader>>,
+}
+
+impl<'e> Library<'e> {
+    fn open(env: &'e ServiceEnv) -> Option<Self> {
+        let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
+        let head = staging.head().ok()??;
+        Some(Self {
+            env,
+            staging,
+            head,
+            reader: OnceCell::new(),
+        })
+    }
+
+    /// (commit, object) of every version of the secret `id`, newest first; nothing is opened.
+    /// One that was only encrypted again for other devices counts too: nobody can tell.
+    fn versions(&self, id: &str) -> Option<Vec<(String, String)>> {
         let path = format!("secrets/{id}.age");
-        let args = ["rev-list", "--full-history", &head, "--", &path];
-        let commits = Git::default().run(staging.dir(), &args, None).ok()?;
-        let mut found = false;
-        for commit in std::str::from_utf8(&commits).ok()?.lines() {
-            let Some(cipher) = staging.show(commit, &path).ok()? else {
-                continue;
-            };
-            let Ok(value) = reader.decrypt(&cipher) else {
+        let args = [
+            "rev-list",
+            "--full-history",
+            "--topo-order",
+            &self.head,
+            "--",
+            &path,
+        ];
+        let dir = self.staging.dir();
+        let commits = Git::default().run(dir, &args, None).ok()?;
+        let commits = std::str::from_utf8(&commits).ok()?;
+        let asked: String = commits.lines().map(|c| format!("{c}:{path}\n")).collect();
+        if asked.is_empty() {
+            return Some(Vec::new());
+        }
+        let args = ["cat-file", "--batch-check=%(objectname)"];
+        let found = Git::default()
+            .run(dir, &args, Some(asked.as_bytes()))
+            .ok()?;
+        let found = std::str::from_utf8(&found).ok()?.lines();
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (commit, object) in commits.lines().zip(found) {
+            // `<commit>:<path> missing` where it was deleted.
+            let known = object.contains(' ') || out.iter().any(|(_, o)| o == object);
+            if !known {
+                out.push((commit.to_owned(), object.to_owned()));
+            }
+        }
+        Some(out)
+    }
+
+    /// What `versions` of a secret say, in their order. `None` when this device cannot open one
+    /// that somebody may have written here.
+    fn values(&self, versions: &[(String, String)]) -> Option<Vec<Zeroizing<String>>> {
+        let open = || Reader::open(self.env).ok();
+        let reader = self.reader.get_or_init(open).as_ref()?;
+        let objects: Vec<&str> = versions.iter().map(|(_, object)| object.as_str()).collect();
+        let max = crate::v2::secrets::MAX as u64;
+        let ciphers = read_blobs(&Git::default(), self.staging.dir(), &objects, max).ok()?;
+        let mut out = Vec::new();
+        for (commit, object) in versions {
+            let Ok(value) = reader.decrypt(ciphers.get(object)?) else {
                 // Written before this device was on the list: it never had this one.
-                match staging.show(commit, LIST).ok()? {
-                    Some(list) if !reader.names(&list)? => continue,
+                match self.staging.show(commit, LIST).ok()? {
+                    Some(list) if !out.is_empty() && !reader.names(&list)? => continue,
                     _ => return None,
                 }
             };
-            found = true;
             let value = std::str::from_utf8(&value).ok()?;
-            out.push((id.clone(), Zeroizing::new(value.to_owned())));
+            out.push(Zeroizing::new(value.to_owned()));
         }
-        if !found {
-            return None;
-        }
+        (!out.is_empty()).then_some(out)
     }
-    Some(out)
 }

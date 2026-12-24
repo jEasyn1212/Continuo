@@ -2,7 +2,7 @@
 //! release. Rests on what this machine wrote only, so it also works when nothing can be
 //! released: the library is moving, a program was replaced, the device is not set up.
 use super::found::{holds, numbers};
-use super::keep::{released_as, remains};
+use super::keep::{released_as, remains, CLOSED};
 use super::*;
 use crate::v2::takeover::verify;
 
@@ -120,6 +120,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // Names of variables are no secrets: none of them is in a backup.
     let mut written_once = evidence;
     let mut apart = Vec::new();
+    let mut closed = false;
     let (after, named, said) = match (swap, found) {
         (Some((op, after, named)), _) => {
             written_once = holds(&op.op, node);
@@ -128,9 +129,11 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 return Err(remains(path, &name, &rest));
             }
             apart = rest.apart.words();
-            let rest = match apart.is_empty() {
-                true => "密钥不再留在这个文件里".to_owned(),
-                false => apart.join("；"),
+            closed = rest.closed;
+            let rest = match (apart.is_empty(), closed) {
+                (true, true) => "只换放行时写的那一处".to_owned(),
+                (true, false) => "密钥不再留在这个文件里".to_owned(),
+                (false, _) => apart.join("；"),
             };
             (
                 after,
@@ -142,6 +145,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             (Some(asks), _) => (None, None, asks),
             (None, Some((after, named))) => {
                 apart = unsure.apart().words();
+                closed = unsure.closed();
                 let mut said = format!(
                     "修改 {written}：只把第 {} 行里的密钥换回它的名字。这一条的其他内容不是 Continuo 写的，都留着",
                     numbers(&unsure.lines().iter().copied().collect())
@@ -224,6 +228,9 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         let used: Vec<&str> = used.iter().map(String::as_str).collect();
         summary.push(format!("这个连接用到的密钥一起收回：{}", used.join("、")));
     }
+    if closed {
+        summary.push(format!("{CLOSED}。请自己打开这个文件看一遍"));
+    }
     if takes(&name) {
         summary.push(format!(
             "重新放行以前，这几个落点用不了这个连接：{}",
@@ -233,7 +240,9 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     summary.extend(written_once.then(|| BACKUPS.to_owned()));
     // What stays is said again once it is done.
     let stays = (!apart.is_empty()).then(|| format!("{written} {}", apart.join("；")));
+    let unseen = closed.then(|| format!("{written}：{CLOSED}。请自己打开这个文件看一遍"));
     let notice: Vec<String> = (stays.into_iter())
+        .chain(unseen)
         .chain(written_once.then(|| BACKUPS.to_owned()))
         .collect();
     let notice = (!notice.is_empty()).then(|| notice.join("。"));

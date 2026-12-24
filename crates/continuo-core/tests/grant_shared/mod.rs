@@ -5,6 +5,7 @@
 mod by_hand;
 mod edited;
 mod known;
+mod new_value;
 mod same_secret;
 mod taken_back;
 use super::*;

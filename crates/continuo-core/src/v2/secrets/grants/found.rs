@@ -1,10 +1,11 @@
 //! What is left of a released value in an agent's file, whoever changed the file since. One rule
 //! for all of it: every place the value stands in is found ([`spots`]), and any of them counts
 //! unless a setting of the person's had the value there before it was released, or another
-//! release put it there. Only when there is no place at all is the value gone.
+//! release put it there. Only when there is no place at all is the value gone. Another value the
+//! library has for the secret counts the same: the person was faster and wrote it by hand.
 use super::{
     keep::{connection, Released},
-    known::{member, tokens, Known, Token},
+    known::{handle, member, tokens, Known, Token},
     spots::{replaced, spots, Spot},
     *,
 };
@@ -53,11 +54,14 @@ impl Apart {
 }
 
 /// What of the released values a file still has.
+#[derive(Default)]
 pub(super) struct Rest {
     /// The lines that keep the value in the file. None: it is gone.
     pub lines: Vec<usize>,
     /// Another connection that was released with the value; taking it back clears these lines.
     pub first: Option<String>,
+    /// The library had yet another value and nobody here can open it: it may be there.
+    pub closed: bool,
     pub apart: Apart,
 }
 
@@ -69,8 +73,14 @@ pub(crate) struct Unsure {
     how: How,
     /// The lines that hold one, counted from 1. Empty: nobody can tell.
     lines: Vec<usize>,
+    /// Those of the lines that have a value nobody released yet: the library has it since.
+    ahead: BTreeSet<usize>,
     /// Nothing on this machine says what the value was.
     unknown: bool,
+    /// As [`Rest::closed`].
+    closed: bool,
+    /// The connection is as it was written but for its value: it can be released as it stands.
+    again: bool,
     /// It stands outside the connection, and nothing on this machine says whether it was there
     /// before the release.
     guessed: bool,
@@ -109,12 +119,31 @@ impl Unsure {
             .map(|(node, name)| (node, name.as_str()))
     }
 
+    /// [`Rest::closed`].
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Somebody wrote another value of the secret where the released one was, and nothing else.
+    pub fn again(&self) -> bool {
+        self.again
+    }
+
+    /// Why nobody can look for the value.
+    fn blind(&self) -> &'static str {
+        match self.closed {
+            true => "这个密钥在知识库里重新加密过，可能换了值，本机现在解不开",
+            false => "写进去的那份副本不在了，知识库里的也解不开",
+        }
+    }
+
     /// Only the person can say that the value is gone: what they are asked then.
     pub fn asks(&self) -> Option<String> {
         self.unknown.then(|| {
             format!(
-                "本机查不了 {} 里还有没有密钥：写进去的那份副本不在了，知识库里的也解不开。请自己打开这个文件，确认已经删干净。确认以后只取消放行记录，不改文件",
-                self.path.display()
+                "本机查不了 {} 里还有没有密钥：{}。请自己打开这个文件，确认已经删干净。确认以后只取消放行记录，不改文件",
+                self.path.display(),
+                self.blind()
             )
         })
     }
@@ -122,20 +151,31 @@ impl Unsure {
     /// Where it is, what is known about it and what to do.
     pub fn words(&self) -> String {
         let place = format!("连接「{}」写在 {}", self.server, self.path.display());
-        let there = match self.lines.is_empty() {
-            true => "可能还有放行过的密钥".to_owned(),
-            false => format!(
-                "第 {} 行还有放行过的密钥",
-                numbers(&self.lines.iter().copied().collect())
-            ),
-        };
+        let lines = self.lines.iter();
+        let (ahead, old): (BTreeSet<usize>, BTreeSet<usize>) =
+            lines.partition(|line| self.ahead.contains(line));
+        let mut there = Vec::new();
+        if !old.is_empty() {
+            there.push(format!("第 {} 行还有放行过的密钥", numbers(&old)));
+        }
+        if !ahead.is_empty() {
+            let at = numbers(&ahead);
+            there.push(format!("第 {at} 行有这个密钥在知识库里换过的值"));
+        }
+        if there.is_empty() {
+            there.push(match self.closed {
+                true => "可能还有这个密钥".to_owned(),
+                false => "可能还有放行过的密钥".to_owned(),
+            });
+        }
+        let there = there.join("，");
         if let Some(e) = &self.error {
             return format!("{place}，里面{there}。{}", e.message);
         }
-        let (how, back) = match self.how {
-            How::Edited => ("被手工改过", "把这一条改回原样，或者"),
-            How::Unmanaged => ("已经不归 Continuo 管", ""),
-            How::Left => ("已经没有落点用它，但还留在文件里", ""),
+        let how = match self.how {
+            How::Edited => "被手工改过",
+            How::Unmanaged => "已经不归 Continuo 管",
+            How::Left => "已经没有落点用它，但还留在文件里",
             How::Unread => {
                 return format!("{place}，现在读不到这个文件，里面{there}。等能读到了再试一次");
             }
@@ -146,24 +186,36 @@ impl Unsure {
                 _ => how,
             };
             return format!(
-                "{place}，{how}，里面{there}，本机查不了：写进去的那份副本不在了，知识库里的也解不开。打开这个文件，确认密钥已经删干净，再收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {}）：只取消记录，不改文件",
+                "{place}，{how}，里面{there}，说不准，本机查不了：{}。打开这个文件，确认密钥已经删干净，再收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {}）：只取消记录，不改文件",
+                self.blind(),
                 self.readers.first().map_or("", String::as_str),
                 self.server
             );
         }
-        let what = match self.lines.is_empty() {
-            true => "整条删掉",
-            false => "删掉这几行里的密钥",
+        let perhaps = match self.guessed {
+            true => "（放行时留的副本不在了，分不清是不是你原来就有的）",
+            false => "",
+        };
+        let place = format!("{place}，{how}，{there}{perhaps}");
+        if self.again {
+            return format!(
+                "{place}。还要用就重新放行一次（命令行是 secret.grant），不用了就收回放行（secret.revoke），只去掉密钥，别的内容都留着"
+            );
+        }
+        let whole = self.named.is_some() || self.guessed;
+        let what = match (self.how == How::Edited, ahead.is_empty()) {
+            (true, false) if whole => {
+                "把这一条里别的改动改回去，就可以重新放行，密钥不用改；或者删掉这几行里的密钥"
+            }
+            (true, false) => "只留这一条自己用的那一份，别处的都删掉，就可以重新放行",
+            (true, true) => "把这一条改回原样，或者删掉这几行里的密钥",
+            _ => "删掉这几行里的密钥",
         };
         let first = match self.named.is_some() {
             true => "可以收回放行（命令行是 secret.revoke），只去掉密钥，别的内容都留着；也可以",
             false => "",
         };
-        let perhaps = match self.guessed {
-            true => "（放行时留的副本不在了，分不清是不是你原来就有的）",
-            false => "",
-        };
-        format!("{place}，{how}，{there}{perhaps}。{first}打开这个文件，{back}{what}")
+        format!("{place}。{first}打开这个文件，{what}")
     }
 
     /// Nothing is written over the edit. What `local.reclaim` offers leaves the secret there.
@@ -270,7 +322,10 @@ impl Released<'_> {
                 _ => How::Edited,
             },
             lines: Vec::new(),
+            ahead: BTreeSet::new(),
             unknown: false,
+            closed: false,
+            again: false,
             guessed: false,
             error: None,
             named: None,
@@ -356,7 +411,7 @@ impl Released<'_> {
         };
         let known = self.known(path, f);
         let seen = self.seen((path, &at), format, &text, &known.tokens);
-        if seen.rest.is_empty() && known.sure {
+        if seen.rest.is_empty() && known.sure && !known.closed {
             return Found::Nothing(seen.apart);
         }
         let shape = FileOp::StructKey {
@@ -367,15 +422,23 @@ impl Released<'_> {
         };
         unsure.error = transforms::unambiguous(&shape, Some(node)).err();
         unsure.unknown = seen.rest.is_empty();
+        unsure.closed = known.closed;
         let guessed = |(n, spot): &(usize, Spot)| known.tokens[*n].guessed && !spot.within(&at);
         unsure.guessed = seen.rest.iter().any(guessed);
         let lines: BTreeSet<usize> = seen.rest.iter().map(|(_, spot)| spot.line).collect();
         unsure.lines = lines.into_iter().collect();
+        let ahead = seen.rest.iter().filter(|(n, _)| known.tokens[*n].ahead);
+        unsure.ahead = ahead.map(|(_, spot)| spot.line).collect();
         // Without a landing there is no release left to take back.
         let known_ones = known.sure && !unsure.guessed;
         if let (Some(op), None, true) = (op, &unsure.error, known_ones) {
             unsure.named = names(op, format, node, &text, &known, seen.rest);
         }
+        unsure.again = unsure.how == How::Edited
+            && (unsure.named.as_ref()).is_some_and(|(named, _)| {
+                let member = member(format, &at, Some(named));
+                member.is_some_and(|(member, _)| written_as(&member.0, &known, f.sha256.as_ref()))
+            });
         unsure.apart = seen.apart;
         Found::Unsure(unsure)
     }
@@ -391,7 +454,7 @@ impl Released<'_> {
         after: Option<&NodeState>,
         more: &[(&FileOp, Option<&NodeState>)],
     ) -> Rest {
-        let (mut lines, mut apart) = (Vec::new(), Apart::default());
+        let mut out = Rest::default();
         if let (Some((format, at)), Some(after)) = (self.shape(path, f), text(after)) {
             let known = self.known(path, f);
             let mut all: Vec<Token> = Vec::new();
@@ -412,21 +475,32 @@ impl Released<'_> {
                 seen
             };
             let left = look(&after);
+            out.closed = known.closed;
             if !left.rest.is_empty() {
-                let now = text(now)
-                    .map(|now| look(&now).lines(&at))
-                    .unwrap_or_default();
-                let now = Some(now).filter(|now| !now.is_empty());
-                let now = now.unwrap_or_else(|| left.lines(&at));
-                lines = now.into_iter().collect();
+                let now = text(now).map(|now| look(&now));
+                let now = now.filter(|now| !now.rest.is_empty());
+                let seen = now.as_ref().unwrap_or(&left);
+                out.lines = seen.lines(&at).into_iter().collect();
             }
-            apart = left.apart;
+            out.apart = left.apart;
         }
-        let first = self.first(path, f, now, &lines);
-        Rest {
-            lines,
-            first,
-            apart,
+        out.first = self.first(path, f, now, &out.lines);
+        out
+    }
+
+    /// `op` stands in `node` as it was written: the lines beside it that have a value of `f` as
+    /// well, whoever put it there. Taking the release back does not clear those.
+    pub fn beside(&self, path: &Path, f: &Fragment, node: Option<&NodeState>) -> Vec<usize> {
+        let Some(op) = self.op(path, f) else {
+            return Vec::new();
+        };
+        match transforms::materialize(&op.op, node) {
+            Ok(named) => {
+                let named = private::Node(named);
+                let more = [(&op.op, node)];
+                self.rest(path, f, node, named.0.as_ref(), &more).lines
+            }
+            Err(_) => Vec::new(),
         }
     }
 
@@ -470,6 +544,15 @@ impl Released<'_> {
                 }
             }
         }
+        let inside = |spot: &Spot, all: &[Spot]| {
+            let (from, to) = (spot.range.start, spot.range.end);
+            let longer = |s: &Spot| s.range.len() > spot.range.len();
+            all.iter()
+                .any(|s| longer(s) && s.range.start <= from && to <= s.range.end)
+        };
+        // A part of another value of the same connection is that one.
+        let all: Vec<Spot> = out.rest.iter().map(|(_, spot)| spot.clone()).collect();
+        out.rest.retain(|(_, spot)| !inside(spot, &all));
         out
     }
 
@@ -510,18 +593,22 @@ fn names(
     rest.sort_by_key(|(_, spot)| spot.range.start);
     let apart = |two: &[(usize, Spot)]| two[0].1.range.end <= two[1].1.range.start;
     let read = |spot: &Spot| !spot.keys.is_empty() && spot.keys.iter().all(|key| !key.name);
-    let once = |(n, token): (usize, &Token)| {
-        let here = rest.iter().filter(|(of, _)| *of == n).count();
+    // Whichever of its values it is, a secret is in no more places than the connection has it.
+    let once = |token: &Token| {
+        let here = rest
+            .iter()
+            .filter(|(of, _)| known.tokens[*of].name == token.name);
+        let here = here.count();
         here == 0 || here <= token.times && !token.name.is_empty()
     };
     if !rest.windows(2).all(apart)
         || !rest.iter().all(|(_, spot)| read(spot))
-        || !known.tokens.iter().enumerate().all(once)
+        || !known.tokens.iter().all(once)
     {
         return None;
     }
     let ranges: Vec<_> = rest.iter().map(|(_, spot)| spot.range.clone()).collect();
-    let name = |n: usize| format!("${{secret:{}}}", known.tokens[rest[n].0].name);
+    let name = |n: usize| handle(&known.tokens[rest[n].0].name);
     let after = replaced(text, &ranges, name);
     // Read again it says what it said, with names where the values were.
     let mark = |n: usize| format!("continuoname{n}z");
@@ -540,6 +627,31 @@ fn names(
     let node = NodeState::file_mode(after.as_bytes().to_vec(), mode);
     let symbolic = transforms::structured::canonical_digest(value).ok()?;
     Some((node, symbolic))
+}
+
+/// `named`, with one of the values each secret had in the place of its name, is what has the
+/// digest `sha256`: nobody changed more than the value.
+fn written_as(named: &Value, known: &Known, sha256: Option<&String>) -> bool {
+    /// More ways than this to put them together are not tried.
+    const WAYS: usize = 256;
+    let mut all = vec![private::Json(named.clone())];
+    for id in secret_ids(named) {
+        let values: Vec<&Token> = known.tokens.iter().filter(|t| t.name == id).collect();
+        if all.len() * values.len() > WAYS {
+            return false;
+        }
+        let with = |one: &private::Json, token: &&Token| {
+            let mut one = private::Json(one.0.clone());
+            renamed(&mut one.0, &handle(&id), &token.text);
+            one
+        };
+        let next = all
+            .iter()
+            .flat_map(|one| values.iter().map(move |t| with(one, t)));
+        all = next.collect();
+    }
+    let digest = |one: &private::Json| transforms::structured::canonical_digest(&one.0).ok();
+    sha256.is_some() && all.iter().any(|one| digest(one).as_ref() == sha256)
 }
 
 fn renamed(node: &mut Value, value: &str, name: &str) {

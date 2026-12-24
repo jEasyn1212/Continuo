@@ -90,8 +90,25 @@ impl Releases {
                     (targets, There::Leaves(words))
                 }
                 Found::Standing(targets) => {
+                    // The person may have written the next value somewhere else meanwhile.
+                    let lapsed = targets.iter().any(|t| {
+                        let mut uses = counts.iter().flatten();
+                        uses.any(|((id, e, _), counts)| id == t && e == &entry && !counts)
+                    });
+                    let beside = match (&node, lapsed || counts.is_none()) {
+                        (Ok(node), true) => released.beside(&path, &f, node.as_ref()),
+                        _ => Vec::new(),
+                    };
+                    let beside: Vec<String> = beside.iter().map(usize::to_string).collect();
+                    let beside = match beside.is_empty() {
+                        true => String::new(),
+                        false => format!(
+                            "；第 {} 行另有一份，放行和收回都不动它，打开这个文件把那一份删掉",
+                            beside.join("、")
+                        ),
+                    };
                     let words = format!(
-                        "连接「{entry}」写在 {}，以前的放行已经不算数，但密钥还在里面。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
+                        "连接「{entry}」写在 {}，以前的放行已经不算数：换了布局、密钥发布了新值，或者连接、程序、读它的 agent 有了变化。重新放行之前，原来的密钥还在里面{beside}。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
                         path.display()
                     );
                     (targets, There::Whole(words))

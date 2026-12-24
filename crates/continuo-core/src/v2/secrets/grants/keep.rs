@@ -7,7 +7,7 @@ use crate::v2::{
     contract::{EntryKind, FieldRule, LocalPaths, Ownership, Plan, Receipt},
 };
 use found::{numbers, Apart, Rest};
-use known::Known;
+use known::{Known, Library};
 use std::cell::OnceCell;
 
 /// The files with settings each landing on this machine reads.
@@ -57,6 +57,8 @@ pub(crate) struct Released<'a> {
     receipts: OnceCell<Vec<Receipt>>,
     fields: OnceCell<Vec<FieldRule>>,
     here: OnceCell<Vec<(PathBuf, Fragment)>>,
+    /// Opened once: each time asks for the key of this device.
+    pub(super) library: OnceCell<Option<Library<'a>>>,
     /// By file and member.
     pub(super) known: RefCell<BTreeMap<(PathBuf, Option<String>), Rc<Known>>>,
 }
@@ -76,6 +78,7 @@ impl<'a> Released<'a> {
             receipts: OnceCell::new(),
             fields: OnceCell::new(),
             here: OnceCell::new(),
+            library: OnceCell::new(),
             known: RefCell::default(),
         }
     }
@@ -581,7 +584,7 @@ impl Keep<'_> {
         let rest = self
             .released
             .rest(path, f, node.as_ref(), named.as_ref(), &more);
-        if !rest.lines.is_empty() {
+        if !rest.lines.is_empty() || rest.closed {
             stuck(remains(path, server, &rest), kept);
             return Ok(());
         }
@@ -676,7 +679,8 @@ impl Keep<'_> {
         let rest = self.released.rest(&place.path, f, now, after, &more);
         let readers: Vec<&str> = place.readers.iter().map(String::as_str).collect();
         let arriving = self.arriving(&place.path, &readers);
-        if !rest.lines.is_empty() {
+        // Who reads the file already loses nothing by what nobody can look for.
+        if !rest.lines.is_empty() || rest.closed && !arriving.is_empty() {
             kept.left.push(Left {
                 path: place.path.clone(),
                 error: remains(&place.path, &place.server, &rest),
@@ -843,19 +847,32 @@ pub(super) fn says_where(e: &crate::Error) -> bool {
     details.is_some_and(|d| d["reason"] == REMAINS)
 }
 
+/// Why the value of `server` is not taken out, or why nobody can say that it is.
 pub(super) fn remains(path: &Path, server: &str, rest: &Rest) -> crate::Error {
+    let file = path.display();
+    let details = json!({
+        "reason": REMAINS, "path": path, "entry": server, "lines": rest.lines,
+    });
+    if rest.lines.is_empty() {
+        return Code::Blocked
+            .err(format!(
+                "连接「{server}」写在 {file}。{CLOSED}。等能解开了再试一次；或者自己打开这个文件，确认没有以后收回放行（命令行是 secret.revoke）"
+            ))
+            .details(details);
+    }
     let at = numbers(&rest.lines.iter().copied().collect());
-    let path_text = path.display();
     let first = rest.first.as_ref();
     let first = first.map_or(String::new(), |other| format!("；或者先收回「{other}」"));
     Code::Blocked
         .err(format!(
-            "连接「{server}」的密钥收不回来：{path_text} 第 {at} 行另有一份同样的内容，所以没有写。打开这个文件，把那一份删掉，再试一次{first}"
+            "连接「{server}」的密钥收不回来，所以没有写 {file}：第 {at} 行另有一份同样的内容，打开这个文件，把那一份删掉，再试一次{first}"
         ))
-        .details(json!({
-            "reason": REMAINS, "path": path, "entry": server, "lines": rest.lines,
-        }))
+        .details(details)
 }
+
+/// What is said where the library had another value that this device cannot open.
+pub(super) const CLOSED: &str =
+    "这个密钥在知识库里重新加密过，可能换了值，本机现在解不开，说不准文件里还有没有手写的那个值";
 
 /// The values that stand where `named` has the name of a secret, each with that name; without
 /// one when the text around it is not what it was.
