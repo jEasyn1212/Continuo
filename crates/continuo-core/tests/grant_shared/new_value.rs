@@ -47,14 +47,14 @@ enum Place {
 
 /// The whole home, to begin again from. Directories stay the ones they are: this machine
 /// approved its repository by that, too.
-struct Kept(TempDir);
+pub(super) struct Kept(TempDir);
 impl Kept {
-    fn of(desk: &Desk) -> Self {
+    pub(super) fn of(desk: &Desk) -> Self {
         let kept = tempfile::tempdir().unwrap();
         same(&desk.d.home, kept.path());
         Self(kept)
     }
-    fn back(&self, desk: &Desk) {
+    pub(super) fn back(&self, desk: &Desk) {
         same(self.0.path(), &desk.d.home);
     }
 }

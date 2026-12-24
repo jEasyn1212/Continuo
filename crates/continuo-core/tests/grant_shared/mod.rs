@@ -6,6 +6,7 @@ mod alike;
 mod by_hand;
 mod edited;
 mod known;
+mod left;
 mod new_value;
 mod same_secret;
 mod taken_back;

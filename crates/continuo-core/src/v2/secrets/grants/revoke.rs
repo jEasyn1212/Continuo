@@ -81,16 +81,21 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if servers.len() > 1 {
         return Err(ambiguous(servers));
     }
-    // Of two files with it, one that still has the value goes first.
     let look = |path: &Path, f: &Fragment| {
         let before = verify::read_node(ctx.env.guard(), path);
         let found = released.found(path, f, &before);
         (before, found)
     };
-    let has = |(path, f, _): &&(&PathBuf, &Fragment, String)| {
-        !matches!(look(path, f).1, Found::Nothing(_))
+    // Of two files with it, one no landing uses goes first, then one that still has the value.
+    // One nobody can do anything about now is in nobody's way.
+    let rank = |(path, f, _): &&(&PathBuf, &Fragment, String)| match look(path, f).1 {
+        Found::Unsure(it) if it.left() && it.named().is_some() => 0,
+        Found::Standing(_) => 1,
+        Found::Unsure(it) if it.named().is_some() || it.asks().is_some() => 1,
+        Found::Unsure(_) => 2,
+        Found::Nothing(_) => 3,
     };
-    let Some((path, f, name)) = all.iter().find(has).or_else(|| all.first()).cloned() else {
+    let Some((path, f, name)) = all.iter().min_by_key(rank).cloned() else {
         return Err(Code::NotFound.err("这个密钥没有放行给这个落点"));
     };
     let pointer = f.locator.clone().unwrap_or_default();
@@ -121,6 +126,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut written_once = evidence;
     let mut apart = Vec::new();
     let mut closed = false;
+    let behind = matches!(&found, Found::Unsure(unsure) if unsure.left());
     let (after, named, said) = match (swap, found) {
         (Some((op, after, named)), _) => {
             written_once = holds(&op.op, node);
@@ -147,13 +153,17 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 apart = unsure.apart().words();
                 closed = unsure.closed();
                 let mut said = format!(
-                    "修改 {written}：只把第 {} 行里的密钥换回它的名字。这一条的其他内容不是 Continuo 写的，都留着",
-                    numbers(&unsure.lines().iter().copied().collect())
+                    "修改 {written}：只把第 {} 行里的密钥换回它的名字。{}",
+                    numbers(&unsure.lines().iter().copied().collect()),
+                    match unsure.whole() {
+                        true => "这一条的其他内容都留着",
+                        false => "这一条的其他内容不是 Continuo 写的，都留着",
+                    }
                 );
                 for words in &apart {
                     said = format!("{said}；{words}");
                 }
-                (Some(after.clone()), Some(named.to_owned()), said)
+                (Some(after.clone()), named.cloned(), said)
             }
             (None, None) => return Err(unsure.error()),
         },
@@ -178,7 +188,8 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
         let mut fragments = fragments.clone();
         let mut mine = fragments.iter_mut();
-        if let Some(g) = mine.find(|g| g.locator == f.locator && g.sha256.is_some()) {
+        let mine = mine.find(|g| g.locator == f.locator && g.sha256.is_some());
+        if let (Some(g), Some(_)) = (mine, &named) {
             g.sha256.clone_from(&named);
         }
         FileChange {
@@ -222,8 +233,10 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             others.join("、")
         ));
     }
-    let used = landing.map(|l| secret_ids(&landing_fields(l, &name)));
-    let used = used.unwrap_or_default();
+    let used = match behind {
+        true => released.secrets(path, f),
+        false => landing.map_or_else(BTreeSet::new, |l| secret_ids(&landing_fields(l, &name))),
+    };
     if used.len() > 1 {
         let used: Vec<&str> = used.iter().map(String::as_str).collect();
         summary.push(format!("这个连接用到的密钥一起收回：{}", used.join("、")));
@@ -231,7 +244,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if closed {
         summary.push(format!("{CLOSED}。请自己打开这个文件看一遍"));
     }
-    if takes(&name) {
+    if takes(&name) && !behind {
         summary.push(format!(
             "重新放行以前，这几个落点用不了这个连接：{}",
             all.join("、")

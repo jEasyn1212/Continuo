@@ -23,6 +23,8 @@ pub(super) struct Releases {
     counts: Option<BTreeMap<Use, bool>>,
     /// (landing, connection) → what its file still has.
     found: BTreeMap<(String, String), There>,
+    /// The same of a file the landing used before, while it has the connection somewhere else.
+    behind: BTreeMap<(String, String), BTreeSet<String>>,
     /// Uses that are over, with something of them still in a file.
     over: BTreeSet<Use>,
     /// A write was cut off and nobody finished it yet: nothing on record is certain. What to do.
@@ -76,6 +78,7 @@ impl Releases {
             all.any(|m| &m.id == entry)
         };
         let (mut found, mut over) = (BTreeMap::new(), BTreeSet::new());
+        let mut behind: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for (path, f) in released.places(&owned) {
             let Some(entry) = grants::connection(&f) else {
                 continue;
@@ -119,7 +122,20 @@ impl Releases {
                     );
                     (targets, There::Whole(words))
                 }
-                Found::Unsure(unsure) => (f.readers.clone(), There::Unsure(unsure.words())),
+                Found::Unsure(unsure) => {
+                    let mut targets = f.readers.clone();
+                    if unsure.left() {
+                        targets.retain(|target| {
+                            let elsewhere = takes(target, &entry);
+                            if elsewhere {
+                                let key = (target.clone(), entry.clone());
+                                behind.entry(key).or_default().insert(unsure.words());
+                            }
+                            !elsewhere
+                        });
+                    }
+                    (targets, There::Unsure(unsure.words()))
+                }
             };
             for target in targets.iter().filter(|target| !takes(target, &entry)) {
                 let ids = released.secrets(&path, &f).into_iter();
@@ -136,6 +152,7 @@ impl Releases {
         Ok(Self {
             counts,
             found,
+            behind,
             over,
             unfinished,
         })
@@ -155,18 +172,27 @@ impl Releases {
         if let Some(what) = &self.unfinished {
             return ("unknown", vec![what.as_str()]);
         }
-        let there = self.found.get(&(key.0.clone(), key.1.clone()));
+        let at = (key.0.clone(), key.1.clone());
+        let there = self.found.get(&at);
         let counts = match frozen {
             true => Some(false),
             false => self.counts(key),
         };
-        match (counts, there) {
+        let (status, mut words): (_, Vec<&str>) = match (counts, there) {
             (Some(true), _) => ("granted", vec![]),
             (_, Some(There::Unsure(words) | There::Leaves(words))) => ("unknown", vec![words]),
             (Some(false), Some(There::Whole(words))) => ("lapsed", vec![words]),
             (Some(false), None) => ("pending", vec![]),
             (None, _) => ("unknown", vec![]),
-        }
+        };
+        words.extend(
+            self.behind
+                .get(&at)
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        );
+        (status, words)
     }
 
     /// What was released for a landing that left or gave the connection up, until it is gone.
@@ -189,5 +215,12 @@ impl Releases {
             }
         })
         .collect()
+    }
+
+    /// The same about the files `target` had them in before it went to another directory.
+    pub fn behind(&self, target: &str) -> BTreeSet<(&str, &str)> {
+        let mine = self.behind.iter().filter(|((id, _), _)| id == target);
+        mine.flat_map(|((_, entry), all)| all.iter().map(|w| (entry.as_str(), w.as_str())))
+            .collect()
     }
 }

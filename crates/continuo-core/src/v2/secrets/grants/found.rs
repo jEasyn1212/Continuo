@@ -72,8 +72,13 @@ pub(super) struct Rest {
 pub(crate) struct Unsure {
     path: PathBuf,
     server: String,
-    readers: Vec<String>,
+    /// A landing it was released for.
+    target: String,
     how: How,
+    /// No landing takes the connection from this file any more.
+    left: bool,
+    /// The connection is as this machine wrote it last.
+    whole: bool,
     /// The lines that hold one, counted from 1. Empty: nobody can tell.
     lines: Vec<usize>,
     /// Those of the lines that have a value nobody released yet: the library has it since.
@@ -92,8 +97,9 @@ pub(crate) struct Unsure {
     /// What keeps the file from being read, for the person to mend.
     error: Option<crate::Error>,
     /// The file with names where the values were, when each of them is accounted for, and the
-    /// digest of the connection as the library has it.
-    named: Option<(NodeState, String)>,
+    /// digest to record for the connection then: as the library has it, or where nobody takes it
+    /// here any more, as it stands. None: its record stays.
+    named: Option<(NodeState, Option<String>)>,
     apart: Apart,
 }
 
@@ -103,7 +109,7 @@ enum How {
     Edited,
     /// The person took it out of Continuo's hands.
     Unmanaged,
-    /// The landing that had it left, and it stayed.
+    /// The landing that had it here left, went to another directory or gave it up, and it stayed.
     Left,
     /// The file cannot be read now.
     Unread,
@@ -118,10 +124,20 @@ impl Unsure {
         &self.apart
     }
 
-    pub fn named(&self) -> Option<(&NodeState, &str)> {
+    pub fn named(&self) -> Option<(&NodeState, Option<&String>)> {
         self.named
             .as_ref()
-            .map(|(node, name)| (node, name.as_str()))
+            .map(|(node, name)| (node, name.as_ref()))
+    }
+
+    /// No landing takes the connection from this file any more.
+    pub fn left(&self) -> bool {
+        self.left
+    }
+
+    /// The connection is as this machine wrote it last.
+    pub fn whole(&self) -> bool {
+        self.whole
     }
 
     /// [`Rest::closed`].
@@ -195,7 +211,7 @@ impl Unsure {
             return format!(
                 "{place}，{how}，里面{there}，说不准，本机查不了：{}。打开这个文件，确认密钥已经删干净，再收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {}）：只取消记录，不改文件",
                 self.blind(),
-                self.readers.first().map_or("", String::as_str),
+                self.target,
                 self.server
             );
         }
@@ -221,9 +237,26 @@ impl Unsure {
             (true, true) => "把这一条改回原样，或者删掉这几行里的密钥",
             _ => "删掉这几行里的密钥",
         };
-        let first = match self.named.is_some() {
-            true => "可以收回放行（命令行是 secret.revoke），只去掉密钥，别的内容都留着；也可以",
-            false => "",
+        let first = match (self.named.is_some(), self.how == How::Left) {
+            (true, true) => {
+                // Nobody sees this landing in the layout any more: it is named here.
+                let all = match self.whole {
+                    true => format!(
+                        "想连这一条一起拿掉，就对落点 {} 再写入一次（命令行是 local.apply）；",
+                        self.target
+                    ),
+                    false => String::new(),
+                };
+                format!(
+                    "可以直接收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {}），只去掉密钥，别的内容都留着；{all}也可以",
+                    self.target, self.server
+                )
+            }
+            (true, false) => {
+                "可以收回放行（命令行是 secret.revoke），只去掉密钥，别的内容都留着；也可以"
+                    .to_owned()
+            }
+            (false, _) => String::new(),
         };
         format!("{place}。{first}打开这个文件，{what}")
     }
@@ -334,10 +367,14 @@ impl Released<'_> {
             return Found::Nothing(Apart::default());
         };
         let op = self.op(path, f);
+        let mut all = f.readers.iter();
+        let target = all.find(|r| self.evidence(r, &server).is_some());
         let mut unsure = Unsure {
             path: path.to_owned(),
+            target: target.cloned().unwrap_or_default(),
             server,
-            readers: f.readers.clone(),
+            left: op.is_none(),
+            whole: false,
             how: match (&op, &f.sha256) {
                 (None, _) => How::Left,
                 (_, None) => How::Unmanaged,
@@ -453,10 +490,24 @@ impl Released<'_> {
         let ahead = seen.rest.iter().filter(|(n, _)| known.tokens[*n].ahead);
         unsure.ahead = ahead.map(|(_, spot)| spot.line).collect();
         unsure.longer = seen.longer;
-        // Without a landing there is no release left to take back.
+        let now = member(format, &at, Some(node));
+        unsure.whole = f.sha256.is_some() && now.map(|(_, sha256)| sha256) == f.sha256;
         let known_ones = known.sure && !unsure.guessed && unsure.longer.is_empty();
-        if let (Some(op), None, true) = (op, &unsure.error, known_ones) {
-            unsure.named = names(op, format, node, &text, &known, seen.rest);
+        if unsure.error.is_none() && known_ones {
+            let after = names(format, node, &text, &known, seen.rest);
+            unsure.named = after.map(|after| {
+                let sha256 = match op {
+                    Some(FileOp::StructKey { value, .. }) => value
+                        .as_ref()
+                        .and_then(|v| transforms::structured::canonical_digest(v).ok()),
+                    // Nobody says any more how it is written with names: the file does.
+                    _ => {
+                        let stands = member(format, &at, Some(&after)).filter(|_| unsure.whole);
+                        stands.map(|(_, sha256)| sha256)
+                    }
+                };
+                (after, sha256)
+            });
         }
         unsure.again = unsure.how == How::Edited
             && (unsure.named.as_ref()).is_some_and(|(named, _)| {
@@ -629,23 +680,15 @@ impl Released<'_> {
     }
 }
 
-/// The file with the name of each value where `rest` has it, and the digest of the connection
-/// as `op` has it. `None` when somebody may take something else for the value, or it stands where
-/// nobody reads it.
+/// The file with the name of each value where `rest` has it. `None` when somebody may take
+/// something else for the value, or it stands where nobody reads it.
 fn names(
-    op: &FileOp,
     format: StructFormat,
     node: &NodeState,
     text: &str,
     known: &Known,
     mut rest: Vec<(usize, Spot)>,
-) -> Option<(NodeState, String)> {
-    let FileOp::StructKey {
-        value: Some(value), ..
-    } = op
-    else {
-        return None;
-    };
+) -> Option<NodeState> {
     rest.sort_by_key(|(_, spot)| spot.range.start);
     let apart = |two: &[(usize, Spot)]| two[0].1.range.end <= two[1].1.range.start;
     let read = |spot: &Spot| !spot.keys.is_empty() && spot.keys.iter().all(|key| !key.name);
@@ -679,10 +722,10 @@ fn names(
     if parse(&after)?.0 != wanted.0 {
         return None;
     }
-    let mode = node.mode()?;
-    let node = NodeState::file_mode(after.as_bytes().to_vec(), mode);
-    let symbolic = transforms::structured::canonical_digest(value).ok()?;
-    Some((node, symbolic))
+    Some(NodeState::file_mode(
+        after.as_bytes().to_vec(),
+        node.mode()?,
+    ))
 }
 
 /// `named`, with one of the values each secret had in the place of its name, is what has the

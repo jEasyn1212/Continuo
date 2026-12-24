@@ -163,9 +163,14 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         true => None,
         false => Some(Releases::load(ctx.env, &ledger)?),
     };
-    // What a person has to do about the secrets in the files of a landing.
+    // What a person has to do about the secrets in the files of a landing, and in those it had
+    // before.
     let secrets = |target: &str| -> Vec<String> {
         let steps = releases.iter().flat_map(|r| r.steps(&ledger, target));
+        steps.map(|(_, words)| words.to_owned()).collect()
+    };
+    let secrets_behind = |target: &str| -> Vec<String> {
+        let steps = releases.iter().flat_map(|r| r.behind(target));
         steps.map(|(_, words)| words.to_owned()).collect()
     };
     let mut rows = Vec::new();
@@ -190,6 +195,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             // What keeps the file from being read is in there too.
             steps.retain(|said| !words.contains(said.as_str()));
             steps.insert(words);
+        }
+        if behind.iter().all(|l| l.place.target.id != target.id) {
+            steps.extend(secrets_behind(&target.id));
         }
         let mut row = json!({
             "target": target.id,
@@ -218,7 +226,10 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         let steps = row["manual_steps"].as_array_mut();
         // One landing may have left several places.
         if let Some(steps) = steps.filter(|_| told.insert(target.clone())) {
-            steps.extend(secrets(&target).into_iter().map(Value::from));
+            let here = inputs.pairs.iter().any(|(_, t)| t.id == target);
+            let mut words = secrets_behind(&target);
+            words.extend((!here).then(|| secrets(&target)).into_iter().flatten());
+            steps.extend(words.into_iter().map(Value::from));
         }
     }
     let mut out = json!({"targets": rows, "unavailable": unavailable, "left": left});

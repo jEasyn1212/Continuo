@@ -1048,11 +1048,13 @@ pub(super) fn plan(ctx: &Ctx, params: &Value) -> Result<Value> {
     let ledger = effective_ops::ledger(ctx.env)?;
     if !ledger.released.is_empty() {
         let releases = Releases::load(ctx.env, &ledger)?;
-        for (entry, words) in releases.steps(&ledger, &planned.resolved.target.id) {
+        let target = &planned.resolved.target.id;
+        let steps = releases.steps(&ledger, target);
+        for (entry, words) in steps.union(&releases.behind(target)) {
             // What this takes back itself says what comes after it.
             let said = format!("连接「{entry}」");
             if !planned.withdrawn.iter().any(|step| step.contains(&said)) {
-                preview.manual_steps.push(words.to_owned());
+                preview.manual_steps.push((*words).to_owned());
             }
         }
     }
