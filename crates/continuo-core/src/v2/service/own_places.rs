@@ -40,14 +40,19 @@ pub(super) struct Row {
     items: BTreeSet<String>,
     /// It was the library's until the person gave it back.
     returned: bool,
+    /// Something there has to change first, as `why` says.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stuck: bool,
     state: State,
     why: String,
     next: &'static str,
 }
 
 impl Row {
-    fn new(place: Place, returned: bool, why: String, state: State) -> Self {
+    fn new(place: Place, returned: bool, stuck: bool, why: String, state: State) -> Self {
         let next = match state {
+            State::Waiting if stuck => "do what `why` says, then sync.run; or sync.decide with revoke leaves it to the agent",
+            State::Found if stuck => "do what `why` says, then sync.run",
             State::Waiting => "sync.decide with accept puts the library's version there, with revoke leaves it to the agent",
             State::Declined => "local.apply puts the library's version there after a confirmation; sync.unpin has the next sync.run ask again",
             State::Found => "sync.run lists it in sync.held; local.apply puts the library's version there after a confirmation",
@@ -57,6 +62,7 @@ impl Row {
             locator: place.1,
             items: BTreeSet::new(),
             returned,
+            stuck,
             state,
             why,
             next,
@@ -78,6 +84,7 @@ pub(super) fn rows(
                 path,
                 locator,
                 returned,
+                stuck,
             } = reason
             else {
                 continue;
@@ -87,7 +94,7 @@ pub(super) fn rows(
             let said = said.find(|e| e.kind == EffectKind::Takeover && e.path.as_deref() == at);
             let why = said.map(|e| e.detail.clone()).unwrap_or_default();
             let place = (path.clone(), locator.clone());
-            let row = Row::new(place.clone(), *returned, why, State::Waiting);
+            let row = Row::new(place.clone(), *returned, *stuck, why, State::Waiting);
             let row = out.entry(place).or_insert(row);
             row.items.insert(h.key.to_string());
         }
@@ -102,7 +109,8 @@ pub(super) fn rows(
         } else {
             State::Found
         };
-        let mut row = Row::new(own.place.clone(), own.returned, own.words(), state);
+        let stuck = own.is_stuck();
+        let mut row = Row::new(own.place.clone(), own.returned, stuck, own.words(), state);
         row.items = keys.iter().map(ToString::to_string).collect();
         out.insert(own.place, row);
     }
@@ -143,5 +151,6 @@ fn found(
     let declined = sync::declined(ledger)?;
     let declined = |src: &FragmentSource| keys(target, src).iter().any(|k| declined.contains(k));
     let (returned, view) = (own::returned(&receipts), view.materializer());
-    own::find(&plan.ops, &skills, &owned, &returned, declined, &view)
+    let (agent, ops) = (&instance.agent, &plan.ops);
+    own::find(agent, ops, &skills, &owned, &returned, declined, &view)
 }

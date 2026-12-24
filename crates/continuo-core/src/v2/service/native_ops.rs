@@ -661,6 +661,7 @@ fn materialize(
     let (mut claimed, mut left_out) = (Vec::new(), Vec::new());
     let returned = own::returned(&receipts);
     let own = own::find(
+        &instance.agent,
         &plan.ops,
         &skills,
         &owned,

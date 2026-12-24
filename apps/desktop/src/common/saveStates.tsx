@@ -49,6 +49,8 @@ export interface OwnPlace {
   items: string[];
   /** The person gave it back to the agent. */
   returned: boolean;
+  /** Something there has to change first; `why` says what. */
+  stuck?: boolean;
   /** `declined`: the person chose the agent's; `found`: no round looked at it since. */
   state: "waiting" | "declined" | "found";
   /** One sentence, ready to be shown. */

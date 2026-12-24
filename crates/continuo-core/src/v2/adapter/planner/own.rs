@@ -6,7 +6,10 @@
 //! only that place waits, and everything else of the landing goes on. When the person says the
 //! library's version goes there, [`claim`] has the planner take what is there for something this
 //! machine may replace: it is backed up whole like everything else that is written.
-use super::PhysicalPaths;
+use super::{
+    stuck::{self, Stuck},
+    PhysicalPaths,
+};
 use crate::{
     v2::{
         adapter::{
@@ -18,6 +21,7 @@ use crate::{
             FragmentSource, NodeState, Ownership, PlanOp, Receipt, ResolvedSkill, SkillInstall,
         },
         effects::Reason,
+        takeover::agent_name,
         writer::Writer,
     },
     Error, Result,
@@ -42,10 +46,10 @@ pub struct Own {
     pub returned: bool,
     /// A package goes there: its directory is replaced with everything in it.
     package: bool,
-    /// The package is installed as a directory of its own.
-    copied: bool,
-    /// The markers there cannot be told apart, so nothing can replace just the region.
-    unclear: bool,
+    /// Nothing can replace it as it is, whoever agrees.
+    stuck: Option<Stuck>,
+    /// The agent whose place it is, as the person knows it.
+    agent: String,
 }
 
 /// Places a revert took from this machine, and that nothing here wrote since.
@@ -78,8 +82,10 @@ fn recorded(owned: &Ownership, (path, at): &Place) -> bool {
 
 /// The places of `ops` that hold something without a record here, or that `kept` names.
 /// `skills` are the packages of the same landing: a file of one that was installed as a copy
-/// may be the agent's own too.
+/// may be the agent's own too. `agent` is whose landing it is. A place that cannot be looked at
+/// is one that waits, too: it stops nothing else.
 pub fn find(
+    agent: &str,
     ops: &[PlanOp],
     skills: &[ResolvedSkill],
     owned: &Ownership,
@@ -88,6 +94,7 @@ pub fn find(
     view: &MaterializeView<'_>,
 ) -> Result<Vec<Own>> {
     let paths = PhysicalPaths::from_fs();
+    let agent = agent_name(agent);
     let mut out = Vec::new();
     for PlanOp { op, sources } in ops {
         if matches!(
@@ -101,55 +108,67 @@ pub fn find(
         let place = (path.clone(), op.locator());
         if recorded(owned, &place) {
             // Behind a link of its own that becomes a folder now is only what it leads to.
-            let files = match view.node(&path)? {
-                Some(node) if node.is_dir() => files(&op, sources, skills),
+            let files = match view.node(&path) {
+                Ok(Some(node)) if node.is_dir() => files(&op, sources, skills),
+                // What of ours cannot be looked at is for whoever compares it with the record.
                 _ => BTreeSet::new(),
             };
-            for file in files {
-                let place = (path.join(&file), None);
+            for file in &files {
+                let place = (path.join(file), None);
                 if recorded(owned, &place) {
                     continue;
                 }
-                if let Some(node) = view.node(&place.0)? {
-                    out.push(Own {
-                        returned: returned.contains(&place),
-                        place,
-                        sources: sources.clone(),
-                        sha256: Some(node.sha256()),
-                        package: false,
-                        copied: false,
-                        unclear: false,
-                    });
-                }
+                let folder = files.iter().any(|f| f != file && f.starts_with(file));
+                let (sha256, stuck) = match view.node(&place.0) {
+                    Ok(None) => continue,
+                    Ok(Some(node)) => {
+                        let stuck = match node.is_dir() {
+                            true if !folder => Some(Stuck::Folder(place.0.clone())),
+                            _ => stuck::returns(&place.0, folder.then_some(&NOTHING), view),
+                        };
+                        (Some(node.sha256()), stuck)
+                    }
+                    Err(e) => (None, Some(stuck::unread(&place.0, &e))),
+                };
+                out.push(Own {
+                    returned: returned.contains(&place),
+                    place,
+                    sources: sources.clone(),
+                    sha256,
+                    package: false,
+                    stuck,
+                    agent: agent.clone(),
+                });
             }
             continue;
         }
-        let digest = view
-            .current(&op)
-            .and_then(|node| transforms::fragment_sha256(&op, node.as_ref()));
-        let (sha256, unclear) = match digest {
-            Ok(sha256) => (sha256, false),
-            // Which of several marks is the region: nobody can say.
-            Err(e) if matches!(op, FileOp::MarkedBlock { .. }) && !Code::OutOfScope.is(&e) => {
-                (None, true)
+        let package = matches!(op, FileOp::Symlink { .. } | FileOp::Dir { .. });
+        let (sha256, stuck) = match stuck::look(&op, view) {
+            Ok(Some(sha256)) if place.1.is_none() => {
+                let files = matches!(op, FileOp::Dir { .. }).then(|| files(&op, sources, skills));
+                let stuck = stuck::returns(&path, files.as_ref(), view);
+                (Some(sha256), stuck)
             }
-            Err(e) => return Err(e),
+            Ok(sha256) => (sha256, None),
+            Err(stuck) => (None, Some(stuck)),
         };
         let returned = returned.contains(&place);
-        if sha256.is_some() || unclear || returned || sources.iter().any(&kept) {
+        if sha256.is_some() || stuck.is_some() || returned || sources.iter().any(&kept) {
             out.push(Own {
                 place,
                 sources: sources.clone(),
                 sha256,
                 returned,
-                package: matches!(op, FileOp::Symlink { .. } | FileOp::Dir { .. }),
-                copied: matches!(op, FileOp::Dir { .. }),
-                unclear,
+                package,
+                stuck,
+                agent: agent.clone(),
             });
         }
     }
     Ok(out)
 }
+
+static NOTHING: BTreeSet<PathBuf> = BTreeSet::new();
 
 /// The files, and the folders they are in, `op` installs below its path.
 fn files(op: &FileOp, sources: &[FragmentSource], skills: &[ResolvedSkill]) -> BTreeSet<PathBuf> {
@@ -174,6 +193,9 @@ impl Own {
     /// For the person: what is there, whose it is and why nothing was written.
     pub fn words(&self) -> String {
         let (path, at) = &self.place;
+        if let Some(stuck) = &self.stuck {
+            return stuck.words(&self.agent, path);
+        }
         let path = path.display();
         let what = match at {
             Some(at) if at.starts_with("<!--") => {
@@ -184,9 +206,6 @@ impl Own {
         };
         match (self.returned, &self.sha256) {
             (true, _) => format!("{}已退回给 agent 自己管，没有动它", self.short()),
-            (false, _) if self.unclear => {
-                format!("{path} 里 Continuo 的标记不成对或者重复，分不清哪一段是它写的，没有动它。先在文件里删掉多余的标记")
-            }
             (false, None) => format!("{}由 agent 自己管，没有动它", self.short()),
             (false, Some(_)) => {
                 format!("{what}，这台电脑没有写过它的记录，算 agent 自己的，没有动它")
@@ -209,7 +228,13 @@ impl Own {
             path: self.place.0.clone(),
             locator: self.place.1.clone(),
             returned: self.returned,
+            stuck: self.stuck.is_some(),
         }
+    }
+
+    /// Nothing can replace it before the person changed what is there.
+    pub fn is_stuck(&self) -> bool {
+        self.stuck.is_some()
     }
 
     /// Why the entry `id` waits, for the list of what does.
@@ -223,6 +248,9 @@ impl Own {
     }
 
     pub fn refusal(&self) -> Error {
+        if let Some(stuck) = &self.stuck {
+            return stuck.refusal(&self.agent, &self.place.0);
+        }
         Code::Blocked
             .err(self.words())
             .details(serde_json::json!({ "path": self.place.0, "locator": self.place.1 }))
@@ -240,21 +268,13 @@ impl Own {
 
 /// Have `owned` say that what is at `own` is this machine's to replace. The person agreed.
 pub fn claim(owned: &mut Ownership, own: &Own, view: &MaterializeView<'_>) -> Result<()> {
-    if own.unclear {
+    if own.stuck.is_some() {
         return Err(own.refusal());
     }
     let (path, at) = &own.place;
     let Some(sha256) = &own.sha256 else {
         return Ok(());
     };
-    if own.copied && matches!(view.node(path)?, Some(NodeState::File { .. })) {
-        return Err(Code::Blocked
-            .err(format!(
-                "{} 是一个文件，技能要在这里放一个目录，没有换。先把这个文件移走，再决定一次",
-                path.display()
-            ))
-            .details(serde_json::json!({ "path": path })));
-    }
     let mut mark = |path: &Path, locator: &Option<String>, sha256: String| {
         let fragments = owned.entry(path.to_path_buf()).or_default();
         fragments.retain(|f| &f.locator != locator);

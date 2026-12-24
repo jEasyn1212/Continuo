@@ -27,7 +27,7 @@ use crate::{
     v2::{
         adapter::{
             host::HostView,
-            planner::{PhysicalPaths, TargetPlan},
+            planner::{stuck::spelled_otherwise, PhysicalPaths, TargetPlan},
             transforms::swap,
         },
         contract::{
@@ -386,16 +386,13 @@ impl Shelf<'_> {
         let Some(node) = read_node(self.takeover.guard, place)? else {
             return Ok(());
         };
-        if let Some(name) = spelled_otherwise(place)? {
-            found.block(
-                target,
-                place.with_file_name(&name),
-                format!(
-                    "{}：目录名和技能 `{}` 只差大小写，退回时恢复不了原来的写法，请先改名",
-                    place.with_file_name(name).display(),
-                    skill.id
-                ),
+        if let Some(there) = spelled_otherwise(place)? {
+            let detail = format!(
+                "{}：目录名和技能 `{}` 只差大小写，退回时恢复不了原来的写法，请先改名",
+                there.display(),
+                skill.id
             );
+            found.block(target, there, detail);
             return Ok(());
         }
         if let NodeState::Symlink { target: to } = &node {
@@ -843,24 +840,6 @@ fn current(skill: &ResolvedSkill) -> Package {
             (f.path.clone(), entry)
         })
         .collect()
-}
-
-/// The name `place` has on disk, when the file system finds it under another spelling.
-fn spelled_otherwise(place: &Path) -> Result<Option<std::ffi::OsString>> {
-    let (Some(dir), Some(name)) = (place.parent(), place.file_name()) else {
-        return Ok(None);
-    };
-    let mut other = None;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?.file_name();
-        if entry == name {
-            return Ok(None);
-        }
-        if entry.eq_ignore_ascii_case(name) {
-            other = Some(entry);
-        }
-    }
-    Ok(other)
 }
 
 /// Not a file over the read limit, nor one that has another name too: the writer replaces

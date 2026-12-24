@@ -194,6 +194,9 @@ pub enum Reason {
         locator: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         returned: bool,
+        /// Something there has to change first; accepting the entry is refused until then.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stuck: bool,
     },
     /// The target is new, gone, or its root, agent, profile, persona or install mode changed.
     Layout,

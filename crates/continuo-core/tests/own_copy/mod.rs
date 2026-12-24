@@ -4,6 +4,7 @@ use super::{given_back::furnished, *};
 use continuo_core::format_v1::Set;
 
 mod back;
+mod stuck;
 
 const AT: &str = "paper/cc/skills/crane/SKILL.md";
 const NOTES: &str = "paper/cc/skills/crane/notes.md";

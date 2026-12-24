@@ -1319,7 +1319,9 @@ impl Engine<'_> {
             }
             let view = view.materializer();
             let declined = |src: &FragmentSource| of(src, &asked.declined);
-            for own in own::find(ops, &p.skills, owned, &returned, declined, &view)? {
+            let agent = served.iter().find(|s| &s.id == id);
+            let agent = agent.map_or("", |s| s.instance.agent.as_str());
+            for own in own::find(agent, ops, &p.skills, owned, &returned, declined, &view)? {
                 if asked.takes && own.sources.iter().any(|src| of(src, moving)) {
                     let owned = out.owned.get_or_insert_with(|| owned.clone());
                     own::claim(owned, &own, &view)?;
@@ -2936,7 +2938,8 @@ impl Engine<'_> {
             let found = found.and_then(|view| {
                 let kept = |src: &FragmentSource| of(src).iter().any(|k| declined.contains(k));
                 let view = view.materializer();
-                own::find(ops, &target.skills, owned, &returned, kept, &view)
+                let skills = &target.skills;
+                own::find(&instance.agent, ops, skills, owned, &returned, kept, &view)
             });
             for own in found.unwrap_or_default() {
                 let keys: BTreeSet<_> = own.sources.iter().flat_map(of).collect();
