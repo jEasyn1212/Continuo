@@ -62,7 +62,7 @@ impl AdapterHost {
             .details(Value::Object(details))
     }
 
-    fn name(&self, agent: &str) -> String {
+    pub(super) fn name(&self, agent: &str) -> String {
         match self.resolve(agent) {
             AdapterStatus::Available(adapter) => Adapter::info(&adapter).name.clone(),
             AdapterStatus::Missing { .. } => agent.to_owned(),
