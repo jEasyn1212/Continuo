@@ -235,6 +235,46 @@ test("A step that needs the latest code leads to what keeps the old one", () => 
   expect(next).toContain("重新决定");
 });
 
+test("A place that keeps the library back is named, and nothing is asked to be decided", () => {
+  const place = {
+    target: "codex",
+    agent: "codex",
+    path: "~/.agents/skills",
+    reason: "现在不在，放回来就一起继续",
+  };
+  const said = (next: string, more: object, message = "raw") =>
+    describeError(
+      new ServiceError("blocked", message, {
+        ...{ commit: "b", checkout: "a", items: ["codex:skill:fold"], next },
+        ...more,
+      }),
+    );
+  const away = said("这些位置处理好，再同步一次就继续", {
+    unreachable: [place],
+  });
+  expect(away.title).toContain("没有做任何改动");
+  expect(away.next).toBe(
+    "codex 的 ~/.agents/skills：现在不在，放回来就一起继续。处理好以后再同步一次就行，不用你决定什么。",
+  );
+  const link =
+    "有 1 个以前装的链接还指着它。处理好再同步一次：~/bin/a（删掉它）";
+  expect(said("按每个链接写的办法处理", { links: [{}] }, link).next).toBe(
+    `${link}。`,
+  );
+  // Something else does wait for the person.
+  expect(
+    said("逐条接受或拒绝（sync.decide）", { unreachable: [place] }).next,
+  ).toContain("先决定还在等的改动");
+});
+
+test("A directory that is not there is not something deleted from the library", () => {
+  const { title, next } = describeError(
+    new ServiceError("not_found", "raw", { missing_directory: "~/paper/hm" }),
+  );
+  expect(title).toBe("目录 ~/paper/hm 现在不在");
+  expect(next).toContain("放回来就行");
+});
+
 test("A shared connection that cannot be released says what differs or what is missing", () => {
   const said = (details: object) =>
     describeError(new ServiceError("blocked", "raw", { ...details }));
