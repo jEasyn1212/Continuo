@@ -1939,7 +1939,8 @@ impl Takeover<'_> {
         let recorded = left::after(&real_owned, &native_changeset);
         left::keep(&mut next_ledger, moved, &recorded, self.host);
         next_ledger.records.push(Record {
-            id: uuid::Uuid::new_v4().to_string(),
+            // The batch by name: an apply in the same second looks the same otherwise.
+            id: active_batch_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToOwned::to_owned),
             kind: RecordKind::Confirmed,
             at: self.now,
             commit: Some(commit.clone()),

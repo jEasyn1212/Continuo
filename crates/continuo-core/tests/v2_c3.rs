@@ -290,9 +290,11 @@ impl Rig {
                 bound: Default::default(),
             },
         );
+        // Outside the service, whose lock lets nothing but an apply open a landing.
+        let lock = TxLock::acquire(self.env().guard(), paths).unwrap();
         writer
             .apply(
-                &self.lock(),
+                &lock,
                 &Changeset {
                     changes: vec![loaded.ledger.change(paths, &loaded.node).unwrap()],
                     ..Default::default()
