@@ -700,7 +700,8 @@ pub fn refused_node(e: &crate::Error) -> Option<PathBuf> {
 
 /// A temporary file this transaction was still filling when the process ended: created
 /// private (at most 0600) or already at the final mode, holding a prefix of the journaled
-/// bytes. Its bytes are known, so recovery may remove it; anything else stays and blocks.
+/// bytes. A write that is killed may leave the size without the bytes: zeros up to where it got.
+/// All of that is known, so recovery may remove it; anything else stays and blocks.
 fn partial(temp: &Option<NodeState>, journaled: &Option<NodeState>) -> bool {
     match (temp, journaled) {
         (
@@ -709,7 +710,12 @@ fn partial(temp: &Option<NodeState>, journaled: &Option<NodeState>) -> bool {
                 content: full,
                 mode: target,
             }),
-        ) => full.starts_with(content) && (mode == target || mode & !0o600 == 0),
+        ) => {
+            let filled = content.iter().zip(full).take_while(|(a, b)| a == b).count();
+            content.len() <= full.len()
+                && content[filled..].iter().all(|byte| *byte == 0)
+                && (mode == target || mode & !0o600 == 0)
+        }
         // Created private, not yet at the final permissions, and nothing is put in it.
         (Some(NodeState::DirMode { mode }), Some(NodeState::DirMode { .. })) => mode & !0o700 == 0,
         _ => false,
