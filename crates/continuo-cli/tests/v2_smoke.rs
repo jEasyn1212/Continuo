@@ -24,7 +24,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::Duration,
@@ -76,6 +76,10 @@ fn git_ok(dir: &Path, args: &[&str]) -> String {
 
 /// A pseudo-terminal pair: (controller, terminal). The CLI sees the terminal on stdin.
 fn pty() -> (fs::File, fs::File) {
+    // `ptsname` answers in one buffer for all threads: without this two tests can end up with
+    // the same terminal, and the second session cannot take it.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
         assert!(master >= 0, "posix_openpt");
