@@ -251,6 +251,15 @@ export function useTitleIn() {
     return found.id === found.agent ? agent : `${agent}（${oneLine(landing)}）`;
   };
 }
+/** The agent of a landing, for what is the same in all of its landings, like its version. */
+export function useAgentOf() {
+  const { layout } = useContext(RegistryContext) ?? {};
+  const title = useTitle();
+  return (landing: string) => {
+    const agent = layout?.targets.find((t) => t.id === landing)?.agent;
+    return agent ? agentName(agent) : title(landing);
+  };
+}
 /** Entries of one kind may share a title; those keep the ID next to it. */
 function namesOf(entries: { kind: string; id: string; title: string }[]) {
   const names = new Map<string, string>();

@@ -866,7 +866,7 @@ test.each([
     "version",
     { reasons: [{ reason: "version_unknown" }] },
     "因为版本，先不写",
-    "codex：agent 的版本现在不能用",
+    "codex 的版本现在不能用",
   ],
 ] as const)(
   "Connections that run one copy of the code wait together for the %s of one of them",

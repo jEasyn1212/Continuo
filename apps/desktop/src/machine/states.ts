@@ -1,5 +1,6 @@
 import {
   byWaiting,
+  rightNow,
   GOES_ON,
   oneLine,
   type CodeChange,
@@ -89,10 +90,16 @@ const DECIDE: State = {
   mark: "●",
   text: "等你决定",
 };
-/** Everything that waits does so for the agent, whose version was not right at the last round. */
+/**
+ * Everything that waits does so for the agent, whose version was not right at the last round. It
+ * is by now, or the landing would be among the stopped ones.
+ */
 const HELD_BACK: State = {
   ...REGIONS.pending_review,
-  about: "上次同步时没有对上 agent 的版本，这里保持上次批准的样子。",
+  mark: "↓",
+  text: "还差同步",
+  about:
+    "上次同步时没有对上 agent 的版本，现在可以用了。再同步一次之前，这里保持上次批准的样子。",
 };
 /** Only the list on the sync page says what for, and it was not read. */
 const HELD: State = {
@@ -103,6 +110,12 @@ const HELD: State = {
 const TIED: State = {
   ...REGIONS.pending_review,
   about: "有一处代码要和别的落点一起换，那边现在停着，所以这里先用旧的。",
+};
+/** The same, and that other one only waits for the next round. */
+const TIED_BACK: State = {
+  ...HELD_BACK,
+  about:
+    "有一处代码要和别的落点一起换，那边的 agent 版本已经可以用了，只差再同步一次。在那之前，这里先用旧的。",
 };
 /** What was undone here goes on as it was, until the person has it follow the library again. */
 const STAYS: State = {
@@ -198,7 +211,11 @@ export function stateOf(
   status: MachineStatus | undefined,
   otherwise: State,
   waiting: string[] = [],
-  list?: { held: HeldEntry[]; code_changes?: CodeChange[] },
+  list?: {
+    held: HeldEntry[];
+    code_changes?: CodeChange[];
+    stopped?: { target: string }[];
+  },
   declined?: DeclinedHere[],
   unreached?: Unreached[],
 ): State {
@@ -255,14 +272,20 @@ export function stateOf(
       list?.code_changes,
     );
     const here = (e: HeldEntry) => held.includes(e.item);
+    const tied = [...version, ...parked].filter((e) => here(e) && e.tied);
     states.unshift(
       decide.some(here)
         ? DECIDE
         : version.some((e) => here(e) && !e.tied)
           ? HELD_BACK
-          : [...version, ...parked].some((e) => here(e) && e.tied)
-            ? TIED
-            : HELD,
+          : !tied.length
+            ? HELD
+            : tied.every(
+                  ({ tied: lead }) =>
+                    !lead!.unreachable && rightNow(lead!.item, list?.stopped),
+                )
+              ? TIED_BACK
+              : TIED,
     );
   } else if (held.length && !old) states.push(STAYS);
   // It has what was approved here, which is not what the library has.

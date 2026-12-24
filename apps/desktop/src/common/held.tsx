@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { PathText } from "./PathText";
-import { useNames, useTitle } from "./agents";
+import { useAgentOf, useNames, useTitle } from "./agents";
 import { changesOf, type CodeChange, type Declined } from "./decisions";
 import { useShell } from "./shell";
 import { rightNow, SyncAgain, type Sorted } from "./stopped";
@@ -154,32 +154,38 @@ export function StandsStill({
   stopped?: { target: string }[];
 }) {
   const title = useTitle();
-  const lines = new Map<string, { targets: Set<string>; why: ReactNode }>();
+  const agentOf = useAgentOf();
+  const lines = new Map<string, { names: Set<string>; why: ReactNode }>();
   for (const { item, unreachable } of rows.map((r) => r.tied ?? r)) {
     const right = !unreachable && rightNow(item, stopped);
     const key = unreachable
       ? `${unreachable.path} ${unreachable.reason}`
       : String(right);
     const line = lines.get(key) ?? {
-      targets: new Set(),
+      names: new Set(),
       why: unreachable ? (
         <>
+          ：
           <PathText path={unreachable.path} /> {visible(unreachable.reason)}。
         </>
       ) : right ? (
-        "agent 的版本已经可以用了，还差再同步一次。"
+        " 的版本已经可以用了，还差再同步一次。"
       ) : (
-        "agent 的版本现在不能用，所以先不写它。"
+        " 的版本现在不能用，所以先不写它。"
       ),
     };
-    line.targets.add(unreachable?.target ?? item.split(":")[0]);
+    // A place is of a landing, a version of the whole agent.
+    line.names.add(
+      unreachable ? title(unreachable.target) : agentOf(item.split(":")[0]),
+    );
     lines.set(key, line);
   }
   return (
     <ul className="bullets">
-      {[...lines].map(([key, { targets, why }]) => (
+      {[...lines].map(([key, { names, why }]) => (
         <li key={key}>
-          {[...targets].map(title).join("、")}：{why}
+          {[...names].join("、")}
+          {why}
         </li>
       ))}
     </ul>
@@ -187,12 +193,10 @@ export function StandsStill({
 }
 /** The agents are right again, and nothing goes on before the next round. */
 export function RightAgain({ targets }: { targets: string[] }) {
-  const title = useTitle();
+  const agents = new Set(targets.map(useAgentOf()));
   return (
     <div className="notice">
-      <strong>
-        {targets.map(title).join("、")} 的版本已经可以用了，还没再同步
-      </strong>
+      <strong>{[...agents].join("、")} 的版本已经可以用了，还没再同步</strong>
       <p>再同步一次，能自动写入的就会接着写，带命令或引用这类的会先问你。</p>
       <SyncAgain />
     </div>

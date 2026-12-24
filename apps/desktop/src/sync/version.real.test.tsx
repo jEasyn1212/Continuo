@@ -79,15 +79,19 @@ test.runIf(ownerDouble())(
 
     const wrong = await part();
     await within(wrong).findByText(/这台电脑上的 Codex 是 9\.9\.9/, {}, LONG);
-    expect(wrong.textContent).toContain("agent 的版本现在不能用");
+    expect(wrong.textContent).toContain("Codex 的版本现在不能用");
     expect(wrong.textContent).toContain("版本对了再同步一次");
     expect(wrong.textContent).not.toContain("已经可以用了");
 
     codexIs("0.177.4");
     const right = await part();
-    await within(right).findByText(/的版本已经可以用了，还没再同步$/, {}, LONG);
+    await within(right).findByText(
+      /^Codex 的版本已经可以用了，还没再同步$/,
+      {},
+      LONG,
+    );
     expect(right.textContent).not.toMatch(/9\.9\.9|现在不能用|版本对了/);
-    expect(right.textContent).toContain("agent 的版本已经可以用了，还差再同步");
+    expect(right.textContent).toContain("Codex 的版本已经可以用了，还差再同步");
     // One change of a skill is one card, whichever of the two landings it is for.
     const fold = within(right).getAllByRole("article", { name: "fold" });
     expect(fold).toHaveLength(1);
@@ -96,11 +100,17 @@ test.runIf(ownerDouble())(
     expect(within(right).getByRole("button").textContent).toBe("去再同步一次");
 
     await click("本机应用");
+    // Both of Codex are only a sync away; nothing is frozen.
+    await waitFor(
+      () => expect(screen.getAllByText("还差同步")).toHaveLength(2),
+      LONG,
+    );
+    expect(page()).not.toContain("冻结中");
     await click(/^Codex.*two/);
     await says(/版本已经可以用了，再同步一次，之后会先问你/);
     await click(/^Claude Code/);
     await says(/这里的 crane 先用旧的，现在不用你决定/);
-    await says(/agent 的版本已经可以用了，还差再同步一次/);
+    await says(/Codex 的版本已经可以用了，还差再同步一次/);
     expect(page()).not.toMatch(/现在不能用|版本对了/);
 
     await click("去再同步一次");

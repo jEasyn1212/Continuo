@@ -662,7 +662,8 @@ test("What waits for the version of its agent alone is not said to wait for a pe
     "先停着，现在不用你决定。版本已经可以用了，再同步一次，就会自动写入。",
   );
   expect(text()).toContain("上次同步时没有对上 agent 的版本");
-  expect(text()).toContain("❄冻结中");
+  expect(text()).toContain("↓还差同步");
+  expect(text()).not.toContain("冻结中");
   expect(text()).not.toMatch(/等你决定|去同步页决定/);
   await click("去再同步一次");
   expect(openPage).toHaveBeenLastCalledWith("sync", "overview");
