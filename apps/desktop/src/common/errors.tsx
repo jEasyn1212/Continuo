@@ -1,5 +1,5 @@
 import { desktopAvailable, ServiceError } from "../api";
-import { OPERATIONS } from "../operations";
+import { OPERATIONS, shellQuote } from "../operations";
 import { useTitle } from "./agents";
 import { plainText } from "./plain";
 import { waitsForAgent } from "./stopped";
@@ -198,6 +198,25 @@ function otherText({ target, state, wants }: Other, title: Title) {
   return `${title(target)} ${what || "要的和这次不同"}${STATE[state] ?? ""}`;
 }
 
+/** A file an unfinished write cannot go on over, and what it was before (`details.before`).
+ * `backup` holds that as JSON. */
+interface Before {
+  path: string;
+  was: "nothing" | "file" | "link" | "directory";
+  backup?: string;
+  mode?: string;
+}
+/** A path under `~` stays one for a shell. */
+const word = (path: string) =>
+  path.startsWith("~/") ? `~/${shellQuote(path.slice(2))}` : shellQuote(path);
+function backText({ path, was, backup, mode }: Before): string {
+  if (was === "nothing") return `${path} 那时还没有，把现在的移走`;
+  if (!backup) return `${path} 那时是一个文件夹，把它放回去`;
+  return was === "file"
+    ? `${path}（权限 ${mode}）用终端放回：plutil -extract data.content raw -o - ${word(backup)} | base64 -D > ${word(path)}`
+    : `${path} 那时是一个链接，指向哪里写在 ${backup} 的 data.target`;
+}
+
 /** What keeps the library folder at the code it has (`details.holding`): an entry, as
  * `target:slot:id`, or a file; `reason` is said by core. */
 interface Holding {
@@ -333,6 +352,13 @@ export function describeError(
     return {
       title: "写到一半没有成功，有文件退不回去，别的都已退回",
       next: `先让这些文件能写回去（没有写权限的改回来，锁定的解锁，写好后又被改过的决定留哪份）：${some(paths)}。然后到「同步」页同步一次，会先把它们退完。`,
+      detail: detailOf(code, message, details),
+    };
+  const before = details.before as Before[] | undefined;
+  if (code === "journal_pending" && Array.isArray(before) && before.length)
+    return {
+      title: "上一次写入停在一半，有文件后来又被改过，不敢替你决定",
+      next: `先把现在的内容另存一份，再改回那次写入之前的样子，别的内容都不行：${before.slice(0, 3).map(backText).join("；")}${before.length > 3 ? `；一共 ${before.length} 个，都在排查信息里` : ""}。然后到「同步」页同步一次，会把其余的退完。`,
       detail: detailOf(code, message, details),
     };
   // What `local.status` answers while a write is still open.

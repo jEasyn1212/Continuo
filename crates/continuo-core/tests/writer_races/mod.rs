@@ -134,7 +134,7 @@ fn a_file_that_was_not_written_yet_does_not_keep_the_others_from_going_back() {
         ("edited", |path| fs::write(path, THEIRS).unwrap()),
         ("removed", |path| fs::remove_file(path).unwrap()),
         ("replaced", |path| {
-            fs::remove_file(path).unwrap();
+            let _ = fs::remove_file(path);
             symlink("elsewhere", path).unwrap();
         }),
     ];
@@ -148,10 +148,14 @@ fn a_file_that_was_not_written_yet_does_not_keep_the_others_from_going_back() {
                 ("dirsync", 3, false),
             ] {
                 let case = format!("{kind} {what} {step} #{hit}");
-                // Nothing is staged for a deletion, and nobody can tell who did it.
-                if kind == "deleted" && (step == "fsync" || !certain || what == "removed") {
+                // Nothing is staged for a deletion, and once it is under way nobody can tell who
+                // did it.
+                let begun = (step, hit) != ("dirsync", 2);
+                if kind == "deleted" && (step == "fsync" || begun && what == "removed") {
                     continue;
                 }
+                // Somebody put another one there after ours was gone.
+                let certain = certain || kind == "deleted";
                 let h = Home::new();
                 let mut batch = h.batch(4);
                 batch.changes[2].after = after.clone();
@@ -184,6 +188,126 @@ fn a_file_that_was_not_written_yet_does_not_keep_the_others_from_going_back() {
             }
         }
     }
+}
+
+/// The second file of a batch of four got its old text back from somebody after it was written,
+/// and the third one was changed after it was written as well: that the second looks untouched
+/// says nothing about the third.
+#[test]
+fn a_file_put_back_does_not_make_the_next_one_look_untouched() {
+    let h = Home::new();
+    let batch = h.batch(4);
+    let old = state(&h.root);
+    let [second, third] = [1, 2].map(|i| batch.changes[i].path.clone());
+    interrupt(&h, "node", "dirsync", 3)
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    let before = |path: &Path| old[path].1.clone();
+    fs::write(&second, before(&second)).unwrap();
+    fs::write(&third, THEIRS).unwrap();
+    let now = state(&h.root);
+    for _ in 0..2 {
+        let report = h.writer.recover(&h.lock).unwrap();
+        let paths = vec![third.clone()];
+        assert_eq!(report.action, Recovery::Blocked { paths });
+        assert_eq!(state(&h.root), now);
+    }
+    // What it was before is said, and where that is.
+    let earlier = h.writer.earlier(std::slice::from_ref(&third)).unwrap();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!((&earlier[0].path, earlier[0].was), (&third, "file"));
+    let backup = fs::read(earlier[0].backup.as_ref().unwrap()).unwrap();
+    let backup: serde_json::Value = serde_json::from_slice(&backup).unwrap();
+    let kept: NodeState = serde_json::from_value(backup["data"].clone()).unwrap();
+    let NodeState::File { content, .. } = kept else {
+        panic!("{backup}");
+    };
+    assert_eq!(content, before(&third));
+    fs::write(&third, content).unwrap();
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert_eq!(state(&h.root), old);
+    assert!(!h.journal().with_file_name("progress").exists());
+}
+
+/// How far the writer got is only known while the computer stays on, and not from a journal of an
+/// earlier version. Then a file somebody changed stops the batch, whether its turn came or not.
+#[test]
+fn without_knowing_how_far_it_got_a_changed_file_stops_the_batch() {
+    for case in ["known", "restarted", "earlier version", "cut off"] {
+        let h = Home::new();
+        let batch = h.batch(4);
+        let old = state(&h.root);
+        interrupt(&h, "node", "dirsync", 2)
+            .apply(&h.lock, &batch)
+            .unwrap_err();
+        let third = batch.changes[2].path.clone();
+        fs::write(&third, THEIRS).unwrap();
+        let progress = h.journal().with_file_name("progress");
+        let said = fs::read_to_string(&progress).unwrap();
+        match case {
+            "restarted" => {
+                let (first, rest) = said.split_once('\n').unwrap();
+                let id = first.split_once(' ').unwrap().0;
+                fs::write(&progress, format!("{id} another-start\n{rest}")).unwrap();
+            }
+            "earlier version" => fs::remove_file(&progress).unwrap(),
+            "cut off" => fs::write(&progress, &said[..said.len() - 3]).unwrap(),
+            _ => {}
+        }
+        let report = h.writer.recover(&h.lock).unwrap();
+        if case == "known" {
+            assert_eq!(report.kept, [third]);
+        } else {
+            let paths = vec![third.clone()];
+            assert_eq!(report.action, Recovery::Blocked { paths }, "{case}");
+            fs::write(&third, &old[&third].1).unwrap();
+            let report = h.writer.recover(&h.lock).unwrap();
+            assert_eq!(report.action, Recovery::RolledBack, "{case}");
+            assert_eq!(state(&h.root), old, "{case}");
+        }
+    }
+}
+
+/// Going back is interrupted at each of its steps. What was left to somebody else before is left
+/// to them again, although what told it apart may be gone by then.
+#[test]
+fn what_is_left_alone_stays_so_however_often_going_back_is_interrupted() {
+    let mut stopped = 0;
+    for (phase, step) in [
+        ("recover", "verified"),
+        ("cleanup", "publish"),
+        ("cleanup", "dirsync"),
+        ("undo", "temp"),
+        ("undo", "publish"),
+        ("undo", "dirsync"),
+        ("clear", "publish"),
+    ] {
+        for hit in 1..=2 {
+            let h = Home::new();
+            let batch = h.batch(4);
+            let mut old = state(&h.root);
+            let third = batch.changes[2].path.clone();
+            let there = third.clone();
+            let edit = move || fs::write(&there, THEIRS).unwrap();
+            meanwhile(&h, ("node", "fsync", 3), edit)
+                .apply(&h.lock, &batch)
+                .unwrap_err();
+            let case = format!("{phase} {step} #{hit}");
+            if interrupt(&h, phase, step, hit).recover(&h.lock).is_ok() {
+                continue;
+            }
+            stopped += 1;
+            let report = h.writer.recover(&h.lock).unwrap();
+            assert_eq!(report.action, Recovery::RolledBack, "{case}");
+            assert_eq!(report.kept, std::slice::from_ref(&third), "{case}");
+            let mut now = state(&h.root);
+            assert_eq!(now.remove(&third).unwrap().1, THEIRS, "{case}");
+            old.remove(&third);
+            assert_eq!(now, old, "{case}");
+        }
+    }
+    assert!(stopped >= 9, "{stopped}");
 }
 
 /// The directory of the second file takes nothing any more once that file is staged in it: what

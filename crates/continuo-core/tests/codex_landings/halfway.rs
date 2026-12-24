@@ -5,6 +5,7 @@ use super::{
     install::{folded, install},
     *,
 };
+use continuo_core::v2::contract::NodeState;
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
@@ -344,6 +345,36 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
     assert_eq!(open, stuck);
     lab.fail("sync.run", json!({}), "journal_pending");
     mode(0o700);
+    // Meanwhile somebody changes one that is back already. What it was before is asked for, and
+    // where that is; the new text would not do.
+    fs::write(copy.join("SKILL.md"), "mine\n").unwrap();
+    let e = lab.fail("sync.run", json!({}), "journal_pending");
+    let details = e.details.unwrap();
+    let name = "~/.claude-desk/skills/fold/SKILL.md";
+    assert_eq!(details["paths"], json!([name]), "{details:#}");
+    let before = &details["before"][0];
+    assert_eq!(
+        (&before["path"], &before["was"]),
+        (&json!(name), &json!("file"))
+    );
+    assert_eq!(before["mode"], "0644");
+    let next = details["next"].as_str().unwrap();
+    assert!(next.contains("what it was before that write"), "{next}");
+    assert!(!details.to_string().contains("mine"), "{details:#}");
+    let backup = before["backup"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("~/")
+        .unwrap();
+    let backup: Value = serde_json::from_str(&text(&lab, backup)).unwrap();
+    assert!(!details
+        .to_string()
+        .contains(backup["data"]["content"].as_str().unwrap()));
+    let kept: NodeState = serde_json::from_value(backup["data"].clone()).unwrap();
+    let NodeState::File { content, .. } = kept else {
+        panic!("{backup:#}");
+    };
+    fs::write(copy.join("SKILL.md"), content).unwrap();
     // It is taken back before the round, for which the new version waits like any other.
     round(&lab);
     let changed: Vec<_> = files()

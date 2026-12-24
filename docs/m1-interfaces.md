@@ -1676,11 +1676,14 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - `rolled_back: true`：写过的文件、生效清单和知识库检出目录都回到这次操作之前。排除原因后可以直接再来一次。
   - `finished: true`：出错的是收尾，恢复时发现文件其实都写好了，就把它做完。重新读一次状态再决定。
   - `rolled_back: true` 又有 `kept: ["~/…"]`：这些文件还没轮到写，或轮到时已经被别人改了（改内容、删掉、换成链接都算）。它们原样留着，写过的照样退回。新建的目录里有别人放的文件，那个目录也留下，一起列在 `kept`。没有东西停在半路，看过那几个文件就能再来。
-    - 只有看得出没写过才这样：前面还有没写的文件，或者准备换上去的临时文件还在旁边，或者那个文件本来是要删掉的。写过又被别人改了的、分不出写没写过的，整批停住，见下一条。
-  - 退回也没做完：返回 `journal_pending`。能退的都已退回，`paths` 是卡住的文件，`stuck: [{path, code, reason}]` 是各自的原因（没有写权限、文件被锁定、写好以后又被别人改了），`moved` 是不在原处的目录，`next` 是处理办法，`cause: {code, message}` 是最初的原因。目录被挪走、写过的文件又被改了这两种，发现时什么都不动。
+    - 只有看得出没写过才这样。写入器核对完一个文件、真正动它之前，先在写前日志旁边记一笔（`progress`，私有文件，写完随日志一起删），没有这一笔的就是没动过；记了但准备换上去的临时文件还在旁边，也是没写成。只看文件内容不算数：写过的文件可能被人改回了旧内容。
+    - 这份记录只在这次开机里有效，因为没有逐条落盘，断电时可能少几笔。重启过、旧版本留下的日志、记录缺了一截，都当分不出。写过又被别人改了的、分不出写没写过的，整批停住，见下一条。
+    - 本来要删的文件：别人在轮到它之前先删了，就保持删掉，也列在 `kept`；已经轮到、分不出是谁删的，退回时会放回来。删掉以后又有人在那里新建了文件，留着新的，也列在 `kept`。
+  - 退回也没做完：返回 `journal_pending`。能退的都已退回，`paths` 是卡住的文件，`stuck: [{path, code, reason}]` 是各自的原因（没有写权限、文件被锁定、写好以后又被别人改了），`moved` 是不在原处的目录，`next` 是处理办法，`cause: {code, message}` 是最初的原因。写过又被改了的（或分不出的），另有 `before: [{path, was, mode?, backup?}]`：那次写入之前是什么。目录被挪走、写过的文件又被改了这两种，发现时什么都不动。
+    - `before` 列的文件要改回**那次写入之前**的内容和权限，写成别的内容都不会继续，所以先把现在的另存一份。`was` 是 `nothing`（那时没有，把现在的移走）、`file`、`link`、`directory`；`mode` 是权限，例如 `0644`；`backup` 是写入器存的那一份（JSON），文件内容是 `data.content` 的 base64，链接指向哪里是 `data.target`。macOS 上可以用 `plutil -extract data.content raw -o - 备份 | base64 -D > 文件` 放回去。退回卡住期间，人又改了已经退好的文件，也按这一条处理。报错里不带文件内容。
     - 处理完之前，别的改动都返回同样的错误；解开以后再运行一次 `sync.run`，会先接着退完，再做这一轮。
     - 这时 `local.status` 也返回 `journal_pending` 和 `paths`，不再照常列出落点：文件有的是新的、有的是旧的，照常列出来会让人以为没事。写到一半进程被杀、还没恢复的也一样。例外：接管没退干净的（`takeover.revert_incomplete`），状态里本来就写着，照常返回。
-  - 用例：`v2_writer` 的 `what_cannot_go_back_is_named_and_the_rest_goes_back`、`writer_races::a_file_that_was_not_written_yet_does_not_keep_the_others_from_going_back`、`writer_races::a_new_directory_stays_with_somebody_elses_file`；`codex_landings::halfway` 的 `a_file_changed_before_its_turn_stays_and_the_rest_goes_back`、`files_that_cannot_go_back_are_named_until_they_can`、`a_checkout_that_cannot_go_back_either`。
+  - 用例：`v2_writer` 的 `what_cannot_go_back_is_named_and_the_rest_goes_back`、`writer_races::a_file_that_was_not_written_yet_does_not_keep_the_others_from_going_back`、`writer_races::a_file_put_back_does_not_make_the_next_one_look_untouched`、`writer_races::without_knowing_how_far_it_got_a_changed_file_stops_the_batch`、`writer_races::what_is_left_alone_stays_so_however_often_going_back_is_interrupted`、`writer_races::a_new_directory_stays_with_somebody_elses_file`；`codex_landings::halfway` 的 `a_file_changed_before_its_turn_stays_and_the_rest_goes_back`、`files_that_cannot_go_back_are_named_until_they_can`、`a_checkout_that_cannot_go_back_either`。
 - **退回后留下的空目录**：`out/held` 里只剩目录、一个文件都没有的副本按「没有」处理，下次重新写入。以前会当成有人改过副本，`local.apply` 和同步轮次从此一直返回 `external_change`。少了部分文件、内容不同或多出东西的，照旧拒绝。访达留下的 `.DS_Store`（普通文件，和 §12.21 同一个判断 `swap::litter`）在副本目录里不算东西：只剩它时按空目录处理，和副本文件放在一起时也不算改过；同名的软链或目录照旧算。
   - 副本被改过（`external_change`）或读不了（`io_error`，如没有读权限）时，报错里写明是哪个文件或目录，`details.path` 也有。子目录被换成文件，点名的是那个子目录。
   - 用例 `codex_landings::halfway::a_copy_that_was_taken_back_is_written_again`、`effective::held` 的 `what_is_wrong_with_a_copy_is_named`。

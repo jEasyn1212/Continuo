@@ -2,11 +2,7 @@
 //! staging, verification and rename so a replaced parent cannot redirect a write.
 //! Guard, write and link handling extracted from K/native.rs @ fb30d4a.
 //! Read-back check extracted from K/mcp/install.rs @ fb30d4a.
-use super::{
-    changed,
-    places::{DirId, Places},
-    same, Code, NodeState, Result, Writer,
-};
+use super::{changed, places::DirId, progress::BEGAN, same, Code, NodeState, Result, Step, Writer};
 use std::{
     collections::BTreeSet,
     ffi::{CStr, CString, OsStr, OsString},
@@ -136,6 +132,20 @@ pub(super) fn private_dir(path: &Path) -> Result<()> {
         dir.sync_all()?;
     }
     Ok(())
+}
+
+/// Add `text` to a file of the writer's own, or `start` it.
+pub(super) fn append(path: &Path, start: bool, text: &str) -> Result<()> {
+    validate(path)?;
+    let dir = directory(path.parent().ok_or_else(unsafe_path)?, false)?.ok_or_else(changed)?;
+    let start = if start {
+        libc::O_CREAT | libc::O_TRUNC
+    } else {
+        0
+    };
+    let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
+    let mut file = open_at(&dir, &leaf, libc::O_WRONLY | libc::O_APPEND | start)?;
+    Ok(file.write_all(text.as_bytes())?)
 }
 
 pub(super) fn sync_parent(path: &Path) -> Result<()> {
@@ -328,7 +338,7 @@ impl Drop for Temp<'_> {
 }
 
 impl Writer {
-    /// `places` is where the transaction writes; `None` for this writer's own files.
+    /// `step` belongs to the transaction; `None` for this writer's own files.
     pub(super) fn replace(
         &self,
         phase: &str,
@@ -336,7 +346,7 @@ impl Writer {
         before: &Option<NodeState>,
         after: &Option<NodeState>,
         temp: &str,
-        places: Option<&Places>,
+        step: Option<Step<'_>>,
     ) -> Result<()> {
         validate(path)?;
         let dir = directory(
@@ -347,9 +357,13 @@ impl Writer {
         let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
         let tmp = name(OsStr::new(temp))?;
         let opened = id(&dir)?;
-        let in_place = || match places {
-            Some(places) if !places.hold(path, opened) => Err(displaced(path)),
+        let in_place = || match &step {
+            Some(step) if !step.places.hold(path, opened) => Err(displaced(path)),
             _ => Ok(()),
+        };
+        let begin = || match step.as_ref().and_then(|step| step.begins) {
+            Some(index) => self.note(BEGAN, index),
+            None => Ok(()),
         };
         if let (Some(NodeState::DirMode { .. }), Some(NodeState::DirMode { mode })) =
             (before, after)
@@ -359,6 +373,7 @@ impl Writer {
                 return Err(changed());
             }
             let node = open_at(&dir, &leaf, libc::O_DIRECTORY)?;
+            begin()?;
             in_place()?;
             node.set_permissions(fs::Permissions::from_mode(*mode))?;
             self.checkpoint(phase, "chmod")?;
@@ -432,6 +447,7 @@ impl Writer {
             theirs(staged);
             return Err(changed().details(serde_json::json!({ "paths": [path] })));
         }
+        begin()?;
         self.checkpoint(phase, "publish")?;
         in_place()?;
         if let Some(staged) = staged {

@@ -651,11 +651,25 @@ fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     if let Recovery::Blocked { paths: blocked } = &writer.action {
         let shown = |paths: &[PathBuf]| shortened(env.home(), json!(paths));
         let moved = Writer::new(paths).displaced()?;
-        let mut next = "each listed file holds bytes that match neither the state before nor \
-                        after the interrupted write. Put back the bytes you want (the backup \
-                        under the writer state keeps the earlier version), or move away what \
-                        was not there before, then run the command again; nothing else is \
-                        changed until then"
+        let before: Vec<Value> = (Writer::new(paths).earlier(blocked)?.into_iter())
+            .map(|e| {
+                let mut row = json!({"path": below_home(env.home(), &e.path), "was": e.was});
+                if let Some(mode) = e.mode {
+                    row["mode"] = json!(format!("{mode:04o}"));
+                }
+                if let Some(backup) = &e.backup {
+                    row["backup"] = json!(below_home(env.home(), backup));
+                }
+                row
+            })
+            .collect();
+        let mut next = "each listed file was changed after the interrupted write, or it is not \
+                        known that it was not. Keep a copy of what you want of it, then make it \
+                        what it was before that write, with the same permissions; no other \
+                        content will do. `before` says what that was: `nothing` means move away \
+                        what is there now; of a `file` the `backup` holds the bytes as base64 \
+                        in `data.content`, of a `link` where it led in `data.target`. Then run \
+                        the command again; nothing else is changed until then"
             .to_owned();
         if !moved.is_empty() {
             next = format!(
@@ -670,6 +684,7 @@ fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
                 "journal": writer.journal,
                 "paths": shown(blocked),
                 "moved": shown(&moved),
+                "before": before,
                 "next": next,
             })));
     }

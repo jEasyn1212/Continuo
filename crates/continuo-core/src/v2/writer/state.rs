@@ -44,6 +44,17 @@ pub(super) struct Journal {
     pub places: Option<Places>,
 }
 
+/// What a node was before the pending write.
+pub struct Earlier {
+    pub path: PathBuf,
+    /// `nothing`, `file`, `link` or `directory`.
+    pub was: &'static str,
+    /// Its permissions, which have to be the same as well.
+    pub mode: Option<u32>,
+    /// Where that is kept: a [`NodeState`] as JSON below `data`.
+    pub backup: Option<PathBuf>,
+}
+
 fn backup_name(id: &str, index: usize) -> String {
     format!("backup-{id}-{index}.json")
 }
@@ -168,6 +179,7 @@ impl Writer {
                 self.save("backup", name, before)?;
             }
         }
+        self.start_progress(j)?;
         self.save("journal", "journal.json", j)
     }
 
@@ -240,7 +252,35 @@ impl Writer {
             &None,
             "",
             None,
-        )
+        )?;
+        self.end_progress();
+        Ok(())
+    }
+
+    /// For each of `paths` the pending write was about to change: what it was before, and which
+    /// of this writer's files has it.
+    pub fn earlier(&self, paths: &[PathBuf]) -> Result<Vec<Earlier>> {
+        let Some(j) = self.journal()? else {
+            return Ok(Vec::new());
+        };
+        let changes = j.receipt.entries.iter().zip(&j.changes.changes);
+        Ok(changes
+            .filter(|(_, c)| paths.contains(&c.path))
+            .map(|(entry, c)| Earlier {
+                path: c.path.clone(),
+                was: match &c.before {
+                    None => "nothing",
+                    Some(NodeState::File { .. }) => "file",
+                    Some(NodeState::Symlink { .. }) => "link",
+                    Some(NodeState::Dir | NodeState::DirMode { .. }) => "directory",
+                },
+                mode: match &c.before {
+                    Some(NodeState::File { mode, .. } | NodeState::DirMode { mode }) => Some(*mode),
+                    _ => None,
+                },
+                backup: entry.backup.as_ref().map(|name| self.dir.join(name)),
+            })
+            .collect())
     }
 
     // A sequence assigned under TxLock gives a stable order even across clock changes.

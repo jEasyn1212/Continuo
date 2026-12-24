@@ -27,6 +27,7 @@ pub use adapter::{
     Adapter, AdapterInfo, Capabilities, Capability, HostEnv, Instance, InstanceScope, Resource,
 };
 pub use age::secrecy::{ExposeSecret, SecretString};
+pub(crate) use attempts::boot;
 pub use caller::{
     ApprovedBinding, Caller, Decision, LocalConfirmer, LocalInput, Origin, Policy, Secret,
 };
