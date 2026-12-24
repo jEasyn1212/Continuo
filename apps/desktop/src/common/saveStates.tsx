@@ -1,4 +1,5 @@
 import type { Stopped } from "./stopped";
+import type { Unread } from "./unread";
 
 /** `sync.status`. Times are seconds since 1970. */
 export interface SyncStatus {
@@ -71,8 +72,8 @@ export interface LocalStatus {
     given_back?: { batch_id: string; at: number };
     /** Nobody applied it or took it over on this computer yet, so nothing is written by itself. */
     not_started?: boolean;
-    /** Skills left out here because their `SKILL.md` cannot be read. */
-    unreadable?: { id: string; why: string }[];
+    /** Skills and notes whose version in the library cannot be read, so it is not written. */
+    unreadable?: Unread[];
     /** Places where the agent has something of its own, which nothing replaces unasked. */
     own?: OwnPlace[];
     /** Nothing is written because of the version of the agent; nothing else is wrong. */

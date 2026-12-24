@@ -130,9 +130,9 @@ const ABSENT: State = {
 const SKIPPED: State = {
   rank: 12,
   mark: "⚠",
-  text: "有技能读不了",
+  text: "有内容读不了",
   about:
-    "知识库里有技能的 SKILL.md 开头读不了，所以只有它没更新，本机现有的那份不动。其他内容照常。到知识库里改好就行。",
+    "知识库里有内容的开头写坏了，读不了，所以只有它没更新，其他内容照常。到知识库里改好就行。",
 };
 /** Everything else of the landing goes on. */
 const OWN: State = {
@@ -263,8 +263,10 @@ export const notStarted = (
   return !!status && (!row || !!row.not_started);
 };
 
-const unreadableOf = (status: MachineStatus | undefined, target: string) =>
-  status?.targets.find((t) => t.target === target)?.unreadable ?? [];
+export const unreadableOf = (
+  status: MachineStatus | undefined,
+  target: string,
+) => status?.targets.find((t) => t.target === target)?.unreadable ?? [];
 
 /** Places left to the agent. Those that wait for an answer are among what waits. */
 export const ownOf = (status: MachineStatus | undefined, target: string) =>
@@ -274,7 +276,7 @@ export const ownOf = (status: MachineStatus | undefined, target: string) =>
 
 /**
  * Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`.
- * A skill that cannot be read waits for a correction instead, and keeps nothing else waiting.
+ * An entry that cannot be read waits for a correction instead, and keeps nothing else waiting.
  */
 export const heldOf = (
   status: MachineStatus | undefined,
@@ -284,8 +286,10 @@ export const heldOf = (
   [...new Set([...(status?.held_back?.items ?? []), ...waiting])].filter(
     (i) =>
       i.startsWith(`${target}:`) &&
-      !unreadableOf(status, target).some(
-        (s) => i === `${target}:skill:${s.id}`,
+      !unreadableOf(status, target).some(({ kind = "skill", id }) =>
+        (kind === "note" ? ["always", "on_demand"] : [kind]).some(
+          (slot) => i === `${target}:${slot}:${id}`,
+        ),
       ),
   );
 

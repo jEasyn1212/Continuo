@@ -600,16 +600,16 @@ function Reason({ error, openTab }: Stop) {
   const details = error instanceof ServiceError ? error.details : {};
   const code = error instanceof ServiceError ? error.code : "";
   const findings = findingsOf(error);
-  if (details.reason === "note_head" && details.from === "remote")
+  if (details.reason === "note_unsealed")
     return (
       <div className="notice error" role="alert">
-        <strong>取回来的改动里有一篇笔记读不了，没有合进来</strong>
+        <strong>有一篇整份加密的笔记被换成了明文，没有合进来</strong>
         <p>
           <Said text={(error as Error).message} />。
         </p>
         <p>
-          它是在别的电脑上直接用 Git
-          推上去的。历史里的每次提交都要检查，所以在那边改好再推，这里还是会停下，这一版还没有办法跳过那一次。这台电脑上的内容没有变，照常能用。
+          它是在网页上或者直接用 Git
+          改的，正文现在明文留在私有仓的历史里。里面写过密钥的话，先去把那些密钥作废。历史里的每次提交都要检查，所以在那边改回来，这里还是会停下，这一版还没有办法跳过那一次。这台电脑上的内容没有变，照常能用。
         </p>
       </div>
     );

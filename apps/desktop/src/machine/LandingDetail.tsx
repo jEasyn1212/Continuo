@@ -27,6 +27,7 @@ import {
   useNames,
   useShell,
   useTitle,
+  Versions,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { History } from "./History";
@@ -42,6 +43,7 @@ import {
   regionsOf,
   unfinished,
   UNREADABLE,
+  unreadableOf,
   type State,
 } from "./states";
 import type { Applied, MachineStatus, Plan } from "./types";
@@ -129,6 +131,14 @@ export function LandingDetail({
           <Waits items={held} round={round} />
         )}
         <OwnPlaces places={ownOf(status, id)} writable={!!writable} />
+        {(unavailable ? [] : unreadableOf(status, id)).map((entry) => (
+          <div key={`${entry.kind}:${entry.id}`} className="notice">
+            <p>
+              <Said text={entry.why} />。
+            </p>
+            <Versions {...entry} />
+          </div>
+        ))}
         <KeptPackages items={kept} />
         <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (

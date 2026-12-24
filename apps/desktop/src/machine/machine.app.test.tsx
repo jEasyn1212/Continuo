@@ -270,7 +270,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "✎本机改过",
     "❄冻结中",
     "−会移除",
-    "⚠有技能读不了",
+    "⚠有内容读不了",
     "○还没写入",
     "○还没写入",
     "✔一致",
@@ -294,6 +294,32 @@ test("A preview of a landing nobody applied says why it cannot be written", asyn
   await open();
   await screen.findByRole("button", { name: "重新预览" });
   expect(text()).toContain("应用或接管以后才会自动更新");
+});
+
+test("A note that cannot be read is named with its day, and the landing can still be written", async () => {
+  const why = "笔记「habits」这一版先不写进 agent：第 2 行不合 YAML 的写法";
+  const at = Date.UTC(2026, 10, 20, 4) / 1000;
+  const row = {
+    target: "claude-code",
+    agent: "x",
+    regions: [region(".claude/CLAUDE.md", "update")],
+    unreadable: [
+      {
+        ...{ kind: "note", id: "habits", why },
+        broken: { commit: "bad0001", at, outside: true },
+        kept: { commit: "0ld0001", at: at - 86_400 * 13 },
+      },
+    ],
+  };
+  status.targets = [row];
+  status.held_back = { items: ["claude-code:always:habits"] };
+  answers["local.plan"] = () => ok(plan([file(".claude/CLAUDE.md")]));
+  await open();
+  expect(text()).toContain(why);
+  expect(text()).toMatch(/这一版是 2026年11月20日/);
+  expect(text()).toMatch(/还在用 2026年11月7日.* 的旧版/);
+  expect(text()).not.toContain("处改动在等你决定");
+  await screen.findByRole("button", { name: "写入到这个 agent" });
 });
 
 test("What stays the agent's own is named where the library's can be put there", async () => {
