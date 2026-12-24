@@ -55,7 +55,7 @@ impl Releases {
                 Found::Nothing => continue,
                 Found::Standing(targets) => {
                     let words = format!(
-                        "连接「{entry}」写在 {}，以前的放行已经不算数，但密钥还在里面。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
+                        "连接「{entry}」写在 {}，以前的放行已经不算数：换了布局，或者连接、程序、读它的 agent 有了变化。重新放行之前，原来的密钥还在里面。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
                         path.display()
                     );
                     (targets, There::Whole(words))

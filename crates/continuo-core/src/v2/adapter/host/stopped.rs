@@ -124,7 +124,7 @@ impl AdapterHost {
                 format!("主目录里装的那一份读不出版本。更新或重装 {name}。")
             }
             _ => format!(
-                "这台电脑上有它的配置，但找不到它的程序：只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，在 ~/.local/bin 里放一个指向它的链接；用 volta 或 asdf 装的，{}。已经卸载的，把 {} 移走，就会按没装跳过。",
+                "这台电脑上有它的配置，但找不到它的程序：只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，在 ~/.local/bin 里放一个指向它的链接；用 volta 或 asdf 装的，{}。已经卸载的，把 {} 移走，就会跳过它。",
                 real(agent),
                 instance.home.display()
             ),

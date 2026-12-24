@@ -143,7 +143,7 @@ test.runIf(ownerDouble())(
     expect(page()).toContain("要再用就重新放行");
     // Read again: not released, and nothing of it is left.
     await screen.findByRole("button", { name: "放行" }, LONG);
-    expect(page()).not.toContain("放行已失效");
+    expect(page()).not.toContain("原来的密钥还在");
   },
 );
 

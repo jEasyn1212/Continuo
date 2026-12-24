@@ -10,6 +10,7 @@ mod decide;
 mod doors;
 mod halfway;
 mod heads;
+mod hints;
 mod install;
 mod loads;
 mod one_code;

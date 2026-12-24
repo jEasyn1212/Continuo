@@ -5,18 +5,21 @@
 //! worktree may advance.
 use super::{
     checkout::{Holding, Stand},
+    noticed::{along, noticed, Noticed},
     order::{self, Orders},
     readers::{self, Reads},
     redacted,
     together::{layout, Together},
-    Absent, Engine, Request,
+    Absent, Engine, Request, Unreadable,
 };
 use crate::{
     v2::{
         adapter::{
             host::{self, read_by, HostView, Obstacle, Stopped, TWICE},
+            onlookers::{effect_straight, straight, Ahead, How, Onlooker},
             planner::{
                 self,
+                beside::{stands, wants, Place, Want},
                 retire::{retire, Users},
                 PhysicalPaths, PlanConflict, TargetPlan,
             },
@@ -34,8 +37,9 @@ use crate::{
         },
         drift::{left, Drift, Status as DriftStatus},
         effective::{
-            self, exec, held, status::Status, status::Summary, status::Unreachable, Bound, Change,
-            Held, Item, Landing, Ledger, Loaded, Pin, Record, RecordKind, Turned,
+            self, exec, held, standing::Standing, status::Status, status::Summary,
+            status::Unreachable, Bound, Change, Held, Item, Landing, Ledger, Loaded, Pin, Record,
+            RecordKind, Turned,
         },
         effects::{self as fx, same_lines, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
         git::publish::Staging,
@@ -43,7 +47,7 @@ use crate::{
             grants,
             sealed::{self, Confidential, Reach},
         },
-        takeover::verify,
+        takeover::{agent_name, verify},
         writer::check_permissions,
     },
     Result,
@@ -116,6 +120,10 @@ pub(super) struct Planned {
     pub given_back: BTreeSet<String>,
     /// Landings left alone because nobody applied them or took them over here yet.
     pub not_started: BTreeSet<String>,
+    /// Every landing is in `given_back`, because the takeover record that would tell is gone.
+    pub lost: bool,
+    /// Landings an undo brings back to this machine; asked for as a layout change.
+    pub brought_back: BTreeSet<String>,
     pub unreachable: Vec<Unreachable>,
     /// Per node this writes, the landings that read it.
     pub readers: host::Readers,
@@ -191,16 +199,6 @@ struct Rendered {
     barred: BTreeMap<String, Obstacle>,
 }
 
-/// Only the person writes to a landing they gave back.
-fn waits_for_person(target: &str) -> crate::Error {
-    Code::Blocked
-        .err("你退回了这个落点的接管，这里先不自动写；要恢复，请对它重新应用或者重新接管")
-        .details(serde_json::json!({
-            "target": target,
-            "next": "local.apply for this target, or local.takeover",
-        }))
-}
-
 /// The checkout cannot go where the connections of a decision or an undo need it.
 fn cannot_move(holding: &[Holding], item: &EntryKey, undo: bool) -> crate::Error {
     let mut seen = Vec::new();
@@ -226,15 +224,6 @@ fn cannot_move(holding: &[Holding], item: &EntryKey, undo: bool) -> crate::Error
     }))
 }
 
-fn waits_for_first_apply(target: &str) -> crate::Error {
-    Code::Blocked
-        .err("还没有写进这个 agent；先应用到这个落点，或者接管，以后才会自动更新")
-        .details(serde_json::json!({
-            "target": target,
-            "next": "local.apply for this target, or local.takeover",
-        }))
-}
-
 fn key_of(target: &str, slot: Slot, id: &str) -> EntryKey {
     EntryKey::new(target, slot, id)
 }
@@ -251,6 +240,29 @@ fn keys_for<'a>(
         .map(|slot| key_of(target, *slot, id))
         .filter(|k| known(k))
         .collect()
+}
+
+/// The entries in `moving` a change is about, only those named `entry` if it is given, and
+/// every landing that reads there.
+pub(super) fn reached(
+    c: &FileChange,
+    owned: &Ownership,
+    moving: &BTreeSet<EntryKey>,
+    entry: Option<&str>,
+) -> (BTreeSet<EntryKey>, BTreeSet<String>) {
+    let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or(&[]);
+    let (mut keys, mut readers) = (BTreeSet::new(), BTreeSet::new());
+    for f in c.fragments.iter().chain(recorded) {
+        readers.extend(f.readers.iter().cloned());
+        for reader in &f.readers {
+            for s in &f.sources {
+                if entry.is_none_or(|id| id == s.id) {
+                    keys.extend(keys_for(reader, s.kind, &s.id, |k| moving.contains(k)));
+                }
+            }
+        }
+    }
+    (keys, readers)
 }
 
 /// What other landings keep at a place this decision needs (`details.others`): the state of
@@ -333,6 +345,11 @@ fn touches(changed: &BTreeSet<String>, rel: &str) -> bool {
             .any(|p| p == rel || p.starts_with(&format!("{rel}/")))
 }
 
+/// `path` is seen only through a link the person made.
+fn behind_a_link(home: &Path, path: &Path) -> bool {
+    link_on_the_way(home, path).is_some_and(|link| link != path)
+}
+
 /// Whatever is on record and may be a link into `worktree` at something `changed` names, by its
 /// path: where it leads there, or `None` when it cannot be read. One seen through another link
 /// is judged where it really is, if that is on record too.
@@ -343,9 +360,8 @@ pub(crate) fn links_into(
     home: &Path,
 ) -> BTreeMap<PathBuf, Option<String>> {
     let elsewhere = |path: &Path| {
-        let behind = link_on_the_way(home, path).is_some_and(|link| link != path);
         let real = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
-        behind && real().is_some_and(|real| owned.contains_key(&real))
+        behind_a_link(home, path) && real().is_some_and(|real| owned.contains_key(&real))
     };
     let mut out = BTreeMap::new();
     for path in owned.keys() {
@@ -465,6 +481,90 @@ pub(crate) fn fresh_effects(
         .filter(|e| !before.contains(&(e.kind, e.path.clone(), e.entry.clone())))
         .cloned()
         .collect()
+}
+
+/// Landings that approved different content for one place, which an earlier version let happen:
+/// the place holds what one of them has. For the others nothing is there to keep, so unless an
+/// entry of theirs moves there they are planned with what the place holds: they stay among its
+/// readers, nothing is written for them, and the round goes on. `sync.status` lists them
+/// (`disagreeing`) until they agree. A landing that is not open (`closed`) has no say in a place
+/// an open one renders.
+fn settle_apart(
+    plans: &mut [TargetPlan],
+    closed: &BTreeSet<String>,
+    before: &[BTreeMap<Place, Want>],
+    moving: &BTreeSet<EntryKey>,
+    owned: &Ownership,
+    view: &crate::v2::adapter::host::MaterializeView<'_>,
+) -> Result<()> {
+    if plans.len() < 2 {
+        return Ok(());
+    }
+    let wanted = |plans: &[TargetPlan]| -> Result<Vec<BTreeMap<Place, Want>>> {
+        plans.iter().map(|p| wants(&p.plan)).collect()
+    };
+    let paths = PhysicalPaths::from_fs();
+    let mut now = wanted(plans)?;
+    if plans.iter().any(|p| closed.contains(&p.target_id)) {
+        let open: BTreeSet<Place> = (plans.iter().zip(&now))
+            .filter(|(p, _)| !closed.contains(&p.target_id))
+            .flat_map(|(_, wants)| wants.keys().cloned())
+            .collect();
+        for plan in plans.iter_mut().filter(|p| closed.contains(&p.target_id)) {
+            plan.plan.ops.retain(|p| {
+                let here = paths.resolve(p.op.path());
+                !here.is_ok_and(|path| open.contains(&(path, p.op.locator())))
+            });
+        }
+        now = wanted(plans)?;
+    }
+    let mut settled = Vec::new();
+    for (at, mine) in now.iter().enumerate() {
+        for (place, want) in mine {
+            // It moves here when an entry of either version does.
+            let moves = |i: usize| {
+                let of = [now[i].get(place), before[i].get(place)];
+                let mut sources = of.into_iter().flatten().flat_map(|w| &w.sources);
+                let target = &plans[i].target_id;
+                sources.any(|s| !keys_for(target, s.kind, &s.id, |k| moving.contains(k)).is_empty())
+            };
+            let others = (0..now.len()).filter(|i| *i != at);
+            let mut others = others.filter_map(|i| Some((i, now[i].get(place)?)));
+            if !others.clone().any(|(_, w)| !w.same(want)) || moves(at) {
+                continue;
+            }
+            if want.is_there(owned, view)? {
+                continue;
+            }
+            for (i, live) in others.by_ref() {
+                if !live.same(want) && !moves(i) && live.is_there(owned, view)? {
+                    settled.push((at, i, place.clone(), live.clone()));
+                    break;
+                }
+            }
+        }
+    }
+    for (at, from, place, live) in settled {
+        let ids: BTreeSet<&str> = live.sources.iter().map(|s| s.id.as_str()).collect();
+        let packages: Vec<_> = (plans[from].skills.iter())
+            .filter(|s| ids.contains(s.id.as_str()))
+            .cloned()
+            .collect();
+        let plan = &mut plans[at];
+        for planned in &mut plan.plan.ops {
+            let here = paths.resolve(planned.op.path())?;
+            if (here, planned.op.locator()) == place {
+                let path = planned.op.path().to_path_buf();
+                planned.op = planner::with_path(live.op.clone(), path);
+                planned.sources = live.sources.clone();
+            }
+        }
+        for package in packages {
+            plan.skills.retain(|s| s.id != package.id);
+            plan.skills.push(package);
+        }
+    }
+    Ok(())
 }
 
 /// What the landings of `l` hold, entry by entry.
@@ -693,6 +793,8 @@ impl Engine<'_> {
         pairs: &[(Instance, ResolvedTarget)],
         commit: &str,
         unbound: &mut BTreeSet<EntryKey>,
+        unreadable: &Unreadable,
+        approved: &Entries,
     ) -> Result<Entries> {
         let mut out = Entries::new();
         for (_, t) in pairs {
@@ -711,7 +813,20 @@ impl Engine<'_> {
                                 commit: commit.to_owned(),
                             }),
                             None => {
-                                unbound.insert(key_of(&t.id, slot, &id));
+                                let key = key_of(&t.id, slot, &id);
+                                // It goes on with the version this machine kept.
+                                let kept = approved
+                                    .get(&key)
+                                    .filter(|_| {
+                                        unreadable.contains_key(&key_of(&t.id, Slot::Skill, &skill))
+                                    })
+                                    .and_then(|a| a.bound.iter().find(|b| b.skill.id == skill));
+                                match kept {
+                                    Some(b) => bound.push(b.clone()),
+                                    None => {
+                                        unbound.insert(key);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1129,6 +1244,7 @@ impl Engine<'_> {
         absent: &Absent,
         pins: &BTreeSet<EntryKey>,
         stuck: &Stuck,
+        by_hand: &BTreeSet<String>,
         pending: Option<&BTreeMap<PathBuf, FileChange>>,
     ) -> Result<Rendered> {
         let mut out = Rendered {
@@ -1157,6 +1273,8 @@ impl Engine<'_> {
         let mut relocated: BTreeSet<String> = BTreeSet::new();
         let mut left_skills = BTreeSet::new();
         let mut plans = Vec::new();
+        // What each landing of `plans` has approved, by place.
+        let mut before = Vec::new();
         let mut scopes: Vec<PathScope> = Vec::new();
         let mut fields: Vec<FieldRule> = Vec::new();
         for s in served {
@@ -1169,12 +1287,13 @@ impl Engine<'_> {
                 out.blocked.insert(s.id.clone());
                 continue;
             }
-            let before = approved
+            let was = approved
                 .iter()
-                .filter(|(_, t)| t.id == s.id)
-                .filter_map(|(i, t)| self.host.render(i, t).ok())
-                .flat_map(|r| r.plan.effects.0);
-            let fresh = fresh_effects(&r.plan.effects, before);
+                .find(|(_, t)| t.id == s.id)
+                .and_then(|(i, t)| self.host.render(i, t).ok())
+                .map(|r| r.plan);
+            let effects = was.iter().flat_map(|p| p.effects.0.clone());
+            let fresh = fresh_effects(&r.plan.effects, effects);
             out.adapter.insert(s.id.clone(), fresh);
             // A landing without entries writes nothing; what it had is retired below, unless
             // another landing takes it.
@@ -1255,6 +1374,7 @@ impl Engine<'_> {
                 scopes.extend(scope.write);
                 fields.extend(scope.fields);
             }
+            before.push(was.as_ref().map(wants).transpose()?.unwrap_or_default());
             plans.push(TargetPlan {
                 target_id: s.id.clone(),
                 plan,
@@ -1270,6 +1390,30 @@ impl Engine<'_> {
             return Ok(out);
         }
         let view = HostView::open_each(&scopes, &fields)?;
+        // A landing that is not open is here to have its links lead to copies, nothing else: what
+        // is not there any more is not put back, whatever the ledger still says of it (a
+        // rollback of an earlier version brought such a record back).
+        for plan in plans.iter_mut().filter(|p| by_hand.contains(&p.target_id)) {
+            let target = &plan.target_id;
+            if moving.iter().any(|k| &k.target == target) {
+                continue;
+            }
+            let mut stay = Vec::new();
+            for op in std::mem::take(&mut plan.plan.ops) {
+                if stands(&op, target, owned, &view.materializer())? {
+                    stay.push(op);
+                }
+            }
+            plan.plan.ops = stay;
+        }
+        settle_apart(
+            &mut plans,
+            by_hand,
+            &before,
+            moving,
+            owned,
+            &view.materializer(),
+        )?;
         let sources: Option<Box<dyn ReadOnlyView>> = match pending {
             Some(copies) => {
                 let skills: Vec<_> = plans.iter().flat_map(|p| p.skills.clone()).collect();
@@ -1387,20 +1531,7 @@ impl Engine<'_> {
                     }
                 }
             }
-            let recorded = owned.get(&c.path).cloned().unwrap_or_default();
-            let mut keys = BTreeSet::new();
-            let mut readers = BTreeSet::new();
-            for f in c.fragments.iter().chain(recorded.iter()) {
-                readers.extend(f.readers.iter().cloned());
-                for reader in &f.readers {
-                    for s in &f.sources {
-                        if e.entry.as_ref().is_some_and(|id| id != &s.id) {
-                            continue;
-                        }
-                        keys.extend(keys_for(reader, s.kind, &s.id, |k| moving.contains(k)));
-                    }
-                }
-            }
+            let (mut keys, readers) = reached(c, owned, moving, e.entry.as_deref());
             if keys.is_empty() {
                 if c.is_noop() {
                     continue;
@@ -1457,7 +1588,7 @@ impl Engine<'_> {
         if changed.is_empty() {
             return Ok(Vec::new());
         }
-        let mut receipts = None;
+        let receipts = self.writer.receipts()?;
         for (path, rel) in links_into(self.worktree, &changed, owned, home) {
             let planned = r.native.changes.iter().position(|c| c.path == path);
             let settled = planned.is_some_and(|at| !r.native.changes[at].is_noop());
@@ -1471,28 +1602,15 @@ impl Engine<'_> {
             let Some(node) = held::read_node(&path)? else {
                 continue;
             };
-            // As Continuo made it, also where the person no longer has it managed.
-            let sha256 = node.sha256();
-            let live = fragments.iter_mut().find(|f| f.sha256.is_some());
-            let ours = match &live {
-                Some(f) => f.sha256.as_ref() == Some(&sha256),
-                None => {
-                    if receipts.is_none() {
-                        receipts = Some(self.writer.receipts()?);
-                    }
-                    let mut all = receipts.iter().flatten().flat_map(|r| &r.entries);
-                    all.any(|e| e.written && e.path == path && e.after.as_ref() == Some(&sha256))
-                }
-            };
-            let copy = match ours {
+            let kept = match transforms::swap::made(owned, &path, &node, &receipts) {
                 true => held::anything(paths, self.staging, h, &rel)?,
                 false => None,
             };
-            let Some(copy) = copy else {
+            let Some(held::Anything { copy, .. }) = kept else {
                 continue;
             };
             let after = NodeState::Symlink { target: copy.path };
-            if let Some(f) = live {
+            if let Some(f) = fragments.iter_mut().find(|f| f.sha256.is_some()) {
                 f.sha256 = Some(after.sha256());
             }
             r.steps.push(format!(
@@ -1581,6 +1699,12 @@ impl Engine<'_> {
                     && !r.out_of_reach.contains(path)
             };
             match rel {
+                // It is on record under a name nothing is written at: no plan points it at a
+                // copy, whoever else is served what it leads to.
+                _ if behind_a_link(self.home(), path) => hold(
+                    path,
+                    "要经过别人建的链接才到得了，Continuo 不顺着链接改里面的东西",
+                ),
                 Some(rel) if served(rel) => {}
                 Some(_) => hold(path, "这个链接还指着知识库目录里现在的版本"),
                 None => hold(path, "读不了，它可能是链到知识库目录的链接"),
@@ -1670,34 +1794,44 @@ impl Engine<'_> {
             Some(c) => self.hooks.unopened(c)?,
             None => BTreeMap::new(),
         };
+        let unreadable = match &commit {
+            Some(c) => self.hooks.unreadable(c)?,
+            None => Default::default(),
+        };
         let mut absent = match &commit {
             Some(c) => self.hooks.absent(c)?,
             None => Absent::new(),
         };
         let missing: BTreeSet<String> = absent.keys().cloned().collect();
         // Given back by the person: not rendered, and nothing of theirs is anyone's to remove.
-        let mut given_back = BTreeSet::new();
+        // Never applied here: not rendered either, but nothing there is recorded as its own, so
+        // it holds no other landing back.
+        let (mut given_back, mut not_started) = (BTreeSet::new(), BTreeSet::new());
+        let mut lost = false;
         for (instance, id) in (l.landings.iter().map(|(id, a)| (&a.instance, id)))
             .chain(pairs.iter().map(|(i, t)| (i, &t.id)))
         {
-            if self.hooks.given_back(id, instance) {
-                absent.insert(id.clone(), Some(instance.home.clone()));
-                given_back.insert(id.clone());
-            }
-        }
-        // Never applied here: not rendered either, but nothing there is recorded as its own, so
-        // it holds no other landing back.
-        let mut not_started = BTreeSet::new();
-        if self.hooks.first_by_hand() {
-            for (instance, id) in (l.landings.iter().map(|(id, a)| (&a.instance, id)))
-                .chain(pairs.iter().map(|(i, t)| (i, &t.id)))
-            {
-                if !given_back.contains(id) && !l.started(id, instance) {
+            match self.hooks.standing(&l, id, instance) {
+                Standing::Open => {}
+                at @ (Standing::GivenBack | Standing::Lost) => {
+                    lost |= at == Standing::Lost;
+                    absent.insert(id.clone(), Some(instance.home.clone()));
+                    given_back.insert(id.clone());
+                    not_started.remove(id);
+                }
+                Standing::NotStarted if given_back.contains(id) => {}
+                Standing::NotStarted => {
                     absent.entry(id.clone()).or_default();
                     not_started.insert(id.clone());
                 }
             }
         }
+        let standing = |id: &str| match (given_back.contains(id), not_started.contains(id)) {
+            (true, _) if lost => Standing::Lost,
+            (true, _) => Standing::GivenBack,
+            (_, true) => Standing::NotStarted,
+            _ => Standing::Open,
+        };
         let by_hand: BTreeSet<String> = given_back.union(&not_started).cloned().collect();
         let confidential = Confidential::load(self.staging);
         // Targets whose agent has no version Continuo writes for now: they wait, and what is on
@@ -1719,7 +1853,7 @@ impl Engine<'_> {
         }
         let mut unbound = BTreeSet::new();
         let mut desired = match &commit {
-            Some(c) => self.desired(&pairs, c, &mut unbound)?,
+            Some(c) => self.desired(&pairs, c, &mut unbound, &unreadable, &approved)?,
             None => Entries::new(),
         };
         let reads = |v: &Versioned| v.reads(self.worktree, self.home());
@@ -1776,6 +1910,7 @@ impl Engine<'_> {
         // Landings whose notes get the order an undone record found.
         let mut earlier: BTreeMap<String, Turned> = BTreeMap::new();
         let mut orders = Orders::default();
+        let mut brought_back = BTreeSet::new();
         let method;
         match request {
             Request::Round {
@@ -1785,7 +1920,7 @@ impl Engine<'_> {
             } => {
                 method = "sync.run";
                 let mut keys: BTreeSet<EntryKey> = approved.keys().cloned().collect();
-                keys.extend(desired.keys().cloned());
+                keys.extend(desired.keys().chain(unreadable.keys()).cloned());
                 for k in keys.difference(later) {
                     let a = approved.get(k);
                     let d = desired.get(k);
@@ -1814,6 +1949,15 @@ impl Engine<'_> {
                         );
                         content.insert(k.clone(), ce);
                         let candidate = digest_json(&("unopened", c, k))?;
+                        changed.insert(k.clone(), (va, Some(candidate), None));
+                        continue;
+                    }
+                    if let Some((why, version)) = unreadable.get(k) {
+                        let mut ce = Effects::none();
+                        ce.push(EffectKind::Unknown, None, why.clone());
+                        tiers.add(k, Reason::Unreadable);
+                        content.insert(k.clone(), ce);
+                        let candidate = digest_json(&("unreadable", version))?;
                         changed.insert(k.clone(), (va, Some(candidate), None));
                         continue;
                     }
@@ -1850,7 +1994,11 @@ impl Engine<'_> {
                         ce.0.push(elsewhere(k));
                     }
                     if unbound.contains(k) {
-                        ce.push(EffectKind::Unknown, None, "${skill_dir:} 写的技能不存在");
+                        ce.push(
+                            EffectKind::Unknown,
+                            None,
+                            "${skill_dir:} 写的技能不存在，或者它的 SKILL.md 读不了",
+                        );
                     }
                     for e in &ce.0 {
                         tiers.add(k, Reason::Effect { kind: e.kind });
@@ -1950,11 +2098,8 @@ impl Engine<'_> {
                         .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
                     let runs = (approved.get(k))
                         .is_some_and(|a| a.reads(self.worktree, self.home()).is_some());
-                    if given_back.contains(&k.target) && !runs {
-                        return Err(waits_for_person(&k.target));
-                    }
-                    if not_started.contains(&k.target) {
-                        return Err(waits_for_first_apply(&k.target));
+                    if !(runs && given_back.contains(&k.target)) {
+                        standing(&k.target).check(&k.target)?;
                     }
                     if let Some(stopped) = stopped.get(&k.target) {
                         return Err(self.host.refusal(stopped));
@@ -1966,6 +2111,11 @@ impl Engine<'_> {
                                 "target": k.target,
                                 "next": "再同步一次（sync.run）：不用问你的会自动写入，要问你的再来决定。",
                             })));
+                    }
+                    // Which one it is: not always the entry that was chosen.
+                    let which = || serde_json::json!({ "item": k.to_string() });
+                    if let Some((why, _)) = unreadable.get(k) {
+                        return Err(Code::Blocked.err(why.clone()).details(which()));
                     }
                     if let Some(e) = hand.obstacles.get(k) {
                         return Err(e.clone());
@@ -2060,10 +2210,8 @@ impl Engine<'_> {
                 if r.undo.is_some() {
                     return Err(Code::AlreadyExists.err("this apply was already undone"));
                 }
-                if let Some(change) =
-                    (r.changes.iter()).find(|c| given_back.contains(&c.key.target))
-                {
-                    return Err(waits_for_person(&change.key.target));
+                for change in &r.changes {
+                    standing(&change.key.target).check(&change.key.target)?;
                 }
                 // Taking back is the person's way out, so it does not wait for a version: it is
                 // written for the one on record, the last one Continuo wrote for.
@@ -2086,6 +2234,11 @@ impl Engine<'_> {
                 undo_of = Some(r.id.clone());
                 returning = r.left.clone();
                 earlier = r.order.clone();
+                // It was written here until this very change took it off the machine. Having it
+                // back is a new start, so the person is asked like for a first apply.
+                brought_back = (returning.iter().map(|b| b.target.id.clone()))
+                    .filter(|id| !l.landings.contains_key(id))
+                    .collect();
                 for ch in &r.changes {
                     let current = approved.get(&ch.key);
                     let to = ch.to.as_ref().map(|item| Versioned {
@@ -2118,7 +2271,17 @@ impl Engine<'_> {
                         )?)
                     };
                     let vr = reverted.as_ref().map(Versioned::version).transpose()?;
-                    let ce = self.content_effects(&ch.key, current, reverted.as_ref())?;
+                    let mut ce = self.content_effects(&ch.key, current, reverted.as_ref())?;
+                    if brought_back.contains(&ch.key.target) {
+                        ce.push(
+                            EffectKind::LayoutChange,
+                            None,
+                            format!(
+                                "落点 {} 会回到这台电脑上，以后知识库里的文字改动又会自动写进去",
+                                ch.key.target
+                            ),
+                        );
+                    }
                     content.insert(ch.key.clone(), ce);
                     // With the text as it was, the order is what is undone.
                     let turned = earlier.get(&ch.key.target).filter(|_| vc == vr);
@@ -2192,7 +2355,19 @@ impl Engine<'_> {
         let held_by_tiers = |tiers: &Tiers, k: &EntryKey| -> bool {
             matches!(request, Request::Round { .. }) && tiers.held(k)
         };
-        let (served, rendered, moving, derived, copies, w, then) = loop {
+        // Looked for when there is something to write, once: nothing is written while this runs.
+        let mut onlookers: Option<Vec<Onlooker>> = None;
+        let checkout = physical_path(self.worktree);
+        let ahead = |w: &Option<String>| match commit.is_none() || *w == commit {
+            true => Ahead::Reads,
+            false => Ahead::Soon,
+        };
+        let agent_of = |id: &str| {
+            let now = pairs.iter().find(|(_, t)| t.id == id).map(|(i, _)| i);
+            let known = now.or_else(|| Some(&l.landings.get(id)?.instance));
+            known.map(|i| i.agent.clone())
+        };
+        let (served, rendered, moving, derived, beside, copies, w, then) = loop {
             let w = ways.pop_front().unwrap_or_else(|| head.clone());
             let advance = !ways.is_empty();
             let at_w = match (&w, &commit) {
@@ -2204,7 +2379,7 @@ impl Engine<'_> {
                 (Some(w), _) => {
                     let mut ignore = BTreeSet::new();
                     let pairs = self.hooks.landings(w)?;
-                    let mut at_w = self.desired(&pairs, w, &mut ignore)?;
+                    let mut at_w = self.desired(&pairs, w, &mut ignore, &unreadable, &approved)?;
                     at_w.extend(self.unopened_at(w, &self.hooks.unopened(w)?, &approved)?);
                     at_w
                 }
@@ -2276,6 +2451,7 @@ impl Engine<'_> {
                     &absent,
                     &pins,
                     &stuck,
+                    &by_hand,
                     (!write).then_some(&copies),
                 )?;
                 forgotten.record(&mut rendered.native, &owned);
@@ -2316,15 +2492,51 @@ impl Engine<'_> {
                 if let Some((id, o)) = unwritable {
                     return Err(self.host.barred(&id, &o));
                 }
-                let derived = Self::derived(
+                let mut derived = Self::derived(
                     &rendered.native,
                     &owned,
                     &rendered.adapter,
                     &rendered.served,
                     &moving_keys,
                 );
+                let beside = match moving_keys.is_empty() || rendered.native.changes.is_empty() {
+                    true => BTreeMap::new(),
+                    // Working out what they read takes a walk through their folders.
+                    false => {
+                        let looking = match &onlookers {
+                            Some(known) => known,
+                            None => {
+                                let at = commit.as_deref().or(l.applied.as_deref());
+                                onlookers.insert(self.hooks.onlookers(at, &l, &owned)?)
+                            }
+                        };
+                        let folder = (checkout.as_path(), ahead(&w));
+                        noticed(
+                            &rendered.native,
+                            &owned,
+                            &moving_keys,
+                            &agent_of,
+                            looking,
+                            folder,
+                        )
+                    }
+                };
+                let news = |list: &[Noticed]| -> Vec<Effect> {
+                    let new = list.iter().filter(|n| !l.told.contains(&n.told));
+                    new.map(|n| n.effect.clone()).collect()
+                };
                 if let Request::Round { .. } = request {
                     let mut added = false;
+                    for (k, list) in &beside {
+                        for e in news(list) {
+                            added |= tiers.add(k, Reason::Effect { kind: e.kind });
+                            // Who it is, for the list of what waits.
+                            let said = content.entry(k.clone()).or_default();
+                            if !said.0.contains(&e) {
+                                said.0.push(e);
+                            }
+                        }
+                    }
                     for (tid, kind, id) in &rendered.dropped {
                         for k in keys_for(tid, *kind, id, |k| moving_keys.contains(k)) {
                             added |= tiers.add(&k, Reason::HandEdit);
@@ -2469,10 +2681,21 @@ impl Engine<'_> {
                 {
                     return Err(Code::Blocked
                         .err("the adapter for this target is unavailable; it stays paused"));
+                } else {
+                    for (k, list) in &beside {
+                        let of = derived.entry(k.clone()).or_default();
+                        // Known readers ask nothing again, but where something asks they are named.
+                        let asks =
+                            !of.0.is_empty() || content.get(k).is_some_and(|e| !e.0.is_empty());
+                        of.0.extend(match asks {
+                            true => list.iter().map(|n| n.effect.clone()).collect(),
+                            false => news(list),
+                        });
+                    }
                 }
-                break Some((served, rendered, moving, derived, copies));
+                break Some((served, rendered, moving, derived, beside, copies));
             };
-            let Some((served, mut rendered, moving, derived, copies)) = result else {
+            let Some((served, mut rendered, moving, derived, beside, copies)) = result else {
                 continue;
             };
             let mut then = approved.clone();
@@ -2510,7 +2733,7 @@ impl Engine<'_> {
                 let undo = matches!(request, Request::Undo { .. });
                 return Err(cannot_move(&holding, first, undo));
             }
-            break (served, rendered, moving, derived, copies, w, then);
+            break (served, rendered, moving, derived, beside, copies, w, then);
         };
         let _ = copies;
         for wait in std::mem::take(&mut orders.0).into_values() {
@@ -2533,6 +2756,71 @@ impl Engine<'_> {
             said.extend(wait.effects);
             let base = approved.get(&k).map(Versioned::version).transpose()?;
             changed.insert(k, (base, candidate, d.cloned()));
+        }
+
+        let looked = onlookers.is_some();
+        if let (Request::Round { .. }, Some(c)) = (request, &commit) {
+            // What waits is not kept from an agent that reads the library's folder by itself.
+            let mut waiting: BTreeMap<String, Vec<(&EntryKey, bool)>> = BTreeMap::new();
+            for (k, (_, _, to)) in changed.iter().filter(|(k, _)| tiers.held(k)) {
+                let item = to.as_ref().or_else(|| approved.get(k)).map(|v| &v.item);
+                if let Some(file) = item.and_then(Item::file) {
+                    waiting.entry(file).or_default().push((k, to.is_none()));
+                }
+            }
+            let held: BTreeSet<&EntryKey> = changed.keys().filter(|k| tiers.held(k)).collect();
+            if !held.is_empty() {
+                let known = match onlookers.take() {
+                    Some(known) => known,
+                    None => self.hooks.onlookers(Some(c), &l, &owned)?,
+                };
+                let there: BTreeSet<String> = self.staging.files(c)?.into_keys().collect();
+                let files = waiting.keys().map(String::as_str);
+                for (file, o, seen) in straight(&known, &checkout, files) {
+                    let below = format!("{file}/");
+                    let there = there.iter().any(|p| p == file || p.starts_with(&below));
+                    for (k, gone) in &waiting[file] {
+                        let now = match (gone, there) {
+                            (true, false) if ahead(&w) == Ahead::Reads => Ahead::Lost,
+                            // Encrypted since: the folder has nothing they could read.
+                            (_, false) => continue,
+                            _ => ahead(&w),
+                        };
+                        if seen.how == How::Unsure {
+                            continue;
+                        }
+                        let e = effect_straight(&agent_name(&o.agent), &seen, now);
+                        let said = content.entry((*k).clone()).or_default();
+                        if !said.0.contains(&e) {
+                            said.0.push(e);
+                        }
+                    }
+                }
+                // Whatever it waits for: who would read it along with the landing it is for.
+                for (i, t) in pairs.iter().chain(&approved_rendered) {
+                    if !held.iter().any(|k| k.target == t.id) {
+                        continue;
+                    }
+                    let Ok(rendered) = self.host.render(i, t) else {
+                        continue;
+                    };
+                    for op in &rendered.plan.ops {
+                        let along = along(op.op.path(), &i.agent, &known, &checkout);
+                        let its = op.sources.iter();
+                        for k in
+                            its.flat_map(|s| keys_for(&t.id, s.kind, &s.id, |k| held.contains(k)))
+                        {
+                            let said = &mut content.entry(k).or_default().0;
+                            for e in &along {
+                                if said.iter().all(|s| s.detail != e.detail) {
+                                    said.push(e.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                onlookers = Some(known);
+            }
         }
 
         // Effects of what moves (shown for a decide or an undo).
@@ -2569,6 +2857,9 @@ impl Engine<'_> {
         let mut left = Vec::new();
         for s in &served {
             let empty = effective::items(&s.logical).is_empty();
+            // An undo does not ask the layout: the landing stays the person's to have written,
+            // and the next round lets it go when the layout did.
+            let unknown = commit.is_none() && l.landings.contains_key(&s.id);
             let instance = match l.landings.get(&s.id) {
                 Some(known) if stopped.contains_key(&s.id) => &known.instance,
                 _ => &s.instance,
@@ -2579,7 +2870,8 @@ impl Engine<'_> {
                 commits: s.commits.clone(),
                 bound: s.bound.clone(),
             };
-            if empty && (!desired_ids.contains(s.id.as_str()) || !l.landings.contains_key(&s.id)) {
+            let wanted = desired_ids.contains(s.id.as_str()) && l.landings.contains_key(&s.id);
+            if empty && !wanted && !unknown {
                 if next.landings.remove(&s.id).is_some() {
                     left.push(landing);
                 }
@@ -2604,20 +2896,24 @@ impl Engine<'_> {
             stays
         });
         // Whoever was written here goes on being written, under the name and at the place it has
-        // now; one that is only missing for the moment keeps its place.
+        // now; one that is only missing for the moment keeps its place. Nothing else starts one.
         let mut started: BTreeMap<String, Instance> = next
             .landings
             .iter()
-            .filter(|(id, a)| l.started(id, &a.instance) || moving.keys().any(|k| &k.target == *id))
+            .filter(|(id, a)| l.started(id, &a.instance) || brought_back.contains(*id))
             .map(|(id, a)| (id.clone(), a.instance.clone()))
             .collect();
-        for (id, at) in l.starts() {
-            if missing.contains(&id) {
-                started.entry(id).or_insert(at);
+        for (id, at) in l.started.iter().flatten() {
+            if missing.contains(id) {
+                started.entry(id.clone()).or_insert_with(|| at.clone());
             }
         }
-        if l.started.is_some() || !started.is_empty() {
-            next.started = Some(started);
+        next.started = Some(started);
+        if let Some(onlookers) = onlookers.as_ref().filter(|_| looked) {
+            next.told
+                .retain(|told| onlookers.iter().any(|o| o.still(told)));
+            next.told
+                .extend(beside.values().flatten().map(|n| n.told.clone()));
         }
         let recorded = left::after(&owned, &rendered.native);
         left::keep(&mut next, left.iter().cloned(), &recorded, self.host);
@@ -2801,6 +3097,12 @@ impl Engine<'_> {
                 order: turned.clone(),
             });
         }
+        // One that is gone starts afresh if it ever comes back.
+        for (id, at) in l.started.iter().flatten() {
+            if !next.started(id, at) {
+                next.close(id);
+            }
+        }
         next.prune(self.now);
 
         // Binding: everything the confirmation is about, without timestamps or record IDs.
@@ -2970,6 +3272,8 @@ impl Engine<'_> {
             not_started,
             unreachable: places,
             readers,
+            lost,
+            brought_back,
         })
     }
 

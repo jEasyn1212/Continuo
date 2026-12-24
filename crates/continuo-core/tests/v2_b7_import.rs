@@ -577,6 +577,27 @@ fn codex_old_refs_and_untrusted_imports_are_never_copied_as_packages() {
     );
 }
 
+/// However many files of a skill are of one kind, the preview names the kind once.
+#[test]
+fn a_skill_with_two_scripts_says_once_that_it_has_scripts() {
+    let m = Museum::new();
+    m.write("desk/skills/guide/SKILL.md", SKILL);
+    for file in ["scripts/a.sh", "scripts/b.sh", "tool"] {
+        let path = format!("desk/skills/guide/{file}");
+        m.write(&path, "#!/bin/sh\necho paper\n");
+        fs::set_permissions(m.home.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let view = m.checked();
+    let all = m.batch(&view).preview(&Selection::new()).unwrap();
+    let [row] = &all.items[..] else {
+        panic!("{} items", all.items.len());
+    };
+    let mut kinds: Vec<EffectKind> = row.effects.0.iter().map(|e| e.kind).collect();
+    kinds.sort();
+    let once = [EffectKind::ExecutableBit, EffectKind::ExecutableContent];
+    assert_eq!(kinds, once, "{:?}", row.effects);
+}
+
 /// Not only one that has a line to itself, and whatever ends the line before it.
 #[test]
 fn an_import_anywhere_in_a_text_is_reported() {

@@ -169,7 +169,7 @@ export function Editor({
             disabled={acting.busy}
             onChange={(value) => edit(join(text, meta, value))}
           />
-          <Fold title="标题和说明">
+          <Fold title="标题和说明" open={!!entry.unreadable}>
             <label className="library-field">
               <span className="muted">
                 {kind === "skill"

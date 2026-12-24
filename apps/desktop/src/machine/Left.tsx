@@ -20,6 +20,7 @@ import { Receipts } from "./History";
 import { WritePlan } from "./LandingDetail";
 import { ACTIONS, LocalEdit, ReclaimReceipt } from "./LocalEdit";
 import { keyOf, Outcome, WritesOff } from "./parts";
+import { unfinished } from "./states";
 import type {
   LeftBehind,
   MachineStatus,
@@ -46,8 +47,7 @@ export function Left({
   const change = useChange(reread);
   const rows = status?.left ?? [];
   const targets = [...new Set(rows.map((row) => row.target))];
-  // Nothing can be written before an unfinished revert is done.
-  const stuck = !!status?.takeover?.revert_incomplete;
+  const stuck = unfinished(status);
   // Of landings the layout still has, the writes are listed with the landing.
   const { can } = useConnection();
   const picked = useState<string | null>(null);
@@ -83,9 +83,7 @@ export function Left({
           以前写的，现在的布局不再用它们。没有你确认，不会移除。
         </p>
       )}
-      {stuck && rows.length > 0 && (
-        <p>上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。</p>
-      )}
+      {stuck && rows.length > 0 && <p>{stuck}</p>}
       {targets.map((target) => {
         const places = rows.filter((row) => row.target === target);
         const removable = places.some((row) => row.removable);
@@ -105,7 +103,7 @@ export function Left({
                 row={row}
                 round={round}
                 change={change}
-                stuck={stuck}
+                stuck={!!stuck}
               />
             ))}
             {removable && inLayout && (

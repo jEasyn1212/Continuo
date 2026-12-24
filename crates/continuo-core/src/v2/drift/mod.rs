@@ -14,7 +14,7 @@ use super::{
         host::{AdapterHost, AdapterStatus, HostView},
         manifest::on_demand_head,
         planner::retire::{by_hand, package, removal},
-        transforms::{self, swap::whole},
+        transforms::{self, marked, swap::whole},
     },
     contract::{
         api::{FileSummary, KeptPackage},
@@ -764,6 +764,15 @@ impl Drift<'_> {
             }
             Action::Restore => {
                 effects = snapshot.effects;
+                // The adapter knows what the text says, not what the file has of it already.
+                // `graded` and `led_to` compare the two and name what comes back.
+                let (_, target) = self.target(&region.target)?;
+                let note = target.on_demand.iter().any(|n| n.path == region.path);
+                if note || region.locator.as_deref() == Some(marked::START) {
+                    let text = [EffectKind::DynamicCommand, EffectKind::ExternalReference];
+                    let whole = |e: &Effect| e.entry.is_some() && text.contains(&e.kind);
+                    effects.0.retain(|e| !whole(e));
+                }
                 effects.extend(snapshot.written);
                 fragments[idx] = replacement;
             }

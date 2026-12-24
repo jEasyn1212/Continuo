@@ -3,6 +3,7 @@
 // cargo build -p continuo-cli
 import { execFile, execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -110,21 +111,27 @@ with open(sys.argv[2], "wb") as said:
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
-// The same, and types the recovery passphrase it showed once more when asked for it.
-const REPEATS = `
+// The same for the recovery passphrase: writes down the one that is shown, and types what is
+// written down when asked.
+const PAPER = `
 import os, pty, re, sys
+out = os.dup(1)
 pid, fd = pty.fork()
-if pid == 0: os.execv(sys.argv[1], sys.argv[1:])
-said = ""
+if pid == 0:
+    os.dup2(out, 1)
+    os.execv(sys.argv[2], sys.argv[2:])
+said = b""
 while True:
     try: text = os.read(fd, 4096)
     except OSError: break
     if not text: break
-    said += text.decode(errors="ignore")
-    shown = re.search(r"\\n  ([a-z-]{30,})\\r", said)
-    if shown and said.rstrip().endswith("：") and shown.end() < len(said) - 2:
-        os.write(fd, shown[1].encode() + b"\\n")
-        said = ""
+    said += text
+    if not said.endswith("（不显示）：".encode()): continue
+    shown = re.search(rb"\\n  ([a-z-]{30,})\\r", said)
+    if shown:
+        with open(sys.argv[1], "wb") as paper: paper.write(shown[1])
+    with open(sys.argv[1], "rb") as paper: os.write(fd, paper.read() + b"\\n")
+    said = b""
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
@@ -156,6 +163,9 @@ afterEach(settled);
 export class Lab {
   dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-ui-")));
   home = path.join(this.dir, "home");
+  /** The private repository, and the paper with the recovery passphrase. */
+  remote = path.join(this.dir, "remote.git");
+  paper = path.join(this.dir, "paper.txt");
   /** Every call the page made, in order. */
   sent: { method: string; params: Params }[] = [];
   /** Set to lose the answer of the next call of a method after the service did it. */
@@ -176,7 +186,10 @@ export class Lab {
     );
     this.put(".claude/CLAUDE.md", "# Paper rules\n\nWrite the test first.\n");
   }
+  /** Where the next process stops ([`midway`]). */
+  private halfway: string | undefined;
   private env = () => ({
+    ...(this.halfway && { CONTINUO_TEST_HALFWAY: this.halfway }),
     HOME: this.home,
     PATH: process.env.PATH,
     GIT_ASKPASS: "/usr/bin/true",
@@ -273,25 +286,29 @@ export class Lab {
    * devices, with a key in a file: what encrypting needs. Only with the owner test double.
    */
   privateLibrary() {
-    const remote = path.join(this.dir, "remote.git");
-    const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
-    execFileSync("git", [...bare, remote], { env: this.env() });
+    this.bare();
     const library = ["--repo", "~/library", "--device", "paper-desk"];
-    this.confirm("init", ...library, "--remote", remote);
+    this.confirm("init", ...library, "--remote", this.remote);
     this.import("claude-code", "~/.claude");
     this.confirm("device", "setup", "--backend", "file");
     this.cli("sync");
-    execFileSync(
-      "python3",
-      ["-c", REPEATS, binary, "call", "recovery.create"],
-      { env: this.env(), cwd: this.home, stdio: "ignore" },
-    );
+    const typed = ["-c", PAPER, this.paper, binary, "call", "recovery.create"];
+    execFileSync("python3", typed, {
+      env: this.env(),
+      cwd: this.home,
+      stdio: "ignore",
+    });
     this.cli("sync");
+  }
+  /** An empty private repository. */
+  bare() {
+    const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
+    execFileSync("git", [...bare, this.remote], { env: this.env() });
   }
   /** Files another machine changed and pushed to the private repository. */
   elsewhere(files: Record<string, (old: string) => string>) {
     const there = "../elsewhere";
-    this.git(".", "clone", "--quiet", path.join(this.dir, "remote.git"), there);
+    this.git(".", "clone", "--quiet", this.remote, there);
     for (const [file, change] of Object.entries(files)) {
       this.put(`${there}/${file}`, change(this.read(`${there}/${file}`)));
       this.git(there, "add", "--", file);
@@ -501,9 +518,12 @@ export class Lab {
     writeFileSync(input, JSON.stringify(params));
     const line = [binary, "call", method, "--input", input];
     const said = path.join(this.dir, "said.txt");
-    const [file, ...args] = typed
-      ? ["python3", "-c", TERMINAL, typed, said, ...line]
-      : line;
+    const asks = method === "recovery.create" && typed === "y";
+    const [file, ...args] = asks
+      ? ["python3", "-c", PAPER, this.paper, ...line]
+      : typed
+        ? ["python3", "-c", TERMINAL, typed, said, ...line]
+        : line;
     const call = new Promise<Answer>((resolve, reject) => {
       const child = execFile(
         file,
@@ -533,20 +553,21 @@ export class Lab {
   }
 
   /**
-   * Another program changes `file` while a takeover or its revert is writing: waits for the
-   * journal of the transaction, so the change lands after the last check and before the write.
+   * The next write of the agents' files stops after `writes` changes, another program changes
+   * `file`, and the write goes on, or its process is ended. Needs a CLI with `test-halfway`.
    */
-  midway(file: string, text: string) {
-    const state = ".config/continuo/state/takeover/state.json";
+  midway(file: string, text: string, { writes = 1, end = false } = {}) {
+    const stopped = path.join(this.dir, "stopped");
+    this.halfway = `${writes}:${stopped}`;
     const timer = setInterval(() => {
-      try {
-        if (!JSON.parse(this.read(state)).data.pending) return;
-      } catch {
-        return;
-      }
+      const pid = existsSync(stopped) && readFileSync(stopped, "utf8");
+      if (!pid) return;
       clearInterval(timer);
-      this.put(file, text);
-    }, 1);
+      this.halfway = undefined;
+      if (file) this.put(file, text);
+      if (end) process.kill(Number(pid), "SIGKILL");
+      rmSync(stopped);
+    }, 5);
   }
 
   /** Keeps this HOME under a name; it records absolute paths, so it only works in its place. */

@@ -1250,7 +1250,7 @@ impl Staging {
         let differ = self.rewritten(worktree, &entries.iter().collect::<Vec<_>>())?;
         if !differ.is_empty() {
             return Err(Code::GitFailed
-                .err("worktree bytes differ from the commit; a line-ending or filter setting converted them")
+                .err("files of the library checkout are not as the commit has them: they could not be replaced (permissions, a lock), or a line-ending or filter setting converted them")
                 .details(json!({ "paths": differ })));
         }
         Ok(())

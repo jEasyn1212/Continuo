@@ -14,6 +14,7 @@
 //!   Continuo owns it (`owned`).
 //! - `SkillInstall::Copy` ops are expanded from approved `ResolvedSkill::source` copies after
 //!   verifying every file's length and SHA-256 against `ResolvedSkill::files`.
+pub mod beside;
 pub mod retire;
 
 use crate::{
@@ -811,7 +812,7 @@ fn check_op_path(path: &Path, write_scope: &[PathScope]) -> Result<()> {
     Ok(())
 }
 
-fn with_path(op: FileOp, path: PathBuf) -> FileOp {
+pub(in crate::v2) fn with_path(op: FileOp, path: PathBuf) -> FileOp {
     match op {
         FileOp::WholeFile {
             content,

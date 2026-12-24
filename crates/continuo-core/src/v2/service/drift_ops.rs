@@ -21,13 +21,15 @@ use super::{
 use crate::{
     v2::{
         adapter::host::AdapterHost,
-        contract::{error::Code, Changeset, Confirmation, Instance, ResolvedTarget, TxLock},
+        contract::{
+            error::Code, Changeset, Confirmation, EffectKind, Instance, ResolvedTarget, TxLock,
+        },
         diff::{Differ, Shown},
         drift::{
             left::{self, Left},
             Action, Drift, Review, Status,
         },
-        effective::{Landing, Ledger},
+        effective::{standing::Standing, Landing, Ledger},
         secrets::sealed::Confidential,
         takeover::store::load_state,
         writer::Writer,
@@ -35,7 +37,7 @@ use crate::{
     Error, Result,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Pairs = Vec<(Instance, ResolvedTarget)>;
 
@@ -47,10 +49,24 @@ struct Inputs {
     pairs: Pairs,
     /// Landings of the layout that cannot be judged now, with why.
     unavailable: Vec<(String, Error)>,
-    /// While C4 holds the active worktree back, the entries and the links it waits on: the
-    /// fragments are judged against what this machine has live, the effective ledger's landings
-    /// (review B N2).
-    held_back: Option<(Vec<String>, Vec<Holding>)>,
+    /// By landing, the skills left out because the library's version cannot be read.
+    unreadable: BTreeMap<String, Vec<Value>>,
+    /// While C4 holds the active worktree back, the entries and the links it waits on, and what
+    /// helps: the fragments are judged against what this machine has live, the effective ledger's
+    /// landings (review B N2).
+    held_back: Option<(Vec<String>, Vec<Holding>, String)>,
+}
+
+/// The skills no version of the library can be read of, as the last round left them waiting:
+/// by landing, like [`Inputs::unreadable`].
+fn waiting_unread(ledger: &Ledger) -> BTreeMap<String, Vec<Value>> {
+    let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for h in ledger.held.iter().filter(|h| h.unreadable()) {
+        let why = h.effects.0.iter().find(|e| e.kind == EffectKind::Unknown);
+        let skill = json!({"id": h.key.id, "why": why.map(|e| &e.detail)});
+        out.entry(h.key.target.clone()).or_default().push(skill);
+    }
+    out
 }
 
 impl Inputs {
@@ -65,11 +81,11 @@ impl Inputs {
                     Err(e) => unavailable.push((target.id, e)),
                 }
             }
+            let links = leaving::holding(ctx.env, &live.back)?;
+            let next = live.back.until(ctx.env, !links.is_empty());
             return Ok(Self {
-                held_back: Some((
-                    live.back.ledger.waiting(None),
-                    leaving::holding(ctx.env, &live.back)?,
-                )),
+                held_back: Some((live.back.ledger.waiting(None), links, next)),
+                unreadable: waiting_unread(&live.back.ledger),
                 active: live.active,
                 host,
                 writer,
@@ -78,15 +94,29 @@ impl Inputs {
             });
         }
         let approved = Approved::load(ctx.env)?;
-        let (pairs, unavailable) = {
+        let (pairs, unreadable, unavailable) = {
             let view = approved.opened(ctx.env)?;
             let expansion = approved.expansion(ctx.env, &view)?;
-            let (resolved, failed) = targets::resolve_all(ctx.env, &view, &expansion);
+            let (mut resolved, failed) = targets::resolve_all(ctx.env, &view, &expansion);
+            let ledger = effective_ops::ledger(ctx.env)?;
+            let taken = load_state(ctx.env.paths())?;
+            for r in &mut resolved {
+                let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
+                r.keep(&ledger, standing == Standing::GivenBack);
+            }
+            let unreadable = resolved.iter().filter(|r| !r.unreadable.is_empty());
+            let unreadable = unreadable.map(|r| {
+                let skills = r.unreadable.iter();
+                let skills = skills.map(|(id, s)| json!({"id": id, "why": s.words(id)}));
+                (r.target.id.clone(), skills.collect())
+            });
+            let unreadable = unreadable.collect();
             (
                 resolved
                     .into_iter()
                     .map(|r| (r.instance, r.target))
                     .collect::<Vec<_>>(),
+                unreadable,
                 failed,
             )
         };
@@ -95,6 +125,7 @@ impl Inputs {
             host,
             writer,
             pairs,
+            unreadable,
             unavailable,
             held_back: None,
         })
@@ -152,17 +183,24 @@ impl Inputs {
 /// Per-target state of the selected layout: each managed fragment's status, candidates and the
 /// actions that would resolve it. Reads the receipts under the service's lock.
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
+    // Read without the lock only where there is no library to lock.
+    let Some(lock) = ctx.lock else {
+        return Err(Code::NotFound.err("initialize the library first"));
+    };
     // A takeover that is not taken back completely is in the answer itself.
-    if load_state(ctx.env.paths())?.revert_incomplete.is_none() {
-        super::settled(ctx.env)?;
+    if super::takeover_ops::unsettled(ctx.env, lock)?.is_none() {
+        super::settled(ctx.env).map_err(|mut e| {
+            let write = super::interrupted::status(ctx.env, lock);
+            if let (Some(details), Ok(Some(write))) = (&mut e.details, write) {
+                details["interrupted"] = write;
+            }
+            e
+        })?;
     }
     let inputs = Inputs::load(ctx)?;
-    let lock = ctx
-        .lock
-        .ok_or_else(|| Code::Internal.err("local.status reads under the service's lock"))?;
     let ledger = effective_ops::ledger(ctx.env)?;
     let behind = left::left(&ledger, &inputs.writer.ownership()?, &inputs.host);
-    let given_back = load_state(ctx.env.paths())?;
+    let takeover = load_state(ctx.env.paths())?;
     let releases = match ledger.released.is_empty() {
         true => None,
         false => Some(Releases::load(ctx.env, &ledger)?),
@@ -202,13 +240,20 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "kept_packages": kept,
             "manual_steps": steps,
         });
-        if let Some(g) = given_back.given_back(&target.id, instance) {
-            row["given_back"] = json!({"batch_id": g.batch_id, "at": g.at});
-        } else if !ledger.started(&target.id, instance) {
-            row["not_started"] = json!(true);
+        match Standing::of(&ledger, &takeover, &target.id, instance) {
+            // The whole takeover says so (`takeover.lost`).
+            Standing::Open | Standing::Lost => {}
+            Standing::GivenBack => {
+                let g = takeover.given_back(&target.id, instance);
+                row["given_back"] = json!(g.map(|g| json!({"batch_id": g.batch_id, "at": g.at})));
+            }
+            Standing::NotStarted => row["not_started"] = json!(true),
         }
         if let Some(stopped) = targets::stopped(ctx.env, instance) {
             row["stopped"] = json!(stopped);
+        }
+        if let Some(skills) = inputs.unreadable.get(&target.id) {
+            row["unreadable"] = json!(skills);
         }
         rows.push(row);
     }
@@ -236,10 +281,10 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "next": "these files hold encrypted content; the next local.apply makes them readable by their owner only again",
         });
     }
-    if let Some((items, links)) = &inputs.held_back {
+    if let Some((items, links, next)) = &inputs.held_back {
         out["held_back"] = json!({
             "items": items,
-            "next": "the active library stays at the version this machine approved until these are decided with sync.held and sync.decide; every other entry is shown as it is live",
+            "next": next,
         });
         if !links.is_empty() {
             out["held_back"]["links"] = json!(links);
@@ -249,6 +294,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     // write-back; this only looks.
     if let Some(report) = super::takeover_ops::status(ctx.env, lock)? {
         out["takeover"] = report;
+    }
+    if let Some(write) = super::interrupted::status(ctx.env, lock)? {
+        out["interrupted"] = write;
     }
     Ok(out)
 }
@@ -515,7 +563,7 @@ fn requested<T>(
             .err("this fragment's entry waits for a decision on this machine; only its approved text can be restored before that")
             .details(json!({
                 "items": items,
-                "next": "undo the hand edit with action restore, then list the entry with sync.held and accept or revoke it with sync.decide",
+                "next": format!("undo the hand edit with action restore; then {}", ledger.settle(Some(&review.region.target))),
             })));
     }
     inputs

@@ -17,6 +17,8 @@ export interface Row {
   layouts: string[];
   encrypted: boolean;
   vendor: boolean;
+  /** Why the head of this skill cannot be read; it is not written to any agent like this. */
+  unreadable?: string;
   /** Skills that bring this one along. */
   required_by?: string[];
   /** The set every landing gets. */

@@ -21,6 +21,8 @@ import {
 import {
   answered,
   choicesOf,
+  included,
+  Quoted,
   sourceKey,
   sourcesOf,
   unbound,
@@ -266,6 +268,15 @@ export function ReviewImport({
                 <small className="ob-reach warn-text">
                   这台电脑上哪儿都装不到，只会存进知识库。
                 </small>
+              )}
+              {choice.quote_description && (
+                <>
+                  <small className="ob-reach">
+                    说明会加上引号（第 {item.quote?.line}{" "}
+                    行），只改知识库里的那份：
+                  </small>
+                  <Quoted item={item} />
+                </>
               )}
             </li>
           );

@@ -63,6 +63,10 @@ impl Desk {
             "needs_local_confirmation",
             "{case}"
         );
+        grades::nobody_else(|caller| {
+            let service = self.lab.service(TURN);
+            service.call(caller, "sync.repair", ask.clone())
+        });
         self.person("sync.repair", ask)
             .unwrap_or_else(|e| panic!("{case}: {e} {:?}", e.details))
     }

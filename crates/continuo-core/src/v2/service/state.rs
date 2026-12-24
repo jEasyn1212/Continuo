@@ -4,12 +4,12 @@
 //!
 //! Nothing here is a cache: the repository record is what `repo_mismatch` is judged against,
 //! and `local.toml` is only written once the first layout exists (format v1 section 4).
-use super::ServiceEnv;
+use super::{leaving, ServiceEnv};
 use crate::{
     format_v1,
     v2::{
         contract::{error::Code, is_id, paths, sha256_hex, RepoChangeset, TxLock},
-        effective::Ledger,
+        effective::{status::Status, Ledger},
         git::{control::Git, publish::Staging, scan::Host},
         layout::single::Selection,
         library::Library,
@@ -120,6 +120,10 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
         if let Some(back) = held_back(env, state)? {
             return Err(back.refusal(env));
         }
+        // What it waits for failed twice; only a person has it tried again.
+        if let Some(refusal) = Status::load(env.paths())?.refusal(env.home()) {
+            return Err(refusal);
+        }
         return Err(Code::Blocked
             .err("the active worktree is not at the library's latest commit; run sync, or the import that stopped, again to finish it")
             .details(json!({"commit": head})));
@@ -141,16 +145,16 @@ impl HeldBack {
     /// What an operation that needs the active worktree at `main` answers meanwhile.
     pub fn refusal(&self, env: &ServiceEnv) -> Error {
         let items = self.ledger.waiting(None);
-        let links = super::leaving::holding(env, self).unwrap_or_default();
+        let links = leaving::holding(env, self).unwrap_or_default();
         let mut message = "changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first".to_owned();
         let next = if !items.is_empty() {
-            "list them with sync.held and accept or revoke each with sync.decide, or at once what one change of library code stopped (`code_changes`); local.status, local.plan and local.reclaim keep working on everything else"
+            format!("{}; what one change of library code stopped (`code_changes`) can be decided at once; local.status, local.plan and local.reclaim keep working on everything else", self.ledger.settle(None))
         } else if links.is_empty() || self.declined(env) {
             // All of it was decided: what was refused or taken back keeps it.
-            "what was refused or taken back keeps the active library where it is: `declined` in sync.held lists such code, and sync.unpin with those `items` asks about it again; local.status, local.plan and local.reclaim keep working on everything else"
+            "what was refused or taken back keeps the active library where it is: `declined` in sync.held lists such code, and sync.unpin with those `items` asks about it again; local.status, local.plan and local.reclaim keep working on everything else".to_owned()
         } else {
-            message = super::leaving::held_by(env, &links);
-            "deal with each of `links` as it says, then run sync.run again"
+            message = leaving::held_by(env, &links);
+            leaving::BY_LINKS.to_owned()
         };
         let mut details = json!({
             "commit": self.head,
@@ -162,6 +166,35 @@ impl HeldBack {
             details["links"] = json!(links);
         }
         Code::Blocked.err(message).details(details)
+    }
+
+    /// What lets the active worktree go on, for the person.
+    pub fn until(&self, env: &ServiceEnv, links: bool) -> String {
+        let (held, kept) = (!self.ledger.held.is_empty(), !self.ledger.pins.is_empty());
+        let steps = [
+            (held, "`items` 里等你决定的更新，在同步页逐条接受或者不要"),
+            (
+                kept,
+                "`items` 里你选过保持不变的，在同步页的「记录」里点「恢复跟随」",
+            ),
+            (
+                links,
+                "`links` 里的链接还指着这个文件夹，照每一条写的办法处理好，再同步一次",
+            ),
+        ];
+        let steps: Vec<_> = steps
+            .iter()
+            .filter(|(is, _)| *is)
+            .map(|(_, s)| *s)
+            .collect();
+        let then = match steps.len() {
+            0 if self.declined(env) => "它停着，是因为你不要或者撤回过一些代码：sync.held 的 `declined` 里列着，用 sync.unpin 恢复跟随，就会再来问你",
+            0 => "同步一次就会跟上",
+            1 => "做完就会跟上",
+            _ => "都做完就会跟上",
+        };
+        let steps: String = steps.iter().map(|s| format!("{s}。")).collect();
+        format!("知识库文件夹先停在这台电脑同意过的版本。{steps}{then}，别的照常")
     }
 
     /// Code was refused or taken back that connections load from the active worktree.

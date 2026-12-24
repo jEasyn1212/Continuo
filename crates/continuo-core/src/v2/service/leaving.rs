@@ -27,7 +27,7 @@ use crate::{
         },
         diff::Differ,
         drift::left::{self, Found, Left},
-        effective::{held::read_node, Landing, Ledger},
+        effective::{held::read_node, standing::Standing, Landing, Ledger},
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
         sync::{graded, links_into},
@@ -157,7 +157,7 @@ pub(super) fn fates(
     };
     let given_back = load_state(env.paths())?;
     // Landings that keep their files although the layout drops them: they cannot be rendered
-    // now, this machine never approved them, the person gave them back, or a landing that is not
+    // now, this machine never approved them or they are not open to it, or a landing that is not
     // ready uses the same root.
     let mut stuck: BTreeSet<String> = leaving
         .iter()
@@ -177,7 +177,7 @@ pub(super) fn fates(
                 })
             });
             if taken
-                || given_back.given_back(id, &landing.instance).is_some()
+                || Standing::of(&ledger, &given_back, id, &landing.instance) != Standing::Open
                 || !targets::judged(env, landing)
             {
                 stuck.insert(id.clone());
@@ -463,6 +463,10 @@ pub(super) struct Holding {
     pub next: String,
 }
 
+/// What the person does when no entry waits for a decision, only links do.
+pub(super) const BY_LINKS: &str =
+    "没有要决定的条目：照 `links` 里每一条的 `next` 处理好，再同步一次";
+
 pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>> {
     let state = active(env)?.state;
     let changed = trusted_staging(env, &state).changed(&back.checkout, &back.head)?;
@@ -475,9 +479,8 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
     let (host, given_back) = (env.adapters(), load_state(env.paths())?);
     let mut live: BTreeSet<(PathBuf, PathBuf)> = BTreeSet::new();
     for (instance, target) in back.ledger.rendered(env.paths())? {
-        if !back.ledger.started(&target.id, &instance)
-            || given_back.given_back(&target.id, &instance).is_some()
-        {
+        let standing = Standing::of(&back.ledger, &given_back, &target.id, &instance);
+        if matches!(standing, Standing::GivenBack | Standing::NotStarted) {
             continue;
         }
         let away = host.left_skills(&instance)?;
@@ -492,10 +495,12 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
     let mut out = Vec::new();
     for (path, leads) in links {
         let source = leads.as_ref().map(|rel| state.repo.join(rel));
-        if source.is_some_and(|source| live.contains(&(path.clone(), source))) {
+        let link = link_on_the_way(env.home(), &path).filter(|link| *link != path);
+        // No decision writes behind a link the person made.
+        let follows = |source| link.is_none() && live.contains(&(path.clone(), source));
+        if source.is_some_and(follows) {
             continue;
         }
-        let link = link_on_the_way(env.home(), &path).filter(|link| *link != path);
         let (reason, next) = match (link, leads) {
             (Some(link), _) => (
                 format!("{} 现在是一个链接，Continuo 不顺着它改里面的东西", shown(&link)),

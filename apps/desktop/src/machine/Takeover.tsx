@@ -3,6 +3,7 @@ import {
   call,
   Effects,
   ErrorNotice,
+  ServiceError,
   Files,
   Fold,
   Listed,
@@ -15,6 +16,7 @@ import {
   PathText,
   patient,
   Said,
+  skipParams,
   type TakenOver,
   TakeoverPlan,
   type TakeoverPreview,
@@ -22,6 +24,7 @@ import {
   useLinkChoice,
   useLoad,
   useTitle,
+  type EditedCopy,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { Outcome, time, WritesOff } from "./parts";
@@ -142,6 +145,30 @@ export function Takeover({
         }
       >
         <Outcome change={change} />
+        {takeover?.lost && (
+          <div className="notice error" role="alert">
+            <strong>这台电脑的接管记录不见了，先不写任何落点</strong>
+            <p>
+              这里接管过，但分不清哪些落点你已经退回，所以同步照常，agent
+              的文件一个都不动。可以从备份放回状态目录里的
+              takeover/state.json，也可以在这里重新接管。
+            </p>
+          </div>
+        )}
+        {!!takeover?.edited_copies?.length && (
+          <div className="notice" role="group" aria-label="被改过的固定副本">
+            <strong>这些链接指向的固定副本被改过，改动没有进知识库</strong>
+            <p>
+              退回接管时，指向知识库的链接改成指向一份固定副本。在那里改的内容只在这台电脑上，不会同步。要长期留着，到知识库页改同一条内容。
+            </p>
+            <Paths
+              paths={takeover.edited_copies.flatMap((c) => [
+                c.link,
+                ...c.files,
+              ])}
+            />
+          </div>
+        )}
         {incomplete ? (
           <div className="notice error">
             <strong>上次退回没有做完，两边的自动写入都停着</strong>
@@ -243,8 +270,10 @@ function Preview({
   change: Change;
 }) {
   const { can } = useConnection();
+  const [agents, setAgents] = useState<string[]>([]);
+  const skip = { agents, set: setAgents };
   const choice = useLinkChoice();
-  const { params } = choice;
+  const params = { ...skipParams(skip), ...choice.params };
   const { data, error, loading, reload } = useLoad(
     `takeover#${round}#${JSON.stringify(params)}`,
     () =>
@@ -272,7 +301,7 @@ function Preview({
     return (
       <>
         <p role="status">没有要换的，agent 的文件已经和知识库一致。</p>
-        <Skipped plan={data} />
+        <Skipped plan={data} skip={skip} />
       </>
     );
   return (
@@ -280,6 +309,7 @@ function Preview({
       {links}
       <TakeoverPlan
         plan={data}
+        skip={skip}
         retry={
           <button type="button" onClick={reload}>
             重新预览
@@ -343,57 +373,78 @@ function Revert({
 }) {
   const { can } = useConnection();
   const title = useTitle();
-  const [keep, setKeep] = useState<string[]>([]);
+  const [fates, setFates] = useState<Record<string, "keep" | "restore">>({});
   // A changed choice is a new preview; the files stay listed while it loads.
-  const [seen, setSeen] = useState<{ path: string; reason?: string }[]>([]);
-  const kept = [...keep].sort();
-  const params = { batch, ...(kept.length ? { keep: kept } : {}) };
+  const [seen, setSeen] = useState<
+    { path: string; back: boolean; reason?: string }[]
+  >([]);
+  const [copies, setCopies] = useState<Record<string, "edited" | "original">>(
+    {},
+  );
+  const [touched, setTouched] = useState<EditedCopy[]>([]);
+  // Only what the last preview still asks about: anything else would be refused.
+  const decided = (fate: "keep" | "restore") =>
+    seen
+      .filter(({ path }) => fates[path] === fate)
+      .map(({ path }) => path)
+      .sort();
+  const kept = decided("keep");
+  const back = decided("restore");
+  const chosen = Object.fromEntries(
+    touched.flatMap(({ link }) =>
+      copies[link] ? [[link, copies[link]] as const] : [],
+    ),
+  );
+  const params = {
+    batch,
+    ...(kept.length ? { keep: kept } : {}),
+    ...(back.length ? { restore: back } : {}),
+    ...(Object.keys(chosen).length ? { copies: chosen } : {}),
+  };
   const { data, error, loading, reload } = useLoad(
     `${JSON.stringify(params)}#${round}`,
     async () => {
       const preview = await patient(() =>
         call<RevertPreview>("local.takeover_revert_preview", params),
+      ).catch((failed) => {
+        // A chosen file was put back by hand: there is nothing to choose for it any more.
+        if (failed instanceof ServiceError && failed.code === "invalid_params")
+          setFates({});
+        throw failed;
+      });
+      setSeen(
+        preview.external_conflicts.map((path) => ({
+          path,
+          back: !!preview.restorable?.includes(path),
+          reason: preview.unwritable?.find((u) => u.path === path)?.reason,
+        })),
       );
-      const now = preview.external_conflicts.map((path) => ({
-        path,
-        reason: preview.unwritable?.find((u) => u.path === path)?.reason,
-      }));
-      setSeen((old) => [
-        ...old.filter(
-          ({ path }) =>
-            kept.includes(path) && !now.some((row) => row.path === path),
-        ),
-        ...now,
-      ]);
+      setTouched(preview.edited_copies ?? []);
       return preview;
     },
   );
   const locked = seen.filter(({ reason }) => reason);
   const edited = seen.filter(({ reason }) => !reason);
-  const stands = (rows: typeof seen) =>
-    rows.map(({ path, reason }) => (
-      <label key={path}>
-        <input
-          type="checkbox"
-          checked={keep.includes(path)}
-          onChange={(event) =>
-            setKeep(
-              event.target.checked
-                ? [...keep, path]
-                : keep.filter((p) => p !== path),
-            )
-          }
-        />
-        <span>
-          保留现状 <PathText path={path} />
-          {reason && (
-            <small>
-              <Said text={reason} />
-            </small>
-          )}
-        </span>
-      </label>
-    ));
+  const stands = locked.map(({ path, reason = "" }) => (
+    <label key={path}>
+      <input
+        type="checkbox"
+        checked={fates[path] === "keep"}
+        onChange={(event) => {
+          const { [path]: _, ...others } = fates;
+          setFates(
+            event.target.checked ? { ...others, [path]: "keep" } : others,
+          );
+        }}
+      />
+      <span>
+        保留现状 <PathText path={path} />
+        <small>
+          <Said text={reason} />
+        </small>
+      </span>
+    </label>
+  ));
   const stopped = data?.legacy_entries_to_restore ?? [];
   const byHand = data?.legacy_entries_manual ?? [];
   // Besides the chosen files: directories that something else has put files into.
@@ -408,12 +459,43 @@ function Revert({
         <fieldset className="machine-choices" disabled={change.busy}>
           <legend>接管以后，这些文件被别的程序改过</legend>
           <p>
-            Continuo
-            不会覆盖它们。可以把文件改回接管后的样子再点「重新核对」，也可以逐个勾选保留现状。
+            你没选以前，Continuo
+            不会覆盖它们。逐个选留哪一份，也可以自己把文件改回接管后的样子再点「重新核对」。
           </p>
-          {stands(edited)}
+          {edited.map(({ path, back }) => (
+            <fieldset key={path} className="machine-choices">
+              <legend>
+                <PathText path={path} />
+              </legend>
+              {(
+                [
+                  ["keep", "留现在的"],
+                  ["restore", "换回接管前的"],
+                ] as const
+              ).map(
+                ([fate, label]) =>
+                  (fate === "keep" || back) && (
+                    <label key={fate}>
+                      <input
+                        type="radio"
+                        name={`fate ${path}`}
+                        checked={fates[path] === fate}
+                        onChange={() => setFates({ ...fates, [path]: fate })}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ),
+              )}
+              {!back && (
+                <p className="muted">
+                  这一处不能直接换回去，只能留着，或者自己改回去。
+                </p>
+              )}
+            </fieldset>
+          ))}
           <p className="muted">
-            保留现状的文件以后不归 Continuo 管，备份仍然留着。
+            留现在的，以后不归 Continuo
+            管，备份仍然留着；换回接管前的，现在的内容也在本机留一份备份。
           </p>
         </fieldset>
       )}
@@ -423,7 +505,7 @@ function Revert({
           <p>
             照每一处写的办法处理好，再点「重新核对」。也可以逐个勾选保留现状，其余的照常退回。
           </p>
-          {stands(locked)}
+          {stands}
           <p className="muted">
             保留现状的内容还由 Continuo 记着，处理好以后可以重新接管。
           </p>
@@ -436,12 +518,51 @@ function Revert({
           </button>
         </div>
       )}
+      {touched.map((one) => (
+        <fieldset
+          key={one.link}
+          className="machine-choices"
+          disabled={change.busy}
+        >
+          <legend>这个链接的固定副本被改过</legend>
+          <p>
+            <PathText path={one.link} />{" "}
+            指向上次退回时留的一份副本。这些文件和那时不一样，改动没有进知识库：
+          </p>
+          <Paths paths={one.files} />
+          {(
+            [
+              ["edited", "留着现在的内容"],
+              ["original", "换回原来的内容，改过的那份留在原处"],
+            ] as const
+          ).map(([value, label]) => (
+            <label key={value}>
+              <input
+                type="radio"
+                name={`copy ${one.link}`}
+                checked={copies[one.link] === value}
+                onChange={() => setCopies({ ...copies, [one.link]: value })}
+              />
+              <span>{label}</span>
+            </label>
+          ))}
+        </fieldset>
+      ))}
       {loading && <p role="status">正在预览…</p>}
       {!!error && (
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
       )}
       {data && (
         <>
+          {!!data.taken_back?.length && (
+            <>
+              <h3>上次写到一半停了，要先恢复这些文件</h3>
+              <p className="muted">
+                你确认退回以后，先把它们恢复成那次写入以前的样子，再接着退回。现在只是预览，什么都没动。
+              </p>
+              <Paths paths={data.taken_back} />
+            </>
+          )}
           {(restored.length > 0 || !data.fixed_links?.length) && (
             <>
               <h3>会恢复成接管前的文件</h3>
@@ -453,7 +574,7 @@ function Revert({
           )}
           {data.already_restored.length > 0 && (
             <Fold
-              title={`${data.already_restored.length} 个已经是接管前的样子，不用再写`}
+              title={`${data.already_restored.length} 个已经是接管前的样子`}
             >
               <Paths paths={data.already_restored} />
             </Fold>
@@ -527,6 +648,16 @@ function Revert({
                               <Paths paths={waiting} />
                             </>
                           )}
+                          {done.replaced?.map(({ path, backup }) => (
+                            <p key={path}>
+                              <PathText path={path} /> 换回了接管前的
+                              {backup && (
+                                <>
+                                  ，换掉的内容在 <PathText path={backup} />
+                                </>
+                              )}
+                            </p>
+                          ))}
                           {!!data.gives_back?.length && (
                             <p>
                               {data.gives_back.map(title).join("、")}{" "}
