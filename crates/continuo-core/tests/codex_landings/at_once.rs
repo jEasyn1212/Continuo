@@ -3,7 +3,7 @@
 //! so they are decided together; a skill has its own files and may be decided alone.
 use super::{
     decide::{decide, round, waiting, Decided, Meanwhile, LEDGER},
-    halfway::{refused, stopped, tree},
+    halfway::{refused, stopped, tree, RECORD},
     install::install,
     *,
 };
@@ -684,8 +684,7 @@ fn a_write_that_fails_leaves_all_of_them_waiting() {
     round(&lab);
     let items = asked(&lab);
     let accept = || all_of(&lab, items.values().cloned().collect(), "accept");
-    let dir = ".hermes/profiles/postcards/skills/fold/scripts";
-    let e = stopped(&lab, dir, || refused(accept()));
+    let e = stopped(&lab, RECORD, || refused(accept()));
     assert_eq!(e["code"], "io_error");
     says(&lab, "one");
     assert_eq!(asked(&lab), items);

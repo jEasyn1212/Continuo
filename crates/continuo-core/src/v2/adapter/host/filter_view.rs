@@ -121,6 +121,18 @@ impl HostView {
     /// Open a root-pinned disk view over `scopes` with host-side `rules`.
     #[cfg(unix)]
     pub fn open(scopes: &[PathScope], rules: &[FieldRule]) -> Result<Self> {
+        let view = Self::open_each(scopes, rules)?;
+        match &view.backend {
+            Backend::Disk(fs) => fs.all_open()?,
+            Backend::Memory(_) => {}
+        }
+        Ok(view)
+    }
+
+    /// [`Self::open`] for several landings at once: a root that cannot be opened only refuses
+    /// what is below it.
+    #[cfg(unix)]
+    pub fn open_each(scopes: &[PathScope], rules: &[FieldRule]) -> Result<Self> {
         let fs = unix_raw::RawScopedFs::new(scopes, Self::DEFAULT_LIMIT)?;
         let rules_real = rules
             .iter()
@@ -141,6 +153,11 @@ impl HostView {
     #[cfg(not(unix))]
     pub fn open(_scopes: &[PathScope], _rules: &[FieldRule]) -> Result<Self> {
         Err(Code::Blocked.err("restricted native reads require Unix"))
+    }
+
+    #[cfg(not(unix))]
+    pub fn open_each(scopes: &[PathScope], rules: &[FieldRule]) -> Result<Self> {
+        Self::open(scopes, rules)
     }
 
     /// Build an in-memory `HostView` enforcing `scopes`, `rules`, field filtering and secret
@@ -481,7 +498,21 @@ mod unix_raw {
     struct Root {
         scope: PathScope,
         real: PathBuf,
-        dir: Option<File>,
+        /// `None` when nothing is there; the reason when it cannot be opened.
+        dir: Result<Option<File>>,
+    }
+
+    fn open_root(path: &Path) -> Result<Option<(File, PathBuf)>> {
+        match File::open(path) {
+            Ok(dir) => {
+                if !dir.metadata()?.is_dir() {
+                    return Err(Code::OutOfScope.err("a scope root is not a directory"));
+                }
+                Ok(Some((dir, fs::canonicalize(path)?)))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     enum Node {
@@ -505,20 +536,28 @@ mod unix_raw {
                 scope.validate()?;
                 let mut scope = scope.clone();
                 scope.root = normal(&scope.root)?;
-                let (dir, real) = match File::open(&scope.root) {
-                    Ok(dir) => {
-                        if !dir.metadata()?.is_dir() {
-                            return Err(Code::OutOfScope.err("a scope root is not a directory"));
-                        }
-                        let real = fs::canonicalize(&scope.root)?;
-                        (Some(dir), real)
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (None, scope.root.clone()),
-                    Err(e) => return Err(e.into()),
+                let (dir, real) = match open_root(&scope.root) {
+                    Ok(Some((dir, real))) => (Ok(Some(dir)), real),
+                    Ok(None) => (Ok(None), scope.root.clone()),
+                    Err(e) => (Err(e), scope.root.clone()),
                 };
                 roots.push(Root { scope, real, dir });
             }
             Ok(Self { roots, limit })
+        }
+
+        /// The first root that could not be opened, as an error.
+        pub(super) fn all_open(&self) -> Result<()> {
+            let closed = self.roots.iter().find_map(|r| r.dir.as_ref().err());
+            closed.map_or(Ok(()), |e| Err(e.clone()))
+        }
+
+        /// The open directory of root `i`; `None` when nothing is there.
+        fn dir(&self, i: usize) -> Result<Option<&File>> {
+            match &self.roots[i].dir {
+                Ok(dir) => Ok(dir.as_ref()),
+                Err(e) => Err(e.clone()),
+            }
         }
 
         pub(super) fn resolve_rule_real(&self, rule_path: &Path) -> Option<PathBuf> {
@@ -560,7 +599,7 @@ mod unix_raw {
             let path = normal(path)?;
             let (index, parts) = self.locate(&path, stat)?;
             let root = &self.roots[index];
-            let Some(handle) = &root.dir else {
+            let Some(handle) = self.dir(index)? else {
                 return Ok(None);
             };
             let Some((leaf, dirs)) = parts.split_last() else {
@@ -660,7 +699,7 @@ mod unix_raw {
             match self.node(path, true, &mut hops)? {
                 None => Ok(None),
                 Some(Node::Root(i)) => {
-                    let dir = self.roots[i].dir.as_ref().expect("node checked the handle");
+                    let dir = self.dir(i)?.expect("node checked the handle");
                     let meta = dir.metadata()?;
                     Ok(Some(Stat {
                         kind: NodeKind::Dir,
@@ -691,9 +730,8 @@ mod unix_raw {
                 match self.node(&path, false, &mut hops)? {
                     None => return Ok(vec![]),
                     Some(Node::Root(i)) => {
-                        let root = &self.roots[i];
-                        let handle = root.dir.as_ref().expect("node checked the handle");
-                        break (handle.try_clone()?, root.real.clone());
+                        let handle = self.dir(i)?.expect("node checked the handle");
+                        break (handle.try_clone()?, self.roots[i].real.clone());
                     }
                     Some(Node::Entry { dir, leaf, real }) => {
                         match open_at(&dir, &leaf, libc::O_RDONLY | libc::O_DIRECTORY) {

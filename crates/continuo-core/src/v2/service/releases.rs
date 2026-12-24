@@ -1,0 +1,124 @@
+//! What became of the secrets released on this machine, for whoever asks: `secret.list`,
+//! `local.status` and `local.plan` say the same. IDs, paths and line numbers only.
+use super::{handlers::with_grant_host, ServiceEnv};
+use crate::{
+    v2::{
+        effective::Ledger,
+        secrets::grants::{self, Found},
+        takeover::verify,
+        writer::Writer,
+    },
+    Result,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// (landing, connection, secret)
+pub(super) type Use = (String, String, String);
+
+pub(super) struct Releases {
+    /// Whether each live use counts as released. A use that is missing cannot be told right
+    /// now; `None`: no use counts.
+    counts: Option<BTreeMap<Use, bool>>,
+    /// (landing, connection) → what its file still has.
+    found: BTreeMap<(String, String), There>,
+    /// A write was cut off and nobody finished it yet: nothing on record is certain.
+    unfinished: bool,
+}
+
+const UNFINISHED: &str = "上一次写入中途停了，还没有恢复，现在说不准文件里有没有密钥。运行一次同步，它会先把那次写入处理完";
+
+/// A released value in a file, and what a person can do when its release does not count.
+#[derive(Clone)]
+enum There {
+    Whole(String),
+    /// May be there, or is not where it was written.
+    Unsure(String),
+}
+
+impl Releases {
+    pub fn load(env: &ServiceEnv, ledger: &Ledger) -> Result<Self> {
+        let writer = Writer::new(env.paths());
+        let unfinished = writer.settled().is_err();
+        let owned = writer.ownership()?;
+        let counts = with_grant_host(env, "secret.grant", || grants::released(env))
+            .and_then(|released| released)
+            .unwrap_or(None);
+        let host = env.adapters();
+        let released = grants::Released::new(ledger, &host, env.paths());
+        let mut found = BTreeMap::new();
+        for (path, f) in released.places(&owned) {
+            let Some(entry) = grants::connection(&f) else {
+                continue;
+            };
+            let node = verify::read_node(env.guard(), &path);
+            let (targets, there) = match released.found(&path, &f, &node) {
+                Found::Nothing => continue,
+                Found::Standing(targets) => {
+                    let words = format!(
+                        "连接「{entry}」写在 {}，以前的放行已经不算数，但密钥还在里面。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
+                        path.display()
+                    );
+                    (targets, There::Whole(words))
+                }
+                Found::Unsure(unsure) => (f.readers.clone(), There::Unsure(unsure.words())),
+            };
+            for target in targets {
+                let key = (target, entry.clone());
+                // Of two places the one nobody can be sure about says more.
+                if matches!(there, There::Unsure(_)) || !found.contains_key(&key) {
+                    found.insert(key, there.clone());
+                }
+            }
+        }
+        Ok(Self {
+            counts,
+            found,
+            unfinished,
+        })
+    }
+
+    /// Whether the use counts as released, as far as anybody can tell now.
+    fn counts(&self, key: &Use) -> Option<bool> {
+        match &self.counts {
+            Some(counts) => counts.get(key).copied(),
+            None => Some(false),
+        }
+    }
+
+    /// The status of one use in `secret.list`, and what to do about it. A `frozen` connection
+    /// takes nothing before it is accepted.
+    pub fn status(&self, key: &Use, frozen: bool) -> (&'static str, Vec<&str>) {
+        if self.unfinished {
+            return ("unknown", vec![UNFINISHED]);
+        }
+        let there = self.found.get(&(key.0.clone(), key.1.clone()));
+        let counts = match frozen {
+            true => Some(false),
+            false => self.counts(key),
+        };
+        match (counts, there) {
+            (Some(true), _) => ("granted", vec![]),
+            (_, Some(There::Unsure(words))) => ("unknown", vec![words]),
+            (Some(false), Some(There::Whole(words))) => ("lapsed", vec![words]),
+            (Some(false), None) => ("pending", vec![]),
+            (None, _) => ("unknown", vec![]),
+        }
+    }
+
+    /// What a person has to do about the connections of `target`: (connection, words).
+    pub fn steps(&self, ledger: &Ledger, target: &str) -> BTreeSet<(&str, &str)> {
+        let mine = self.found.iter().filter(|((id, _), _)| id == target);
+        mine.filter_map(|((_, entry), there)| match there {
+            There::Unsure(words) => Some((entry.as_str(), words.as_str())),
+            There::Whole(words) => {
+                let landing = ledger.landings.get(target)?;
+                let m = landing.target.mcp.iter().find(|m| &m.id == entry)?;
+                let ids = crate::v2::effects::secret_ids(&m.fields);
+                let mut uses = ids.into_iter().map(|id| (target.into(), entry.clone(), id));
+                let lapsed = uses.any(|key| self.counts(&key) == Some(false));
+                lapsed.then_some((entry.as_str(), words.as_str()))
+            }
+        })
+        .collect()
+    }
+}

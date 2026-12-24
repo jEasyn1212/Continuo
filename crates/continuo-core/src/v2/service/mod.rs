@@ -28,6 +28,7 @@ mod installs;
 mod leaving;
 mod library_ops;
 mod native_ops;
+mod releases;
 mod repo_ops;
 mod round_ops;
 mod shared;
@@ -835,7 +836,8 @@ fn settled(env: &ServiceEnv) -> Result<()> {
 /// became of it, with the files somebody else changed meanwhile, which stay as they are. Only when
 /// some cannot go back either does the write stay open (`journal_pending`), and it names those. A
 /// takeover puts its own batch back and is settled by now.
-pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, cause: Error) -> Error {
+pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Error {
+    cause.details = cause.details.map(|d| shortened(env.home(), d));
     let writer = Writer::new(env.paths());
     if !env.paths().writer_state().exists() || writer.settled().is_ok() {
         return cause;
@@ -853,7 +855,7 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, cause: Error) -> Error {
         Ok((finished, report.kept))
     };
     let mut details = match &cause.details {
-        Some(details) if details.is_object() => shortened(env.home(), details.clone()),
+        Some(details) if details.is_object() => details.clone(),
         _ => json!({}),
     };
     let said = match ended() {

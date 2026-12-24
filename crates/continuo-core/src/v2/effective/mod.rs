@@ -335,6 +335,10 @@ pub struct Held {
     /// One of these that loads nothing from there any more once it is accepted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unloads: bool,
+    /// It only waits for this place to be mended: nobody has to decide. `target` is another
+    /// landing when that one has the place and this entry is shared with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<status::Unreachable>,
 }
 
 /// An entry undone on this machine: it stays at the restored version until it is unpinned,

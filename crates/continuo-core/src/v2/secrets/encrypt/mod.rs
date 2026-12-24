@@ -132,7 +132,21 @@ mod source;
 mod tighten;
 pub(super) use source::{source, verify};
 pub(crate) use tighten::{Tighten, Tightened};
-pub const HISTORY_WARNING: &str = "历史里的明文仍然看得到";
+/// Where the plain text of an entry the library already had still is once it is encrypted.
+macro_rules! still {
+    () => {
+        "历史里的明文仍然看得到，这台电脑和私有仓的 Git 历史里都有。Continuo 的备份里也还有，不会自动删；本机清单里记着正在用的和能撤回的版本。这两处只有这个账户能读。agent 的文件里照旧是明文，它们要读。"
+    };
+}
+pub const HISTORY_WARNING: &str = concat!(
+    still!(),
+    "库工作目录里的原文和等你决定的那份，加密成功后马上清掉"
+);
+/// The same, when the library of this machine could not move on at once.
+pub(crate) fn left_behind(why: &str) -> String {
+    let rest = "库工作目录里的原文或者等你决定的那份，这次没清掉";
+    format!("{}{rest}（{why}），下一次同步成功后才没有", still!())
+}
 pub fn preview(first: bool) -> &'static str {
     if first {
         "私有仓只会收到加密后的内容。确认推送成功后，删除这台电脑上的明文；本机的备份里可能还留着一份"

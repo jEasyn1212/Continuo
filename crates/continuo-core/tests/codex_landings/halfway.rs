@@ -51,6 +51,11 @@ pub(super) fn tree(lab: &Lab) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
     out
 }
 
+/// Where the record of what is live is, which is written last. Nothing tells before that this
+/// directory cannot be written; one of an agent is refused before anything is
+/// (`retire::alone`).
+pub(super) const RECORD: &str = ".config/continuo";
+
 /// Runs `call` while nothing can be written in `dir`, which it reaches after other files: it
 /// fails, and everything is as it was by the time it answers.
 pub(super) fn stopped(lab: &Lab, dir: &str, call: impl FnOnce() -> Value) -> Value {
@@ -98,7 +103,7 @@ fn accepting_for_several_landings() {
     let all = waiting(&lab);
     assert_eq!(all[&fold("codex")].len(), 2);
     let accept = || decide(&lab, &fold("codex"), "accept");
-    let e = stopped(&lab, ".agents/skills/fold/scripts", || refused(accept()));
+    let e = stopped(&lab, RECORD, || refused(accept()));
     assert_eq!(e["code"], "io_error");
     assert_eq!(waiting(&lab), all);
     done(accept());
@@ -116,12 +121,9 @@ fn applying_and_rolling_back() {
     versions(&lab, "two");
     let scripts = ".claude-desk/skills/fold/scripts";
     let params = json!({ "target": TARGET });
-    for method in ["local.apply", "local.rollback"] {
+    for (method, dir) in [("local.apply", RECORD), ("local.rollback", scripts)] {
         let call = || lab.confirmed(method, params.clone());
-        assert_eq!(
-            stopped(&lab, scripts, || refused(call()))["code"],
-            "io_error"
-        );
+        assert_eq!(stopped(&lab, dir, || refused(call()))["code"], "io_error");
         done(call());
         let now = text(&lab, ".claude-desk/skills/fold/SKILL.md");
         assert_eq!(now.contains("two"), method == "local.apply", "{now}");
@@ -138,8 +140,7 @@ fn a_copy_that_was_taken_back_is_written_again() {
         fs::create_dir_all(lab.home.join(dir)).unwrap();
     }
     let call = || lab.confirmed("local.apply", json!({ "target": TARGET }));
-    // The ledger comes last, after the copy.
-    let e = stopped(&lab, ".config/continuo", || refused(call()));
+    let e = stopped(&lab, RECORD, || refused(call()));
     assert_eq!(e["code"], "io_error");
     done(call());
     assert!(text(&lab, ".claude-desk/skills/fold/SKILL.md").contains("once"));
@@ -157,7 +158,7 @@ fn a_round() {
     };
     says("Label every folder.\n");
     let run = || lab.ok("sync.run", json!({}))["apply"]["error"].clone();
-    let e = stopped(&lab, ".hermes/profiles/postcards", run);
+    let e = stopped(&lab, RECORD, run);
     assert_eq!(e["code"], "io_error");
     round(&lab);
     for file in SHARED {
@@ -235,8 +236,9 @@ fn a_file_that_cannot_go_back_is_named() {
     let lab = thirty(&[TARGET]);
     let was = tree(&lab);
     let file = lab.home.join(".claude-desk/skills/fold/SKILL.md");
-    let scripts = lab.home.join(".claude-desk/skills/fold/scripts");
-    let mode = |mode| fs::set_permissions(&scripts, fs::Permissions::from_mode(mode)).unwrap();
+    let record = lab.home.join(RECORD);
+    let usual = fs::metadata(&record).unwrap().permissions().mode();
+    let mode = |mode| fs::set_permissions(&record, fs::Permissions::from_mode(mode)).unwrap();
     let later = lab.home.join(".claude-desk/skills/fold/lib/15.md");
     let old = fs::read(&file).unwrap();
     let params = json!({ "target": TARGET });
@@ -247,7 +249,7 @@ fn a_file_that_cannot_go_back_is_named() {
         || fs::write(&file, "mine\n").unwrap(),
         || lab.confirmed("local.apply", params.clone()).0.unwrap_err(),
     );
-    mode(0o755);
+    mode(usual);
     assert_eq!(e.code, "journal_pending", "{e} {:?}", e.details);
     let details = e.details.unwrap();
     assert_eq!(

@@ -180,6 +180,13 @@ impl AdapterHost {
             approved.home.join(&below),
             approved.skills_root().join(&below),
         );
+        // Nothing can be said about a root nobody can look into; [`Self::obstacles`] names it.
+        if self
+            .root_obstacle(&approved.home)
+            .is_some_and(|o| !o.is_link())
+        {
+            return Ok(None);
+        }
         let there = match approved.skills_home {
             Some(_) => DirLink::of(&at, &dir).map(drop),
             None if node(&at)?.is_some_and(|m| m.file_type().is_symlink()) => return Ok(Some(dir)),
@@ -306,7 +313,7 @@ impl AdapterHost {
     }
 
     /// `~/…` for a path under home.
-    fn shown(&self, path: &Path) -> String {
+    pub(in crate::v2) fn shown(&self, path: &Path) -> String {
         match path.strip_prefix(&self.user_home) {
             Ok(rest) => format!("~/{}", rest.display()),
             Err(_) => path.display().to_string(),

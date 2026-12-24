@@ -99,7 +99,9 @@ impl Writer {
 
     fn checkpoint(&self, phase: &str, step: &str) -> Result<()> {
         if self.fault.is_some_and(|inject| inject(phase, step)) {
-            return Err(Code::Io.err(INTERRUPTED));
+            return Err(Code::Io
+                .err(INTERRUPTED)
+                .details(serde_json::json!({ "step": step })));
         }
         Ok(())
     }
@@ -151,11 +153,13 @@ impl Writer {
         let mut paths = BTreeSet::new();
         let managed = managed(changes);
         for c in &changes.changes {
-            self.validate_path(lock, &managed, &c.path)?;
+            self.validate_path(lock, &managed, &c.path)
+                .map_err(|e| at_node(&c.path, e))?;
             if !paths.insert(&c.path) {
                 return Err(Code::Blocked.err("multiple changes for one native path"));
             }
-            if !same(&nodes::read_among(&managed, &c.path)?, &c.before) {
+            let now = nodes::read_among(&managed, &c.path).map_err(|e| at_node(&c.path, e))?;
+            if !same(&now, &c.before) {
                 return Err(changed());
             }
             for node in [&c.before, &c.after] {
@@ -204,12 +208,13 @@ impl Writer {
         // The directories to be made or kept come first.
         let dirs = order.partition_point(|&i| is_dir(&changes.changes[i].after));
         for &i in &order[..dirs] {
-            self.write_node(&j, i, None, &places)?;
+            self.write_node(&j, i, None, &places)
+                .map_err(|e| at_node(&changes.changes[i].path, e))?;
         }
         for &i in &order[dirs..] {
             let c = &changes.changes[i];
             if c.before.is_none() && c.after.is_some() {
-                nodes::make_parent(&c.path)?;
+                nodes::make_parent(&c.path).map_err(|e| at_node(&c.path, e))?;
             }
         }
         self.checkpoint("apply", "directories")?;
@@ -218,7 +223,8 @@ impl Writer {
             self.save_places(&j, &made)?;
         }
         for &i in &order[dirs..] {
-            self.write_node(&j, i, None, &made)?;
+            self.write_node(&j, i, None, &made)
+                .map_err(|e| at_node(&changes.changes[i].path, e))?;
         }
         verify(changes, false, &[])?;
         self.checkpoint("apply", "readback")?;
@@ -664,6 +670,25 @@ impl Writer {
             .map(|(_, name)| self.stored(&name))
             .collect()
     }
+}
+
+/// Whether `e` is about what is at one place, and not about the change set.
+fn one_place(e: &crate::Error) -> bool {
+    Code::Io.is(e) || Code::OutOfScope.is(e)
+}
+
+/// `e` with the node it is about.
+fn at_node(path: &Path, e: crate::Error) -> crate::Error {
+    if !one_place(&e) || e.details.is_some() {
+        return e;
+    }
+    e.details(serde_json::json!({ "node": path }))
+}
+
+/// The node [`Writer::apply`] could not read or write, when it was just that one.
+pub fn refused_node(e: &crate::Error) -> Option<PathBuf> {
+    let node = e.details.as_ref()?.get("node")?.as_str()?;
+    one_place(e).then(|| PathBuf::from(node))
 }
 
 /// A temporary file this transaction was still filling when the process ended: created

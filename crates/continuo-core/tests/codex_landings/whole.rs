@@ -13,7 +13,7 @@ use continuo_core::v2::{
     effects::EntryKey,
     writer::Writer,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 
 fn code(lab: &Lab, n: u32) {
     save(
@@ -81,6 +81,55 @@ fn a_checkout_that_cannot_go_along_accepts_nothing() {
     assert_eq!(fs::read(&mine).unwrap(), b"mine = 1\n");
 
     fs::write(&mine, "zero = 0\n").unwrap();
+    done(all_of(&lab, all(&lab), "accept"));
+    assert_eq!(runs(&lab), "n = 1\n");
+    right(&lab);
+}
+
+/// One of them cannot be looked at now: the code stays as it is for all of them, and the answer
+/// says which one that is and what helps. Nobody has to decide anything twice.
+#[test]
+fn one_that_cannot_be_read_stops_all_of_them() {
+    let lab = trio();
+    let mode = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(lab.home.join(".codex"), mode).unwrap();
+    };
+    let was = (checkout(&lab), text(&lab, LEDGER));
+    code(&lab, 1);
+    mode(0);
+    // Whether a round has seen it yet or not.
+    let refused = |seen: bool| {
+        let (e, shown) = all_of(&lab, all(&lab), "accept");
+        let e = e.unwrap_err();
+        assert!(shown.is_empty());
+        assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
+        let details = e.details.unwrap();
+        assert!(details.to_string().contains("没有权限读这个目录"));
+        assert!(!details.to_string().contains(lab.home.to_str().unwrap()));
+        if seen {
+            let item = details["item"].as_str().unwrap();
+            assert!(item.starts_with("codex:mcp:"), "{details:#}");
+            assert_eq!(details["holding"][0]["item"], item, "{details:#}");
+            let why = &details["holding"][0]["reason"];
+            assert!(why.as_str().unwrap().starts_with("~/.codex："), "{why}");
+        }
+        assert_eq!(
+            (checkout(&lab), runs(&lab)),
+            (was.0.clone(), "zero = 0\n".into())
+        );
+    };
+    refused(false);
+    round(&lab);
+    let held = lab.ok("sync.held", json!({}))["held"].clone();
+    for h in held.as_array().unwrap() {
+        let place = &h["unreachable"]["path"];
+        let codex = h["key"]["target"] == "codex";
+        assert_eq!(place == "~/.codex", codex, "{h:#}");
+    }
+    refused(true);
+    mode(0o700);
+    round(&lab);
     done(all_of(&lab, all(&lab), "accept"));
     assert_eq!(runs(&lab), "n = 1\n");
     right(&lab);
