@@ -1691,7 +1691,7 @@ test("Reverting asks about each changed file: it stays, or goes back, only when 
       restorable: [claude, soul],
       taken_back: [`${HOME}/.codex/config.toml`],
       read_along: [
-        `${HOME}/.claude/CLAUDE.md 退回以后，Codex 读到的也跟着变：它读的 ${HOME}/.codex/AGENTS.md 经链接指到这里`,
+        `${HOME}/.claude/settings.json 退回以后，Codex 读到的也跟着变：它读的 ${HOME}/.codex/AGENTS.md 经链接指到这里`,
       ],
       fixed_links: [link],
     });
