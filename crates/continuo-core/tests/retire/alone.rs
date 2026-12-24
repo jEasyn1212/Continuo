@@ -382,6 +382,62 @@ fn the_library_says_which_directory_it_waits_for() {
     }
 }
 
+/// Two directories are away, and the library waits for the one with links into it alone: only
+/// that one is asked for, and the library goes on once it is back.
+#[test]
+fn the_library_waits_for_no_other_directory() {
+    let lab = furnished();
+    let [links, copies] = ["~/.claude/skills", "~/.hermes/skills"];
+    let here = |at: &str| lab.home.join(at.trim_start_matches("~/"));
+    let away = |at: &str| lab.home.join(at.replace(['~', '/'], "-"));
+    for at in [links, copies] {
+        fs::rename(here(at), away(at)).unwrap();
+    }
+    news(&lab, "News without two");
+    let library = || git(&lab.library(), &["rev-parse", "HEAD"]);
+    let stays = library();
+    let take = |but: &[&str]| {
+        round(&lab);
+        for item in held(&lab) {
+            if !but.iter().any(|target| item.starts_with(target)) {
+                accept(&lab, &item);
+            }
+        }
+    };
+    take(&["claude-code:", "hermes:"]);
+    round(&lab);
+    assert_eq!(library(), stays, "the library waits");
+    // The round says both.
+    for at in [links, copies] {
+        names(&last_error(&lab)["message"], [at, AWAY]);
+    }
+    let only = |said: &Value| {
+        names(said, [links, AWAY]);
+        assert!(!said.to_string().contains(".hermes"), "{said}");
+    };
+    for method in ["local.status", "layout.list"] {
+        let back = lab.ok(method, json!({}))["held_back"].clone();
+        only(&back["next"]);
+        let places = back["unreachable"].as_array().unwrap();
+        assert_eq!(places.len(), 1, "{method}: {back:#}");
+        assert_eq!(places[0]["path"], links);
+        assert_eq!(places[0]["library"], true);
+    }
+    let switch = json!({"layout": "default"});
+    let e = lab.batch("layout.preview_switch", switch).unwrap_err();
+    only(&json!(e.message));
+    let places = &e.details.unwrap()["unreachable"];
+    assert_eq!(places.as_array().unwrap().len(), 1, "{places}");
+
+    fs::rename(away(links), here(links)).unwrap();
+    take(&["hermes:"]);
+    assert_ne!(library(), stays, "it goes on without the other one");
+    assert!(lab.ok("local.status", json!({}))["held_back"].is_null());
+    fs::rename(away(copies), here(copies)).unwrap();
+    round(&lab);
+    all_told(&lab, "News without two");
+}
+
 /// What comes back is judged like anything else then: another text was written by hand, and what
 /// is missing was taken out by hand.
 #[test]

@@ -310,7 +310,10 @@ fn a_link_the_person_put_on_the_way_is_named_until_it_is_dealt_with() {
     let e = a.call("local.apply", json!({ "target": a.first }));
     let e = e.unwrap_err();
     assert_eq!(e.code, "blocked");
-    assert!(e.message.contains("~/.claude-personal/skills/crane"), "{e}");
+    // The link and what to do about it; not the directory above, which is in nobody's way.
+    let way = links[0]["next"].as_str().unwrap();
+    assert!(e.message.contains(way), "{e}");
+    assert!(!e.message.contains("要先处理好这些位置"), "{e}");
     assert_eq!(&e.details.unwrap()["links"], links);
 
     // Either way it names: the skill goes, or the directory is back.

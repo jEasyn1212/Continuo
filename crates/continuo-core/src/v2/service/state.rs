@@ -143,7 +143,7 @@ impl HeldBack {
     /// What an operation that needs the active worktree at `main` answers meanwhile.
     pub fn refusal(&self, env: &ServiceEnv) -> Error {
         let links = super::leaving::holding(env, self).unwrap_or_default();
-        let (decide, places) = self.waits(env);
+        let (decide, places) = self.waits(env, &links);
         let mut details = self.told(
             env,
             &links,
@@ -151,45 +151,59 @@ impl HeldBack {
         );
         details["commit"] = json!(self.head);
         details["checkout"] = json!(self.checkout);
-        let message = match (decide, places.is_empty(), links.is_empty()) {
-            (false, false, _) => format!(
+        let mut message = Vec::new();
+        if !places.is_empty() {
+            message.push(format!(
                 "知识库先停在这台电脑确认过的版本，要先处理好这些位置：{}",
                 shown(&places)
-            ),
-            (false, true, false) => super::leaving::held_by(env, &links),
-            _ => "还有改动在等你决定，知识库先停在这台电脑确认过的版本；先决定那些改动".to_owned(),
-        };
-        Code::Blocked.err(message).details(details)
+            ));
+        }
+        if !links.is_empty() {
+            message.push(super::leaving::held_by(env, &links));
+        }
+        if decide || message.is_empty() {
+            message.push(
+                "还有改动在等你决定，知识库先停在这台电脑确认过的版本；先决定那些改动".to_owned(),
+            );
+        }
+        Code::Blocked.err(message.join("。")).details(details)
     }
 
-    /// Whether anything waits that a person can decide on now, and the places that are in the
-    /// way: what waits for one of those goes on by itself.
-    fn waits(&self, env: &ServiceEnv) -> (bool, Vec<Unreachable>) {
+    /// Whether anything waits that a person can decide on now, and the places the library waits
+    /// for besides `links`. Another landing that cannot be written now is in nobody's way: the
+    /// last round says so (`last_error`). Where nothing else explains it, it is what the entries
+    /// that wait wait for.
+    fn waits(&self, env: &ServiceEnv, links: &[Holding]) -> (bool, Vec<Unreachable>) {
+        let held = &self.ledger.held;
+        let decide = held.iter().any(|h| h.unreachable.is_none()) || !self.ledger.pins.is_empty();
         let status = Status::load(env.paths()).unwrap_or_default();
-        let mut places = status.last_error.map(|e| e.landings).unwrap_or_default();
-        for place in self
-            .ledger
-            .held
-            .iter()
-            .filter_map(|h| h.unreachable.as_ref())
-        {
-            if !places
-                .iter()
+        let last = status.last_error.map(|e| e.landings).unwrap_or_default();
+        let waiting = held.iter().filter_map(|h| h.unreachable.clone());
+        let known = |all: &[Unreachable], place: &Unreachable| {
+            all.iter()
                 .any(|p| (&p.target, &p.path) == (&place.target, &place.path))
-            {
-                places.push(place.clone());
+        };
+        let (mut library, mut others) = (Vec::new(), Vec::new());
+        for place in last.into_iter().filter(|p| p.library).chain(waiting) {
+            let out = match place.library {
+                true => &mut library,
+                false => &mut others,
+            };
+            if !known(out, &place) {
+                out.push(place);
             }
         }
-        let mut held = self.ledger.held.iter();
-        let decide = held.any(|h| h.unreachable.is_none()) || !self.ledger.pins.is_empty();
-        (decide, places)
+        match library.is_empty() && links.is_empty() && !decide {
+            true => (decide, others),
+            false => (decide, library),
+        }
     }
 
     /// `held_back` of an answer: what waits, and what a person does about each of it.
     /// `meanwhile` is what holds until then.
     pub fn told(&self, env: &ServiceEnv, links: &[Holding], meanwhile: &str) -> Value {
         let items = self.ledger.waiting(None);
-        let (decide, places) = self.waits(env);
+        let (decide, places) = self.waits(env, links);
         let mut next = Vec::new();
         if decide || places.is_empty() && links.is_empty() {
             next.push("先看等着决定的改动（sync.held），逐条接受或拒绝（sync.decide）".to_owned());

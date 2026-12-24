@@ -2499,12 +2499,14 @@ impl Engine<'_> {
                 agent: its.map_or_else(String::new, |s| s.instance.agent.clone()),
                 path,
                 reason: o.why.clone(),
+                library: false,
             });
         }
         if want && !advance {
             let links = self.links_away(&approved_rendered, &by_hand, &owned)?;
             for place in &mut places {
                 if links.contains(&(place.target.clone(), place.path.clone())) {
+                    place.library = true;
                     place.reason += "。这里有指向知识库的技能链接，所以知识库也先停在这台电脑确认过的版本，放回来就一起继续";
                 }
             }

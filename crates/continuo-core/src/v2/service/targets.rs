@@ -425,6 +425,7 @@ pub(super) fn unreachable(landing: &Unopened) -> Option<Unreachable> {
         agent: landing.target.agent.clone(),
         path: of("path")?.to_owned(),
         reason: of("reason")?.to_owned(),
+        library: false,
     })
 }
 
