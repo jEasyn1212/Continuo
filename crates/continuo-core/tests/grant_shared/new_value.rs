@@ -364,6 +364,64 @@ fn a_value_that_is_not_published_yet_is_found_without_the_copies() {
     by_hand(TOML, false, false);
 }
 
+/// A new value is kept here and nobody touched the file: with or without the copies of the
+/// release, and whether this device can open the new value now or not.
+fn untouched(kind: Kind) {
+    let desk = kind.desk();
+    desk.release(kind.old, "press");
+    draft(&desk, "press", NEW);
+    let start = Kept::of(&desk);
+    let whole = desk.text(kind.file);
+    let handle = format!("${{secret:{}}}", desk.press);
+    for (copies, opens) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("{} {copies} {opens}", kind.file);
+        println!("{case}");
+        start.back(&desk);
+        if !copies {
+            assert!(lose_copies(&desk.d.home) > 0);
+        }
+        if !opens {
+            fs::remove_file(desk.d.home.join(".config/continuo/keys/device.key")).unwrap();
+        }
+        let now = Kept::of(&desk);
+        let granted = ("granted".into(), String::new());
+        assert_eq!(row(&desk, kind.old, "press"), granted, "{case}");
+
+        kind.newcomer(&desk);
+        match opens {
+            true => {
+                desk.ok("local.apply", json!({ "target": kind.new }));
+                assert!(!desk.text(kind.file).contains(PRIVATE), "{case}");
+            }
+            // Somebody may have written the one nobody can open.
+            false => kind.waits(&desk, "说不准", &case),
+        }
+
+        now.back(&desk);
+        let (done, asked) = kind.revoke(&desk);
+        done.unwrap_or_else(|e| panic!("{case}: {e}"));
+        let gone = asked.contains("密钥不再留在这个文件里");
+        assert_eq!(gone, opens, "{case}: {asked}");
+        assert_eq!(asked.contains("请自己打开这个文件"), !opens, "{asked}");
+        assert_eq!(desk.text(kind.file), whole.replace(PRIVATE, &handle));
+    }
+}
+
+#[test]
+fn a_new_value_nobody_wrote_stops_nothing_in_toml() {
+    untouched(TOML);
+}
+
+#[test]
+fn a_new_value_nobody_wrote_stops_nothing_in_json() {
+    untouched(JSON);
+}
+
+#[test]
+fn a_new_value_nobody_wrote_stops_nothing_in_yaml() {
+    untouched(YAML);
+}
+
 /// The new value is a word like any other, and the file has it where it is none: the person is
 /// told that it is their new value, not to delete what is no secret, and another one helps.
 #[test]
