@@ -1745,7 +1745,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | 操作 | 参数 | 返回 |
 |---|---|---|
 | `local.takeover_preview` | `replace_links?`（§12.18） | 原有字段；`resources[]` 每项加 `diff`、`truncated?`；顶层加 `backup_root`、`replaced_links`、`kept_links` |
-| `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, already_restored, kept, backup_path, legacy_entries_to_restore, legacy_entries_manual, gives_back, fixed_links}` |
+| `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, unwritable?, already_restored, kept, backup_path, legacy_entries_to_restore, legacy_entries_manual, gives_back, fixed_links}` |
 | `local.takeover_revert` | `batch`，另加 `keep?`、`plan?` | 原有字段加 `kept_paths`、`apply`（退回后的那一轮，§12.29） |
 
 - 批次里每个文件按现在的内容分三类：
@@ -1754,6 +1754,12 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - `external_conflicts`：两者都不是，**不会覆盖**。
 - 有不一致的文件时 `ready` 是 `false`，`plan` 为空，执行返回 `external_change` 和 `paths`。两种办法：把文件改回接管前或接管后的内容；或者把它的路径放进 `keep`，保留现状，其余照常恢复。
 - `keep` 只收 `external_conflicts` 里列出的路径（可以写 `~/…`），多一个都返回 `invalid_params`，`details.allowed` 是可选的那些。`keep` 计入摘要：带 `keep` 重新预览一次，拿到新的 `plan` 再执行。
+- **现在写不了的**（`m1-hardlink-preview`）：有硬链接、上了锁、所在目录不能写、或者整个目录不在（外接盘没插上）的，也列在 `external_conflicts` 里，另外在 `unwritable` 写明原因：`[{path, reason}]`，`path` 是要处理的那个文件或目录，`reason` 是 §12.37 表里的话，写着怎么解开。没有就不出现。
+  - 一样有两种办法：解开以后再退；或者把这个 `path` 放进 `keep`，它和它下面的内容留现在的，其余照常退回。没处理也没选之前不能确认。
+  - 只有写不了的、没有被改过的，执行时返回 `blocked`，不是 `external_change`；`message` 写着每一处是哪里、为什么，`details.unwritable` 是同样的内容。什么都没写，也不会变成「退回未完成」。
+  - 整个目录不在时只列这个目录，里面的不逐个列，也不算「已经是接管前的样子」。
+  - 留下的内容还记在 Continuo 名下，以后解开了，可以重新接管。
+  - 预览以后才多出来的：写之前查到，同上；写的时候才碰到，这一次写的全部复原，返回 `io_error`，`message` 和 `details` 的 `{target, path, reason}` 写的是硬链接，不写「检测到外部改动」。连复原也被它挡住时才记「退回未完成」，原因也照实写。
 - `kept` 除了 `keep` 里的文件，还包括因为里面有东西而删不掉的目录。
 - `external_conflicts` 也会列出：内容变了的合并驱动程序或配置；接管建的目录里后来多出的文件；接管后 Continuo 写过、之后又被别人改过或已经放手的文件。
 - **`退回未完成`**（`revert_incomplete` 不为空）可以重试，用的是同样两个操作和同一个 `batch`。没退完之前，新的接管会被挡住。成功后标记、报警和暂停一起清掉。
@@ -3046,6 +3052,8 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 - 有技能对不上、同时又有硬链接的，同一个文件只有一条。
 - 带着这样的预览去接管，返回 `blocked`，`message` 是中文，写着每一处是哪里、为什么，`details.blockers` 照旧。
 - 预览以后才多出硬链接的：写之前复核出来的，返回 `blocked`，同上，什么都没写。复核以后才多出来、写入时被拒的，返回 `io_error`，整批已经恢复，`message` 里带位置和原因，`details` 除了原来的几项，多 `{target, path, reason}`。
+
+**整批退回**用同一个判断，但不会因为一个文件就整批走不了：预览列出来，人可以先解开，也可以对它选「留现在的」，其余照常退完。字段见 §12.16。
 
 **在哪里看**
 

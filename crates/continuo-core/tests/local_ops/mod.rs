@@ -645,6 +645,51 @@ fn a_takeover_revert_is_previewed_and_keeps_only_what_it_lists() {
     lab.sentinel_intact();
 }
 
+/// A file that got a hard link since is named before anybody confirms. Left as it is, it stays
+/// through the rounds that follow, and the machine can be taken over again.
+#[test]
+fn a_takeover_revert_goes_on_without_a_file_that_cannot_be_written() {
+    let lab = Lab::new();
+    three_agents(&lab);
+    let before = native(&lab);
+    let batch = lab.take_over();
+    let taken = native(&lab);
+    let (soul, other) = (lab.home.join(".hermes/SOUL.md"), lab.home.join("other"));
+    fs::hard_link(&soul, &other).unwrap();
+
+    let blocked = lab.look("local.takeover_revert_preview", json!({"batch": batch}));
+    assert_eq!(blocked["ready"], false, "{blocked}");
+    let row = &blocked["unwritable"][0];
+    assert_eq!(blocked["external_conflicts"], json!([row["path"]]));
+    assert!(row["path"].as_str().unwrap().ends_with(".hermes/SOUL.md"));
+    assert!(row["reason"].as_str().unwrap().contains("硬链接"), "{row}");
+    let e = lab.refuses("local.takeover_revert", json!({"batch": batch}), "blocked");
+    assert!(e.message.contains("SOUL.md：这个文件在别处还有一个硬链接"));
+    let details = e.details.unwrap();
+    assert_eq!(details["unwritable"], blocked["unwritable"], "{details}");
+    let status = lab.takeover_status();
+    assert_eq!(status["revert_incomplete"], Value::Null, "{status}");
+
+    let keep = json!({"batch": batch, "keep": ["~/.hermes/SOUL.md"]});
+    let report = lab.confirmed("local.takeover_revert", keep).0.unwrap();
+    assert_eq!(report["kept_paths"], blocked["external_conflicts"]);
+    let kept = [before[0].clone(), before[1].clone(), taken[2].clone()];
+    assert_eq!(native(&lab), kept);
+    let status = lab.takeover_status();
+    assert_eq!(status["revert_incomplete"], Value::Null, "{status}");
+    lab.ok("sync.run", json!({}));
+    assert_eq!(native(&lab), kept);
+
+    fs::remove_file(&other).unwrap();
+    lab.ok("sync.run", json!({}));
+    assert_eq!(native(&lab), kept);
+    let again = lab.look("local.takeover_preview", json!({}));
+    assert_eq!(again["ready"], true, "{}", again["blockers"]);
+    lab.take_over();
+    assert_eq!(native(&lab), taken);
+    lab.sentinel_intact();
+}
+
 /// Syncing after a takeover moves managed files on and installs new ones. Giving the batch back
 /// undoes those writes too, as long as nobody else touched the files in between.
 #[test]

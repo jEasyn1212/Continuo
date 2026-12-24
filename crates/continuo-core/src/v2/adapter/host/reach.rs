@@ -172,9 +172,26 @@ fn on_the_way(home: &Path, dir: &Path) -> Option<Obstacle> {
 }
 
 /// The directory whose absence hides what was on record at `path`.
-fn away(owned: &Ownership, path: &Path) -> Option<Obstacle> {
+pub(in crate::v2) fn away(owned: &Ownership, path: &Path) -> Option<Obstacle> {
     match retire::away(owned, path)? {
         Unseen::Folder(first) => Some(Obstacle::new(&first, AWAY)),
+        _ => None,
+    }
+}
+
+/// What keeps the node at `path`, or one that is to come there, from being written now.
+pub(in crate::v2) fn stuck(path: &Path) -> Option<Obstacle> {
+    if twice(path) {
+        return Some(Obstacle::new(path, TWICE));
+    }
+    if locked(path) {
+        return Some(Obstacle::new(path, LOCKED));
+    }
+    // What is missing on the way is made in the first directory there is.
+    let dir = path.ancestors().skip(1).find(|at| is_dir(at))?;
+    match (locked(dir), read_only(dir)) {
+        (true, _) => Some(Obstacle::new(dir, LOCKED)),
+        (_, true) => Some(Obstacle::new(dir, READ_ONLY)),
         _ => None,
     }
 }
@@ -259,28 +276,14 @@ impl AdapterHost {
         changes: &'a Changeset,
     ) -> Vec<(&'a FileChange, Obstacle)> {
         let look = |c: &'a FileChange| {
-            if twice(&c.path) {
-                return Some((c, Obstacle::new(&c.path, TWICE)));
-            }
-            if c.is_noop() {
-                return None;
-            }
-            if c.before.is_some() && locked(&c.path) {
-                return Some((c, Obstacle::new(&c.path, LOCKED)));
-            }
-            let (Some(NodeState::DirMode { .. }), Some(NodeState::DirMode { .. })) =
-                (&c.before, &c.after)
-            else {
-                // What is missing on the way is made in the first directory there is.
-                let dir = c.path.ancestors().skip(1).find(|at| is_dir(at))?;
-                let why = match (locked(dir), read_only(dir)) {
-                    (true, _) => LOCKED,
-                    (_, true) => READ_ONLY,
-                    _ => return None,
-                };
-                return Some((c, Obstacle::new(dir, why)));
+            let mode = |n: &Option<NodeState>| matches!(n, Some(NodeState::DirMode { .. }));
+            let o = match (c.is_noop(), mode(&c.before) && mode(&c.after)) {
+                (true, _) => twice(&c.path).then(|| Obstacle::new(&c.path, TWICE)),
+                // Only its permissions change, and those are its own.
+                (_, true) => locked(&c.path).then(|| Obstacle::new(&c.path, LOCKED)),
+                _ => stuck(&c.path),
             };
-            None
+            Some((c, o?))
         };
         changes.changes.iter().filter_map(look).collect()
     }
