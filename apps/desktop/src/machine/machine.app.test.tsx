@@ -2061,6 +2061,39 @@ test("A write that stopped halfway comes first and is settled around what others
   await waitFor(() => expect(text()).not.toContain("先在最上面把它处理好"));
 });
 
+test("A sync cut short is settled here though the layouts cannot be read, and says what is next", async () => {
+  const listed = answers["local.status"];
+  const file = { path: `${HOME}/.claude/CLAUDE.md`, state: "written" };
+  answers["local.status"] = () =>
+    no("journal_pending", {
+      paths: ["~/.claude/CLAUDE.md"],
+      interrupted: { method: "sync.run", changed: 0 },
+    });
+  // The library folder is still at the commit before.
+  answers["layout.list"] = () => no("blocked", { commit: "c1" });
+  answers["local.recover_preview"] = () =>
+    ok({
+      ...{ method: "sync.run", complete: false, files: [file] },
+      ...{ moved: [], plan: "p1", effects: [] },
+    });
+  answers["local.recover"] = () => needs("local.recover", "presence");
+  confirmed = () => {
+    answers["local.status"] = listed;
+    return ok({
+      ...{ method: "sync.run", finished: false },
+      ...{ restored: [file.path], kept: [] },
+    });
+  };
+  await open("中断的写入");
+  const notice = await region_("中断的写入");
+  await click("恢复成写入以前", notice);
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText("中断的写入收好了，恢复了 1 处");
+  await screen.findByText("上一次同步或导入还没有做完，没有做任何改动");
+  expect(text()).toContain("点「立即同步」，会接着做完");
+  expect(text()).not.toContain("这里才会列出各个落点");
+});
+
 test("An old tool writing again is said once per file", async () => {
   const alert = {
     batch_id: "batch-1",

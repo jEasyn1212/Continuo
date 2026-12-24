@@ -42,8 +42,9 @@ export function MachinePage() {
   // Counts the requests from a landing to show the takeover plan.
   const [wanted, setWanted] = useState(0);
   const readable = can("local.status");
+  // A sync cut short leaves the layouts unread as well, and is settled here all the same.
   const status = useLoad(
-    layout && readable === "ready" ? layout.id : null,
+    readable === "ready" ? (layout?.id ?? (layoutsError ? "" : null)) : null,
     () => patient(() => call<MachineStatus>("local.status")),
   );
   // While a write is open the service says what stopped, not how the landings are.
@@ -112,11 +113,17 @@ export function MachinePage() {
         />
       }
     >
+      <Interrupted status={machine} round={round} reread={reread} />
       {layoutsError ? (
-        <ErrorNotice error={layoutsError} />
+        machine?.interrupted ? (
+          <p className="muted">
+            处理好上面这次写入，再同步一次，这里才会列出各个落点。
+          </p>
+        ) : (
+          <ErrorNotice error={layoutsError} />
+        )
       ) : (
         <>
-          <Interrupted status={machine} round={round} reread={reread} />
           {status.data?.takeover && <Alerts takeover={status.data.takeover} />}
           {layout && (
             <div className="machine-landings">

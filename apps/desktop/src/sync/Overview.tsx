@@ -272,14 +272,17 @@ function Todo({
 }: {
   text: string;
   action: string;
-  onClick: () => void;
+  /** None where it may not be done here; the page says why below. */
+  onClick?: () => void;
 }) {
   return (
     <div className="sync-todo">
       <span>{text}</span>
-      <button type="button" onClick={onClick}>
-        {action}
-      </button>
+      {onClick && (
+        <button type="button" onClick={onClick}>
+          {action}
+        </button>
+      )}
     </div>
   );
 }
@@ -308,7 +311,8 @@ function Todos({
 }) {
   const counts = waitingCounts(status, held);
   const { times = 0, decide = 0, version = 0 } = counts ?? {};
-  const rows: [text: string, action: string, go: () => void][] = [];
+  const { can } = useConnection();
+  const rows: [text: string, action: string, go?: () => void][] = [];
   if (status.conflicts.length)
     rows.push([
       `${status.conflicts.length} 项两边都改了，选完才能继续同步`,
@@ -368,7 +372,7 @@ function Todos({
           ).title
         : "上次写入本机没有写成，已经退回原样",
       "立即同步",
-      start,
+      can("sync.run") === "ready" ? start : undefined,
     ]);
   }
   const apart = status.disagreeing ?? [];

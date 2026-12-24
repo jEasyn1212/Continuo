@@ -2125,7 +2125,9 @@ test("Operations the service does not have yet are said, not offered", async () 
       implemented: !["secret.set", "sync.run"].includes(method),
     })),
   };
+  answers["sync.status"] = status({ failure: { count: 1, error: null } });
   await open();
+  expect(panel()).toContain("上次写入本机没有写成");
   expect(panel()).toContain("尚未提供同步。");
   expect(screen.queryByRole("button", { name: "立即同步" })).toBeNull();
   await tab(/^设备与密钥/);
