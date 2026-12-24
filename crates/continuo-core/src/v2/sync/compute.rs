@@ -984,7 +984,12 @@ impl Engine<'_> {
                 .find(|(by, home)| by == id || home.as_ref().filter(same).is_some())
             {
                 if let Some(stopped) = stopped.get(by) {
-                    return Err(self.host.refusal(stopped));
+                    let mut e = self.host.refusal(stopped);
+                    if let Some(details) = e.details.as_mut() {
+                        details["target"] = serde_json::json!(id);
+                        details["waits_for"] = serde_json::json!(by);
+                    }
+                    return Err(e);
                 }
                 let (message, next) = if by == id {
                     (

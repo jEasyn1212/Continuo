@@ -305,14 +305,13 @@ fn reported(
     Ok(out)
 }
 
-/// The agents a round of this machine asks about: those of what is live here and of the selected
-/// layout. Read without the lock: one that is missing is only not asked for this time, and
-/// nothing is written for it.
+/// The agents a round of this machine asks about: those of what is live here, of what landings
+/// left behind and of the selected layout. Read without the lock: one that is missing is only
+/// not asked for this time, and nothing is written for it.
 pub(super) fn agents(env: &ServiceEnv) -> BTreeSet<String> {
-    let live = ledger(env)
-        .map(|ledger| ledger.landings)
-        .unwrap_or_default();
-    let mut all: BTreeSet<String> = live.into_values().map(|l| l.instance.agent).collect();
+    let ledger = ledger(env).unwrap_or_default();
+    let known = ledger.landings.into_values().chain(ledger.left);
+    let mut all: BTreeSet<String> = known.map(|l| l.instance.agent).collect();
     let selected = || -> Result<Vec<String>> {
         let (approved, _) = targets::Approved::readable(env)?;
         let expansion = approved.expansion(env, &approved.view()?)?;

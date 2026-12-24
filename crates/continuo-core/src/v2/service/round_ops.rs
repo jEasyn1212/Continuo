@@ -197,13 +197,17 @@ fn lock_while_fresh(
 ) -> Result<TxLock> {
     let (env, probes) = (ctx.env, ctx.env.probes());
     let mut seen = Instant::now();
-    let mut asked_again = false;
-    probes.ask_anew(&effective_ops::agents(env), env.guard())?;
-    for _ in 0..3 {
+    let mut look_again = |seen: &mut Instant| {
         if let Some(confirm) = confirm.as_ref().filter(|_| seen.elapsed() > FRESH) {
             within(left, confirm)?;
-            seen = Instant::now();
+            *seen = Instant::now();
         }
+        Ok::<_, crate::Error>(())
+    };
+    let mut asked_again = false;
+    probes.ask_anew(&effective_ops::agents(env), env.guard())?;
+    look_again(&mut seen)?;
+    for _ in 0..3 {
         let lock = env.lock()?;
         recover(env, &lock)?;
         ctx.caller.cancel().check()?;
@@ -218,6 +222,7 @@ fn lock_while_fresh(
             asked_again = true;
             probes.ask_anew(&replaced, env.guard())?;
         }
+        look_again(&mut seen)?;
     }
     Err(Code::Busy.err("other operations of this machine kept the round waiting"))
 }
