@@ -100,7 +100,12 @@ pub fn find(
         let op = super::with_path(op.clone(), path.clone());
         let place = (path.clone(), op.locator());
         if recorded(owned, &place) {
-            for file in files(&op, sources, skills) {
+            // Behind a link of its own that becomes a folder now is only what it leads to.
+            let files = match view.node(&path)? {
+                Some(node) if node.is_dir() => files(&op, sources, skills),
+                _ => BTreeSet::new(),
+            };
+            for file in files {
                 let place = (path.join(&file), None);
                 if recorded(owned, &place) {
                     continue;
