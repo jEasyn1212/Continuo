@@ -477,6 +477,15 @@ export function describeError(
       next: place,
       detail: detailOf(code, message, details),
     };
+  // Of a whole batch: each place, and what helps there.
+  const unwritable = details.unwritable as
+    { path: string; reason: string }[] | undefined;
+  if (code === "blocked" && Array.isArray(unwritable) && unwritable.length)
+    return {
+      title: "有位置现在写不了，没有做任何改动",
+      next: `${unwritable.map((u) => `${u.path}：${plainText(u.reason)}`).join("；")}。处理好再重新预览，或者对它选「保留现状」，其余的照常退回。`,
+      detail: detailOf(code, message, details),
+    };
   // The write itself went wrong; the files are fine again.
   if (details.rolled_back === true)
     return {

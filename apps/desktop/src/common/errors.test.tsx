@@ -165,6 +165,19 @@ test("Landings that want something else at one place are named with what they wa
   expect(text({ conflicts: other }).title).toBe(ERRORS.blocked[0]);
 });
 
+test("Places that cannot be written are named with what helps", () => {
+  const { title, next } = describeError(
+    new ServiceError("blocked", "还不能退回", {
+      unwritable: [
+        { path: "~/a", reason: "这个文件上了锁" },
+        { path: "~/b", reason: "这个目录现在不在" },
+      ],
+    }),
+  );
+  expect(title).toBe("有位置现在写不了，没有做任何改动");
+  expect(next).toContain("~/a：这个文件上了锁；~/b：这个目录现在不在。");
+});
+
 test("A write that other landings came to use says whose writes go back first", () => {
   const { title, next } = describeError(
     new ServiceError("blocked", "other targets need what this receipt wrote", {

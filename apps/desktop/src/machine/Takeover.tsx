@@ -147,7 +147,7 @@ export function Takeover({
             <strong>上次退回没有做完，两边的自动写入都停着</strong>
             <p>
               {time(incomplete.recorded_at)}
-              ，退回时发现下面的文件被别的程序改过，Continuo
+              ，下面的文件没能退回去，Continuo
               没有覆盖它们。逐个决定以后，就能把剩下的退完。
             </p>
             <Paths paths={incomplete.paths} />
@@ -329,7 +329,8 @@ function TakenOverReceipt({ done }: { done: TakenOver }) {
 
 /**
  * The whole batch back to before the takeover. A file something else changed since is never
- * overwritten: the person either puts it back, or says for that one file that it stays.
+ * overwritten: the person either puts it back, or says for that one file that it stays. The same
+ * for a place that cannot be written now, which is not called changed.
  */
 function Revert({
   batch,
@@ -344,7 +345,7 @@ function Revert({
   const title = useTitle();
   const [keep, setKeep] = useState<string[]>([]);
   // A changed choice is a new preview; the files stay listed while it loads.
-  const [seen, setSeen] = useState<string[]>([]);
+  const [seen, setSeen] = useState<{ path: string; reason?: string }[]>([]);
   const kept = [...keep].sort();
   const params = { batch, ...(kept.length ? { keep: kept } : {}) };
   const { data, error, loading, reload } = useLoad(
@@ -353,15 +354,46 @@ function Revert({
       const preview = await patient(() =>
         call<RevertPreview>("local.takeover_revert_preview", params),
       );
+      const now = preview.external_conflicts.map((path) => ({
+        path,
+        reason: preview.unwritable?.find((u) => u.path === path)?.reason,
+      }));
       setSeen((old) => [
-        ...new Set([
-          ...old.filter((path) => kept.includes(path)),
-          ...preview.external_conflicts,
-        ]),
+        ...old.filter(
+          ({ path }) =>
+            kept.includes(path) && !now.some((row) => row.path === path),
+        ),
+        ...now,
       ]);
       return preview;
     },
   );
+  const locked = seen.filter(({ reason }) => reason);
+  const edited = seen.filter(({ reason }) => !reason);
+  const stands = (rows: typeof seen) =>
+    rows.map(({ path, reason }) => (
+      <label key={path}>
+        <input
+          type="checkbox"
+          checked={keep.includes(path)}
+          onChange={(event) =>
+            setKeep(
+              event.target.checked
+                ? [...keep, path]
+                : keep.filter((p) => p !== path),
+            )
+          }
+        />
+        <span>
+          保留现状 <PathText path={path} />
+          {reason && (
+            <small>
+              <Said text={reason} />
+            </small>
+          )}
+        </span>
+      </label>
+    ));
   const stopped = data?.legacy_entries_to_restore ?? [];
   const byHand = data?.legacy_entries_manual ?? [];
   // Besides the chosen files: directories that something else has put files into.
@@ -372,40 +404,37 @@ function Revert({
     [];
   return (
     <section className="plan" aria-label="整批退回预览">
-      {seen.length > 0 && (
+      {edited.length > 0 && (
         <fieldset className="machine-choices" disabled={change.busy}>
           <legend>接管以后，这些文件被别的程序改过</legend>
           <p>
             Continuo
             不会覆盖它们。可以把文件改回接管后的样子再点「重新核对」，也可以逐个勾选保留现状。
           </p>
-          {seen.map((path) => (
-            <label key={path}>
-              <input
-                type="checkbox"
-                checked={keep.includes(path)}
-                onChange={(event) =>
-                  setKeep(
-                    event.target.checked
-                      ? [...keep, path]
-                      : keep.filter((p) => p !== path),
-                  )
-                }
-              />
-              <span>
-                保留现状 <PathText path={path} />
-              </span>
-            </label>
-          ))}
+          {stands(edited)}
           <p className="muted">
             保留现状的文件以后不归 Continuo 管，备份仍然留着。
           </p>
-          <div className="actions">
-            <button type="button" onClick={reload}>
-              重新核对
-            </button>
-          </div>
         </fieldset>
+      )}
+      {locked.length > 0 && (
+        <fieldset className="machine-choices" disabled={change.busy}>
+          <legend>这些位置现在写不了</legend>
+          <p>
+            照每一处写的办法处理好，再点「重新核对」。也可以逐个勾选保留现状，其余的照常退回。
+          </p>
+          {stands(locked)}
+          <p className="muted">
+            保留现状的内容还由 Continuo 记着，处理好以后可以重新接管。
+          </p>
+        </fieldset>
+      )}
+      {seen.length > 0 && (
+        <div className="actions">
+          <button type="button" disabled={change.busy} onClick={reload}>
+            重新核对
+          </button>
+        </div>
       )}
       {loading && <p role="status">正在预览…</p>}
       {!!error && (
@@ -460,7 +489,9 @@ function Revert({
           )}
           <Effects effects={data.effects} />
           {!data.ready ? (
-            <p className="muted">上面被改过的文件都有了决定，才能整批退回。</p>
+            <p className="muted">
+              上面列出的都处理好或者有了决定，才能整批退回。
+            </p>
           ) : can("local.takeover_revert") === "ready" ? (
             <div className="actions">
               <button
@@ -471,33 +502,48 @@ function Revert({
                   void change.run<Reverted>(
                     "local.takeover_revert",
                     { ...params, plan: data.plan },
-                    (done) => (
-                      <>
-                        <strong>
-                          已整批退回，恢复了 {done.restored_paths.length} 个文件
-                        </strong>
-                        {done.kept_paths.length > 0 && (
-                          <>
-                            <p>保留现状、以后不归 Continuo 管：</p>
-                            <Paths paths={done.kept_paths} />
-                          </>
-                        )}
-                        {!!data.gives_back?.length && (
+                    (done) => {
+                      const waits = (path: string) =>
+                        locked.some((row) => row.path === path);
+                      const waiting = done.kept_paths.filter(waits);
+                      const left = done.kept_paths.filter((p) => !waits(p));
+                      return (
+                        <>
+                          <strong>
+                            已整批退回，恢复了 {done.restored_paths.length}{" "}
+                            个文件
+                          </strong>
+                          {left.length > 0 && (
+                            <>
+                              <p>保留现状、以后不归 Continuo 管：</p>
+                              <Paths paths={left} />
+                            </>
+                          )}
+                          {waiting.length > 0 && (
+                            <>
+                              <p>
+                                当时写不了、保留现状的，处理好以后可以重新接管：
+                              </p>
+                              <Paths paths={waiting} />
+                            </>
+                          )}
+                          {!!data.gives_back?.length && (
+                            <p>
+                              {data.gives_back.map(title).join("、")}{" "}
+                              先不自动写。要恢复，重新应用或者重新接管。
+                            </p>
+                          )}
+                          {done.apply?.error && (
+                            <p>
+                              知识库在这台电脑上还没跟到最新，下次同步会再试。
+                            </p>
+                          )}
                           <p>
-                            {data.gives_back.map(title).join("、")}{" "}
-                            先不自动写。要恢复，重新应用或者重新接管。
+                            备份还在 <PathText path={done.backup_preserved} />
                           </p>
-                        )}
-                        {done.apply?.error && (
-                          <p>
-                            知识库在这台电脑上还没跟到最新，下次同步会再试。
-                          </p>
-                        )}
-                        <p>
-                          备份还在 <PathText path={done.backup_preserved} />
-                        </p>
-                      </>
-                    ),
+                        </>
+                      );
+                    },
                   )
                 }
               >

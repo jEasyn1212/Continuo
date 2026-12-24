@@ -168,7 +168,7 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
       within(preview).getAllByRole<HTMLInputElement>("checkbox");
     expect(boxes().map((box) => box.checked)).toEqual([false, false]);
     const go = () => screen.queryByRole("button", { name: "整批退回接管前" });
-    await says("上面被改过的文件都有了决定，才能整批退回。");
+    await says("上面列出的都处理好或者有了决定，才能整批退回。");
     expect(go()).toBeNull();
     await choose("checkbox", /AGENTS\.md/);
     await waitFor(

@@ -1753,6 +1753,53 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   });
 });
 
+test("A place that cannot be written is not called changed, and can stay as well", async () => {
+  const [edited, linked] = [
+    `${HOME}/.claude/CLAUDE.md`,
+    `${HOME}/.hermes/SOUL.md`,
+  ];
+  status.takeover = ACTIVE;
+  const why = "这个文件在别处还有一个硬链接，先把它解开";
+  answers["local.takeover_revert_preview"] = ({ keep }) =>
+    ok({
+      ...revert([edited, linked], keep as string[]),
+      unwritable: [{ path: linked, reason: why }].filter(
+        ({ path }) => !(keep as string[] | undefined)?.includes(path),
+      ),
+    });
+  answers["local.takeover_revert"] = () => needs("local.takeover_revert");
+  confirmed = () =>
+    ok({
+      restored_paths: ["x"],
+      kept_paths: [edited, linked],
+      legacy_restored: true,
+      backup_preserved: `${HOME}/.config/continuo/backups/t1`,
+    });
+  await open();
+  await click("预览整批退回");
+  const preview = await region_("整批退回预览");
+  await within(preview).findByText(why);
+  const group = (name: string) => within(preview).getByRole("group", { name });
+  const stuck = () => group("这些位置现在写不了").textContent;
+  const changed = () => group("接管以后，这些文件被别的程序改过").textContent;
+  expect(stuck()).toContain("SOUL.md");
+  expect(stuck()).not.toContain("不归 Continuo 管");
+  expect(changed()).toContain("CLAUDE.md");
+  expect(changed()).not.toContain("SOUL.md");
+  await pick("checkbox", /SOUL/);
+  await pick("checkbox", /CLAUDE/);
+  // Chosen, it is still said for what it is.
+  await screen.findByRole("button", { name: "整批退回接管前" });
+  expect(stuck()).toContain(why);
+  await click("整批退回接管前");
+  status.takeover = { ...ACTIVE, active: null };
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText(/已整批退回/);
+  expect(text()).toMatch(
+    /不归 Continuo 管：[^：]*CLAUDE\.md.*处理好以后可以重新接管：[^：]*SOUL\.md/,
+  );
+});
+
 test("An unfinished revert says what happened and opens the way to finish it", async () => {
   const path = `${HOME}/.claude/CLAUDE.md`;
   status.takeover = {

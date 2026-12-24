@@ -1923,6 +1923,53 @@ test("Landings that read one place are one row, and one release is for all of th
   );
 });
 
+test("A secret still in the file of a landing that left is listed until it is taken back", async () => {
+  const left = (id: string, target: string, step: string) => ({
+    ...{ id, target, entry: "press", status: "unknown", with: [] },
+    manual_steps: [step],
+  });
+  answers["secret.list"] = {
+    published: ["github-token"],
+    local_only: [],
+    drafts: [],
+    paused: false,
+    uses: [
+      left(
+        "github-token",
+        "codex/old-desk",
+        "连接「press」写在 /tmp/config.toml，这里已经用不到它了，放行过的密钥还在里面。接受移除就一起拿掉",
+      ),
+      // This one is not even in the library any more.
+      left(
+        "forgotten",
+        "codex/old-desk",
+        "现在读不到这个文件，里面可能还有放行过的密钥",
+      ),
+      {
+        ...{ id: "never-set", target: "codex", entry: "github" },
+        ...{ status: "pending", with: [] },
+      },
+    ],
+  };
+  await open();
+  await tab(/^设备与密钥/);
+  const row = (id: string) => screen.getByText(id).closest("li")!;
+  await click("放行和移除", within(row("github-token")));
+  expect(row("github-token").textContent).toContain("codex/old-desk");
+  within(row("github-token")).getByText("密钥还在");
+  within(row("github-token")).getByRole("button", { name: "收回" });
+  within(row("github-token")).getByRole("button", { name: "移除" });
+
+  await click("放行和移除", within(row("forgotten")));
+  expect(row("forgotten").textContent).toContain("知识库里没有它");
+  within(row("forgotten")).getByText("现在说不准");
+  within(row("forgotten")).getByRole("button", { name: "收回" });
+  expect(
+    within(row("forgotten")).queryByRole("button", { name: "移除" }),
+  ).toBeNull();
+  expect(screen.queryByText("never-set")).toBeNull();
+});
+
 test("A release that no longer holds is told apart, and can be renewed or taken back", async () => {
   const use = (entry: string, status: string, more: object = {}) => ({
     ...{ id: "github-token", target: "codex", entry, status, with: [] },
