@@ -303,6 +303,10 @@ impl Writer {
             let c = &j.changes.changes[*i];
             if left_alone(c, current, *i, &order, &undo, &unwritten) {
                 alone.push(*i);
+                // What was to come below stays away with it: nothing is below a file.
+                if !is_dir(current) {
+                    closed.insert(c.path.clone());
+                }
                 continue;
             }
             unknown.push(c.path.clone());
