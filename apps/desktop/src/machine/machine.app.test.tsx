@@ -212,6 +212,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       landing("old-tool"),
       landing("leaving"),
       landing("newer"),
+      landing("away"),
       landing("mine"),
       landing("untouched"),
     );
@@ -247,6 +248,14 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
           },
         },
       },
+      {
+        target: "away",
+        error: {
+          code: "not_found",
+          message: "x",
+          details: { missing_directory: "~/paper/hm" },
+        },
+      },
     ],
     held_back: { items: ["frozen:note:rules", "undone:note:rules"] },
     takeover: {
@@ -267,6 +276,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "⚠读不出来",
     "⚠停着，没有写",
     "⚠要先设置 desk",
+    "⚠目录不在",
     "–已退回接管",
     "?状态看不懂",
     "✎本机改过",
@@ -280,6 +290,11 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   await click(/Linked/);
   expect((await region_("Linked")).textContent).toContain(
     "~/.claude-personal/skills：它指向的目录不存在",
+  );
+  // Not said to have no configuration: it may only be somewhere else for now.
+  await click(/Away/);
+  expect((await region_("Away")).textContent).toContain(
+    "目录 ~/paper/hm 现在不在，所以没有写这里。移走了的，放回来就行",
   );
   await click(/Frozen/);
   expect((await region_("Frozen")).textContent).toContain("rules");
@@ -1188,6 +1203,23 @@ test("A removal whose answer was lost is not called done", async () => {
   await waitFor(() =>
     expect(calls("local.status").length).toBeGreaterThan(reads),
   );
+});
+
+test("A secret a landing left in a file is told, and where to take it back", async () => {
+  status.left = [
+    behind({
+      removable: true,
+      manual_steps: [
+        "连接「press」写在 ~/.hermes/config.yaml，第 7 行还有放行过的密钥。可以直接收回放行（命令行是 secret.revoke，target 填 hermes，entry 填 press）；想连这一条一起拿掉，就对落点 hermes 再写入一次（命令行是 local.apply）",
+      ],
+    }),
+  ];
+  await open();
+  const panel = await region_(LEFT);
+  expect(panel.textContent).toContain("第 7 行还有放行过的密钥");
+  expect(panel.textContent).not.toMatch(/secret\.revoke|local\.apply/);
+  await click("去同步页", panel);
+  expect(openPage).toHaveBeenCalledWith("sync");
 });
 
 test("A hand edit a landing left is removed or kept by the person", async () => {

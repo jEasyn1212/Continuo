@@ -84,8 +84,15 @@ export interface LocalStatus {
     error: {
       code: string;
       message: string;
-      /** For the person, when the service has it: what is in the way, and why. */
-      details?: { path?: string; reason?: string } | null;
+      /**
+       * For the person, when the service has it: what is in the way, and why.
+       * `missing_directory`: with `not_found`, where the landing is and nothing is there now.
+       */
+      details?: {
+        path?: string;
+        reason?: string;
+        missing_directory?: string;
+      } | null;
     };
   }[];
   held_back?: { items: string[] };

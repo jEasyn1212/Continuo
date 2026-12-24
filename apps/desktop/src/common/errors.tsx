@@ -2,7 +2,9 @@ import { desktopAvailable, ServiceError } from "../api";
 import { OPERATIONS, shellQuote } from "../operations";
 import { useTitle } from "./agents";
 import { plainText } from "./plain";
+import type { Unreached } from "./held";
 import { waitsForAgent } from "./stopped";
+import { oneLine } from "./visible";
 
 export interface ErrorText {
   /** What happened, in one plain sentence. */
@@ -142,6 +144,9 @@ const RELEASES: Record<string, string> = {
   not_lapsed: "有一条现在不用重新放行，请刷新再看",
   secret_too_common: "这个密钥太短，或者和别的文字分不开，不能放行",
 };
+/** Nobody can tell which of the two it is. */
+export const AWAY =
+  "移走了的，放回来就行；还没装过的，先装好这个 agent 并运行一次。";
 /** Why a round stopped before anything was sent: the private repository was not reached or not
  * trusted, or this computer's own copy cannot be read. */
 const REMOTE: Record<string, [title: string, next: string]> = {
@@ -473,6 +478,12 @@ export function describeError(
       next: "到同步页的「设备与密钥」里，按连接一条一条放行或收回。",
       detail: detailOf(code, message, details),
     };
+  if (code === "not_found" && typeof details.missing_directory === "string")
+    return {
+      title: `目录 ${oneLine(details.missing_directory)} 现在不在`,
+      next: AWAY,
+      detail: detailOf(code, message, details),
+    };
   if (code === "not_found" && method === "secret.revoke")
     return {
       title: "没有可收回的，没有做任何改动",
@@ -525,7 +536,31 @@ export function describeError(
         .join("；")}。先处理这些，再试一次。`,
       detail: detailOf(code, message, details),
     };
-  // What waits, or was turned down, keeps the library folder of this machine where it is.
+  // What waits, or was turned down, keeps the library folder of this machine where it is; so does
+  // a place that cannot be seen or an old link, and about those there is nothing to decide.
+  const places = Array.isArray(details.unreachable)
+    ? (details.unreachable as Unreached[])
+    : [];
+  if (
+    code === "blocked" &&
+    details.checkout &&
+    details.commit &&
+    (places.length || details.links) &&
+    !said.includes("sync.decide")
+  )
+    return {
+      title:
+        "知识库的新版本还没有在这台电脑上生效，所以这一步先不能做，没有做任何改动",
+      next: places.length
+        ? `${places
+            .map(
+              (l) =>
+                `${title(l.target)} 的 ${l.path}：${plainText(l.reason).replace(/。$/, "")}`,
+            )
+            .join("；")}。处理好以后再同步一次就行，不用你决定什么。`
+        : `${plainText(message).replace(/。$/, "")}。`,
+      detail: detailOf(code, message, details),
+    };
   if (code === "blocked" && details.checkout && details.commit)
     return {
       title: "这一步要用知识库里最新的代码，没有做任何改动",

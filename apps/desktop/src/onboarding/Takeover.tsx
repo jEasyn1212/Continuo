@@ -140,7 +140,13 @@ function Reasons() {
         <div key={u.target} className="ob-why">
           <strong>{title(u.target)}</strong>
           <ErrorNotice
-            error={new ServiceError(u.error.code, u.error.message)}
+            error={
+              new ServiceError(
+                u.error.code,
+                u.error.message,
+                u.error.details ?? undefined,
+              )
+            }
           />
         </div>
       ))}

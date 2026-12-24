@@ -102,3 +102,13 @@ test("the path of an effect starts its own line", () => {
     screen.getByText("~/.codex/config.toml").closest("small"),
   ).not.toBeNull();
 });
+
+test("A secret left in a file is told without the commands of a terminal", () => {
+  expect(
+    plainText(
+      "连接「press」写在 ~/.codex/config.toml，已经没有落点用它，但还留在文件里，第 7 行还有放行过的密钥。可以直接收回放行（命令行是 secret.revoke，target 填 codex，entry 填 press），只去掉密钥，别的内容都留着；想连这一条一起拿掉，就对落点 codex 再写入一次（命令行是 local.apply）；也可以打开这个文件，删掉这几行里的密钥",
+    ),
+  ).toBe(
+    "连接「press」写在 ~/.codex/config.toml，已经没有落点用它，但还留在文件里，第 7 行还有放行过的密钥。可以直接收回放行，只去掉密钥，别的内容都留着；想连这一条一起拿掉，就在「本机应用」页移除它；也可以打开这个文件，删掉这几行里的密钥",
+  );
+});

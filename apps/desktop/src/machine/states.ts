@@ -1,4 +1,5 @@
 import {
+  AWAY,
   byWaiting,
   rightNow,
   GOES_ON,
@@ -243,6 +244,12 @@ export function stateOf(
         ...UNREADABLE,
         text: "停着，没有写",
         about: `${oneLine(`${details.path}：${details.reason}`)}。${barred ? GOES_ON : ""}`,
+      };
+    if (details?.missing_directory)
+      return {
+        ...ABSENT,
+        text: "目录不在",
+        about: `目录 ${oneLine(details.missing_directory)} 现在不在，所以没有写这里。${AWAY}${barred ? GOES_ON : "再点「刷新」。"}`,
       };
     return code === "not_found" ? ABSENT : UNREADABLE;
   }
