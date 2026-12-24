@@ -3,6 +3,7 @@
 //! preview lists it, one confirmation removes it, a rollback puts it back as it was, and
 //! nothing but a real removal ever deletes anything.
 mod alone;
+mod away;
 mod left;
 use super::*;
 use std::{

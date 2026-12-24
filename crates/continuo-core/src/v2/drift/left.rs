@@ -285,15 +285,16 @@ pub struct Forgotten(BTreeMap<PathBuf, (Option<NodeState>, Vec<Fragment>)>);
 
 /// Drop from `owned` what no longer is left behind (by `target` alone, or by every landing):
 /// what is certainly gone from the places `judged` holds for, and the claim to what another
-/// landing has now. A landing that `returns` finds its place free as well where nothing can be
-/// seen because nothing is there. A record whose node cannot be read stays.
+/// landing has now. What a landing `writes_again` now finds its place free as well where nothing
+/// can be seen because nothing is there; the new record is about the same place. Writing
+/// anything else says nothing about it. A record whose node cannot be read stays.
 pub fn forget(
     ledger: &Ledger,
     owned: &mut Ownership,
     host: &AdapterHost,
     target: Option<&str>,
     judged: impl Fn(&Landing) -> bool,
-    returns: impl Fn(&Landing) -> bool,
+    writes_again: impl Fn(&str, &Region) -> bool,
 ) -> Forgotten {
     let mut out = Forgotten::default();
     let asked = |place: &Landing| target.is_none_or(|t| t == place.target.id);
@@ -331,13 +332,12 @@ pub fn forget(
         if !asked(&l.place) || !judged(&l.place) {
             continue;
         }
-        let returns = returns(&l.place);
-        let gone = |found: &Found| match found {
+        let gone = |(region, found): &(Region, Found)| match found {
             Found::Gone => true,
-            Found::Unseen(why) => returns && why.free(),
+            Found::Unseen(why) => why.free() && writes_again(&l.place.target.id, region),
             Found::There => false,
         };
-        for (region, _) in (l.look(owned, host).into_iter()).filter(|(_, found)| gone(found)) {
+        for (region, _) in l.look(owned, host).into_iter().filter(gone) {
             let (path, locator) = region;
             let (Some(fragments), Some(node)) = (owned.get_mut(&path), read(&path)) else {
                 continue;

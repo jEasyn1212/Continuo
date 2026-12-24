@@ -1548,27 +1548,29 @@ impl Engine<'_> {
         // here, so a landing that comes back finds a free place, and what is there exactly as
         // it was is its own again.
         let behind = left::left(&l, &owned, self.host);
+        let mut written = Users::default();
+        for (i, t) in pairs.iter().filter(|(_, t)| decided.contains(&t.id)) {
+            let plan = self.host.render(i, t)?.plan;
+            written.add(&t.id, Some(&plan), &t.skills);
+        }
         let forgotten = left::forget(
             &l,
             &mut owned,
             self.host,
             None,
             |place| self.hooks.judged(place),
-            |place| decided.contains(&place.target.id),
+            |id, (path, locator)| written.renders(id, path, locator),
         );
         if !decided.is_empty() {
             let receipts = self.writer.receipts()?;
             for (i, t) in pairs.iter().filter(|(_, t)| decided.contains(&t.id)) {
-                let mut users = Users::default();
-                let plan = self.host.render(i, t)?.plan;
-                users.add(&t.id, Some(&plan), &t.skills);
                 left::recall(
                     &mut owned,
                     &receipts,
                     self.host,
                     &t.id,
                     i,
-                    |path, locator| users.renders(&t.id, path, locator),
+                    |path, locator| written.renders(&t.id, path, locator),
                 );
             }
         }

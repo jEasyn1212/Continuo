@@ -22,14 +22,15 @@ use crate::{
             api::{Change, KeptPackage, PlanPreview},
             digest_json,
             paths::{link_on_the_way, physical_path},
-            view, Changeset, Code, ConfirmationBinding, EffectKind, Effects, FileChange, FileOp,
-            Fragment, Instance, InstanceScope, Ownership, PathScope, Plan, ResolvedSkill,
+            view, Changeset, Code, ConfirmationBinding, EffectKind, Effects, EntryKind, FileChange,
+            FileOp, Fragment, Instance, InstanceScope, Ownership, PathScope, Plan, ResolvedSkill,
         },
         diff::Differ,
         drift::left::{self, Found, Left},
         effective::{held::read_node, Landing, Ledger},
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
+        secrets::grants,
         sync::{graded, links_into},
         takeover::store::load_state,
         writer::Writer,
@@ -438,7 +439,7 @@ pub(super) fn places(env: &ServiceEnv, ledger: &Ledger) -> Result<Vec<Place>> {
         &host,
         None,
         |place| targets::judged(env, place),
-        |_| false,
+        |_, _| false,
     );
     let left = left::left(ledger, &owned, &host);
     if left.is_empty() {
@@ -625,19 +626,34 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
     };
     let mut effects = Effects::none();
     let mut summary = vec![format!(
-        "以后不再管落点 {target} 离开以后留在这里的内容，文件和链接都不动"
+        "以后不再管落点 {target} 离开以后留在这里的内容，文件和链接都不动。那里可能还留着："
     )];
+    let released = grants::Released::new(&ledger, &host, env.paths(), Some(env));
+    let mut secrets = Vec::new();
     for (path, of) in picked.keys() {
         effects.push(
             EffectKind::LayoutChange,
             Some(path.display().to_string()),
             "Continuo 以后不写这一处，现有的内容不动",
         );
-        summary.push(match of {
-            Some(at) => format!("{} 里的「{at}」", path.display()),
-            None => path.display().to_string(),
-        });
+        let mut all = owned.get(path).into_iter().flatten();
+        let f = all.find(|f| &f.locator == of && f.sha256.is_some());
+        summary.push(what_was(path, f));
+        let holds = f.filter(|f| released.has(f));
+        let entry = holds.and_then(grants::connection);
+        if let (Some(f), Some(entry)) = (holds, entry) {
+            let ids: Vec<String> = released.secrets(path, f).into_iter().collect();
+            secrets.push(format!(
+                "{} 里可能还有放行给连接「{entry}」的密钥{}。去掉记录不会清掉它，看不到的时候也不再提醒；等这个文件又看得到、密钥还在里面，会再告诉你怎么收回。要彻底作废，得去服务那边换一个新密钥",
+                path.display(),
+                match ids.is_empty() {
+                    true => String::new(),
+                    false => format!("（{}）", ids.join("、")),
+                }
+            ));
+        }
     }
+    summary.extend(secrets.iter().cloned());
     let reasons: BTreeSet<&Unseen> = picked.values().collect();
     summary.extend(reasons.iter().map(|why| why.why()));
     summary.push("落点以后换回来，也不会再写这些地方".to_owned());
@@ -650,13 +666,29 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
             "local.reclaim",
             vec![target.to_owned(), "left".to_owned()],
             native_ops::before_digest(&changes, &owned)?,
-            digest_json(&asked)?,
+            digest_json(&(&asked, &secrets))?,
             changes.digest()?,
         ),
         effects: effects.dedup(),
         summary,
         changes,
     }))
+}
+
+/// What was written at `path`, in the words of the person who may still have it there.
+fn what_was(path: &Path, f: Option<&Fragment>) -> String {
+    let path = path.display();
+    let source = f.and_then(|f| f.sources.first());
+    match (f.and_then(|f| f.locator.as_deref()), source) {
+        (Some(at), _) if at.starts_with('/') => {
+            let name = f.and_then(grants::connection);
+            format!("{path} 里的连接「{}」", name.unwrap_or_default())
+        }
+        (Some(_), _) => format!("{path} 里 Continuo 写的指令"),
+        (None, Some(s)) if s.kind == EntryKind::Skill => format!("{path}（技能「{}」）", s.id),
+        (None, Some(s)) if s.kind == EntryKind::Note => format!("{path}（按需文字「{}」）", s.id),
+        _ => path.to_string(),
+    }
 }
 
 /// The landings of this machine as they use its files.
@@ -714,7 +746,7 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
         &host,
         Some(target),
         |place| targets::judged(env, place),
-        |_| false,
+        |_, _| false,
     );
     let users = users(env, ledger)?;
     let mut changes = Changeset::default();

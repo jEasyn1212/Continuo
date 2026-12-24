@@ -228,7 +228,7 @@ impl Unseen {
         !matches!(self, Self::Unread(_))
     }
 
-    /// Nothing is where the region was, so a landing that comes back writes over nothing.
+    /// Nothing is where the region was, so a landing that writes it again writes over nothing.
     pub fn free(&self) -> bool {
         matches!(self, Self::Folder(_) | Self::Empty(_))
     }

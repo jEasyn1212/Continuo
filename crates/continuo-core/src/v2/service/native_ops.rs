@@ -24,7 +24,7 @@ use crate::{
             host::{read_by, readers, AdapterHost, HostView},
             planner::{
                 self,
-                retire::{retire, Retired},
+                retire::{retire, Retired, Users},
             },
             transforms::{self, swap},
         },
@@ -638,13 +638,15 @@ fn materialize(
     // What this landing left before and is gone since is no edit of anything, and what is there
     // as it left it is its own.
     let host = env.adapters();
+    let mut mine = Users::default();
+    mine.add(&target.id, Some(&rendered_plan), &shown.skills);
     let forgotten = left::forget(
         ledger,
         &mut owned,
         &host,
         Some(&target.id),
         |place| targets::judged(env, place),
-        |_| true,
+        |id, (path, locator)| mine.renders(id, path, locator),
     );
     let Applying { users, replaced } = leaving::applying(
         ctx,

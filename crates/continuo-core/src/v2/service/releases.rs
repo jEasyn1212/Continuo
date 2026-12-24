@@ -3,6 +3,7 @@
 use super::{handlers::with_grant_host, ServiceEnv};
 use crate::{
     v2::{
+        contract::paths::link_on_the_way,
         effective::Ledger,
         effects::Slot,
         secrets::grants::{self, Found},
@@ -80,6 +81,11 @@ impl Releases {
                 continue;
             };
             let node = verify::read_node(env.guard(), &path);
+            // The person let go of what nobody can see: it is told again once it can be seen.
+            let link = || link_on_the_way(env.home(), &path).is_some_and(|link| link != path);
+            if f.sha256.is_none() && (matches!(node, Ok(None)) || link()) {
+                continue;
+            }
             let (targets, there) = match released.found(&path, &f, &node) {
                 Found::Nothing(_) => continue,
                 Found::Standing(targets) if targets.iter().all(|t| leaves(t, &entry)) => {
