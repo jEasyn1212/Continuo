@@ -2104,7 +2104,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
   - `apply.error`：布局已经换好，只是还没算出要撤什么。页面写「已切换，要移除的内容还没算出来」，不要报成切换失败；下次 `sync.run` 会列出来。
 - 新旧布局里编号不同、目录相同的落点算接手：原地改写，不会先删再装。`sync.decide` 把两边放在一次确认里；直接对新落点 `local.apply` 也可以，`manual_steps` 写明接手了谁。新布局不要的部分一并移除。
 - 同一个编号换了目录（换布局，或改了本机的目录映射）：条目内容没变也会整个落点进 `sync.held`，原因是 `layout`，效果里有一条 `layout_change`。接受后新目录写入、旧目录撤除，是一次确认；撤销时回到旧目录。
-- 旧目录直接改名成新目录的（包括只改大小写、原处留一个指过去的软链）：新目录里有 Continuo 以前写的内容，但这台电脑没有在那里写过的记录，不自动当成同一个目录。`sync.decide`、`local.apply`、`local.takeover_preview` 照旧停下（只改大小写的，同步那一轮就停下，看 `sync.status` 的 `last_error`），报错写明旧目录是哪个（现在不在，或者和新的是同一处）、新目录是哪个，`details` 是 `{reason: "no_record", path, locator, old_home, new_home}`。办法是把目录和布局都改回原来的名字：没有东西要重写；布局动过，放行过的密钥还在文件里，要重新放行一次。
+- 旧目录直接改名成新目录的（包括只改大小写、原处留一个指过去的软链）：新目录里有 Continuo 以前写的内容，但这台电脑没有在那里写过的记录，不自动当成同一个目录。`sync.decide`、`local.apply`、`local.takeover_preview` 照旧停下（只改大小写的，同步那一轮就停下，看 `sync.status` 的 `last_error`），报错写明旧目录是哪个（现在不在、和新的是同一处，或者里面已经没有 Continuo 写的内容）、新目录是哪个，`details` 是 `{reason: "no_record", path, locator, old_home, new_home}`。办法是把目录和布局都改回原来的名字：没有东西要重写；布局动过，放行过的密钥还在文件里，要重新放行一次。原来的名字上另有东西时，报错写明先做什么：是一个链接的，先删掉它；又建了一个目录的（例如 agent 自己重新生成的），先把它挪开。后一种 `sync.decide` 先遇到的是旧目录里的内容没了，返回 `external_change`，`message` 同样写明两个目录和改回去的办法，`details` 照旧，另有 `old_home`、`new_home`；内容真是人删掉的，照手改处理。
 - 新布局里占着同一个目录的落点还没准备好时，`sync.decide` 返回 `blocked`，`details` 有 `target`、`waits_for`、`next`，文件不动。
 - 整批退回时，如果文件里有现在已经加密的条目，确认框多一行，列出每个文件会恢复成接管前的明文和当时的权限，例如 `~/.claude/CLAUDE.md（0644）`。
 - 接管过的落点可以离开布局，接管的备份和批次不受影响。之后 `local.takeover_revert` 仍然恢复成接管前的字节，不用先撤销。

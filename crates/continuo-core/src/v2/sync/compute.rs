@@ -1204,7 +1204,7 @@ impl Engine<'_> {
         )
         .map_err(|e| {
             let now = served.iter().map(|s| (&s.id, &s.instance));
-            ledger.renamed(self.host, now, e)
+            ledger.renamed(self.host, owned, now, e)
         })?;
         out.conflicts = outcome.conflicts;
         if let Some(merged) = outcome.merged {
@@ -1919,10 +1919,14 @@ impl Engine<'_> {
                         Some(_) => {
                             let mut details = which();
                             details["next"] = serde_json::json!(transforms::BY_RECLAIM);
-                            return Err(Code::ExternalChange.err(
-                                "agent 的文件被手工改过，先处理那处手改，再接受",
-                            )
-                            .details(details))
+                            let e = Code::ExternalChange
+                                .err("agent 的文件被手工改过，先处理那处手改，再接受")
+                                .details(details);
+                            let goes = pairs.iter().find(|(_, t)| t.id == k.target);
+                            return Err(match goes {
+                                Some((i, t)) => l.emptied(self.host, &owned, (&t.id, i), e),
+                                None => e,
+                            });
                         }
                         None => {}
                     }

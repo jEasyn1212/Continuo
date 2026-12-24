@@ -684,7 +684,7 @@ fn materialize(
     let guard = env.guard();
     let read = |path: &Path| verify::read_node(guard, path);
     transforms::check_owned(&plan, &changes, &owned).map_err(|e| {
-        let e = ledger.renamed(&host, [(&target.id, &resolved.instance)], e);
+        let e = ledger.renamed(&host, &owned, [(&target.id, &resolved.instance)], e);
         grants::Released::new(ledger, &host, env.paths(), Some(env)).edited(&owned, &read, e)
     })?;
     let installs = installs::shared(&target.id, &plan, &changes, &users);

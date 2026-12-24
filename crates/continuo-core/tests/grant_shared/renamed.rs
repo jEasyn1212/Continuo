@@ -44,7 +44,8 @@ fn renamed([target, old, new, _]: Case, as_well: impl Fn(&Path, &Path)) -> Desk 
     desk
 }
 
-fn way_back(case: Case, as_well: impl Fn(&Path, &Path), now: &str) {
+/// `now` is what is said about the old name, and `first` what is in the way there.
+fn way_back(case: Case, as_well: impl Fn(&Path, &Path), now: &str, first: &str) {
     let [target, old, new, file] = case;
     let desk = renamed(case, as_well);
     let [from, to] = [old, new].map(|dir| desk.d.home.join(dir));
@@ -53,9 +54,10 @@ fn way_back(case: Case, as_well: impl Fn(&Path, &Path), now: &str) {
     let way = [
         &format!("原来的目录 ~/{old} {now}"),
         &format!("新的目录 ~/{new} 里有 Continuo 以前写的、这台电脑没有记录的内容"),
-        &format!("把目录和布局都改回 ~/{old} 就能继续"),
+        &format!("如果只是给目录改了名字，{first}把目录和布局都改回 ~/{old} 就能继续"),
     ];
     let way = way.map(String::as_str);
+    let emptied = now == EMPTY;
     let held = desk.ok("sync.held", json!({}))["held"].clone();
     let mut mine = held.as_array().unwrap().iter();
     let e = match mine.find(|h| h["key"]["target"] == target) {
@@ -71,8 +73,16 @@ fn way_back(case: Case, as_well: impl Fn(&Path, &Path), now: &str) {
             desk.call("local.apply", apply).unwrap_err()
         }
     };
-    assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
-    says(&e.message, &way);
+    if emptied {
+        // What was there is gone like something the person deleted: both ways on are said.
+        assert_eq!(e.code, "external_change", "{e} {:?}", e.details);
+        says(&e.message, &[way[0], &format!("~/{new}"), way[2], "手改"]);
+        let next = e.details.as_ref().unwrap()["next"].to_string();
+        says(&next, &["local.reclaim"]);
+    } else {
+        assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
+        says(&e.message, &way);
+    }
     let preview = desk.ok("local.takeover_preview", json!({}));
     assert_eq!(preview["ready"], false);
     says(&preview["blockers"].to_string(), &way);
@@ -82,6 +92,8 @@ fn way_back(case: Case, as_well: impl Fn(&Path, &Path), now: &str) {
     // back, so the value, which is still in the file, is released once more.
     if from.is_symlink() {
         fs::remove_file(&from).unwrap();
+    } else if emptied {
+        fs::rename(&from, desk.d.home.join("made-again")).unwrap();
     }
     fs::rename(&to, &from).unwrap();
     point(&desk, new, old);
@@ -97,23 +109,36 @@ fn way_back(case: Case, as_well: impl Fn(&Path, &Path), now: &str) {
 }
 
 const GONE: &str = "现在不在";
+const EMPTY: &str = "里已经没有 Continuo 写的内容";
 #[test]
 fn a_renamed_directory_is_told_and_goes_back_with_claude_code() {
-    way_back(CLAUDE, |_, _| (), GONE);
+    way_back(CLAUDE, |_, _| (), GONE, "");
 }
 #[test]
 fn a_renamed_directory_is_told_and_goes_back_with_codex() {
-    way_back(OF_CODEX, |_, _| (), GONE);
+    way_back(OF_CODEX, |_, _| (), GONE, "");
 }
 #[test]
 fn a_renamed_directory_is_told_and_goes_back_with_hermes() {
-    way_back(OF_HERMES, |_, _| (), GONE);
+    way_back(OF_HERMES, |_, _| (), GONE, "");
 }
 /// The old name is left as a link to it.
 #[test]
 fn a_directory_that_moved_behind_a_link_is_told_and_goes_back() {
     let link = |from: &Path, to: &Path| std::os::unix::fs::symlink(to, from).unwrap();
-    way_back(CLAUDE, link, "和新的是同一处");
+    let first = "先删掉 ~/.claude-personal 这个链接，再";
+    way_back(CLAUDE, link, "和新的是同一处", first);
+}
+
+/// The agent made its directory again under the old name, and has nothing of Continuo's there.
+#[test]
+fn a_directory_whose_old_name_was_made_again_is_told_and_goes_back() {
+    let made = |from: &Path, _: &Path| {
+        fs::create_dir(from).unwrap();
+        fs::write(from.join(".claude.json"), "{\"numStartups\": 1}\n").unwrap();
+    };
+    let first = "先把现在的 ~/.claude-personal 挪开，再";
+    way_back(CLAUDE, made, EMPTY, first);
 }
 
 /// Only the case is another one.
@@ -122,7 +147,7 @@ fn a_directory_that_moved_behind_a_link_is_told_and_goes_back() {
 fn a_directory_under_another_spelling_is_told_and_goes_back() {
     let [target, old, _, file] = CLAUDE;
     let case = [target, old, ".Claude-Personal", file];
-    way_back(case, |_, _| (), "和新的是同一处");
+    way_back(case, |_, _| (), "和新的是同一处", "");
 }
 
 /// The way on with the new name: what stands there is accepted, the value is released once

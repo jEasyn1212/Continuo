@@ -197,6 +197,22 @@ fn says_nothing(op: &FileOp, node: &NodeState) -> Option<bool> {
     Some(false)
 }
 
+/// The directory of `place` is there, and nothing Continuo wrote for it there is any more.
+pub fn emptied(place: &Landing, owned: &Ownership, host: &AdapterHost) -> bool {
+    let mut regions = BTreeSet::new();
+    for (path, all) in owned {
+        let mine = |f: &&Fragment| f.sha256.is_some() && f.readers.contains(&place.target.id);
+        if path.starts_with(&place.instance.home) {
+            let mine = all.iter().filter(mine);
+            regions.extend(mine.map(|f| (path.clone(), f.locator.clone())));
+        }
+    }
+    let place = place.place();
+    let all = Left { place, regions }.look(owned, host);
+    let gone = |found: &Found| matches!(found, Found::Gone | Found::Unseen(Unseen::Empty(_)));
+    !all.is_empty() && all.values().all(gone)
+}
+
 impl Left {
     /// Each region, and whether it is there.
     pub fn look(&self, owned: &Ownership, host: &AdapterHost) -> BTreeMap<Region, Found> {
