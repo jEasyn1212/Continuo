@@ -3396,6 +3396,7 @@ agent 的目录随时可能换成软链、换成文件、没有权限，或者�
 - `sync.status` 的 `last_error`：上一轮的结果，后台同步出的错也在这里。下一轮都写成了就变回 `null`。
 
   ```json
+  - 写入停在中间、退不干净时（`journal_pending`），不管是哪个操作留下的，都写在这里，`details` 和那次的报错一样：停在哪些文件，知道原因的带 `cause`。收好以后变回 `null`。
   {"at": 1798065908, "code": "blocked",
    "message": "这些落点这次没有更新，别的照常：hermes（~/.hermes/skills：没有权限读这个目录；改回权限就能继续）",
    "landings": [{"target": "hermes", "agent": "hermes", "path": "~/.hermes/skills", "reason": "没有权限读这个目录；改回权限就能继续"}]}
