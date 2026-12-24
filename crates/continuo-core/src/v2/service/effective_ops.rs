@@ -655,7 +655,7 @@ pub(super) fn agents(env: &ServiceEnv) -> BTreeSet<String> {
 /// The landings that have entries waiting because of their agent, with what is wrong with it now
 /// and what to do. One the agent of which is fine again is not listed: the next round goes on
 /// with it.
-fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
+pub(super) fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
     let waits = |h: &&Held| h.reasons.iter().any(Reason::of_the_agent);
     let held = ledger.held.iter().filter(waits);
     let targets: BTreeSet<&str> = held.map(|h| h.key.target.as_str()).collect();

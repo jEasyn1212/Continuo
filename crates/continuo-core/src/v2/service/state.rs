@@ -5,6 +5,7 @@
 //! Nothing here is a cache: the repository record is what `repo_mismatch` is judged against,
 //! and `local.toml` is only written once the first layout exists (format v1 section 4).
 use super::{
+    effective_ops,
     leaving::{self, Holding},
     ServiceEnv,
 };
@@ -14,20 +15,22 @@ use crate::{
         contract::{error::Code, is_id, paths, sha256_hex, RepoChangeset, TxLock},
         effective::{
             status::{Status, Unreachable},
-            Ledger,
+            Held, Ledger,
         },
+        effects::{EntryKey, Reason},
         git::{control::Git, publish::Staging, scan::Host},
         layout::single::Selection,
         library::Library,
         secrets::sealed::Opener,
-        sync::declined,
+        sync::not_as_approved,
+        writer::Writer,
     },
     Error, Result,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
@@ -159,111 +162,137 @@ impl HeldBack {
         );
         details["commit"] = json!(self.head);
         details["checkout"] = json!(self.checkout);
-        let mut message = Vec::new();
-        if !why.places.is_empty() {
-            message.push(format!(
-                "知识库先停在这台电脑确认过的版本，要先处理好这些位置：{}",
-                shown(&why.places)
-            ));
+        let mut message: Vec<String> = why.agents.iter().map(|a| said(a, "what")).collect();
+        if !why.asks.is_empty() {
+            message.push("知识库文件夹里的代码有更新在等你决定，先决定它".into());
         }
+        if !why.refused.is_empty() {
+            message.push("你不要或者撤回过知识库文件夹里的新代码".into());
+        }
+        if !why.places.is_empty() {
+            message.push(format!("要先处理好这些位置：{}", shown(&why.places)));
+        }
+        let stays = "知识库先停在这台电脑确认过的版本";
+        let mut message = match message.is_empty() {
+            true if links.is_empty() => vec![format!("{stays}；再同步一次")],
+            true => Vec::new(),
+            false => vec![format!("{stays}。{}", message.join("；"))],
+        };
         if !links.is_empty() {
             message.push(leaving::held_by(env, &links));
         }
-        let rest = [
-            (
-                why.held,
-                "还有改动在等你决定，知识库先停在这台电脑确认过的版本；先决定那些改动",
-            ),
-            (
-                why.kept,
-                "你让一些内容保持在旧版本，知识库也先停在那个版本；要继续，先让它们恢复跟随",
-            ),
-            (
-                why.declined,
-                "你不要或者撤回过一些代码，知识库先停在还没有它们的版本",
-            ),
-            (
-                message.is_empty() && !why.known(),
-                "知识库还停在这台电脑确认过的版本；再同步一次",
-            ),
-        ];
-        let rest = rest.into_iter().filter(|(is, _)| *is);
-        message.extend(rest.map(|(_, words)| words.to_owned()));
         Code::Blocked.err(message.join("。")).details(details)
     }
 
-    /// Why the library waits, besides `links`. Another landing that cannot be written now is in
-    /// nobody's way: the last round says so (`last_error`). Where nothing else explains it, it is
-    /// what the entries that wait wait for.
+    /// Only what keeps the active worktree where it is: `links` are its [`leaving::holding`].
+    /// A note or a skill that waits does not, however long it waits. Places that are no part of
+    /// that are named when nothing else explains it.
     fn waits(&self, env: &ServiceEnv, links: &[Holding]) -> Waits {
-        let entries = &self.ledger.held;
-        let held = entries.iter().any(|h| h.unreachable.is_none());
-        let kept = !self.ledger.pins.is_empty();
+        let l = &self.ledger;
+        let of_the_agent = |h: &Held| h.reasons.iter().any(Reason::of_the_agent);
+        let agents = effective_ops::stops(env, l);
+        let of_agents = l.held.iter().filter(|h| {
+            let mut stopped = agents.iter();
+            of_the_agent(h) && stopped.any(|a| a["target"] == h.key.target.as_str())
+        });
+        let mut out = Waits {
+            of_agents: of_agents.map(|h| h.key.clone()).collect(),
+            agents,
+            ..Waits::default()
+        };
+        for key in self.other_code(env).unwrap_or_default() {
+            match l.held(&key) {
+                Some(h) if of_the_agent(h) => {}
+                Some(h) if h.loads => _ = out.asks.insert(key),
+                _ if l.pin(&key).is_some() => _ = out.refused.insert(key),
+                _ => {}
+            }
+        }
         let status = Status::load(env.paths()).unwrap_or_default();
         let last = status.last_error.map(|e| e.landings).unwrap_or_default();
-        let waiting = entries.iter().filter_map(|h| h.unreachable.clone());
+        let waiting = l.held.iter().filter_map(|h| h.unreachable.clone());
         let known = |all: &[Unreachable], place: &Unreachable| {
             all.iter()
                 .any(|p| (&p.target, &p.path) == (&place.target, &place.path))
         };
-        let (mut library, mut others) = (Vec::new(), Vec::new());
+        let mut others = Vec::new();
         for place in last.into_iter().filter(|p| p.library).chain(waiting) {
-            let out = match place.library {
-                true => &mut library,
+            let into = match place.library {
+                true => &mut out.places,
                 false => &mut others,
             };
-            if !known(out, &place) {
-                out.push(place);
+            if !known(into, &place) {
+                into.push(place);
             }
         }
-        let explained = held || kept || !library.is_empty();
-        let declined = !explained && self.declined(env);
-        let places = match explained || declined || !links.is_empty() {
-            true => library,
-            false => others,
-        };
-        Waits {
-            held,
-            kept,
-            declined,
-            places,
+        if links.is_empty() && !out.known() {
+            out.places = others;
         }
+        out
+    }
+
+    /// Connections that would load other code from the active worktree at `main` than they were
+    /// approved with.
+    fn other_code(&self, env: &ServiceEnv) -> Result<BTreeSet<EntryKey>> {
+        let state = active(env)?.state;
+        not_as_approved(
+            &trusted_staging(env, &state),
+            &state.repo,
+            env.home(),
+            &Writer::new(env.paths()).ownership()?,
+            &self.ledger,
+            &self.head,
+        )
     }
 
     /// `held_back` of an answer: what waits, and what a person does about each of it.
     /// `meanwhile` is what holds until then.
     pub fn told(&self, env: &ServiceEnv, links: &[Holding], meanwhile: &str) -> Value {
         let why = self.waits(env, links);
-        let places = format!(
-            "这些位置处理好，再同步一次就继续，不用你决定什么：{}",
-            shown(&why.places)
-        );
-        let steps = [
-            (
-                why.held,
-                "`items` 里等你决定的更新，在同步页逐条接受或者不要（sync.held、sync.decide）；同一处代码改动停下的可以一次决定",
-            ),
-            (
-                why.kept,
-                "`items` 里你选过保持不变的，在同步页的「记录」里点「恢复跟随」（sync.unpin）",
-            ),
-            (!why.places.is_empty(), places.as_str()),
-            (
-                !links.is_empty(),
-                "`links` 里的链接还指着知识库文件夹，照每一条写的办法处理好，再同步一次（sync.run）",
-            ),
-            (
-                why.declined,
-                "你不要或者撤回过的代码列在 sync.held 的 `declined` 里，恢复跟随（sync.unpin）就会再来问你",
-            ),
-            (
-                !why.known() && links.is_empty(),
-                "再同步一次（sync.run）就会跟上",
-            ),
-        ];
-        let steps = steps.iter().filter(|(is, _)| *is).map(|(_, words)| *words);
-        let next: Vec<&str> = steps.chain([meanwhile]).collect();
-        let mut out = json!({"items": self.ledger.waiting(None), "next": next.join("；")});
+        let mut steps: BTreeSet<String> = BTreeSet::new();
+        for agent in &why.agents {
+            let (what, next) = (said(agent, "what"), said(agent, "next"));
+            let next = next.trim_end_matches('。');
+            steps.insert(format!(
+                "{what}。{next}，然后再同步一次（sync.run），不用先决定什么"
+            ));
+        }
+        let mut steps: Vec<String> = steps.into_iter().collect();
+        let then = "接受以后知识库才会跟上";
+        steps.extend(match why.asks.len() {
+            0 => None,
+            1 => Some(format!(
+                "`items` 里有一个连接跑的是知识库文件夹里的代码，新代码在等你决定：在同步页接受或者不要（sync.held、sync.decide），{then}"
+            )),
+            n => Some(format!(
+                "`items` 里有 {n} 个连接跑的是知识库文件夹里的同一份代码，新代码在等你决定：在同步页一起接受，或者一起不要（sync.held 的 `code_changes`、sync.decide），{then}"
+            )),
+        });
+        steps.extend(match why.refused.len() {
+            0 => None,
+            1 => Some(format!(
+                "你不要或者撤回过知识库文件夹里的新代码：在同步页的「记录」里点「恢复跟随」（sync.held 的 `declined`、sync.unpin），就会再来问你，{then}"
+            )),
+            n => Some(format!(
+                "你不要或者撤回过知识库文件夹里的新代码，`items` 里有 {n} 个连接跑的是那同一份：在同步页的「记录」里把它们一起恢复跟随（sync.held 的 `declined`、sync.unpin），就会再来问你，{then}"
+            )),
+        });
+        if !why.places.is_empty() {
+            steps.push(format!(
+                "这些位置处理好，再同步一次就继续，不用你决定什么：{}",
+                shown(&why.places)
+            ));
+        }
+        if !links.is_empty() {
+            steps.push("`links` 里的链接还指着知识库文件夹，照每一条写的办法处理好，再同步一次（sync.run）".into());
+        }
+        if steps.is_empty() {
+            steps.push("再同步一次（sync.run）就会跟上".into());
+        }
+        steps.push(meanwhile.into());
+        let items = why.asks.iter().chain(&why.refused).chain(&why.of_agents);
+        let items: BTreeSet<String> = items.map(EntryKey::to_string).collect();
+        let mut out = json!({"items": items, "next": steps.join("；")});
         if !why.places.is_empty() {
             out["unreachable"] = json!(why.places);
         }
@@ -272,31 +301,32 @@ impl HeldBack {
         }
         out
     }
+}
 
-    /// Code was refused or taken back that connections load from the active worktree.
-    fn declined(&self, env: &ServiceEnv) -> bool {
-        let whole = active(env).and_then(|a| {
-            let staging = trusted_staging(env, &a.state);
-            declined(&staging, &a.state.repo, env.home(), &self.ledger)
-        });
-        whole.is_ok_and(|(_, whole)| !whole.is_empty())
-    }
+fn said(row: &Value, field: &str) -> String {
+    row[field].as_str().unwrap_or_default().to_owned()
 }
 
 /// See [`HeldBack::waits`].
+#[derive(Default)]
 struct Waits {
-    /// Entries a person can decide on now.
-    held: bool,
-    /// Entries the person keeps at an earlier version.
-    kept: bool,
-    /// Code that was refused or taken back, when no entry and no place explains it.
-    declined: bool,
+    /// Connections that wait for the code there, to be decided together.
+    asks: BTreeSet<EntryKey>,
+    /// Those it was refused for or taken back from, to follow again together.
+    refused: BTreeSet<EntryKey>,
+    /// Landings whose agent nothing can be written for now, as `stops` lists them.
+    agents: Vec<Value>,
+    /// What waits because of that.
+    of_agents: BTreeSet<EntryKey>,
     places: Vec<Unreachable>,
 }
 
 impl Waits {
     fn known(&self) -> bool {
-        self.held || self.kept || self.declined || !self.places.is_empty()
+        !(self.asks.is_empty()
+            && self.refused.is_empty()
+            && self.agents.is_empty()
+            && self.places.is_empty())
     }
 }
 
@@ -319,7 +349,7 @@ pub(super) fn held_back(env: &ServiceEnv, state: &RepoState) -> Result<Option<He
     if head == checkout {
         return Ok(None);
     }
-    let ledger = super::effective_ops::ledger(env)?;
+    let ledger = effective_ops::ledger(env)?;
     if ledger.applied.as_deref() != Some(head.as_str())
         || ledger.checkout.as_deref() != Some(checkout.as_str())
     {

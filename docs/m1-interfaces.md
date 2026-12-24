@@ -1235,7 +1235,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 
 - **N2 冻结只挡被冻结的条目**（中）：
   - 「冻结」指 C4 有意把活动工作树留在本机批准过的提交，没有跟到 `main`：有条目等本机决定、被本机撤销，或者某个目标渲染不了。判断条件是三条同时成立：工作树的 HEAD 等于生效清单的 `checkout`；`main` 等于生效清单的 `applied`；两者不同（`state::HeldBack`）。
-  - `local.status`、`local.reclaim`：冻结时按生效清单的落点判断（`Ledger::rendered`：来源按上轮实际服务的路径，`${skill_dir}` 展开到已核实的副本），和 C4 判断手改用的是同一份。工作树照旧按它被留住的那个提交核对，有未审的改动仍然 `blocked`。`local.status` 另外返回 `held_back.items`，列出等待决定的条目。`local.reclaim` 收回提交以 `main` 为父，再跑一轮 C4，工作树仍留在原处。
+  - `local.status`、`local.reclaim`：冻结时按生效清单的落点判断（`Ledger::rendered`：来源按上轮实际服务的路径，`${skill_dir}` 展开到已核实的副本），和 C4 判断手改用的是同一份。工作树照旧按它被留住的那个提交核对，有未审的改动仍然 `blocked`。`local.status` 另外返回 `held_back.items`，列出挡着工作树的条目，见 §12.16 的 `layout.list`。`local.reclaim` 收回提交以 `main` 为父，再跑一轮 C4，工作树仍留在原处。
   - 被冻结或被撤销的条目本身不能 reclaim，提示先 `sync.held` / `sync.decide`（冻结与否都这样）。手改还在时 `sync.decide` 也不肯决定，所以 `restore` 后来放开了，只恢复本机批准的版本（§12.16）。
   - `local.plan`、`local.apply`：冻结时按该目标在生效清单里的落点渲染。等待中的条目保持批准版本，和 C4 一致，所以有等待条目的目标也能出计划。`manual_steps` 说明当前渲染的是本机批准的版本。应用不改生效清单，也不移动 `checkout`。生效清单里还没有的落点（新目标，或布局改了），返回和下一条相同的提示。
   - 其余要求工作树在 `main` 的操作（`layout.preview_switch`、`layout.select`、`compose`、`import.*`、接管等；`layout.list` 后来改成照常可读，§12.16）：冻结时 `reviewed_head` 返回 `blocked`，提示「有改动等本机决定，先决定」，附 `items` 和 `next: sync.held / sync.decide`，不再提示「再导入一次」。冻结时，C3 的 `grants::Host` 取各落点探测到的版本，改从生效清单的落点读。
@@ -1852,7 +1852,16 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 **冻结时的布局**
 
-有改动等本机决定、工作树停在旧提交时（§12.10 N2），`layout.list` 照常返回，内容是本机批准的那个版本，另有 `held_back: {items, next}`，`next` 是中文，可以直接显示；还可能有 `unreachable`（§12.37）和 `links`（§12.21）。`layout.preview_switch` 和 `layout.select` 照旧返回 `blocked`。
+有改动等本机决定、工作树停在旧提交时（§12.10 N2），`layout.list` 照常返回，内容是本机批准的那个版本，另有 `held_back: {items, next}`，和 `local.status` 的一样；还可能有 `unreachable`（§12.37）和 `links`（§12.21）。`items` 只列真正挡着知识库文件夹的条目：跑的是里面的代码、新代码在等决定或者被你不要过的连接，和所属 agent 现在读不到、认不出版本的条目。别的等待项和选过保持不变的笔记、技能不挡它，不在里面；要列全部等待项用 `sync.status.held`。`next` 是中文，可以直接显示，按这个顺序只说用得上的：
+
+| 挡着的是 | `next` 说什么 |
+|---|---|
+| agent 读不到，或者版本认不出 | 怎么让它恢复，然后再同步一次；不用先决定什么 |
+| 等决定的共用代码 | 在同步页接受或者不要；不止一个连接时，一起接受或者一起不要 |
+| 不要过、撤回过的共用代码 | 恢复跟随，就会再来问；不止一个连接时要一起恢复 |
+| 位置（`unreachable`）、链接（`links`） | 处理好，再同步一次 |
+
+恢复跟随本身不会让知识库跟上，接受以后才会。必须一起恢复的看 `declined` 每一行的 `together`（§12.17），和一起决定用的是同一个字段。`layout.preview_switch` 和 `layout.select` 照旧返回 `blocked`。
 
 **限制**
 
@@ -2043,7 +2052,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
   代码再变、重新在问了，或者代码改回去以后，自己消失。
 - **重新决定**：把这一项的 `items` 原样传给 `sync.unpin`，只确认一次。只传 `together` 的一部分是 `invalid_params`，和 `sync.decide` 一样；`version` 对不上是 `plan_changed`；哪条没被钉住是 `not_found`；后两种 `details.item` 点名。做完马上回到 `code_changes` 里等决定，新代码不会因此生效。返回 `{method, scope, items, code_changes}`；`code_changes` 是 `null` 时（当场算不出来，或者解除的和代码无关），以 `sync.held` 为准，再不行先同步一次。
-- 目录留在旧代码期间，第一次应用新落点、导入、换布局需要知识库里最新的那一版，会返回 `blocked`，`details.next` 指向 `declined` 和 `sync.unpin`。以前也拒绝，只是没说为什么。
+- 目录留在旧代码期间，第一次应用新落点、导入、换布局需要知识库里最新的那一版，会返回 `blocked`，`details.next` 写明有几个连接要一起恢复跟随、之后会再来问，`details.items` 是这几个连接。页面照 `declined` 那一行的 `items` 整行传给 `sync.unpin`。
 
 **撤回也按整体**：`sync.undo_apply` 撤回接受代码的那一次时，连接的定义、批准记录和知识库目录在一个事务里一起回到写入前，目录退回到旧提交。后来又有别的条目用上了新代码、旧提交在 `main` 里已经找不到、目录里有没提交的改动，都会退不回去：返回 `blocked`，`details.holding` 点名，什么都不改。`local.rollback` 选中同步轮次时走的也是这一套；选中普通应用时不动目录，见 §12.16。
 
@@ -2307,7 +2316,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 **留下的链接还指着知识库的检出**　检出一前进，那里读到的内容就跟着变，而那里已经没有落点在管。所以：
 
 - 链接还是 Continuo 当时写的那样、同步的那一轮又没有落点在写它（离开以后留下的、退回后没恢复的、选过「不再管理」的），检出前进之前先把它改指 `out/held` 里的一份副本。副本就是它现在读到的内容，以后不变，`steps` 里写一行。副本放在 Continuo 自己的目录里，只有本人能读（目录和可执行文件 0700，其他文件 0600），检出里原来是 0644 的也一样；同一台电脑上别的用户从那个链接读不到了。副本在链接还指着它的时候不清理。
-- 改不了的才留住检出：链接被人改过、要经过人自己建的链接才到得了（Continuo 不顺着链接写）、那里的 agent 现在判断不了。这时没有条目在等决定，`local.status.held_back.links` 和各个 `blocked` 的 `details.links` 逐个列出 `path`、`reason`、`next`（中文，可以直接显示），报错正文也写明。照 `next` 做完再同步一次就恢复。`links` 只在有的时候才出现，`layout.list` 的 `held_back` 也带。`local.status.held_back.next` 是中文，按实际情况写：有要决定的说去决定，选过保持不变的说恢复跟随，有链接挡着就说处理链接。`layout.list` 那里没有条目在等决定时，也只说照 `links` 做。
+- 改不了的才留住检出：链接被人改过、要经过人自己建的链接才到得了（Continuo 不顺着链接写）、那里的 agent 现在判断不了。这时没有条目在等决定，`local.status.held_back.links` 和各个 `blocked` 的 `details.links` 逐个列出 `path`、`reason`、`next`（中文，可以直接显示），报错正文也写明。照 `next` 做完再同步一次就恢复。`links` 只在有的时候才出现，`layout.list` 的 `held_back` 也带。`local.status.held_back.next` 是中文，按实际情况写；没有别的挡着时，只说照 `links` 做。
 - 要经过人自己建的链接才到得了的，不看有没有别的落点正在用同一份技能，也不看这条链接的落点自己开没开：没有哪次写入能改到它，检出一前进它就读到新内容。检出停着时，别的落点照常更新，改读 `out/held` 里的新版本。
 - 技能目录变成链接以后，只停那一处，路径写在 `links` 里；别的 agent 照常同步，`local.status` 也照常能用。
 

@@ -78,12 +78,19 @@ impl House {
         links.into_iter().map(shown).collect()
     }
 
-    /// What there is to do before that folder goes on: decide on what waits, see to the links.
-    fn goes_on_after(&self, decided: bool, links: bool) {
+    /// What there is to do before that folder goes on, and nothing else: see to the links, or to
+    /// the agent. An entry that waits has its own copy and keeps no folder.
+    fn goes_on_after(&self, needs: &str) {
         let status = self.ok("local.status", json!({}));
         let next = status["held_back"]["next"].as_str().unwrap();
-        let said = (next.contains("等你"), next.contains("处理好"));
-        assert_eq!(said, (decided, links), "{next}");
+        let mut said = vec![
+            ("a decision", "等你决定"),
+            ("the links", "处理好"),
+            ("the agent", "不用先决定"),
+        ];
+        said.retain(|(_, words)| next.contains(words));
+        let said: Vec<&str> = said.into_iter().map(|(what, _)| what).collect();
+        assert_eq!(said, [needs], "{next}");
     }
 
     fn row(&self, item: &str) -> Option<Value> {
@@ -134,7 +141,7 @@ fn what_is_still_ours_in_a_folder_that_moved_neither_asks_nor_changes() {
     let row = house.row("claude-code:skill:fold").unwrap();
     assert!(!row["effects"].to_string().contains("Codex"), "{row:#}");
     assert_eq!(house.holding(), [OURS]);
-    house.goes_on_after(true, true);
+    house.goes_on_after("the links");
     let shown = house.confirms("claude-code:skill:fold");
     assert!(!format!("{shown:?}").contains("Codex"), "{shown:?}");
     house.round();
@@ -148,7 +155,7 @@ fn what_is_still_ours_in_a_folder_that_moved_neither_asks_nor_changes() {
         assert!(house.reads(CLAUDE, text));
         assert!(house.reads(OURS, "Once."));
         assert_eq!(house.holding(), [OURS]);
-        house.goes_on_after(false, true);
+        house.goes_on_after("the links");
         // The person makes the same link again.
         house.becomes("far/skills/fold", "library/skills/fold");
         assert_eq!(house.leads(OURS), library);
@@ -204,7 +211,7 @@ fn a_link_pointed_elsewhere_where_it_was_made_asks() {
     asks_for_codex(&house, OURS, OF_CLAUDE);
     // Its own entry waits as it is stopped, and that alone keeps the library's folder.
     assert_eq!(house.holding(), Vec::<String>::new());
-    house.goes_on_after(true, false);
+    house.goes_on_after("the agent");
 }
 
 /// Codex was applied by itself before the takeover, so giving that back leaves Continuo's link
