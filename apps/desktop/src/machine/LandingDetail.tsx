@@ -14,6 +14,7 @@ import {
   KeptPackages,
   type Beside,
   type Landing,
+  type OwnPlace,
   Listed,
   Panel,
   PathText,
@@ -37,6 +38,7 @@ import {
   givenBack,
   heldOf,
   notStarted,
+  ownOf,
   regionsOf,
   unfinished,
   UNREADABLE,
@@ -125,6 +127,7 @@ export function LandingDetail({
         {held.length > 0 && !writable && !stopped && (
           <Waits items={held} round={round} />
         )}
+        <OwnPlaces places={ownOf(status, id)} writable={!!writable} />
         <KeptPackages items={kept} />
         <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (
@@ -165,7 +168,6 @@ export function LandingDetail({
           <WritePlan
             target={id}
             back={back}
-            fresh={fresh}
             settled={
               !back &&
               !fresh &&
@@ -197,6 +199,35 @@ export function LandingDetail({
         <History target={id} round={round} change={change} />
       )}
     </>
+  );
+}
+
+/** Where the agent keeps something of its own, and how to have the library's there instead. */
+function OwnPlaces({
+  places,
+  writable,
+}: {
+  places: OwnPlace[];
+  /** The preview below replaces them. */
+  writable: boolean;
+}) {
+  if (!places.length) return null;
+  return (
+    <div className="notice">
+      <strong>这 {places.length} 处归 agent 自己管，Continuo 不写</strong>
+      <ul className="bullets">
+        {places.map((place) => (
+          <li key={`${place.path}\0${place.locator}`}>
+            <Said text={place.why} />
+          </li>
+        ))}
+      </ul>
+      <p>
+        {writable
+          ? "要换成知识库里的，用下面的预览写入，原来的先备份。想留着就不用做什么。"
+          : "想留着就不用做什么。要换成知识库里的，先处理好这个落点上的其他事，再在这里写入。"}
+      </p>
+    </div>
   );
 }
 
@@ -250,7 +281,6 @@ export function WritePlan({
   removing = false,
   settled,
   back = false,
-  fresh = false,
   round,
   change,
 }: {
@@ -261,8 +291,6 @@ export function WritePlan({
   settled: boolean;
   /** Given back: writing it is what has it written by itself again. */
   back?: boolean;
-  /** Never applied or taken over here. */
-  fresh?: boolean;
   round: number;
   change: Change;
 }) {
@@ -284,12 +312,6 @@ export function WritePlan({
       <>
         {back && <h3>重新应用</h3>}
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
-        {(back || (fresh && blocked)) && !waits && (
-          <p className="muted">
-            多半是 agent 里原有的那份还在。
-            {back ? "重新接管" : "下面的「接管」"}会替换它，并且先备份。
-          </p>
-        )}
         {waits &&
           (beside?.length && !step ? (
             <button type="button" onClick={() => openPage("library")}>

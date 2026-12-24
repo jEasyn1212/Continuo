@@ -594,6 +594,8 @@ const isLayout = (h: Held) => h.reasons.some((r) => r.reason === "layout");
 /** Its text has to be corrected in the library; there is nothing to accept. */
 const isUnreadable = (h: Held) =>
   h.reasons.some((r) => r.reason === "unreadable");
+/** Something of the agent's own is where it goes. */
+const isOwn = (h: Held) => h.reasons.some((r) => r.reason === "own");
 /** The landing left the layout; the library still has the entry. */
 const leaves = (h: Held) => h.candidate === null && isLayout(h);
 
@@ -617,6 +619,7 @@ function outcome(item: Held): string {
           : "接受后会从本机删掉这一项。",
       leaves(item) ? "知识库不受影响。" : "",
     ].join("");
+  if (isOwn(item)) return "接受后先备份 agent 自己的那份，再换成知识库里的。";
   return item.base === null
     ? "接受后会在本机新增这一项。"
     : "接受后会换成新版本。";

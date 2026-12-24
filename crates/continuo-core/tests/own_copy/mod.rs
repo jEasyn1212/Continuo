@@ -357,6 +357,45 @@ fn marks_an_open_landing_finds_are_decided_once() {
     assert_eq!(house.read("paper/hm/SOUL.md"), MARKS);
 }
 
+/// A link to somewhere else and a plain file are the agent's own as well.
+#[test]
+fn a_link_or_a_file_where_the_skill_goes_waits() {
+    for link in [true, false] {
+        let house = furnished();
+        house.take_over();
+        let at = house.home.join("paper/cc/skills/crane");
+        let elsewhere = house.home.join("elsewhere/crane");
+        house.put("elsewhere/crane/SKILL.md", MINE);
+        if link {
+            std::os::unix::fs::symlink(&elsewhere, &at).unwrap();
+        } else {
+            fs::write(&at, "Mine.\n").unwrap();
+        }
+        let is_theirs = || match link {
+            true => assert_eq!(fs::read_link(&at).unwrap(), elsewhere),
+            false => assert_eq!(fs::read_to_string(&at).unwrap(), "Mine.\n"),
+        };
+        house.pushed_by_another("skills/crane/SKILL.md", THEIRS);
+        house.in_the_set(|set| {
+            set.skills.push("crane".into());
+            let only = vec!["claude-code".to_owned()];
+            set.only.skills.insert("crane".into(), only);
+        });
+        house.goes_on("Everything else goes on.");
+        house.waits(ITEM, "paper/cc/skills/crane");
+        is_theirs();
+        let (done, _) = house.chooses(ITEM, "accept");
+        assert_eq!(house.read(AT), THEIRS);
+        assert_eq!(house.read("elsewhere/crane/SKILL.md"), MINE);
+        house.goes_on("After the decision.");
+        house.quiet();
+        house.ok("sync.undo_apply", json!({"record": done["record"]}));
+        is_theirs();
+        house.goes_on("After the undo.");
+        is_theirs();
+    }
+}
+
 /// A connection the agent has under the same name. What else is in its file is not looked at.
 #[test]
 fn a_connection_of_the_same_name_waits() {

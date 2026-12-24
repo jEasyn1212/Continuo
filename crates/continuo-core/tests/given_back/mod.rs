@@ -213,11 +213,13 @@ fn a_landing_given_back_is_written_again_once_the_person_applies_it() {
         .call(&mcp, "local.apply", soul.clone())
         .unwrap_err();
     assert_eq!(e.code, "needs_local_confirmation");
-    // Its own folder is in the way of the skill, as before a first apply.
-    let e = house
-        .call("local.apply", json!({"target": "claude-code"}))
-        .unwrap_err();
-    assert_eq!(e.code, "blocked");
+    // Its own folder is where the skill goes: the plan says that it would be replaced.
+    let plan = house.ok("local.plan", json!({"target": "claude-code"}));
+    let mut effects = plan["effects"].as_array().unwrap().iter();
+    assert!(effects.any(|e| {
+        let detail = e["detail"].as_str().unwrap();
+        e["kind"] == "takeover" && detail.contains("skills/fold") && detail.contains("退回")
+    }));
     assert_eq!(everything(&house), original);
     assert_eq!(house.left(), TARGETS);
 

@@ -41,6 +41,20 @@ export type RegionStatus =
   | "pending_review"
   | "blocked";
 /** `local.status`: the managed fragments of each landing. Digests only, never contents. */
+export interface OwnPlace {
+  path: string;
+  /** The key or the marked part inside the file; without it the whole file or folder. */
+  locator?: string;
+  /** The entries that would go there. */
+  items: string[];
+  /** The person gave it back to the agent. */
+  returned: boolean;
+  /** `declined`: the person chose the agent's; `found`: no round looked at it since. */
+  state: "waiting" | "declined" | "found";
+  /** One sentence, ready to be shown. */
+  why: string;
+  next: string;
+}
 export interface LocalStatus {
   targets: {
     /** What a person has to change in a file first, ready to be shown. */
@@ -59,6 +73,8 @@ export interface LocalStatus {
     not_started?: boolean;
     /** Skills left out here because their `SKILL.md` cannot be read. */
     unreadable?: { id: string; why: string }[];
+    /** Places where the agent has something of its own, which nothing replaces unasked. */
+    own?: OwnPlace[];
     /** Nothing is written because of the version of the agent; nothing else is wrong. */
     stopped?: Stopped;
   }[];

@@ -286,14 +286,69 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   expect(openPage).toHaveBeenCalledWith("sync", "waiting");
 });
 
-test("A landing whose agent has its own copy already is led to the takeover", async () => {
+test("A preview of a landing nobody applied says why it cannot be written", async () => {
   status.targets = [
     { target: "claude-code", agent: "x", regions: [], not_started: true },
   ];
   answers["local.plan"] = () => no("blocked");
   await open();
-  await screen.findByText(/下面的「接管」会替换它，并且先备份/);
+  await screen.findByRole("button", { name: "重新预览" });
   expect(text()).toContain("应用或接管以后才会自动更新");
+});
+
+test("What stays the agent's own is named where the library's can be put there", async () => {
+  const why = ".claude/skills/crane 由 agent 自己管，没有动它";
+  const place = {
+    path: ".claude/skills/crane",
+    items: ["claude-code:skill:crane"],
+    returned: false,
+    why,
+    next: "x",
+  };
+  const row = {
+    target: "claude-code",
+    agent: "x",
+    regions: [region(".claude/CLAUDE.md", "clean")],
+  };
+  status.targets = [{ ...row, own: [{ ...place, state: "declined" }] }];
+  answers["local.plan"] = () =>
+    ok(
+      plan([file(".claude/skills/crane")], {
+        tier: "confirm",
+        effects: [{ kind: "takeover", detail: why }],
+      }),
+    );
+  await open();
+  expect(text()).toContain("有内容归 agent 自己管");
+  expect(text()).toContain("这 1 处归 agent 自己管");
+  expect(text()).toContain(why);
+  expect(text()).toContain("用下面的预览写入，原来的先备份");
+  await screen.findByRole("button", { name: "写入到这个 agent" });
+});
+
+test("What waits for an answer is not listed as left to the agent", async () => {
+  const why = ".claude/skills/crane 已经有内容，没有动它";
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "x",
+      regions: [region(".claude/CLAUDE.md", "clean")],
+      own: [
+        {
+          path: ".claude/skills/crane",
+          items: ["claude-code:skill:crane"],
+          returned: false,
+          state: "waiting",
+          why,
+          next: "x",
+        },
+      ],
+    },
+  ];
+  status.held_back = { items: ["claude-code:skill:crane"] };
+  await open();
+  await screen.findByRole("button", { name: "去同步页" });
+  expect(text()).not.toContain("归 agent 自己管");
 });
 
 test("Cancelling writes nothing and keeps the preview; confirming shows the receipt", async () => {
@@ -1600,7 +1655,7 @@ test("What was given back says so, and is applied or taken over again from there
   await open();
   const detail = await region_("Claude Code");
   await within(detail).findByText(/你退回了这里的接管/);
-  await within(detail).findByText(/多半是 agent 里原有的那份还在/);
+  await within(detail).findByRole("button", { name: "重新预览" });
   expect((await region_("接管")).textContent).toContain("已退回");
   expect(calls("local.takeover_preview")).toEqual([]);
   await click("重新接管", detail);

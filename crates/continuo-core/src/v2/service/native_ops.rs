@@ -38,8 +38,8 @@ use crate::{
             node_sha256,
             receipt::tightened,
             Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange,
-            Instance, NodeState, Ownership, Plan, Receipt, ReceiptEntry, Recovery, ResolvedSkill, ResolvedTarget,
-            ScopedView, SkillInstall,
+            Instance, NodeState, Ownership, Plan, Receipt, ReceiptEntry, Recovery, ResolvedSkill,
+            ResolvedTarget, ScopedView, SkillInstall,
         },
         diff::Differ,
         drift::{left, Drift},
@@ -1926,7 +1926,15 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             let of = ledger.record(record).into_iter().flat_map(|r| &r.changes);
             let of = of.map(|c| c.key.target.clone()).collect();
             let (binding, effects) = (undo.binding, undo.effects);
-            (binding, effects, files, Vec::new(), undo.packages, steps, of)
+            (
+                binding,
+                effects,
+                files,
+                Vec::new(),
+                undo.packages,
+                steps,
+                of,
+            )
         }
         Chosen::Receipt(id) => {
             let prepared = receipt_rollback(ctx, &writer, id, asked(params))?;

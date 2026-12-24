@@ -1131,7 +1131,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 - **M2 reclaim 之后能直接同步**：
   - `Staging::commit_confirmed`：父提交本身已识别（活动检出、已审核提交或可信远端提交）时，reclaim 的提交和 `refs/continuo/reviewed` 在同一个 `update-ref --stdin` 事务里推进。父提交没被识别时照旧只推进 `main`，reclaim 不替没审过的历史背书。
   - `local.reclaim` 提交后在同一事务里跑一轮 C4，生效清单、所有权记录和活动工作树随之推进；返回值里的 `apply` 就是这轮的报告。
-  - C4 的 B8 判断（`hand_edits`）：如果一个区域的原生字节已经等于候选落点的渲染结果，算收敛，不算手改。`transforms::check_owned` 对「有记录、当前内容已等于本次要写的内容」的区域放行，只更新所有权。没有记录的区域照旧 `blocked`，留给 C5。
+  - C4 的 B8 判断（`hand_edits`）：如果一个区域的原生字节已经等于候选落点的渲染结果，算收敛，不算手改。`transforms::check_owned` 对「有记录、当前内容已等于本次要写的内容」的区域放行，只更新所有权。没有记录的区域不写，只停那一条，等人决定（§12.40）。
   - CLI 增加 `continuo sync repair --action …` 和 `continuo sync rebuild [--path …]`。
   - 用例：`a_reclaimed_hand_edit_syncs_without_repair_or_holds`（单机 reclaim 后零冻结、区域干净；`sync` 直接推送，零冻结，也不需要 repair）和 `a_reclaim_on_one_device_auto_applies_on_the_other`（审查 A 的另一条路径：A 收回后推送，B 自动应用成普通文字）。
 - **M4 重复应用零写入**：
@@ -1823,7 +1823,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 - 链接换目录：路径上的链接必须是本机登记过的，目标没被改过。新目录权限 700，里面的文件从批准过的副本逐个写入。计划和写入都不会顺着旧链接去读写它指向的地方。
 - 目录换链接：目录里的每个文件、子目录和链接都必须是本机登记过的，字节和权限都没变。多出文件、内容变了、有特殊文件都不换（Finder 留下的 `.DS_Store` 除外，见 §12.21），并说出是哪个：`local.plan`、`local.apply` 返回 `external_change`，`details.paths` 列出路径；同步轮次把这条留着等决定，`sync.decide` 返回 `blocked`，`details.conflicts` 里是 `unowned_removal` 和路径。
-- 其他互换（目录和普通文件、没登记过的目录或链接）照旧是 `Unknown`，阻断。
+- 其他互换照旧是 `Unknown`，阻断；位置上是没登记过的内容时按 §12.40 处理。
 
 **怎么写**：目录本身是一条变更，里面每个节点各是一条变更，全部在同一个写入器事务里，备份、日志、恢复都走原来的流程。`NodeState` 多了一种 `dir_mode`，带目录的权限位，只有核对过的互换才用它，这样整个目录能按原权限恢复；摘要不变，旧回执照常能用。
 
@@ -1877,7 +1877,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 ### 12.18 接管时已有的技能
 
-本机装 Continuo 之前就有的技能，导入后可以直接接管。以前 `local.takeover_preview` 返回 `unknown_effect`，有现成技能的电脑都接管不了。没有新操作；`local.takeover_preview` 和 `local.takeover` 多一个可选参数 `replace_links`，见下面的「链接」。`local.plan` 和 `local.apply` 在接管前仍然不碰没登记过的目录，返回 `blocked`。
+本机装 Continuo 之前就有的技能，导入后可以直接接管。以前 `local.takeover_preview` 返回 `unknown_effect`，有现成技能的电脑都接管不了。没有新操作；`local.takeover_preview` 和 `local.takeover` 多一个可选参数 `replace_links`，见下面的「链接」。`local.apply` 也能换掉没登记过的目录，要本机确认，见 §12.40。
 
 **要安装技能的位置上已经有东西**（`takeover::skills`）
 
@@ -2633,7 +2633,7 @@ volta、asdf 的提示写的是链到真正的程序（`volta which`、`asdf whi
 
 **怎么恢复**　只有两种，都要本机确认并且成功：
 
-- `local.apply` 这个落点。效果里多一条 `layout_change`，所以 MCP 和后台只会得到 `needs_local_confirmation`；内容已经一样、一个文件都不用写时也算成功。原文还在时照现有规则：技能目录被占就 `blocked`，文字会提示出现两遍。
+- `local.apply` 这个落点。效果里多一条 `layout_change`，所以 MCP 和后台只会得到 `needs_local_confirmation`；内容已经一样、一个文件都不用写时也算成功。原文还在时，被占着的技能目录、同名连接在确认里写明，先备份再换（§12.40）；手写的文字不动，会提示出现两遍。
 - 再接管一次（`local.takeover`），原文先备份再换掉。
 
 取消、失败、预览都不恢复。
@@ -3018,7 +3018,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 | 已退回 | 整批退回时还给了人，之后没有再应用 | 接管状态的 `given_back` 有它，并且生效清单的 `resumed` 没说这次退回已经结束 |
 | 记录不见 | 接管过的痕迹还在（清单、回执、备份任一处），`state/takeover/state.json` 却没有了 | 不记，每次现查；全机一起停 |
 
-「等决定」（`held`）和「保持不变」（`pins`）是条目的状态，只有已开始的落点才有。文件归谁（`Ownership`）从写入回执算出来，不参与判断能不能写。
+「等决定」（`held`）和「保持不变」（`pins`）是条目的状态，只有已开始的落点才有。要写的位置上有 agent 自己的内容时，那一条也在这两个状态里：先等决定，人选了不要就是保持不变（§12.40）。文件归谁（`Ownership`）从写入回执算出来，不参与判断能不能写。
 
 **每种操作以后**　空格是不变，也不写它的文件。
 
@@ -3026,7 +3026,8 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 |---|---|---|---|
 | `local.apply` 成功 | → 已开始 | 已开始 | → 已开始，`resumed` 记下结束了哪一次退回 |
 | `local.takeover` 成功 | → 已开始 | 已开始 | → 已开始，同上 |
-| `local.takeover_revert` 成功（这一批里的） | → 已退回 | → 已退回 | |
+| `local.takeover_revert` 成功（这一批里的） | → 已退回 | → 已退回；前一次接管还有效的仍是已开始，放回去的那几处等决定（§12.40） | |
+| `local.takeover_revert` 后面还有没退的接管 | 拒绝 | 拒绝，先退后来那次 | 拒绝 |
 | `local.rollback` 退掉让它开始的那次应用 | 拒绝 | → 应用以前的状态：没开始或已退回；等决定、保持不变的一起清掉 | 拒绝 |
 | 其他回滚、`sync.undo_apply` | 拒绝 | 已开始，全部条目都撤回了也是；被撤回的条目变成保持不变 | 拒绝 |
 | `sync.decide`、`sync.unpin` | 拒绝 | 已开始，只动条目 | 拒绝 |
@@ -3117,6 +3118,55 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 `local.status.interrupted` 是 `{method, changed}`，`changed` 是被改过的文件数；没有就是空。
 
 **用例**：`v2_writer` 的 `writer_keeping`（子进程在每个写入步骤真的退出，每次再配上几种外部改动）；`v2_c5` 的 `a_revert_stopped_after_any_write_goes_on`、`a_takeover_stopped_after_any_write_can_be_given_back`（每写完一个文件断一次，有外部改动和没有的各一遍，改过的文件轮流留着和换回）、`a_changed_file_goes_back_when_the_person_says_so`（换回的那次自己也在每次写入后断一遍）；`v2_service` 的 `an_interrupted_write_…` 两条（谁能确认、摘要过期、目录被挪走）；`v2_c4::exit_11_…` 的 c 段。界面用例用 `CONTINUO_TEST_HALFWAY=<第几次写入>:<文件>` 让 CLI 固定停在那一次写入之后，等文件被删掉再继续；这个变量只在带 `test-halfway` 特性的构建里有，发布构建编译不了这个特性。
+
+### 12.40 落点上已有 agent 自己的内容（`m1-own-copy`）
+
+知识库里的一条要写到某个位置，而那里已经有内容，这台电脑又没有写过它的记录：**只停这一条**，同一落点的其他条目、别的落点照常更新，人确认以后才换。以前这种情况让整台电脑的同步停下来。
+
+「位置」有四种：技能目录（那里放着一个文件或指向别处的链接也算）、单个文件（包括复制安装的技能里的一个文件）、受管区段、配置文件里的一条连接。归谁只看写入回执，不看内容：
+
+- 内容一模一样也要确认，不会不声不响算成 Continuo 的。
+- 文件里有 Continuo 的标记、但没有记录的（旧工具抄过去的、换过电脑的、从备份放回来的），一样处理。
+- 退回接管放回去的那份也是 agent 自己的，这时 `returned` 为真。
+- 标记不成对或重复、分不清哪一段是谁写的，也只停这一条，说明里写先删掉多余的标记。
+
+**在哪里看**　`sync.held` 里这一条多一个理由，级别是 `confirm`：
+
+```json
+{"reason": "own", "path": "<家目录>/.claude/skills/crane", "locator": "…", "returned": true}
+```
+
+`locator` 只在位置是文件里的一段或一条连接时有，`returned` 为假时省略。`effects` 里多一条 `takeover`，`detail` 写明路径和原因。几条要写进同一个位置（例如同一段里的几篇笔记）时，`with` 把它们列在一起，接受一条就是接受这几条。
+
+`local.status.targets[].own`（没有就不出现）：
+
+```json
+{"path": "…", "locator": "…", "items": ["claude-code:skill:crane"], "returned": false, "state": "waiting", "why": "…", "next": "…"}
+```
+
+| `state` | 意思 | 怎么走通 |
+|---|---|---|
+| `waiting` | 在 `sync.held` 里等决定 | `sync.decide` |
+| `declined` | 人选了留着 agent 那份 | 不用做什么；想换时 `local.apply`，或者 `sync.unpin` 以后同步一次再决定 |
+| `found` | 上次同步以后才出现，还没有列进等决定 | `sync.run`，或者 `local.apply` |
+
+**三种选择**
+
+| 人做什么 | 结果 |
+|---|---|
+| 接受（`sync.decide` 的 `accept`，或者 `local.apply` 整个落点） | 本机确认，先备份，换成知识库那份。`sync.undo_apply`、`local.rollback` 放回原来那份：文件里没有别的变化时逐字节一样 |
+| 不要（`revoke`） | 留着 agent 那份，以后不再问。知识库的这一条又有新内容时再问一次 |
+| 自己删掉 agent 那份 | 位置空出来了：还在等决定的，下一轮照普通新增处理；已经选过不要的，`sync.unpin` 以后写入 |
+
+MCP、后台、批处理不能替人接受，只得到 `needs_local_confirmation`。
+
+**接管**　没有记录的标记段会换掉，`summary` 里写明。已有的技能目录和知识库里的不一样时，照旧挡住整次接管（§12.18），提示里写两条出路：要留着它，先导入；要用知识库的，先单独应用这个落点。
+
+**接管过几次，要从最后一次开始退**　后一次接管备份的是前一次写的内容，跳着退会把后来那次也撤掉，记录却还说它有效。所以退较早的一次返回 `blocked`，`details.later` 是要先退的那一次，预览也一样。退掉后来那次，前一次还有效，落点仍是已开始；放回去的那一处按上面的规则等决定，其他内容和其他 agent 照常。
+
+**工作区没跟上最新提交时**　`local.plan`、`local.apply`、`local.takeover_preview`、`local.takeover` 的报错指出真正挡着的那一处，不再只说工作区不一致：`details` 是 `{reason: "behind", commit, cause, next}`。`cause` 是上一轮停下时的报错（`code`、`message`、`details`）；找不到原因时没有它，提示先同步一次。
+
+**用例**：`v2_import_layout` 的 `own_copy`（四种来历各配三种选择：别的设备新加了同名技能、内容一样的、读不了改好以后的、退回第二次接管以后的；应用整个落点；没有记录的标记；同名连接；复制安装的技能里的一个文件；三次接管依次退回；退回以后又改了那个目录；停下来的一轮由每个入口说清楚），`walk`（随机步骤里加了：agent 在三个 skills 目录里写、删自己的同名技能，布局里加上、去掉它，接管几次挑一次退。没经过人同意，agent 那份一个字都不能变）。
 
 ### 12.41 发布时断线：下一轮同步自己了结（`m1-settle-publish`）
 
