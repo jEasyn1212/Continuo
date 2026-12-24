@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { agentName } from "../common";
+import { agentName, BranchNote, PathText, Said } from "../common";
 import { agentNames } from "./labels";
 import type { Update } from "./progress";
 import type { Item, VendorGrant, VendorView } from "./types";
@@ -97,6 +97,7 @@ function Vendor({
       ? (grant.manifest ?? "")
       : (links.find((l) => l.external?.manifest)?.external?.manifest ?? ""),
   );
+  const [branch, setBranch] = useState(grant?.branch ?? "");
   const noCheckout = view?.missing.includes("checkout");
   const noRepo = view?.missing.includes("repo");
   const sources =
@@ -108,6 +109,7 @@ function Vendor({
     sources,
     manifest: manifest.trim() || undefined,
     repo: repo.trim() || undefined,
+    branch: branch.trim() || undefined,
   };
   const bad = [folder, manifest]
     .map((path) => path.trim() && pathProblem(path.trim()))
@@ -119,16 +121,19 @@ function Vendor({
         {places.map(({ agent, path }) => (
           <li key={`${agent} ${path}`}>
             <small>
-              {agentName(agent)} 链到
-              <code> {path}</code>
+              {agentName(agent)} 链到 <PathText path={path} />
             </small>
           </li>
         ))}
       </ul>
-      {view?.problem && <p className="warn-text">{view.problem}</p>}
+      {view?.problem && (
+        <p className="warn-text">
+          <Said text={view.problem} />
+        </p>
+      )}
       {view?.warnings.map((warning) => (
         <p key={warning} className="warn-text">
-          {warning}
+          <Said text={warning} />
         </p>
       ))}
       {noCheckout && (
@@ -175,6 +180,18 @@ function Vendor({
           onChange={(event) => setManifest(event.target.value)}
         />
       </label>
+      <label className="ob-field">
+        以后跟哪个分支（可不填）
+        <input
+          value={branch}
+          spellCheck={false}
+          autoCapitalize="off"
+          aria-label={`${id} 的分支`}
+          placeholder="不填就跟来源的默认分支"
+          onChange={(event) => setBranch(event.target.value)}
+        />
+      </label>
+      {branch.trim() && <BranchNote />}
       {bad && <p className="warn-text">{bad}</p>}
       <div className="actions">
         {grant && (
@@ -206,10 +223,26 @@ function Vendor({
 }
 
 /** Where a third-party skill comes from, on the row that offers to store it. */
-export function VendorSource({ item, update }: { item: Item; update: Update }) {
+export function VendorSource({
+  item,
+  view,
+  update,
+}: {
+  item: Item;
+  view?: VendorView;
+  update: Update;
+}) {
   const pins = item.pins ?? [];
   if (!pins.length) return null;
-  const [{ repo, commit, license }] = pins;
+  const [{ repo, commit, license, branch }] = pins;
+  const listed = view?.listed_branch;
+  const follow = (branch?: string) =>
+    update((old) => ({
+      vendors: {
+        ...old.vendors,
+        [item.id]: { ...old.vendors[item.id], branch },
+      },
+    }));
   const agents = agentNames([...new Set(item.sources.map((s) => s.agent))]);
   return (
     <>
@@ -219,7 +252,22 @@ export function VendorSource({ item, update }: { item: Item; update: Update }) {
         {license === "UNKNOWN" ? "不明" : ` ${license}`}。
         {pins.length > 1 && `各 agent 的版本不同，一共存 ${pins.length} 份。`}
       </p>
+      <p>
+        以后看新版本，跟来源的{branch ? `「${branch}」分支` : "默认分支"}。
+        {listed && listed !== branch && `来源清单里写的是「${listed}」分支。`}
+      </p>
+      {branch && <BranchNote />}
       <div className="actions">
+        {listed && listed !== branch && (
+          <button type="button" onClick={() => follow(listed)}>
+            以后跟「{listed}」分支
+          </button>
+        )}
+        {branch && (
+          <button type="button" onClick={() => follow()}>
+            以后跟默认分支
+          </button>
+        )}
         <button
           type="button"
           aria-label={`${item.id} 不用这个来源`}

@@ -3,6 +3,7 @@
 //! Resolve again under the transaction lock before apply. C4 owns worktree advancement.
 //! A successful source commit does not by itself approve a native deployment.
 mod connection;
+pub mod left;
 mod reclaim;
 mod skills;
 #[cfg(all(test, unix))]
@@ -11,22 +12,28 @@ mod tests;
 use super::{
     adapter::{
         host::{AdapterHost, AdapterStatus, HostView},
-        planner::retire::removal,
-        transforms,
+        manifest::on_demand_head,
+        planner::retire::{by_hand, package, removal},
+        transforms::{self, swap::whole},
     },
-    contract::{api::FileSummary, *},
+    contract::{
+        api::{FileSummary, KeptPackage},
+        *,
+    },
     diff::{Differ, Shown, SourceDiff},
-    effective::held::read_node,
+    effective::{held::read_node, Item},
+    effects::{note_effects, Slot},
     git::publish::Staging,
     secrets::sealed::{Confidential, Reach},
-    writer::Writer,
+    sync::{graded, item_effects, joined},
+    writer::{check_permissions, Writer},
 };
 use crate::Result;
 pub(crate) use connection::digest as connection_digest;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -36,6 +43,8 @@ pub enum Status {
     Update,
     /// The library no longer renders this here: the next confirmed apply takes it away.
     Remove,
+    /// The library no longer renders this here, and it stays: the person takes it away.
+    Kept,
     Edited,
     Conflict,
     /// Both changes produced the same bytes. Only ownership may need updating.
@@ -132,8 +141,12 @@ pub struct Drift<'a> {
 // These internal values can contain unfiltered bytes. No Debug or Serialize.
 struct Snapshot {
     review: Review,
+    /// Why it is blocked, when the person can do something about it.
+    obstacle: Option<crate::Error>,
     change: Option<FileChange>,
     effects: Effects,
+    /// What the library's text of a copied skill file does ([`skills::written`]).
+    written: Effects,
     candidate: Option<Candidate>,
 }
 
@@ -148,6 +161,39 @@ struct Prepared {
     preview: Preview,
     native: Changeset,
     source: Option<RepoChangeset>,
+}
+
+/// Of everything a landing renders, what writing `op` does: the effects of its entries, at its
+/// place. A directory is made without what it holds.
+fn effects_at(rendered: Effects, op: &PlanOp) -> Effects {
+    let at = op.op.path();
+    let alone = matches!(op.op, FileOp::Dir { .. });
+    Effects(
+        rendered
+            .0
+            .into_iter()
+            .filter(|e| {
+                let here = e.path.as_deref().is_none_or(|p| {
+                    let p = Path::new(p);
+                    at.starts_with(p) || !alone && p.starts_with(at)
+                });
+                let its = match &e.entry {
+                    Some(id) => op.sources.iter().any(|s| &s.id == id),
+                    None => e.path.is_some() || e.kind == EffectKind::Unknown,
+                };
+                here && its
+            })
+            .collect(),
+    )
+}
+
+/// Of everything a landing renders, what the entry `id` does. An effect nobody can judge stays.
+fn effects_of(rendered: Effects, id: &str) -> Effects {
+    let its = |e: &Effect| match &e.entry {
+        Some(entry) => entry == id,
+        None => e.kind == EffectKind::Unknown,
+    };
+    Effects(rendered.0.into_iter().filter(its).collect())
 }
 
 fn stale() -> crate::Error {
@@ -255,6 +301,64 @@ impl Drift<'_> {
         Ok(rows)
     }
 
+    /// Skills `target` no longer has whose folder will stay as a whole, because something in it
+    /// is not as Continuo wrote it. In `reviews` (one target's) the rest of these folders then
+    /// stays too.
+    pub fn kept_packages(&self, target: &str, reviews: &mut [Review]) -> Result<Vec<KeptPackage>> {
+        let leaves = |r: &Review| {
+            r.status == Status::Remove && r.region.locator.is_none() && r.current.is_some()
+        };
+        if !reviews.iter().any(leaves) {
+            return Ok(Vec::new());
+        }
+        let (instance, _) = self.target(target)?;
+        let scope = self.host.scope(instance)?;
+        let view = HostView::open(&scope.write, &scope.fields)?;
+        let owned = self.writer.ownership()?;
+        let mut out = Vec::new();
+        for r in reviews.iter().filter(|r| leaves(r)) {
+            let Some(f) = whole(&owned, &r.region.path) else {
+                continue;
+            };
+            // Another landing that still has the skill keeps it anyway.
+            if self.alone(&f.readers, &r.region) {
+                let targets = f.readers.clone();
+                let kept = package(&view.materializer(), &owned, &r.region.path, targets);
+                // One that cannot be read says nothing about the others.
+                out.extend(kept.unwrap_or_default());
+            }
+        }
+        for r in reviews.iter_mut().filter(|r| leaves(r)) {
+            if out.iter().any(|p| r.region.path.starts_with(&p.path)) {
+                r.status = Status::Kept;
+            }
+        }
+        Ok(out)
+    }
+
+    /// What the person has to change in the file before anything can be written to a blocked
+    /// region.
+    pub fn obstacle(&self, review: &Review) -> Result<Option<crate::Error>> {
+        if review.status != Status::Blocked {
+            return Ok(None);
+        }
+        Ok(self.snapshot(&review.region, &self.latest()?)?.obstacle)
+    }
+
+    /// No other of `readers` renders this region any more.
+    fn alone(&self, readers: &[String], region: &Region) -> bool {
+        let mut others = readers.iter().filter(|id| *id != &region.target);
+        others.all(|id| {
+            self.target(id).is_ok_and(|(i, t)| {
+                self.host.render(i, t).is_ok_and(|r| {
+                    !r.plan.blocked()
+                        && skills::operation(&r.plan, t, region, self.lock.guard())
+                            .is_ok_and(|op| op.is_none())
+                })
+            })
+        })
+    }
+
     fn impacts(
         &self,
         region: &Region,
@@ -309,15 +413,18 @@ impl Drift<'_> {
                 other_targets: vec![],
                 actions: vec![],
             },
+            obstacle: None,
             change: None,
             effects: Effects::none(),
+            written: Effects::none(),
             candidate: None,
         };
         // Fail closed per fragment. A malformed or credential-bearing file does
         // not hide other targets, and adapter errors never carry native text out.
-        if self.compare_region(&receipt, &mut snapshot).is_err() {
+        if let Err(e) = self.compare_region(&receipt, &mut snapshot) {
             snapshot.review.status = Status::Blocked;
             snapshot.review.actions.clear();
+            snapshot.obstacle = Some(e).filter(transforms::in_their_hands);
         }
         snapshot.review.other_targets = self.impacts(region, &snapshot.review.candidates, latest);
         Ok(snapshot)
@@ -437,7 +544,8 @@ impl Drift<'_> {
         }
         row.actions.push(Action::Unmanage);
         snapshot.change = Some(change);
-        snapshot.effects = plan.effects;
+        snapshot.effects = effects_at(plan.effects, &op);
+        snapshot.written = skills::written(&plan.ops, &op)?;
         Ok(())
     }
 
@@ -454,32 +562,48 @@ impl Drift<'_> {
     ) -> Result<()> {
         let row = &mut snapshot.review;
         let region = &row.region;
-        if row.current.is_none() || row.current == row.base {
+        let intact = row.current.is_none() || row.current == row.base;
+        if row.current.is_none() || intact && region.locator.is_none() {
             row.status = Status::Remove;
             return Ok(());
         }
-        row.status = Status::Edited;
         let fragment = &receipt.entries[0].fragments[0];
         let op =
             removal(&region.path, region.locator.as_deref(), &scope.fields).ok_or_else(stale)?;
-        plan.ops = vec![op.into()];
+        plan.ops = vec![op.clone().into()];
         let view = HostView::open(&scope.write, &scope.fields)?;
-        let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
-        let mut change = changes.changes.pop().ok_or_else(stale)?;
+        // What this file does not let go of alone can still be left to the person.
+        let mut removes = true;
+        let mut change = match transforms::changeset(&plan, &scope.write, view.materializer()) {
+            Ok(mut changes) => changes.changes.pop().ok_or_else(stale)?,
+            Err(e) if by_hand(&op, &e) => {
+                removes = false;
+                let now = view.materializer().current(&op)?;
+                FileChange {
+                    path: region.path.clone(),
+                    before: now.clone(),
+                    after: now,
+                    fragments: vec![fragment.clone()],
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if intact {
+            row.status = if removes {
+                Status::Remove
+            } else {
+                Status::Kept
+            };
+            return Ok(());
+        }
+        row.status = Status::Edited;
         change.fragments[0].readers.clone_from(&fragment.readers);
         // Another landing that still renders it decides from its own side.
-        let mut others = fragment.readers.iter().filter(|id| *id != &region.target);
-        let alone = others.all(|id| {
-            self.target(id).is_ok_and(|(i, t)| {
-                self.host.render(i, t).is_ok_and(|r| {
-                    !r.plan.blocked()
-                        && skills::operation(&r.plan, t, region, self.lock.guard())
-                            .is_ok_and(|op| op.is_none())
-                })
-            })
-        });
-        if alone {
-            row.actions = vec![Action::Restore, Action::Unmanage];
+        if self.alone(&fragment.readers, region) {
+            if removes {
+                row.actions.push(Action::Restore);
+            }
+            row.actions.push(Action::Unmanage);
             snapshot.change = Some(change);
         }
         Ok(())
@@ -555,6 +679,52 @@ impl Drift<'_> {
         ))
     }
 
+    /// Entries `change` makes this landing read again without showing whose text it is: the skill
+    /// behind a link, a note behind the line that says when to read it or installed as a skill.
+    fn led_to(&self, region: &Region, change: &FileChange) -> Result<Effects> {
+        let (_, target) = self.target(&region.target)?;
+        let mut effects = Effects::none();
+        if change.is_noop() {
+            return Ok(effects);
+        }
+        if let Some(NodeState::Symlink { target: to }) = &change.after {
+            for skill in target.skills.iter().filter(|s| s.source == *to) {
+                let root = format!("{}/", skill.root.trim_end_matches('/'));
+                let mut read = |_, path: &str| {
+                    let file = path.strip_prefix(&root).unwrap_or(path);
+                    Ok(match read_node(&to.join(file))? {
+                        Some(NodeState::File { content, .. }) => Some(content),
+                        _ => None,
+                    })
+                };
+                let item = Item::Skill(skill.clone());
+                let found = item_effects(Slot::Skill, &skill.id, None, Some(&item), &mut read)?;
+                effects.extend(found);
+            }
+        }
+        let text = |node: &Option<NodeState>| match node {
+            Some(NodeState::File { content, .. }) => String::from_utf8_lossy(content).into_owned(),
+            _ => String::new(),
+        };
+        let (now, then) = (text(&change.before), text(&change.after));
+        for note in &target.on_demand {
+            let head = on_demand_head(&note.id, &note.when);
+            if let (None, Some(body)) = (&region.locator, then.strip_prefix(&head)) {
+                // The file of the note itself: named like everywhere else.
+                let mine = now.strip_prefix(&head).unwrap_or(&now);
+                effects.extend(note_effects(&note.id, Some(mine), Some(body)));
+            }
+            let at = note.path.to_string_lossy();
+            if then.contains(at.as_ref()) && !now.contains(at.as_ref()) {
+                let item = Item::OnDemand(note.clone());
+                let mut none = |_, _: &str| Ok(None);
+                let slot = Slot::OnDemand;
+                effects.extend(item_effects(slot, &note.id, None, Some(&item), &mut none)?);
+            }
+        }
+        Ok(effects)
+    }
+
     fn build(&self, review: &Review, action: Action) -> Result<Prepared> {
         let latest = self.latest()?;
         let region = &review.region;
@@ -588,6 +758,7 @@ impl Drift<'_> {
             }
             Action::Restore => {
                 effects = snapshot.effects;
+                effects.extend(snapshot.written);
                 fragments[idx] = replacement;
             }
             Action::Reclaim => {
@@ -606,10 +777,11 @@ impl Drift<'_> {
                     }
                     Candidate::Copy(file) => {
                         effects = snapshot.effects;
-                        source = Some(self.reclaim_copy(file, &mut effects)?);
+                        source = Some(self.reclaim_copy(file, &snapshot.written, &mut effects)?);
                     }
                     Candidate::Converged => {
                         effects = snapshot.effects;
+                        effects.extend(snapshot.written);
                         // Equal renderings need only an ownership receipt.
                         replacement.sha256.clone_from(&review.current);
                         fragments[idx] = replacement;
@@ -623,12 +795,26 @@ impl Drift<'_> {
             reverts: None,
         };
         // A restored file is written like any other apply: private when it holds encrypted text.
-        let tightened =
-            Confidential::load(self.staging).tighten(&mut native, &owned, Reach::Written);
-        effects.extend(transforms::derive_effects(&native, &owned));
+        let confidential = Confidential::load(self.staging);
+        let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
+        native.changes.iter().try_for_each(check_permissions)?;
+        let mut rest = transforms::derive_effects(&native, &owned);
         if action != Action::Unmanage {
-            effects.extend(transforms::fragment_effects(&native, &owned));
+            rest.extend(transforms::fragment_effects(&native, &owned));
         }
+        let effects = match action {
+            // What the hand edit took out comes back.
+            Action::Restore => {
+                let entries = self.led_to(region, &native.changes[0])?;
+                effects.extend(rest);
+                graded(&native, &owned, entries, effects, &confidential)?
+            }
+            _ => {
+                let mut effects = joined(effects, rest);
+                confidential.screen(&mut effects);
+                effects
+            }
+        };
         let mut scope = review.other_targets.clone();
         scope.push(region.target.clone());
         scope.push(region.path.display().to_string());
@@ -690,7 +876,7 @@ impl Drift<'_> {
         review: &Review,
         action: Action,
         confirmation: &Confirmation,
-        live: Option<&std::path::Path>,
+        live: Option<&Path>,
     ) -> Result<Resolution> {
         let prepared = self.build(review, action)?;
         if prepared.preview.effects.tier() == Tier::Pause

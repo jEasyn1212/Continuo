@@ -25,7 +25,7 @@ use super::{
     caller::{Caller, Decision},
     catalog::{self, Confirm},
     digest_json,
-    display::{bounded, cut, DETAIL_LIMIT, LINE_LIMIT},
+    display::{broken, cut, LINE_LIMIT},
     effects::{Assurance, Effect, Effects, Tier},
     error::Code,
     overview::{self, Line, Overview},
@@ -206,12 +206,12 @@ struct Shown(Vec<String>);
 impl Shown {
     fn line(&mut self, line: &str) -> String {
         let line = redact(line);
-        let whole = bounded(&line, DETAIL_LIMIT);
-        if whole.chars().count() <= LINE_LIMIT {
-            return whole;
+        let mut whole = broken(&line);
+        if whole.len() == 1 && whole[0].chars().count() <= LINE_LIMIT {
+            return whole.remove(0);
         }
-        if !self.0.contains(&whole) {
-            self.0.push(whole);
+        if !self.0.windows(whole.len()).any(|lines| lines == whole) {
+            self.0.extend(whole);
         }
         cut(&line, LINE_LIMIT)
     }
@@ -227,7 +227,7 @@ pub(crate) fn request(
     let mut shown = Shown(
         details
             .iter()
-            .map(|line| bounded(&redact(line), DETAIL_LIMIT))
+            .flat_map(|line| broken(&redact(line)))
             .collect(),
     );
     let summary = summary.iter().map(|line| shown.line(line)).collect();
@@ -262,7 +262,8 @@ pub(crate) fn request(
 ///   `needs_local_confirmation`, `confirmation_declined` or `confirmation_stale`;
 /// * when the effects need the device owner, macOS must then verify them for this binding
 ///   (`contract::owner`); failure, cancellation or unavailability is `confirmation_declined`
-///   with the reason. Callers without a confirmer never get that far, so MCP, Web, background
+///   with the reason. After several in a row, `needs_local_confirmation` for a while, before
+///   the interface asks (`contract::attempts`). Callers without a confirmer never get that far, so MCP, Web, background
 ///   and batch calls never bring up a system dialog.
 pub fn authorize(
     confirm: Confirm,
@@ -298,6 +299,9 @@ pub fn authorize_with(
             .err("confirm this change in the Continuo App or an interactive CLI")
             .details(request.fields()));
     };
+    if request.assurance == Assurance::Owner {
+        owner::open(&request)?;
+    }
     match confirmer.confirm(&request) {
         Decision::Approve => {
             if request.assurance == Assurance::Owner {
@@ -317,7 +321,10 @@ pub fn authorize_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v2::contract::{display::is_unsafe, EffectKind};
+    use crate::v2::contract::{
+        display::{is_unsafe, DETAIL_LIMIT},
+        EffectKind,
+    };
 
     fn plan(effects: Effects, summary: &[&str], details: &[&str]) -> ConfirmationRequest {
         let lines = |all: &[&str]| all.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
@@ -382,10 +389,33 @@ mod tests {
         assert_eq!(r.details.len(), 1, "once, not twice");
         assert!(r.details[0].ends_with("\\u{202e}; rm -rf ~"));
         assert!(!r.details[0].chars().any(is_unsafe));
-        // Longer than anybody could check: still said, never silent.
-        let huge = plan(Effects::none(), &[&"y".repeat(DETAIL_LIMIT * 2)], &[]);
-        assert_eq!(huge.details[0].chars().count(), DETAIL_LIMIT);
-        assert!(huge.details[0].ends_with('…'));
+    }
+
+    /// Hundreds of files in one line: the details break it between two of them, and none is
+    /// missing. Only what nobody could check is cut there too, and says so.
+    #[test]
+    fn a_very_long_line_is_broken_in_the_details() {
+        let files: Vec<String> = (0..601)
+            .map(|n| format!("skills/tool/{}/m{n:03}.py", "long".repeat(12)))
+            .collect();
+        let line = format!("变了 601 个文件：{}", files.join("、"));
+        let r = plan(Effects::none(), &[&line], &[&line]);
+        assert!(r.details.len() > 1, "once, not twice");
+        assert_eq!(r.details.concat(), line);
+        for part in &r.details {
+            assert!(part.chars().count() <= DETAIL_LIMIT);
+            assert!(part.ends_with(".py") || part.ends_with(".py、"), "{part}");
+        }
+        let solid = "y".repeat(DETAIL_LIMIT * 2 + 1);
+        let r = plan(Effects::none(), &[&solid], &[]);
+        assert_eq!(r.details.concat(), solid);
+        // An escape stays in one piece.
+        let odd = format!("{}\u{202e}", "y".repeat(DETAIL_LIMIT - 1));
+        let r = plan(Effects::none(), &[], &[&odd]);
+        assert_eq!(r.details[1], "\\u{202e}");
+        let huge = plan(Effects::none(), &[], &[&"y".repeat(DETAIL_LIMIT * 300)]);
+        assert_eq!(huge.details.len(), 256);
+        assert!(huge.details[255].ends_with('…'));
     }
 
     /// Hundreds of connections with one script and one removal at the very end: the body stays

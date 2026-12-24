@@ -33,9 +33,11 @@ pub use legacy::{
     LegacyEntryState, ManualOnlyLegacy, MY_HUB_END, MY_HUB_SKILL_MARKERS, MY_HUB_START,
     MY_SKILLS_END, MY_SKILLS_START,
 };
+pub(crate) use plan::agent_name;
 pub use plan::{
     Blocker, BlockerKind, LandingReadiness, LinkBehind, LinkPreview, OwnershipPreview,
-    ResourcePreview, TakeoverLanding, TakeoverPreview, TargetPreview, UnverifiedCapability,
+    ResourcePreview, Skipped, TakeoverLanding, TakeoverPreview, TargetPreview,
+    UnverifiedCapability, Without,
 };
 pub use store::{
     BatchRecord, BatchStatus, DriverSnapshot, JournalKind, RevertIncomplete, TakeoverBackupMeta,
@@ -47,12 +49,16 @@ use revert::paused_by;
 
 use crate::{
     v2::{
-        adapter::{host::AdapterHost, planner::KnownReader, transforms},
+        adapter::{
+            host::AdapterHost,
+            planner::KnownReader,
+            transforms::{self, swap},
+        },
         contract::{
             authorize, digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Caller,
             Changeset, Code, Confirm, Confirmation, ConfirmationBinding, Effect, EffectKind,
-            Effects, FileChange, LocalPaths, NodeState, Ownership, PathGuard, Receipt, Recovery,
-            TxLock,
+            Effects, FileChange, Instance, LocalPaths, NodeState, Ownership, PathGuard, Receipt,
+            Recovery, TxLock,
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,
@@ -100,9 +106,19 @@ pub trait Hooks {
     fn replace_links(&self) -> BTreeSet<PathBuf> {
         BTreeSet::new()
     }
-    /// Agents required for a complete takeover (default: all three M1 first-party agents).
+    /// Agents a complete takeover has to include when this machine has them (default: all three
+    /// M1 first-party agents).
     fn required_agents(&self) -> Vec<String> {
         vec!["claude-code".into(), "codex".into(), "hermes".into()]
+    }
+    /// Why a required agent is not among the landings of this commit, asked after
+    /// [`Self::landings`]. Only what is certainly not installed is passed over; everything else
+    /// stops the takeover, with what to do about it.
+    fn without(&self, agent: &str) -> Result<Without> {
+        Ok(Without::Blocked {
+            target: None,
+            detail: format!("缺少必需的 agent 落点：{agent}"),
+        })
     }
     /// Deterministic test interruption points (`after_pause`, `after_wait_idle`, `after_backup`,
     /// `after_switch_begin`, `before_apply`, `after_apply`, `after_checkout`, `after_readback`,
@@ -168,6 +184,14 @@ pub struct RevertPreview {
     /// Entries only a person runs. Continuo never stopped them and does not start them.
     #[serde(default)]
     pub legacy_entries_manual: Vec<LegacyEntry>,
+    /// Landings nothing is written to by itself after this revert, until the person applies
+    /// them or takes them over again.
+    #[serde(default)]
+    pub gives_back: Vec<String>,
+    /// Links that led into the active worktree: put back leading to a held copy with the same
+    /// content, since the worktree follows the library again.
+    #[serde(default)]
+    pub fixed_links: Vec<PathBuf>,
     /// Where the files from before the takeover are kept, also afterwards.
     #[serde(default)]
     pub backup_path: PathBuf,
@@ -214,6 +238,13 @@ fn check_lock(paths: &LocalPaths, guard: &PathGuard, lock: &TxLock) -> Result<()
         return Err(Code::Internal.err("the transaction lock belongs to other local paths"));
     }
     Ok(())
+}
+
+/// The files an error of the writer says it is stuck on.
+fn named(err: &crate::Error) -> Vec<PathBuf> {
+    let paths = err.details.as_ref().and_then(|d| d["paths"].as_array());
+    let texts = paths.into_iter().flatten().filter_map(|p| p.as_str());
+    texts.map(PathBuf::from).collect()
 }
 
 fn redact_effects(effects: &Effects) -> Effects {
@@ -361,6 +392,7 @@ impl Takeover<'_> {
             backup_ready: false,
             switch_id: None,
             keep: Vec::new(),
+            given_back: Vec::new(),
         });
         store::save_state(lock, &state)?;
 
@@ -631,6 +663,7 @@ impl Takeover<'_> {
             .map(|c| c.path.clone())
             .collect();
 
+        state.resume(&landed(next_ledger, &targets.iter().collect()));
         state.writer_switched = true;
         state.active_batch = Some(batch_id.clone());
         state.background_paused = false;
@@ -738,7 +771,7 @@ impl Takeover<'_> {
             Err(err) => {
                 return mark_incomplete(
                     format!("writer recovery failed: {}", err.message),
-                    Vec::new(),
+                    named(&err),
                 );
             }
         }
@@ -776,18 +809,16 @@ impl Takeover<'_> {
                 }
             }
             // Restore active worktree back to `from` commit if it had advanced.
-            let current_head = self.staging.worktree_head(&pending_sw.worktree)?;
-            if current_head != pending_sw.from {
-                if let Some(from) = &pending_sw.from {
-                    if let Err(err) = self.staging.checkout(lock, &pending_sw.worktree, from) {
-                        return mark_incomplete(
-                            format!(
-                                "worktree failed to return to pre-takeover commit: {}",
-                                err.message
-                            ),
-                            vec![pending_sw.worktree.clone()],
-                        );
-                    }
+            if let Some(from) = &pending_sw.from {
+                let to = pending_sw.to.as_deref();
+                if let Err(err) = self.staging.resume(lock, &pending_sw.worktree, from, to) {
+                    return mark_incomplete(
+                        format!(
+                            "worktree failed to return to pre-takeover commit: {}",
+                            err.message
+                        ),
+                        vec![pending_sw.worktree.clone()],
+                    );
                 }
             }
         }
@@ -918,13 +949,8 @@ impl Takeover<'_> {
                         // Native transaction succeeded before crash: finish checkout & verify,
                         // or roll back cleanly if checkout/verification fails.
                         let checkout_ok = if let Some(to) = &sw.to {
-                            if self.staging.worktree_head(&sw.worktree)?.as_deref()
-                                != Some(to.as_str())
-                            {
-                                self.staging.checkout(lock, &sw.worktree, to).is_ok()
-                            } else {
-                                true
-                            }
+                            let from = sw.from.as_deref();
+                            self.staging.resume(lock, &sw.worktree, to, from).is_ok()
                         } else {
                             true
                         };
@@ -940,6 +966,10 @@ impl Takeover<'_> {
                                 SwitchOutcome::Completed,
                                 self.now,
                             )?;
+                            let ledger = Ledger::load(self.paths, self.writer)?.ledger;
+                            let taken: BTreeSet<&String> =
+                                backup.nodes.iter().flat_map(|n| &n.targets).collect();
+                            state.resume(&landed(&ledger, &taken));
                             state.writer_switched = true;
                             state.active_batch = Some(journal.batch_id.clone());
                             state.background_paused = false;
@@ -1181,6 +1211,16 @@ impl Takeover<'_> {
         }
         Ok(alerts)
     }
+}
+
+/// Where the landings `targets` of a takeover are.
+fn landed(ledger: &Ledger, targets: &BTreeSet<&String>) -> Vec<(String, Instance)> {
+    ledger
+        .landings
+        .iter()
+        .filter(|(id, _)| targets.contains(id))
+        .map(|(id, l)| (id.clone(), l.instance.clone()))
+        .collect()
 }
 
 fn upsert_batch(

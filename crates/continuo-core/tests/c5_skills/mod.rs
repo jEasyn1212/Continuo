@@ -3,17 +3,14 @@
 //! that differs from the library stops the preview by name, and an interruption or a revert
 //! brings back every byte, link and permission.
 use super::{
-    c5_revert::{Lab, Machine},
+    c5_revert::{die, Lab, Machine},
     *,
 };
 use continuo_core::v2::{
     contract::Changeset,
     takeover::{BlockerKind, LinkBehind, TakeoverPreview},
 };
-use std::{
-    cell::Cell,
-    panic::{catch_unwind, AssertUnwindSafe},
-};
+use std::cell::Cell;
 
 fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -236,6 +233,21 @@ thread_local! {
     static DIES: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Takes the machine over in this process until it dies at `step`, a kind and how many of them
+/// pass first.
+pub(super) fn die_while_taking_over(mut lab: Lab, step: &str) {
+    let kinds = [
+        "temp", "link", "tempdir", "chmod", "rename", "remove", "readback", "swap",
+    ];
+    let (kind, n) = step.split_once('#').unwrap();
+    let kind = kinds.into_iter().find(|k| *k == kind).unwrap();
+    lab.writer = Writer::new(&lab.env.paths).with_fault(stop);
+    let preview = lab.ready();
+    STOP.set((kind, Some(n.parse().unwrap())));
+    DIES.set(true);
+    lab.execute(&preview).unwrap();
+}
+
 /// The process dies, or the write fails, at one step.
 fn stop(phase: &str, step: &str) -> bool {
     let (wanted, Some(left)) = STOP.get() else {
@@ -245,8 +257,7 @@ fn stop(phase: &str, step: &str) -> bool {
         return false;
     }
     STOP.set((wanted, left.checked_sub(1)));
-    assert!(left > 0 || !DIES.get(), "the process dies here");
-    left == 0
+    left == 0 && (!DIES.get() || die())
 }
 
 /// A machine with every shape, about to be taken over by a writer that can be stopped.
@@ -274,18 +285,18 @@ impl Stopped {
     /// what was missing at that moment, `None` when the takeover never came that far.
     fn at(&self, kind: &'static str, n: usize, dies: bool) -> Option<Vec<PathBuf>> {
         let at = format!("{kind} #{n}, dies: {dies}");
-        STOP.set((kind, Some(n)));
-        DIES.set(dies);
-        let run = catch_unwind(AssertUnwindSafe(|| self.lab.execute(&self.preview)));
-        if STOP.replace(("", None)).1.is_some() {
-            run.unwrap().unwrap();
-            return None;
-        }
-        assert_eq!(run.is_err(), dies, "{at}");
         let mut missing = Vec::new();
-        if let Ok(result) = run {
-            let details = result.unwrap_err().details.unwrap();
+        if !dies {
+            STOP.set((kind, Some(n)));
+            let run = self.lab.execute(&self.preview);
+            if STOP.replace(("", None)).1.is_some() {
+                run.unwrap();
+                return None;
+            }
+            let details = run.unwrap_err().details.unwrap();
             assert_eq!(details["rolled_back"], true, "{at}");
+        } else if !self.lab.killed("takeover", &format!("{kind}#{n}")) {
+            return None;
         } else {
             let now = self.lab.machine();
             let gone =
@@ -403,6 +414,19 @@ fn whatever_differs_from_the_library_is_named_and_stops_the_takeover() {
             }),
         ),
         (
+            "a link called like the file Finder leaves",
+            ".DS_Store",
+            Box::new(|p| relink(&p.with_file_name("SKILL.md"), p)),
+        ),
+        (
+            "a file in a folder called like that",
+            ".DS_Store/mine.md",
+            Box::new(|p| {
+                fs::create_dir(p.parent().unwrap()).unwrap();
+                fs::write(p, "mine").unwrap();
+            }),
+        ),
+        (
             "a closed directory",
             "references",
             Box::new(|p| chmod(p, 0o550)),
@@ -443,6 +467,62 @@ fn whatever_differs_from_the_library_is_named_and_stops_the_takeover() {
         }
     }
     lab.ready();
+}
+
+/// Finder was in every skill folder before the takeover, and in the copies after it: nothing
+/// stops, nothing is listed, and all of it comes back with the revert.
+#[test]
+fn what_finder_left_in_the_skill_folders_is_in_nobodys_way() {
+    let (lab, places) = Lab::with_skills();
+    let real = |p: &&PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let finder = |dir: &Path| fs::write(dir.join(".DS_Store"), "Bud1").unwrap();
+    let folders: Vec<&PathBuf> = places
+        .links
+        .iter()
+        .chain(&places.copies)
+        .chain(&places.gone)
+        .filter(real)
+        .collect();
+    for dir in &folders {
+        finder(dir);
+        let inner = dir.join("references");
+        if inner.is_dir() {
+            finder(&inner);
+        }
+    }
+    let before = lab.machine();
+    let preview = lab.ready();
+    for r in &preview.resources {
+        assert!(!r.path.ends_with(".DS_Store"), "{:?}", r.path);
+    }
+    let said = format!("{:?} {:?}", preview.summary, preview.effects);
+    assert!(!said.contains(".DS_Store"), "{said}");
+
+    let batch = lab.take_over();
+    for path in &places.links {
+        assert!(fs::read_link(path).is_ok(), "{path:?}");
+    }
+    for path in &places.gone {
+        assert!(fs::symlink_metadata(path).is_err(), "{path:?} stayed");
+    }
+    // A folder that stays keeps it.
+    for path in places.copies.iter().filter(|p| folders.contains(p)) {
+        assert!(path.join(".DS_Store").is_file(), "{path:?}");
+    }
+    for path in &places.copies {
+        finder(path);
+    }
+    let preview = lab.preview(&batch, &[]).unwrap();
+    assert!(preview.ready, "{:?}", preview.external_conflicts);
+    // What is confirmed is the whole plan; what is shown leaves it out.
+    let said = format!(
+        "{:?} {:?} {:?}",
+        preview.summary, preview.effects, preview.restore_paths
+    );
+    assert!(!said.contains(".DS_Store"), "{said}");
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
+    lab.closed(&batch);
 }
 
 /// After the takeover somebody puts a directory of their own where a link was: it is one

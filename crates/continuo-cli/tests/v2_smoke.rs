@@ -151,6 +151,14 @@ impl Lab {
         let home = tmp.path().join("home");
         let claude = home.join(".claude");
         fs::create_dir_all(&claude).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         fs::write(claude.join("CLAUDE.md"), instructions).unwrap();
         fs::set_permissions(claude.join("CLAUDE.md"), fs::Permissions::from_mode(0o644)).unwrap();
         let settings = format!("{{\"env\": {{\"GITHUB_TOKEN\": \"{}\"}}}}\n", fake_token());
@@ -217,6 +225,13 @@ impl Lab {
         let (code, envelope, terminal) = self.on_tty(args, answer, true);
         self.printed.borrow_mut().push_str(&terminal);
         (code, envelope)
+    }
+
+    /// The first apply of a landing: a person at the terminal says `y`.
+    fn first_apply(&self, args: &[&str]) -> Value {
+        let (code, envelope) = self.run_tty(args, "y\n");
+        assert_eq!((code, &envelope["ok"]), (0, &true.into()), "{envelope}");
+        envelope["data"].clone()
     }
 
     /// A terminal on stdin that is not the controlling terminal of the CLI: a batch caller.
@@ -320,6 +335,17 @@ impl Lab {
         self.home.join(".config/continuo")
     }
 
+    /// Nothing below `.config` but the count of system dialogs that did not pass.
+    fn only_counted(&self, any: bool) {
+        let config = self.home.join(".config");
+        let kept = match config.exists() {
+            true => tree(&config),
+            false => BTreeSet::new(),
+        };
+        let count = ["json", "lock"].map(|e| format!("continuo/state/owner-checks.{e}"));
+        assert_eq!(kept, count.into_iter().filter(|_| any).collect());
+    }
+
     fn staging_head(&self) -> String {
         git_ok(&self.config().join("staging"), &["rev-parse", "main"])
     }
@@ -398,7 +424,7 @@ fn batch_one_closed_loop_through_the_cli() {
     assert_eq!(declined["error"]["code"], "confirmation_declined");
     assert_eq!(declined["error"]["details"]["reason"], "cancelled");
     assert_ne!(code, 0);
-    assert!(!lab.home.join(".config").exists());
+    lab.only_counted(true);
     lab.owner.set("pass");
     let (code, created) = lab.run_tty(&init, "");
     assert_eq!(created["ok"], true, "{created}");
@@ -527,8 +553,10 @@ fn batch_one_closed_loop_through_the_cli() {
     // Step 3. The plan shows the new managed block; apply writes it once, a second apply
     // writes nothing, and rollback restores the exact bytes. None of it commits anything.
     let plan = lab.ok(&["plan"]);
-    assert_eq!(plan["tier"], "auto");
-    assert_eq!(plan["effects"], serde_json::json!([]));
+    // Plain text, but the first of this landing: a person confirms it.
+    assert_eq!(plan["tier"], "confirm");
+    assert_eq!(plan["effects"].as_array().unwrap().len(), 1, "{plan}");
+    assert_eq!(plan["effects"][0]["kind"], "layout_change");
     assert_eq!(plan["targets"], serde_json::json!(["claude-code"]));
     let files = plan["files"].as_array().unwrap();
     assert_eq!(files.len(), 1);
@@ -540,7 +568,8 @@ fn batch_one_closed_loop_through_the_cli() {
     let binding = plan["binding"].as_str().unwrap().to_owned();
     lab.fail(&["apply", "--plan", &"0".repeat(64)], "plan_changed");
     lab.fail(&["apply", "--target", "codex"], "not_found");
-    let applied = lab.ok(&["apply", "--plan", &binding]);
+    lab.fail(&["apply", "--plan", &binding], "needs_local_confirmation");
+    let applied = lab.first_apply(&["apply", "--plan", &binding]);
     assert_eq!(applied["writes"], 1);
     let receipt = applied["receipt"].as_str().unwrap().to_owned();
     let written = fs::read_to_string(lab.claude_md()).unwrap();
@@ -865,7 +894,7 @@ fn managed_blocks_errors_and_usage_through_the_cli() {
         .unwrap()
         .contains("原文仍在，接管前会出现重复"));
     assert!(lab.printed.borrow().contains("原文仍在"));
-    assert_eq!(lab.ok(&["apply"])["writes"], 1);
+    assert_eq!(lab.first_apply(&["apply"])["writes"], 1);
     let written = fs::read_to_string(lab.claude_md()).unwrap();
 
     // Review item 02: edits outside the block are kept, an edit inside stops the apply.
@@ -890,6 +919,30 @@ fn managed_blocks_errors_and_usage_through_the_cli() {
     fs::write(&local, &text).unwrap();
     assert_eq!(lab.ok(&["apply"])["writes"], 0);
     lab.assert_clean(&legacy);
+}
+
+/// Review B recheck M3 F7: every process counts together, whatever terminal it opened.
+#[test]
+fn a_new_process_does_not_bring_the_dialog_back() {
+    let lab = Lab::new(ORIGINAL);
+    let remote = lab.remote.to_str().unwrap();
+    let init = ["init", "--repo", "~/library", "--device", "paper-desk"];
+    let init = [&init[..], &["--remote", remote]].concat();
+    for owner in ["cancel", "fail", "cancel"] {
+        lab.owner.set(owner);
+        let (_, refused, _) = lab.on_tty(&init, "y\n", true);
+        assert_eq!(refused["error"]["code"], "confirmation_declined");
+    }
+    // Even an owner who would pass is not asked now, and neither is the terminal.
+    lab.owner.set("pass");
+    let (code, refused, terminal) = lab.on_tty(&init, "y\n", true);
+    assert_ne!(code, 0);
+    let error = &refused["error"];
+    assert_eq!(error["code"], "needs_local_confirmation", "{refused}");
+    assert_eq!(error["details"]["reason"], "owner_paused", "{refused}");
+    assert!(error["message"].as_str().unwrap().contains("再等"));
+    assert!(!terminal.contains("Touch ID"), "{terminal}");
+    assert!(!lab.library().exists());
 }
 
 /// Review B M3, the original counterexample: a script that opens its own pseudo-terminal, leads
@@ -933,7 +986,7 @@ fn a_script_owned_terminal_confirms_text_but_never_high_risk() {
         assert_eq!(refused["error"]["details"]["reason"], reason);
         assert!(!terminal.contains("[y/N]"), "{terminal}");
         assert!(terminal.contains("Touch ID 或登录密码"), "{terminal}");
-        assert!(!lab.home.join(".config").exists());
+        lab.only_counted(!owner.is_empty());
         assert!(lab.remote_main().is_none());
     }
     lab.owner.set("");
@@ -948,7 +1001,7 @@ fn a_script_owned_terminal_confirms_text_but_never_high_risk() {
         .unwrap()
         .to_owned();
     lab.ok(&[&args[..], &["--digest", &digest]].concat());
-    assert_eq!(lab.ok(&["apply"])["writes"], 1);
+    assert_eq!(lab.first_apply(&["apply"])["writes"], 1);
     let written = fs::read_to_string(lab.claude_md()).unwrap();
     let marker = "<!-- continuo:note claude-code-instructions -->\n";
     let edited = written.replacen(marker, &format!("{marker}Edited by hand.\n"), 1);

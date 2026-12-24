@@ -528,7 +528,7 @@ fn recovery_and_rollback_are_themselves_restartable() {
 }
 
 #[test]
-fn third_bytes_block_all_compensation_even_for_an_unchanged_node() {
+fn third_bytes_in_a_written_node_block_all_compensation() {
     let h = Home::new();
     let mut batch = h.batch(4);
     batch.changes[3].after = file("old");
@@ -545,18 +545,18 @@ fn third_bytes_block_all_compensation_even_for_an_unchanged_node() {
     assert_eq!(
         report.action,
         Recovery::Blocked {
-            paths: vec![second.clone(), unchanged.clone()]
+            paths: vec![second.clone()]
         }
     );
     assert_eq!(state, snapshot(h.writer.dir()));
     assert_eq!(native, snapshot(&h.root));
     assert_eq!(fs::read(&batch.changes[0].path).unwrap(), b"new");
     fs::write(&second, b"old").unwrap();
-    fs::write(unchanged, b"old").unwrap();
-    assert_eq!(
-        h.writer.recover(&h.lock).unwrap().action,
-        Recovery::RolledBack
-    );
+    // The other one was never to be written: it is not in the way.
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert_eq!(report.kept, [unchanged.clone()]);
+    assert_eq!(fs::read(&unchanged).unwrap(), b"manual");
     assert_eq!(fs::read(&batch.changes[0].path).unwrap(), b"old");
     assert!(h.writer.receipts().unwrap().is_empty());
 }
@@ -689,15 +689,12 @@ fn recheck_after_temp_fsync_preserves_a_late_hand_edit() {
         "external_change"
     );
     let report = h.writer.recover(&h.lock).unwrap();
-    assert_eq!(
-        report.action,
-        Recovery::Blocked {
-            paths: vec![path.clone()]
-        }
-    );
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert_eq!(report.kept, [path.clone()]);
     assert_eq!(fs::read(path).unwrap(), b"late edit");
-    assert!(h.journal().exists());
+    assert!(!h.journal().exists());
     assert!(h.writer.receipts().unwrap().is_empty());
+    assert_eq!(fs::read_dir(&h.root).unwrap().count(), 1, "no staged file");
 }
 
 #[test]
@@ -837,11 +834,34 @@ fn modes_are_written_exactly_and_special_bits_are_refused() {
         None,
         Some(NodeState::file_mode("x", 0o4755)),
     )]);
-    assert_eq!(
-        h.writer.apply(&h.lock, &setuid).unwrap_err().code,
-        "blocked"
-    );
+    let refused = |batch: &Changeset| {
+        let e = h.writer.apply(&h.lock, batch).unwrap_err();
+        assert_eq!(e.code, "blocked", "{e}");
+        let details = e.details.unwrap();
+        assert_eq!(details["reason"], "special_permissions");
+        assert_eq!(details["path"], serde_json::json!(batch.changes[0].path));
+    };
+    refused(&setuid);
     assert!(!h.root.join("suid").exists());
+    // One that is there could not come back once it is changed or removed.
+    for bit in [0o4000, 0o2000, 0o1000] {
+        let there = h.root.join(format!("there-{bit:o}"));
+        fs::write(&there, b"x").unwrap();
+        fs::set_permissions(&there, fs::Permissions::from_mode(bit | 0o644)).unwrap();
+        let was = Some(NodeState::file_mode("x", bit | 0o644));
+        for after in [Some(NodeState::file_mode("y", 0o644)), None] {
+            refused(&batch_of(vec![change(there.clone(), was.clone(), after)]));
+            assert_eq!(fs::read(&there).unwrap(), b"x");
+            assert_eq!(mode(&there), bit | 0o644);
+        }
+        // Next to others that change it may stay as it is.
+        let note = h.root.join(format!("note-{bit:o}"));
+        h.apply(&batch_of(vec![
+            change(there.clone(), was.clone(), was),
+            change(note, None, file("new")),
+        ]));
+        assert_eq!(mode(&there), bit | 0o644);
+    }
 }
 
 #[test]
@@ -992,4 +1012,49 @@ fn a_foreign_temporary_file_still_blocks_recovery() {
     ));
     assert_eq!(fs::read(&temp).unwrap(), b"someone else");
     assert_eq!(fs::read(home.path().join("sample")).unwrap(), b"old");
+}
+
+/// Two of five files cannot go back: the others do, the error names those two and why, and the
+/// next recovery ends it.
+#[test]
+fn what_cannot_go_back_is_named_and_the_rest_goes_back() {
+    let h = Home::new();
+    let mut batch = h.batch(3);
+    let locked = h.root.join("locked");
+    fs::create_dir(&locked).unwrap();
+    for name in ["a", "b"] {
+        fs::write(locked.join(name), b"old").unwrap();
+        let path = locked.join(name);
+        batch
+            .changes
+            .insert(1, change(path, file("old"), file("new")));
+    }
+    let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    interrupt(&h, "node", "dirsync", 4)
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    assert_eq!(h.writer.unfinished().unwrap().len(), 4);
+    mode(0o500);
+    let stuck = [locked.join("a"), locked.join("b")];
+    for _ in 0..2 {
+        let error = h.writer.recover(&h.lock).unwrap_err();
+        assert_eq!(error.code, "journal_pending");
+        let details = error.details.unwrap();
+        assert_eq!(details["paths"], serde_json::json!(stuck));
+        assert_eq!(details["stuck"][1]["path"], stuck[1].to_str().unwrap());
+        assert_eq!(details["stuck"][1]["code"], "io_error");
+        assert!(h.journal().exists());
+        assert_eq!(fs::read(&stuck[0]).unwrap(), b"new");
+        for change in batch.changes.iter().filter(|c| !stuck.contains(&c.path)) {
+            assert_eq!(fs::read(&change.path).unwrap(), b"old");
+        }
+    }
+    let mut left = h.writer.unfinished().unwrap();
+    left.sort();
+    assert_eq!(left, stuck);
+    mode(0o755);
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert!(report.kept.is_empty() && h.writer.unfinished().unwrap().is_empty());
+    assert_eq!(fs::read(&stuck[1]).unwrap(), b"old");
 }

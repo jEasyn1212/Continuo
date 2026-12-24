@@ -40,6 +40,8 @@ export interface Entry extends Row {
 export interface Pin {
   variant: string;
   repo: string;
+  /** The branch to look at for a newer version; `null`: the default one of the source. */
+  branch?: string | null;
   commit: string;
   subdir: string;
   license: string;
@@ -102,6 +104,13 @@ export interface Preview {
   /** Of an encryption: what it does not undo, and the landings that go on reading the entry. */
   notice?: string;
   readers?: string[];
+  /** Files other accounts may read now, which the encryption makes private; text unchanged. */
+  tightens?: { path: string; from: string }[];
+}
+/** `library.encrypt`. Both lists are absent where the service leaves the files as they are. */
+export interface Encrypted {
+  tightened?: string[];
+  not_tightened?: { path: string; reason: string }[];
 }
 
 /** `vendor.preview_update`: the same for the snapshot of a newer commit. */
@@ -109,6 +118,8 @@ export interface Update extends Preview {
   source: {
     repo: string;
     license: string;
+    from_branch?: string | null;
+    branch?: string | null;
     from_commit: string;
     commit: string;
     /** Files that cannot be read as text, by path in the skill. */
@@ -127,6 +138,8 @@ export interface Written {
       key: { target: string; slot: string; id: string };
       new?: boolean;
     }[];
+    /** Landings nobody applied or took over on this computer yet: left alone. */
+    not_started?: string[];
     error?: { code: string; message: string };
   } | null;
 }

@@ -14,7 +14,7 @@ import {
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { vi } from "vitest";
+import { afterEach, vi } from "vitest";
 import { EFFECTS } from "./effects";
 // @ts-expect-error plain JavaScript without types
 import { startWebServer } from "../../web/server.mjs";
@@ -135,6 +135,24 @@ type Answer = {
   error?: { code: string; message: string; details?: Params };
 };
 
+/**
+ * Calls that have not answered yet. A page that is gone can leave some, and they go on writing to
+ * the HOME: each test waits for its own before the next one replaces it.
+ */
+const running = new Set<Promise<unknown>>();
+const tracked = <T>(call: Promise<T>) => {
+  const over: Promise<unknown> = call.then(
+    () => running.delete(over),
+    () => running.delete(over),
+  );
+  running.add(over);
+  return call;
+};
+const settled = async () => {
+  while (running.size) await Promise.all(running);
+};
+afterEach(settled);
+
 export class Lab {
   dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-ui-")));
   home = path.join(this.dir, "home");
@@ -152,6 +170,10 @@ export class Lab {
 
   constructor() {
     this.put("../assets/index.html", "<!doctype html><title>Continuo</title>");
+    this.put(
+      ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+      '{"name":"@anthropic-ai/claude-code","version":"2.1.143"}',
+    );
     this.put(".claude/CLAUDE.md", "# Paper rules\n\nWrite the test first.\n");
   }
   private env = () => ({
@@ -189,18 +211,25 @@ export class Lab {
       { env: this.env(), cwd: path.join(this.home, cwd), encoding: "utf8" },
     ).trim();
 
+  /** One operation of the service that asks nobody. */
+  private call = (method: string, input: object) =>
+    JSON.parse(
+      execFileSync(binary, ["call", method, "--input", "-"], {
+        env: this.env(),
+        input: JSON.stringify(input),
+        encoding: "utf8",
+      }),
+    ).data;
+  /** A deletion, which a person confirms. */
+  delete(kind: string, id: string) {
+    const { version } = this.call("library.read", { kind, id });
+    this.put("delete.json", JSON.stringify({ kind, id, expected: version }));
+    this.confirm("call", "library.delete", "--input", "delete.json");
+  }
   /** An edit made somewhere else, through the service. */
   write(kind: string, id: string, change: (old: string) => string) {
-    const call = (method: string, input: object) =>
-      JSON.parse(
-        execFileSync(binary, ["call", method, "--input", "-"], {
-          env: this.env(),
-          input: JSON.stringify(input),
-          encoding: "utf8",
-        }),
-      ).data;
-    const { content, version } = call("library.read", { kind, id });
-    call("library.write", {
+    const { content, version } = this.call("library.read", { kind, id });
+    this.call("library.write", {
       kind,
       id,
       content: change(content),
@@ -258,6 +287,17 @@ export class Lab {
       { env: this.env(), cwd: this.home, stdio: "ignore" },
     );
     this.cli("sync");
+  }
+  /** Files another machine changed and pushed to the private repository. */
+  elsewhere(files: Record<string, (old: string) => string>) {
+    const there = "../elsewhere";
+    this.git(".", "clone", "--quiet", path.join(this.dir, "remote.git"), there);
+    for (const [file, change] of Object.entries(files)) {
+      this.put(`${there}/${file}`, change(this.read(`${there}/${file}`)));
+      this.git(there, "add", "--", file);
+    }
+    this.git(there, "commit", "--quiet", "-m", "edit: elsewhere");
+    this.git(there, "push", "--quiet", "origin", "HEAD:main");
   }
   /** Shared, work and personal texts, a skill that needs a third-party one, a connection. */
   shelves(sets: Record<string, string> = {}) {
@@ -359,11 +399,13 @@ export class Lab {
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       const body = url === "/api/call" ? JSON.parse(String(init.body)) : null;
       if (body) this.sent.push(body);
-      const response = await fetch(server.url + url, {
-        ...init,
-        signal: undefined,
-        headers: { ...(init.headers as object), Origin: server.url },
-      });
+      const response = await tracked(
+        fetch(server.url + url, {
+          ...init,
+          signal: undefined,
+          headers: { ...(init.headers as object), Origin: server.url },
+        }),
+      );
       if (body && body.method === this.lose) {
         this.lose = null;
         await response.text();
@@ -410,12 +452,15 @@ export class Lab {
   };
   private said = () =>
     readFileSync(path.join(this.dir, "said.txt"), "utf8").replaceAll("\r", "");
-  /** Declines once to learn what would be confirmed, as the App does before its dialog. */
+  /**
+   * Stops once at the owner's verification to learn what would be confirmed, as the App does
+   * before its dialog. No verification comes up then, so it is none that did not pass.
+   */
   private async requested(method: string, params: Params): Promise<Answer> {
     if (!mayConfirm())
       throw new Error(`${method} needs a CLI with the owner test double`);
     const { owner } = this;
-    this.owner = "cancel";
+    this.owner = "unavailable";
     const answer = await this.ask(method, params, "n");
     this.owner = owner;
     if (answer.error?.code !== "confirmation_declined") return answer;
@@ -449,7 +494,6 @@ export class Lab {
     };
   }
   private asked = 0;
-  private running = new Set<Promise<Answer>>();
   /** One operation; on a terminal when there is something to type. */
   private ask(method: string, params: Params, typed?: string) {
     const input = path.join(this.dir, `input-${this.asked++}.json`);
@@ -459,7 +503,7 @@ export class Lab {
     const [file, ...args] = typed
       ? ["python3", "-c", TERMINAL, typed, said, ...line]
       : line;
-    const answer = new Promise<Answer>((resolve, reject) => {
+    const call = new Promise<Answer>((resolve, reject) => {
       const child = execFile(
         file,
         args,
@@ -474,10 +518,7 @@ export class Lab {
       );
       child.stdin?.end();
     });
-    this.running.add(answer);
-    const over = () => this.running.delete(answer);
-    answer.then(over, over);
-    return answer;
+    return tracked(call);
   }
 
   /** One operation a person confirms, to prepare a state. */
@@ -523,7 +564,7 @@ export class Lab {
     vi.unstubAllGlobals();
     await this.server?.close();
     this.server = undefined;
-    while (this.running.size) await Promise.allSettled(this.running);
+    await settled();
   }
   async close() {
     await this.stop();

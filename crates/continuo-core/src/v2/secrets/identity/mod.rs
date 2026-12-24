@@ -253,39 +253,6 @@ pub(super) fn store_local(lock: &TxLock, account: &str, value: &[u8]) -> Result<
 }
 
 #[cfg(target_os = "macos")]
-fn login_home(home: &Path) -> bool {
-    use std::{
-        ffi::{CStr, OsStr},
-        os::unix::ffi::OsStrExt,
-    };
-    if cfg!(test)
-        || std::env::var_os("CONTINUO_TEST").is_some()
-        || std::env::var_os("HOME").as_deref() != Some(home.as_os_str())
-    {
-        return false;
-    }
-    let mut buffer = vec![0; 16384];
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut found = std::ptr::null_mut();
-    // SAFETY: getpwuid_r stores the returned strings in our live buffer.
-    unsafe {
-        if libc::getpwuid_r(
-            libc::geteuid(),
-            pwd.as_mut_ptr(),
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut found,
-        ) != 0
-            || found.is_null()
-            || (*found).pw_dir.is_null()
-        {
-            return false;
-        }
-        home.as_os_str() == OsStr::from_bytes(CStr::from_ptr((*found).pw_dir).to_bytes())
-    }
-}
-
-#[cfg(target_os = "macos")]
 fn quiet_keychain<T>(
     guard: &PathGuard,
     action: impl FnOnce(&security_framework::os::macos::keychain::SecKeychain) -> Result<T>,
@@ -294,7 +261,7 @@ fn quiet_keychain<T>(
     use std::sync::Mutex;
     // The login keychain is process-global, independent of HOME. Never open
     // it for a test, a redirected HOME or a service scoped to another user.
-    if !login_home(guard.home()) {
+    if !crate::v2::contract::paths::login_home(guard.home()) {
         return Err(unavailable_keychain());
     }
     static SERIAL: Mutex<()> = Mutex::new(());

@@ -3,16 +3,19 @@
 //! `import` and `render`.
 pub mod filter;
 pub mod filter_view;
-mod json_splice;
 mod materialize;
 pub mod probes;
+mod stopped;
 mod version_probe;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};
 pub use filter_view::{HostView, MemNode};
 pub use materialize::MaterializeView;
 pub use probes::Probes;
+pub use stopped::Stopped;
 pub use version_probe::Answer;
+
+pub use crate::v2::programs::{Program, Programs};
 
 use crate::{
     v2::{
@@ -25,6 +28,7 @@ use crate::{
             HostEnv, ImportSet, Instance, InstanceScope, PathGuard, Plan, ResolvedMcp,
             ResolvedTarget, SkillInstall, Support,
         },
+        programs::absent,
     },
     Result,
 };
@@ -90,6 +94,31 @@ impl AdapterHost {
     /// instance waits, and nothing about it is recorded.
     pub fn silent(&self, instance: &Instance) -> bool {
         instance.version.is_none() && self.probes.silent(&instance.agent)
+    }
+
+    /// Whether nothing of `agent` itself is on this machine: no program where Continuo looks for
+    /// programs, and no package of an installation below HOME. Not known for an agent nobody
+    /// knows the program of. Something that is there but may not be run, does not answer or
+    /// says no version is still there.
+    pub fn not_here(&self, agent: &str) -> bool {
+        version_probe::installs(agent)
+            .is_some_and(|_| self.program(agent) == Some(Program::Missing) && !self.packaged(agent))
+    }
+
+    /// The program of `agent`; `None` when nobody knows what it is called.
+    pub fn program(&self, agent: &str) -> Option<Program> {
+        let (name, _) = version_probe::installs(agent)?;
+        Some(self.probes.programs(&self.user_home).find(name))
+    }
+
+    /// Whether an installation below HOME keeps the package of `agent`.
+    pub fn packaged(&self, agent: &str) -> bool {
+        let packages = version_probe::installs(agent).map_or(&[][..], |(_, packages)| packages);
+        let none = |package: &&str| match self.user_home.join(package).symlink_metadata() {
+            Ok(_) => false,
+            Err(e) => absent(&e),
+        };
+        !packages.iter().all(none)
     }
 
     pub fn user_home(&self) -> &PathBuf {
@@ -293,6 +322,10 @@ impl AdapterHost {
                     }
                 }
             }
+        }
+
+        for item in &mut import_set.items {
+            crate::v2::secrets::sealed::unquoted(&mut item.effects);
         }
 
         // Defense-in-depth: guarantee no captured secret value leaked into the ImportSet.

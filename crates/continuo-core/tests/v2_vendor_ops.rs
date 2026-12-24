@@ -73,6 +73,10 @@ impl Studio {
             staging,
         };
         studio.put(
+            ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        );
+        studio.put(
             ".local/lib/node_modules/@openai/codex/package.json",
             r#"{"name":"@openai/codex","version":"0.177.4"}"#,
         );
@@ -458,4 +462,119 @@ fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source
     studio.publish("moved");
     let (e, _) = studio.asked("vendor.preview_update", json!({"id": "fold"}));
     assert_eq!(e.unwrap_err().code, "not_found");
+}
+
+/// The branch an update looks at is written down only when the person names or confirms it, and
+/// never decides which version is stored.
+#[test]
+fn the_branch_to_follow_is_recorded_only_when_it_is_named() {
+    let studio = Studio::new();
+    let lock = || studio.at_main("vendor/fold/lock.toml").unwrap();
+    let grant = studio.grant(&studio.preview(json!([]), json!({})));
+
+    // The list names one: said, not taken. A name that is none stays with that skill.
+    let seen = studio.preview(json!([grant]), json!({}));
+    assert_eq!(seen["vendors"][0]["listed_branch"], "main");
+    assert_eq!(seen["vendors"][0]["branch"], Value::Null);
+    let mut bad = grant.clone();
+    bad["branch"] = json!("--upload-pack=touch");
+    let refused = studio.preview(json!([bad]), json!({}));
+    let problem = refused["vendors"][0]["problem"].as_str().unwrap();
+    assert!(problem.contains("分支名不能用"), "{problem}");
+    let (_, asked) = studio.import(&grant);
+    assert!(!lock().contains("branch"));
+    assert!(!asked[0].summary.iter().any(|l| l.contains("分支")));
+    let first = lock();
+
+    // A lock without the field is written back byte for byte.
+    let same = studio.ok("vendor.preview_update", json!({"id": "fold"}));
+    assert_eq!(same["unchanged"], true);
+
+    studio.put(
+        &format!("{VENDOR}/claude/fold/SKILL.md"),
+        skill("Fold sideways."),
+    );
+    let checkout = studio.home.join(VENDOR);
+    git(&checkout, &["commit", "-am", "sideways"]);
+    let source = studio.home.join("source.git");
+    let to = source.to_str().unwrap();
+    git(&checkout, &["push", to, "HEAD:refs/heads/next"]);
+    let next = git(&checkout, &["rev-parse", "HEAD"]);
+
+    for name in ["--upload-pack=touch", "next~1", "refs/heads/next", "a:b"] {
+        for (method, params) in [
+            (
+                "vendor.preview_update",
+                json!({"id": "fold", "branch": name}),
+            ),
+            (
+                "vendor.update",
+                json!({"id": "fold", "commit": next, "branch": name}),
+            ),
+        ] {
+            let (e, asked) = studio.asked(method, params);
+            assert_eq!(e.unwrap_err().code, "invalid_params", "{method} {name}");
+            assert!(asked.is_empty());
+        }
+    }
+
+    // The default branch has nothing new; the named one has.
+    let same = studio.ok("vendor.preview_update", json!({"id": "fold", "branch": ""}));
+    assert_eq!(same["unchanged"], true);
+    let p = studio.ok(
+        "vendor.preview_update",
+        json!({"id": "fold", "branch": "next"}),
+    );
+    assert_eq!(p["source"]["commit"], next.as_str());
+    assert_eq!(p["source"]["from_branch"], Value::Null);
+    assert_eq!(p["source"]["branch"], "next");
+    assert_eq!(lock(), first);
+    // Confirming another branch than the one that was looked at is another plan.
+    let mut edit = json!({"id": "fold", "commit": next, "plan": p["plan"]});
+    let (e, _) = studio.asked("vendor.update", edit.clone());
+    assert_eq!(e.unwrap_err().code, "plan_changed");
+    edit["branch"] = json!("next");
+    let (done, asked) = studio.asked("vendor.update", edit);
+    done.unwrap();
+    let line = "以后看新版本，从跟来源的默认分支改成跟「next」分支";
+    assert!(asked[0].summary.iter().any(|l| l == line), "{asked:?}");
+    assert_eq!(lock().matches("branch = \"next\"").count(), 2, "{}", lock());
+    let read = studio.ok("library.read", json!({"kind": "skill", "id": "fold"}));
+    assert_eq!(read["pins"][0]["branch"], "next");
+
+    // From now on it need not be named, and naming none keeps it.
+    let same = studio.ok("vendor.preview_update", json!({"id": "fold"}));
+    assert_eq!(same["unchanged"], true, "{same:#}");
+    let same = studio.ok(
+        "vendor.preview_update",
+        json!({"id": "fold", "commit": next}),
+    );
+    assert_eq!(same["unchanged"], true);
+
+    // Back to the default branch at the same version: only the lock changes, and it is asked.
+    let back = json!({"id": "fold", "commit": next, "branch": ""});
+    let p = studio.ok("vendor.preview_update", back.clone());
+    let changed = p["changes"].as_array().unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0]["path"], "vendor/fold/lock.toml");
+    let e = studio
+        .service
+        .call(&Caller::mcp(Policy::FULL), "vendor.update", back.clone())
+        .unwrap_err();
+    assert_eq!(e.code, "needs_local_confirmation");
+    let (done, asked) = studio.asked("vendor.update", back);
+    done.unwrap();
+    assert!(asked[0].summary[0].contains("版本不变"), "{asked:?}");
+    assert!(!lock().contains("branch"));
+    assert!(lock().contains(&next));
+
+    // Taken from the list by the person.
+    let other = Studio::new();
+    let mut grant = other.grant(&other.preview(json!([]), json!({})));
+    grant["branch"] = json!("main");
+    let (_, asked) = other.import(&grant);
+    let line = "「fold」以后看新版本，跟来源的「main」分支";
+    assert!(asked[0].summary.iter().any(|l| l == line), "{asked:?}");
+    let stored = other.at_main("vendor/fold/lock.toml").unwrap();
+    assert_eq!(stored.matches("branch = \"main\"").count(), 2);
 }

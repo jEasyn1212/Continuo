@@ -7,14 +7,14 @@ use super::{
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 
 const CODEX: [&str; 3] = ["codex", "codex/personal", "codex/work"];
-const LEDGER: &str = ".config/continuo/effective.json";
+pub(super) const LEDGER: &str = ".config/continuo/effective.json";
 
-fn fold(target: &str) -> String {
+pub(super) fn fold(target: &str) -> String {
     format!("{target}:skill:fold")
 }
 
 /// `item` → `with` of everything that waits.
-fn waiting(lab: &Lab) -> BTreeMap<String, Vec<String>> {
+pub(super) fn waiting(lab: &Lab) -> BTreeMap<String, Vec<String>> {
     let held = lab.ok("sync.held", json!({}))["held"].clone();
     let held = held.as_array().unwrap().iter();
     held.map(|h| {
@@ -27,14 +27,14 @@ fn waiting(lab: &Lab) -> BTreeMap<String, Vec<String>> {
     .collect()
 }
 
-fn round(lab: &Lab) {
+pub(super) fn round(lab: &Lab) {
     let round = lab.ok("sync.run", json!({}));
     assert!(round["apply"]["error"].is_null(), "{round:#}");
 }
 
-type Decided = (Result<Value, Error>, Vec<ConfirmationRequest>);
+pub(super) type Decided = (Result<Value, Error>, Vec<ConfirmationRequest>);
 
-fn decide(lab: &Lab, item: &str, decision: &str) -> Decided {
+pub(super) fn decide(lab: &Lab, item: &str, decision: &str) -> Decided {
     lab.confirmed("sync.decide", json!({"item": item, "decision": decision}))
 }
 
@@ -227,9 +227,9 @@ fn a_landing_that_keeps_something_else_there_stops_it() {
 }
 
 /// Approves, after something else happened on this machine.
-struct Meanwhile {
-    home: PathBuf,
-    then: fn(&Lab),
+pub(super) struct Meanwhile {
+    pub home: PathBuf,
+    pub then: fn(&Lab),
 }
 
 impl LocalConfirmer for Meanwhile {
@@ -304,10 +304,8 @@ fn a_write_that_fails_leaves_all_of_them_waiting() {
     let e = e.unwrap_err();
     mode(0o700);
     assert_eq!(e.code, "io_error", "{e} {:?}", e.details);
-    // The next call puts back what was written.
-    assert_eq!(waiting(&lab).len(), 3);
-    round(&lab);
     assert_eq!(kept(&lab, &edge), before);
+    assert_eq!(waiting(&lab).len(), 3);
     done(decide(&lab, &fold("codex"), "accept"));
     assert!(!is_link(&edge));
     assert_eq!(waiting(&lab), BTreeMap::new());
@@ -335,15 +333,7 @@ fn a_new_script_and_a_shared_text_go_for_all_that_read_them() {
     assert_eq!(list[&house("codex")], [house("codex/work")], "{list:?}");
     assert_eq!(list[&fold("codex")], [fold("codex/work")], "{list:?}");
     assert_eq!(list[&house("claude-desk")], [""; 0], "{list:?}");
-    let new = &list[&fold("codex/personal")];
-    for item in [
-        house("codex"),
-        house("codex/work"),
-        fold("codex"),
-        fold("codex/work"),
-    ] {
-        assert!(new.contains(&item), "{new:?}");
-    }
+    assert!(!list.keys().any(|k| k.starts_with("codex/personal")));
 
     let agents = || super::text(&lab, ".codex/AGENTS.md");
     assert!(!agents().contains("!`date`"));
@@ -356,10 +346,23 @@ fn a_new_script_and_a_shared_text_go_for_all_that_read_them() {
     assert!(list.contains_key(&house("claude-desk")), "{list:?}");
     assert_eq!(list[&fold("codex")], [fold("codex/work")], "{list:?}");
 
-    // The new one is accepted whole and takes along what is out of date where it installs.
-    let done = done(decide(&lab, &fold("codex/personal"), "accept"));
-    let with = done["with"].as_array().unwrap();
-    assert!(with.contains(&json!(fold("codex"))), "{done}");
+    // The first apply of the new one would hand the script to the other two undecided. It waits
+    // for them, also when one of them kept its old version.
+    let personal = json!({"target": "codex/personal"});
+    for reader in ["codex", "codex/work"] {
+        let e = lab.fail("local.apply", personal.clone(), "blocked");
+        let items = e.details.unwrap()["items"].to_string();
+        assert!(items.contains(&fold(reader)), "{items}");
+    }
+    done(decide(&lab, &fold("codex"), "revoke"));
+    lab.fail("local.apply", personal, "blocked");
+    lab.ok("sync.run", json!({}));
+    assert_eq!(script(), "#!/bin/sh\necho one\n");
+    done(lab.confirmed("sync.unpin", json!({"item": fold("codex")})));
+    lab.ok("sync.run", json!({}));
+    done(decide(&lab, &fold("codex"), "accept"));
+    apply(&lab, "codex/personal");
+    lab.ok("sync.run", json!({}));
     assert_eq!(script(), "#!/bin/sh\necho two\n");
     let list = waiting(&lab);
     assert!(!list.keys().any(|k| k.starts_with("codex")), "{list:?}");

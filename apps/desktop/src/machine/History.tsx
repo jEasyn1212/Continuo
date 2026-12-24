@@ -4,6 +4,7 @@ import {
   Effects,
   ErrorNotice,
   Files,
+  Listed,
   NotYet,
   Panel,
   PathText,
@@ -33,11 +34,10 @@ export function History({
   change: Change;
 }) {
   const { can } = useConnection();
-  const title = useTitle();
   const ready =
     can("local.receipts") === "ready" &&
     can("local.rollback_preview") === "ready";
-  const [open, setOpen] = useState<string | null>(null);
+  const picked = useState<string | null>(null);
   const { data, error, loading, reload } = useLoad(
     ready ? `${target}#${round}` : null,
     () =>
@@ -54,59 +54,92 @@ export function History({
         <p className="muted">没有能退回的写入。</p>
       )}
       {!!data?.receipts.length && (
-        <ul className="rows">
-          {data.receipts.map((receipt) => {
-            const others = receipt.targets.filter((t) => t !== target);
-            const files = receipt.files.filter((f) => f.change !== "unchanged");
-            return (
-              <li key={receipt.id}>
-                <span>
-                  <strong>
-                    {KINDS[receipt.kind]}
-                    {receipt.latest && "（最近一次）"}
-                  </strong>
-                  <small>
-                    {receipt.at !== undefined && `${time(receipt.at)} · `}
-                    {files.length} 个文件
-                    {others.length > 0 &&
-                      ` · 同时写了 ${others.map(title).join("、")}`}
-                  </small>
-                </span>
-                {receipt.kind === "takeover" ? (
-                  <span className="muted">要整批退回，见下方「接管」</span>
-                ) : (
-                  <button
-                    type="button"
-                    aria-expanded={open === receipt.id}
-                    onClick={() =>
-                      setOpen(open === receipt.id ? null : receipt.id)
-                    }
-                  >
-                    {open === receipt.id ? "收起" : "预览退回"}
-                  </button>
-                )}
-                {open === receipt.id && (
-                  <Rollback
-                    receipt={receipt.id}
-                    round={round}
-                    change={change}
-                  />
-                )}
-              </li>
-            );
-          })}
-        </ul>
+        <Receipts
+          receipts={data.receipts}
+          target={target}
+          picked={picked}
+          round={round}
+          change={change}
+        />
       )}
     </Panel>
   );
 }
 
+/** Each write with its preview of taking it back. `removed`: what landings that left gave up. */
+export function Receipts({
+  receipts,
+  target,
+  removed = false,
+  picked,
+  round,
+  change,
+}: {
+  receipts: Receipt[];
+  target?: string;
+  removed?: boolean;
+  /** Which one is open. The caller keeps it, for the list goes while it is read again. */
+  picked: [string | null, (id: string | null) => void];
+  round: number;
+  change: Change;
+}) {
+  const title = useTitle();
+  const [open, setOpen] = picked;
+  return (
+    <ul className="rows">
+      {receipts.map((receipt) => {
+        const others = receipt.targets.filter((t) => t !== target && !removed);
+        const files = receipt.files.filter((f) => f.change !== "unchanged");
+        return (
+          <li key={receipt.id}>
+            <span>
+              <strong>
+                {removed
+                  ? `移除了 ${receipt.targets.map(title).join("、")} 留下的内容`
+                  : KINDS[receipt.kind]}
+                {receipt.latest && !removed && "（最近一次）"}
+              </strong>
+              <small>
+                {receipt.at !== undefined && `${time(receipt.at)} · `}
+                {files.length} 个文件
+                {others.length > 0 &&
+                  ` · 同时写了 ${others.map(title).join("、")}`}
+              </small>
+            </span>
+            {receipt.kind === "takeover" ? (
+              <span className="muted">要整批退回，见下方「接管」</span>
+            ) : (
+              <button
+                type="button"
+                aria-expanded={open === receipt.id}
+                onClick={() => setOpen(open === receipt.id ? null : receipt.id)}
+              >
+                {open === receipt.id ? "收起" : "预览退回"}
+              </button>
+            )}
+            {open === receipt.id && (
+              <Rollback
+                receipt={receipt.id}
+                removed={removed}
+                round={round}
+                change={change}
+              />
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function Rollback({
   receipt,
+  removed,
   round,
   change,
 }: {
   receipt: string;
+  removed: boolean;
   round: number;
   change: Change;
 }) {
@@ -132,6 +165,10 @@ function Rollback({
             </p>
           ))}
           <Effects effects={data.effects} />
+          <Listed
+            title="退回以后还要你自己做"
+            items={data.manual_steps ?? []}
+          />
           {can("local.rollback") === "ready" ? (
             <div className="actions">
               <button
@@ -145,6 +182,15 @@ function Rollback({
                     (done) => (
                       <>
                         <strong>已退回，写回了 {done.writes} 个文件</strong>
+                        {removed && (
+                          <p>
+                            这些内容又回到了原来的目录，照旧列在这里，可以再移除。
+                          </p>
+                        )}
+                        <Listed
+                          title="还要你自己做"
+                          items={done.manual_steps ?? []}
+                        />
                         <p>在 agent 里开一个新会话，才会用上退回后的内容。</p>
                         <ReceiptId id={done.receipt} />
                       </>
@@ -152,7 +198,7 @@ function Rollback({
                   )
                 }
               >
-                退回这次写入
+                {removed ? "退回这次移除" : "退回这次写入"}
               </button>
             </div>
           ) : (

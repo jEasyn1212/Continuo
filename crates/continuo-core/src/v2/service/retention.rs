@@ -1,5 +1,5 @@
 //! Clearing the writer's stored copies when nothing needs them any more (`docs/sync.md`
-//! 「写入、失败和撤回」, `docs/m1-interfaces.md` §12.29).
+//! 「写入、失败和撤回」, `docs/m1-interfaces.md` §12.40).
 //!
 //! A copy goes when it is 30 days old, 50 applies have followed it, and it is none of these:
 //! * the backup of a write `local.rollback` can still undo, and the ledger copy that needs;
@@ -14,13 +14,13 @@
 //! another holder of the lock, only means that the next one looks again.
 use super::{
     effective_ops::{now, switch_owner},
-    native_ops::{candidates, undoable},
+    native_ops::{candidates, records, undoable},
     state::{trusted_staging, RepoState},
     ServiceEnv,
 };
 use crate::{
     v2::{
-        contract::{Caller, FragmentSource, LocalPaths, Origin, Receipt},
+        contract::{receipt::tightened, Caller, FragmentSource, LocalPaths, Origin, Receipt},
         effective::{self, held, Ledger, KEEP_RECORDS},
         secrets::sealed::Confidential,
         takeover::store,
@@ -81,10 +81,10 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
         }
     }
     let switches = writer.switch_receipts()?;
-    let ledger = effective::ledger_path(paths);
+    let records = records(paths);
     let ordinary: BTreeSet<&str> = candidates(&receipts, &library.repo, paths.config_dir())
         .filter(|r| switch_owner(&switches, &r.changeset).is_none())
-        .filter(|r| undoable(&writer, &receipts, r, &ledger))
+        .filter(|r| undoable(&writer, &receipts, r, &records))
         .map(|r| r.id.as_str())
         .collect();
     let stored = writer.copies()?;
@@ -94,7 +94,8 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
         stored: &stored,
         library: &library.repo,
         paths,
-        ledger,
+        ledger: effective::ledger_path(paths),
+        records: &records,
     };
     let (mut out, old) = history.unneeded(&ordinary, &batches);
     if !old.is_empty() {
@@ -121,6 +122,8 @@ struct History<'a> {
     library: &'a Path,
     paths: &'a LocalPaths,
     ledger: PathBuf,
+    /// The ledger and the other [`records`].
+    records: &'a [PathBuf],
 }
 
 impl<'a> History<'a> {
@@ -156,12 +159,12 @@ impl<'a> History<'a> {
         let expired = self.expired();
         // For each path, the newest receipt that lists it: its owner and what drift compares.
         let mut newest: BTreeMap<&Path, (usize, usize)> = BTreeMap::new();
-        let mut ledgers: Vec<(usize, usize)> = Vec::new();
+        let mut written: BTreeMap<&Path, Vec<(usize, usize)>> = BTreeMap::new();
         for (at, r) in self.receipts.iter().enumerate() {
             for (index, e) in r.entries.iter().enumerate() {
                 newest.insert(&e.path, (at, index));
-                if e.written && e.path == self.ledger {
-                    ledgers.push((at, index));
+                if e.written && self.records.contains(&e.path) {
+                    written.entry(&e.path).or_default().push((at, index));
                 }
             }
         }
@@ -173,19 +176,25 @@ impl<'a> History<'a> {
         for (at, r) in self.receipts.iter().enumerate() {
             // Its files are as it left them, whatever a later write that was undone did.
             let stands = || {
-                r.entries
-                    .iter()
-                    .filter(|e| e.written && !e.path.starts_with(config))
-                    .all(|e| entry(newest[e.path.as_path()]).after == e.after)
+                let mut own = r.entries.iter();
+                let later = &self.receipts[at + 1..];
+                own.all(|e| {
+                    let now = || &entry(newest[e.path.as_path()]).after;
+                    let own = !e.written || e.path.starts_with(config);
+                    own || *now() == e.after || *now() == tightened(later, &e.path, &e.after)
+                })
             };
             if ordinary.contains(r.id.as_str()) && (!expired[at] || stands()) {
                 whole.insert(at);
-                // The effective ledger as it left it is read from the next ledger write.
-                backups.extend(ledgers.iter().find(|l| l.0 > at));
+                // What it left in a record is read from the next write of that one.
+                for writes in written.values() {
+                    backups.extend(writes.iter().find(|l| l.0 > at));
+                }
             }
         }
         // The same for the revert of a takeover.
         let mut taken: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let ledgers = written.remove(self.ledger.as_path()).unwrap_or_default();
         for &batch in batches {
             // The revert puts back what each file was when Continuo first wrote it after the
             // takeover, and the ledger from any write that replaced the same one.
@@ -338,6 +347,7 @@ mod tests {
                     fragments,
                 }],
                 reverts: None,
+                tightens: false,
             })
             .collect();
         let (none, paths) = (BTreeSet::new(), LocalPaths::for_home(Path::new("/home")));
@@ -348,6 +358,7 @@ mod tests {
             library: Path::new("/library"),
             paths: &paths,
             ledger: "/ledger".into(),
+            records: &[],
         };
         let found = history.rendered(&Confidential::of(&["notes/lamp"]));
         let has = |r: &Receipt, side| found.contains(&(r.id.as_str(), 0, side));
@@ -390,5 +401,95 @@ mod tests {
             ]),
             [(false, true), (true, false), (false, false)]
         );
+    }
+
+    /// Of `writes`, each the files it changed and whether it only took permissions, followed by
+    /// enough applies: the backups that go. The first write can still be rolled back.
+    fn gone(writes: &[(&[&str], bool)]) -> Vec<(usize, String)> {
+        let mut left: BTreeMap<String, usize> = BTreeMap::new();
+        let filler: &[&str] = &["/agent/other"];
+        let later = std::iter::repeat_n((filler, false), KEEP_RECORDS);
+        let mut version = 0;
+        let mut node = |path: &str| {
+            version += 1;
+            let now = version;
+            let was = left.insert(path.to_owned(), now);
+            (was.map(|n| n.to_string()), Some(now.to_string()))
+        };
+        let receipts: Vec<Receipt> = (writes.iter().copied().chain(later).enumerate())
+            .map(|(n, (paths, tightens))| Receipt {
+                id: n.to_string(),
+                changeset: String::new(),
+                writes: 1,
+                entries: (paths.iter().enumerate())
+                    .map(|(index, path)| {
+                        let (before, after) = node(path);
+                        ReceiptEntry {
+                            path: path.into(),
+                            before,
+                            after,
+                            before_mode: None,
+                            after_mode: None,
+                            backup: Some(backup(n, index)),
+                            baseline: None,
+                            written: true,
+                            fragments: vec![],
+                        }
+                    })
+                    .collect(),
+                reverts: None,
+                tightens,
+            })
+            .collect();
+        let aged = receipts.iter().map(|r| r.id.clone()).collect();
+        let stored = (receipts.iter().enumerate())
+            .flat_map(|(n, r)| (0..r.entries.len()).map(move |index| backup(n, index)))
+            .collect();
+        let paths = LocalPaths::for_home(Path::new("/home"));
+        let history = History {
+            receipts: &receipts,
+            aged: &aged,
+            stored: &stored,
+            library: Path::new("/library"),
+            paths: &paths,
+            ledger: effective::ledger_path(&paths),
+            records: &records(&paths),
+        };
+        let (out, _) = history.unneeded(&BTreeSet::from(["0"]), &[]);
+        out.iter()
+            .map(|(r, index, _)| {
+                let path = &r.entries[*index].path;
+                (r.id.parse().unwrap(), path.display().to_string())
+            })
+            .filter(|(n, _)| *n < writes.len())
+            .collect()
+    }
+
+    fn backup(n: usize, index: usize) -> String {
+        format!("backup-{n}-{index}")
+    }
+
+    #[test]
+    fn what_a_rollback_reads_stays_however_the_file_and_the_records_went_on() {
+        let at = |n: usize, path: &str| (n, path.to_owned());
+        let (a, b) = ("/agent/a", "/agent/b");
+        assert_eq!(gone(&[(&[a], false), (&[a], false)]), [at(0, a), at(1, a)]);
+        // Only other accounts lost something: the write before is still the last one.
+        assert_eq!(gone(&[(&[a], false), (&[a], true)]), [at(1, a)]);
+
+        // What a write left in the ledger and in the record of grants is read from the next one
+        // that wrote it, although nobody can take that one back any more.
+        let paths = LocalPaths::for_home(Path::new("/home"));
+        for record in ["effective.json", "grants.json"] {
+            let record = paths.config_dir().join(record);
+            let record = record.to_str().unwrap();
+            let writes: [(&[&str], bool); 4] = [
+                (&[a, record], false),
+                (&[b, record], false),
+                (&[b, record], false),
+                (&[b], false),
+            ];
+            assert_eq!(gone(&writes), [at(1, b), at(2, b), at(2, record), at(3, b)]);
+        }
     }
 }

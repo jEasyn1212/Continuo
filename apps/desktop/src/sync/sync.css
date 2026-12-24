@@ -107,6 +107,26 @@ details > .muted {
   border-radius: 6px;
   background: var(--surface);
 }
+.sync-sides + .sync-line {
+  margin-top: 12px;
+}
+.sync-compared {
+  max-height: 480px;
+  padding: 8px 0;
+}
+.sync-compared > * {
+  display: block;
+  padding: 0 12px;
+  border-left: 3px solid transparent;
+}
+.sync-compared > mark {
+  border-left-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: inherit;
+}
+.sync-gap {
+  color: var(--faint);
+}
 .sync-radio {
   display: flex;
   align-items: center;
@@ -159,4 +179,8 @@ details > .muted {
   .sync-sides {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+.sync-last {
+  display: grid;
+  gap: 8px;
 }

@@ -1,8 +1,8 @@
-//! The writer's stored copies past their time (docs/m1-interfaces.md §12.20): what still has a
+//! The writer's stored copies past their time (docs/m1-interfaces.md §12.40): what still has a
 //! use stays whatever its age, what was cleared is offered nowhere, and who triggers it.
 use super::*;
 use continuo_core::v2::{
-    contract::{digest_json, Code, Receipt, ReceiptEntry},
+    contract::{digest_json, Receipt, ReceiptEntry},
     writer::Writer,
 };
 use std::{
@@ -52,6 +52,7 @@ impl Lab {
                     fragments: vec![],
                 }],
                 reverts: None,
+                tightens: false,
                 id: id.clone(),
             };
             let record = json!({"digest": digest_json(&data).unwrap(), "data": data});
@@ -328,11 +329,7 @@ fn a_takeover_batch_stays_whole_until_it_was_given_back() {
 
     lab.applies(50);
     lab.age(31);
-    // The checkout went back with the takeover, and the lab's commits carry no review: this
-    // round is refused, and clears all the same.
-    let caller = Caller::cli_batch(Policy::FULL);
-    let refused = lab.service.call(&caller, "sync.run", json!({}));
-    assert!(Code::Blocked.is(&refused.unwrap_err()));
+    lab.quiet_round();
     assert_eq!(lab.copies_of(&taken), (0, 0));
     // The takeover's own backup is not part of this.
     let own = lab

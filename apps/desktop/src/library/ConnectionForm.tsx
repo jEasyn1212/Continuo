@@ -1,15 +1,18 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import {
-  agentName,
   AgentLogo,
+  agentName,
   call,
   ErrorNotice,
   Fold,
   oneLine,
   patient,
+  Said,
+  secretName,
   useAgents,
   useConnection,
   useLoad,
+  useNames,
 } from "../common";
 import { Unfinished, useActing } from "./acting";
 import {
@@ -33,6 +36,7 @@ interface Secrets {
   ready: string[];
   /** Typed on this machine; a connection can name them only once they are published. */
   drafts: string[];
+  uses?: { id: string; entry?: string }[];
 }
 const NO_SECRETS: Secrets = { ready: [], drafts: [] };
 
@@ -84,9 +88,12 @@ export function ConnectionForm({
   const { can } = useConnection();
   const list = useLoad(can("secret.list") === "ready" ? "secrets" : null, () =>
     patient(() =>
-      call<{ published: string[]; local_only: string[]; drafts: string[] }>(
-        "secret.list",
-      ),
+      call<{
+        published: string[];
+        local_only: string[];
+        drafts: string[];
+        uses?: { id: string; entry?: string }[];
+      }>("secret.list"),
     ),
   );
   const { data } = list;
@@ -94,7 +101,11 @@ export function ConnectionForm({
     ? [...new Set([...data.published, ...data.local_only])].sort()
     : [];
   const secrets = data
-    ? { ready, drafts: data.drafts.filter((id) => !ready.includes(id)) }
+    ? {
+        ready,
+        drafts: data.drafts.filter((id) => !ready.includes(id)),
+        uses: data.uses,
+      }
     : NO_SECRETS;
   const http = form.transport === "http";
   const moved = redirected(origin.current.form, form);
@@ -247,7 +258,7 @@ const mark = (no: Refused | null, at: string) =>
 function Why({ no, at }: { no: Refused | null; at: string }) {
   return no?.field === at ? (
     <span id={WHY} className="warn-text library-why">
-      {oneLine(no.why)}
+      <Said text={no.why} />
     </span>
   ) : null;
 }
@@ -273,6 +284,12 @@ function Pairs({
   disabled: boolean;
   onChange: (list: Pair[]) => void;
 }) {
+  const nameOf = useNames();
+  /** Two imported ones of one connection differ only in their number. */
+  const named = (id: string) => {
+    const name = secretName(id, secrets.uses, nameOf);
+    return name === oneLine(id) ? name : `${name}（编号末尾 ${id.slice(-4)}）`;
+  };
   const change = (at: number, more: Partial<Pair>) =>
     onChange(list.map((p, index) => (index === at ? { ...p, ...more } : p)));
   return (
@@ -332,16 +349,16 @@ function Pairs({
               >
                 <option value="">选一个密钥</option>
                 {secret && !secrets.ready.includes(secret) && (
-                  <option value={secret}>{oneLine(secret)}</option>
+                  <option value={secret}>{named(secret)}</option>
                 )}
                 {secrets.ready.map((id) => (
                   <option key={id} value={id}>
-                    {oneLine(id)}
+                    {named(id)}
                   </option>
                 ))}
                 {secrets.drafts.map((id) => (
                   <option key={id} value={id} disabled>
-                    {oneLine(id)}（还没发布）
+                    {named(id)}（还没发布）
                   </option>
                 ))}
               </select>

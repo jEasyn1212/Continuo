@@ -13,6 +13,7 @@
 //!    ledger's business (C4): a landing it does not hold is a layout change for the caller.
 //! 4. `landings_at` does the same for any commit of `main` on an isolated export (C4 hooks).
 use super::{
+    effective_ops,
     import_ops::instances_at,
     state::{
         active, checked, held_back, reviewed_head, trusted_staging, Active, HeldBack, LocalChoice,
@@ -22,9 +23,13 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{self, host::AdapterHost},
+        adapter::{
+            self,
+            host::{AdapterHost, Answer, Stopped},
+        },
         compose::{self, Composition},
         contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
+        effective,
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
         secrets::sealed::{self, Opener},
@@ -34,6 +39,8 @@ use crate::{
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -263,6 +270,45 @@ pub(super) fn resolve(
     })
 }
 
+/// Why nothing is written for the agent of `instance` now, whatever version `instance` was
+/// recorded with; `None` when it may be written, and when its whole directory is gone: that is
+/// not about its version.
+pub(super) fn stopped(env: &ServiceEnv, instance: &Instance) -> Option<Stopped> {
+    let mut now = instance.clone();
+    match env.probes().ask(&instance.agent, env.guard()) {
+        None => {}
+        Some(Answer::Version(version)) => now.version = Some(version),
+        Some(Answer::Unknown) if gone(&now.home) => return None,
+        Some(Answer::Unknown | Answer::Silent(_)) => now.version = None,
+    }
+    env.adapters().stopped(&now)
+}
+
+/// Nothing is at `home`, and that is certain: the folder it was in can be read. Where that one is
+/// missing too, a disk may just not be there.
+fn gone(home: &Path) -> bool {
+    let nothing = fs::symlink_metadata(home).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    let readable = |dir: &Path| fs::read_dir(dir).is_ok_and(|mut all| all.all(|e| e.is_ok()));
+    nothing && home.parent().is_some_and(readable)
+}
+
+/// Whether this machine can tell what the agent of an approved landing reads now. The ledger
+/// keeps the version it was approved with; while the agent is gone or its version cannot be
+/// told, nothing it had is taken away, also when the layout drops the landing.
+pub(super) fn judged(env: &ServiceEnv, landing: &effective::Landing) -> bool {
+    let approved = &landing.instance;
+    let now = adapter::builtin(&approved.agent)
+        .and_then(|adapter| instances_at(env, adapter.as_ref(), &approved.home));
+    let host = env.adapters();
+    now.unwrap_or_default()
+        .iter()
+        .filter(|i| i.native_profile == approved.native_profile)
+        .any(|i| {
+            host.render(i, &landing.target)
+                .is_ok_and(|r| !r.plan.blocked())
+        })
+}
+
 /// What the library and the layout give landing `id` at `instance` now, whether or not it may be
 /// written: a paused agent still reads what is installed for it. Only for comparing.
 pub(super) fn wanted(
@@ -321,8 +367,21 @@ pub(super) struct Landed {
     pub ready: Vec<(Instance, ResolvedTarget)>,
     pub unopened: Vec<Unopened>,
     /// Every landing the layout has that is not in `ready`, with its root when that is known:
-    /// paused, agent missing, shadowed or unopened.
+    /// paused, agent missing, shadowed or unopened. Also those it no longer has whose agent
+    /// cannot be judged now.
     pub absent: BTreeMap<String, Option<PathBuf>>,
+    /// Those of `absent` that are not `unopened`, with the reason.
+    pub failed: Vec<Failed>,
+}
+
+pub(super) struct Failed {
+    pub id: String,
+    pub agent: String,
+    /// `None` when the layout's root could not be worked out here.
+    pub home: Option<PathBuf>,
+    /// This machine paused it.
+    pub disabled: bool,
+    pub error: crate::Error,
 }
 
 pub(super) struct Unopened {
@@ -351,16 +410,36 @@ pub(super) fn landed_at(
         .opened(Arc::new(Opener::new(env)));
     let expansion = single::expand(&view, env.home(), selection, &rules())?;
     let (resolved, failed) = resolve_all(env, &view, &expansion);
-    let absent = failed
+    let mut absent: BTreeMap<_, _> = failed
         .iter()
         .map(|(id, _)| {
             let target = expansion.get(id).and_then(|l| l.target.as_ref());
             (id.clone(), target.map(|t| t.home.clone()))
         })
         .collect();
-    let unopened = failed
+    for (id, landing) in &effective_ops::ledger(env)?.landings {
+        if expansion.get(id).is_none() && !judged(env, landing) {
+            absent.insert(id.clone(), Some(landing.instance.home.clone()));
+        }
+    }
+    let (closed, failed): (Vec<_>, Vec<_>) = failed
         .into_iter()
-        .filter(|(_, error)| sealed::refused(error))
+        .partition(|(_, error)| sealed::refused(error));
+    let failed = failed
+        .into_iter()
+        .filter_map(|(id, error)| {
+            let landing = expansion.get(&id)?;
+            Some(Failed {
+                agent: landing.agent.clone(),
+                home: landing.target.as_ref().map(|t| t.home.clone()),
+                disabled: landing.status == single::expand::Status::Disabled,
+                id,
+                error,
+            })
+        })
+        .collect();
+    let unopened = closed
+        .into_iter()
         .filter_map(|(id, error)| {
             let target = expansion.get(&id)?.target.clone()?;
             Some(Unopened {
@@ -387,6 +466,7 @@ pub(super) fn landed_at(
         ready,
         unopened,
         absent,
+        failed,
     })
 }
 

@@ -26,6 +26,7 @@ use crate::{
             Plan, PlanOp, ReadOnlyView, Receipt, ResolvedTarget, Resource, SkillInstall,
             SkipReason, Skipped, SourceRef, StructFormat, Support,
         },
+        effects::{note_effects, skill_text_effects},
     },
     Result,
 };
@@ -110,9 +111,10 @@ fn note_marker(id: &str) -> String {
     format!("<!-- continuo:note {id} -->")
 }
 
-fn is_note_marker(line: &str) -> bool {
-    let line = line.trim();
-    line.starts_with("<!-- continuo:note ") && line.ends_with("-->")
+/// The note a boundary line opens.
+pub(crate) fn marked_note(line: &str) -> Option<&str> {
+    let id = line.trim().strip_prefix("<!-- continuo:note ")?;
+    id.strip_suffix("-->").map(str::trim)
 }
 
 /// Simple wildcard matcher supporting `*` anywhere in `pattern`.
@@ -188,6 +190,11 @@ impl DeclarativeAdapter {
 
     pub fn mcp_extension_schema(&self) -> &ExtensionSchema {
         &self.spec.mcp_x
+    }
+
+    /// The versions this manifest is written for, as it says them.
+    pub fn supported_versions(&self) -> Option<&str> {
+        self.spec.supported_versions.as_ref().map(|v| v.as_str())
     }
 
     /// True when the version is unknown/unsupported or selects a read-only variant.
@@ -394,22 +401,12 @@ impl DeclarativeAdapter {
         });
     }
 
-    fn effects_of(
-        detectors: &[scan::Detector],
-        text: &str,
-        path: &Path,
-        entry: Option<&str>,
-    ) -> Effects {
-        let mut effects = Effects::none();
-        for detector in detectors {
-            if let Some(found) = detector.scan(text) {
-                effects.0.push(Effect {
-                    kind: found.kind,
-                    path: Some(path.display().to_string()),
-                    entry: entry.map(str::to_string),
-                    detail: found.detail,
-                });
-            }
+    fn effects_of(detectors: &[scan::Detector], text: &str, path: &Path, entry: &str) -> Effects {
+        let mut effects = note_effects(entry, None, Some(text));
+        let does = |e: &Effect| detectors.iter().any(|d| d.kind() == e.kind);
+        effects.0.retain(does);
+        for effect in &mut effects.0 {
+            effect.path = Some(path.display().to_string());
         }
         effects
     }
@@ -1115,7 +1112,7 @@ impl Adapter for DeclarativeAdapter {
                     &body.instructions.detectors,
                     &od.body,
                     &dest,
-                    Some(&od.id),
+                    &od.id,
                 ));
                 if skills_cfg.scope == "shared" && od.layer != Layer::Common {
                     effects.0.push(Effect {
@@ -1417,8 +1414,7 @@ fn import_text_resource(
             let managed = marked::extract(text, marked::START, marked::END)?;
             let outside = marked::splice(Some(text), marked::START, marked::END, None)?;
             if !outside.trim().is_empty() {
-                let effects =
-                    DeclarativeAdapter::effects_of(detectors, &outside, path, Some(import_id));
+                let effects = DeclarativeAdapter::effects_of(detectors, &outside, path, import_id);
                 let column = column_with_effects(default_column.clone(), &effects);
                 set.items.push(ImportItem {
                     kind: EntryKind::Note,
@@ -1435,8 +1431,7 @@ fn import_text_resource(
                 });
             }
             if let Some(body) = managed {
-                let effects =
-                    DeclarativeAdapter::effects_of(detectors, &body, path, Some(managed_id));
+                let effects = DeclarativeAdapter::effects_of(detectors, &body, path, managed_id);
                 set.items.push(ImportItem {
                     kind: EntryKind::Note,
                     id: managed_id.to_string(),
@@ -1456,8 +1451,7 @@ fn import_text_resource(
             if let Some(Value::String(s)) = structured::extract(StructFormat::Toml, text, pointer)?
             {
                 if !s.trim().is_empty() {
-                    let effects =
-                        DeclarativeAdapter::effects_of(detectors, &s, path, Some(import_id));
+                    let effects = DeclarativeAdapter::effects_of(detectors, &s, path, import_id);
                     let column = column_with_effects(default_column, &effects);
                     set.items.push(ImportItem {
                         kind: EntryKind::Note,
@@ -1524,16 +1518,16 @@ fn column_with_effects(default_column: Column, effects: &Effects) -> Column {
     if effects.is_empty() {
         default_column
     } else {
-        let kinds: Vec<String> = effects
-            .0
-            .iter()
-            .map(|e| {
-                serde_json::to_value(e.kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default()
-            })
-            .collect();
+        let mut kinds: Vec<String> = Vec::new();
+        for e in &effects.0 {
+            let kind = serde_json::to_value(e.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
         Column::Attention {
             reason: format!("contains {}", kinds.join(", ")),
         }
@@ -1688,14 +1682,9 @@ fn import_one_skill(
         );
         return Ok(());
     };
-    let mut effects = Effects::none();
-    if let Some(f) = scan::scan_skill_frontmatter(text) {
-        effects.0.push(Effect {
-            kind: f.kind,
-            path: Some(skill_md.display().to_string()),
-            entry: Some(name.to_string()),
-            detail: f.detail,
-        });
+    let mut effects = skill_text_effects(name, "SKILL.md", None, text);
+    for effect in &mut effects.0 {
+        effect.path = Some(skill_md.display().to_string());
     }
     let dir_stat = view.stat(skill_dir)?;
     let id = normalize_id(name);
@@ -1839,7 +1828,7 @@ fn build_note_block(
         if check_block_markers {
             let collides = note.body.lines().any(|line| {
                 let line = line.trim();
-                line == marked::START || line == marked::END || is_note_marker(line)
+                line == marked::START || line == marked::END || marked_note(line).is_some()
             });
             if collides {
                 degradations.push(Degradation {
@@ -1850,10 +1839,7 @@ fn build_note_block(
             }
         }
         effects.extend(DeclarativeAdapter::effects_of(
-            detectors,
-            &note.body,
-            path,
-            Some(&note.id),
+            detectors, &note.body, path, &note.id,
         ));
         if i > 0 {
             body.push('\n');
@@ -1879,10 +1865,7 @@ fn build_note_block(
         for od in indexes {
             let line = format!("- {}: {} ({})\n", od.title, od.when, od.path.display());
             effects.extend(DeclarativeAdapter::effects_of(
-                detectors,
-                &line,
-                path,
-                Some(&od.id),
+                detectors, &line, path, &od.id,
             ));
             index_chars += line.chars().count() as u64;
             body.push_str(&line);
@@ -1898,12 +1881,14 @@ fn build_note_block(
     (body, sources, index_chars)
 }
 
+/// What stands before a note that is installed as a skill to be read on demand.
+pub(crate) fn on_demand_head(id: &str, when: &str) -> String {
+    let when = when.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("---\nname: {id}\ndescription: \"{when}\"\n---\n")
+}
+
 fn render_on_demand_skill(od: &crate::v2::contract::ResolvedOnDemand) -> String {
-    let escaped_when = od.when.replace('\\', "\\\\").replace('"', "\\\"");
-    let mut out = format!(
-        "---\nname: {}\ndescription: \"{escaped_when}\"\n---\n",
-        od.id
-    );
+    let mut out = on_demand_head(&od.id, &od.when);
     out.push_str(&od.body);
     if !od.body.is_empty() && !od.body.ends_with('\n') {
         out.push('\n');

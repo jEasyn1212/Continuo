@@ -1,4 +1,4 @@
-import { desktopAvailable, useLocalAction } from "../common";
+import { desktopAvailable, outcomeUnknown, useLocalAction } from "../common";
 import { Ended, Needs, Recheck, useChange } from "./steps";
 
 /**
@@ -17,7 +17,16 @@ export function RecoveryKey({ first, now }: { first: boolean; now: string }) {
             : "口令要在 Continuo App 或终端里输入，不会经过浏览器。点下面的按钮会给出要运行的那一行。"}
           {first && "新口令只显示一次，请抄下来，和电脑分开放。"}
         </p>
-        <Ended change={change} now={now} />
+        <Ended
+          change={change}
+          now={
+            !outcomeUnknown(change.error)
+              ? now
+              : first
+                ? "还看不出恢复口令有没有建好。如果已经显示过口令，先把它留着，到同步页同步一次再看。"
+                : "还看不出这台电脑有没有加进去。到同步页同步一次再看。"
+          }
+        />
         <div className="actions">
           <Recheck />
           <button

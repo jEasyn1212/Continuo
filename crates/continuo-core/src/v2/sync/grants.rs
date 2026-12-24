@@ -11,6 +11,12 @@ use crate::{
     Result,
 };
 
-pub fn granted(env: &ServiceEnv, lock: &TxLock, target: &str, secret: &str) -> Result<bool> {
-    Ok(inspect(env, lock, target, secret)? == Status::Granted)
+pub fn granted(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    target: &str,
+    entry: &str,
+    secret: &str,
+) -> Result<bool> {
+    Ok(inspect(env, lock, target, entry, secret)? == Status::Granted)
 }

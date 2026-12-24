@@ -42,6 +42,14 @@ impl Lab {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         fs::create_dir_all(home.join(".claude")).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         fs::write(home.join(".claude/CLAUDE.md"), ORIGINAL).unwrap();
         fs::create_dir_all(home.join(".continuo")).unwrap();
         fs::write(home.join(".continuo/sentinel.txt"), b"0.7 data\n").unwrap();
@@ -214,6 +222,7 @@ fn d1_registers_the_batch_two_operations() {
     // freezes the connection and its credential until confirmed, so grants are registered.
     for method in [
         "secret.grant",
+        "secret.revoke",
         "sync.held",
         "sync.decide",
         "sync.undo_apply",
@@ -301,7 +310,7 @@ fn layouts_composition_and_status_come_from_the_approved_library() {
 fn a_hand_edit_is_resolved_only_with_local_confirmation() {
     let lab = Lab::new();
     lab.imported();
-    lab.ok("local.apply", json!({}));
+    lab.confirmed("local.apply", json!({})).unwrap();
     let written = fs::read_to_string(lab.claude_md()).unwrap();
     assert!(written.contains("<!-- continuo:start -->"), "{written}");
     let edited = written.replace(

@@ -11,19 +11,28 @@
 //! | `Pause` | the effect cannot be determined (missing plugin, read-only adapter, parse failure), or a reader cannot be isolated this round | frozen; cannot be confirmed |
 //!
 //! An effect only counts when it belongs to an entry that changed. Effects of entries that did
-//! not change were approved with them. Notes are judged by the adapter's report for each reader
-//! (the same body is plain text in one agent and a dynamic command in another), filtered by
-//! whether the commands and imports in the body actually changed. Skills are judged by the
-//! package diff (`skill_effects`): Markdown paragraphs are text; any other file, execute bit,
-//! dynamic command or frontmatter key beyond `name` and `description` is high risk.
+//! not change were approved with them. Notes and the Markdown files of a skill are judged by
+//! what changed in them, by one rule for every agent: only what is certainly text to all of them
+//! is text (`prose`, and `head` for the settings of a `SKILL.md`). Any other file of a skill and
+//! an execute bit are high risk (`skill_effects`).
 use crate::{
+    v2::adapter::manifest::on_demand_head,
     v2::contract::{
+        display::{bounded, DETAIL_LIMIT},
+        redact::redact,
         sha256_hex, Code, Effect, EffectKind, Effects, EntryKind, ResolvedMcp, SkillFile,
     },
     Result,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod head;
+mod prose;
+use prose::Why;
+#[cfg(test)]
+#[path = "../../../tests/writings/mod.rs"]
+mod writings;
 
 /// `local.toml` `auto_apply`. There is no "everything automatic" mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,15 +146,25 @@ impl std::fmt::Display for EntryKey {
 }
 
 impl EntryKey {
-    /// The entry and where it lands, for a person: `落点 claude-code 的技能「tidy」`.
-    pub fn words(&self) -> String {
+    fn name(&self) -> String {
         let slot = match self.slot {
             Slot::Always => "常驻文字",
             Slot::OnDemand => "按需文字",
             Slot::Skill => "技能",
             Slot::Mcp => " MCP 连接",
         };
-        format!("落点 {} 的{slot}「{}」", self.target, self.id)
+        format!("{slot}「{}」", self.id)
+    }
+
+    /// The entry and where it lands, for a person: `落点 claude-code 的技能「tidy」`.
+    pub fn words(&self) -> String {
+        format!("落点 {} 的{}", self.target, self.name())
+    }
+
+    /// The same for an entry several landings have: `技能「tidy」，落点 2 个：claude-code、codex`.
+    pub fn words_at(&self, targets: &[&str]) -> String {
+        let all = targets.join("、");
+        format!("{}，落点 {} 个：{all}", self.name(), targets.len())
     }
 }
 
@@ -180,21 +199,46 @@ pub enum Reason {
     /// The agent did not say its version this time, so nothing is written for it. The next round
     /// asks again.
     NoAnswer,
+    /// Continuo cannot tell which version the agent of the target has, so nothing is written for
+    /// it. Says nothing about the change itself.
+    VersionUnknown,
+    /// It is a version Continuo does not write for. The same as above.
+    VersionUnsupported,
+    /// The person gave the landing back with a takeover: only they write there. A preview says
+    /// so; a round passes the landing over and holds nothing.
+    GivenBack,
+    /// Nobody applied the landing or took it over on this machine yet. The same as above.
+    NotStarted,
     /// A reader of the active worktree cannot be redirected to the approved copy this round.
     Unisolated,
     /// Another target reads the same physical resource and holds it.
     Shared,
+    /// The notes of a file would change places, and something in one of them would start to act.
+    Order,
     /// An offline or large-batch summary is waiting to be seen (sync.md 「长时间离线后的汇总」).
     Summary,
 }
 
 impl Reason {
+    /// About the version of the agent, not about the change: once the agent says a version
+    /// Continuo writes for, the next round goes on by itself.
+    pub fn of_the_agent(&self) -> bool {
+        matches!(
+            self,
+            Reason::NoAnswer | Reason::VersionUnknown | Reason::VersionUnsupported
+        )
+    }
+
     pub fn class(&self) -> Class {
         match self {
             Reason::Effect {
                 kind: EffectKind::Unknown,
             }
             | Reason::NoAnswer
+            | Reason::VersionUnknown
+            | Reason::VersionUnsupported
+            | Reason::GivenBack
+            | Reason::NotStarted
             | Reason::Unisolated => Class::Pause,
             Reason::HandEdit | Reason::DoubleEdit | Reason::Pinned => Class::Ask,
             Reason::Effect { .. }
@@ -202,6 +246,7 @@ impl Reason {
             | Reason::Layout
             | Reason::NotGranted
             | Reason::Shared
+            | Reason::Order
             | Reason::Summary => Class::Confirm,
         }
     }
@@ -241,52 +286,125 @@ impl Tiers {
     }
 }
 
-/// `` !`…` `` spans and word-initial `@…` tokens of a text: what makes a note body executable
-/// or widen what the agent reads. Same recognition rules as the adapter detectors.
-pub fn note_tokens(text: &str) -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("!`") {
-        let after = &rest[start + 2..];
-        match after.find('`') {
-            Some(end) => {
-                found.insert(format!("!`{}`", &after[..end]));
-                rest = &after[end + 1..];
-            }
-            None => {
-                found.insert(format!("!`{after}"));
-                break;
-            }
-        }
-    }
-    let mut prev: Option<char> = None;
-    for (i, c) in text.char_indices() {
-        let word_start = prev.is_none_or(|p| {
-            p.is_whitespace() || matches!(p, '(' | '[' | '{' | '"' | '\'' | '`' | '<')
-        });
-        if c == '@' && word_start {
-            let token: String = text[i + 1..]
-                .chars()
-                .take_while(|c| {
-                    !c.is_whitespace()
-                        && !matches!(
-                            c,
-                            ')' | ']' | '}' | '"' | '\'' | '`' | ',' | ';' | '<' | '>'
-                        )
-                })
-                .collect();
-            if !token.is_empty() {
-                found.insert(format!("@{token}"));
-            }
-        }
-        prev = Some(c);
-    }
-    found
+/// What of `new` an agent may act on, as [`prose::found`] finds it. `place` names the text for
+/// the person who confirms it.
+fn live_effects(
+    entry: &str,
+    place: &str,
+    path: Option<String>,
+    (old, new): (Option<&str>, &str),
+    followed: bool,
+) -> Effects {
+    let found = prose::found(old, new, followed).into_iter();
+    Effects(
+        found
+            .map(|found| Effect {
+                path: path.clone(),
+                ..live_effect(Some(entry), place, found)
+            })
+            .collect(),
+    )
+    .dedup()
 }
 
-/// Whether the dynamic commands and imports of a note changed between two bodies.
-pub fn note_tokens_changed(old: Option<&str>, new: Option<&str>) -> bool {
-    old.map(note_tokens) != new.map(note_tokens)
+fn live_effect(entry: Option<&str>, place: &str, found: prose::Found) -> Effect {
+    let does = match found.kind {
+        EffectKind::DynamicCommand => "可能会运行命令",
+        _ => "可能会读入别的文件",
+    };
+    let what = match found.why {
+        Why::New if found.lines.contains('\n') => format!("新增或改动的这几行{does}"),
+        Why::New => format!("新增或改动的这一行{does}"),
+        Why::Moved => format!("有一处没改，但前后的写法变了，现在{does}"),
+        Why::LeftOpen => "从这一行起没有收尾，排在后面的文字会换一种读法".to_owned(),
+    };
+    Effect {
+        kind: found.kind,
+        path: None,
+        entry: entry.map(str::to_owned),
+        detail: format!("{place}{what}：{}", quoted(&found.lines)),
+    }
+}
+
+/// Effects of the whole text of a file changing, with notes from the library in it: what stands
+/// before a note decides how it is read, whoever wrote that and whether the note changed or not.
+/// `whose` names the note each line of the new text is from; a line without one is the file's.
+pub(crate) fn file_effects(
+    file: &str,
+    (old, new): (&str, &str),
+    whose: impl FnOnce(&[&str]) -> Vec<Option<String>>,
+) -> Effects {
+    let new = prose::unix(new);
+    let whose = whose(&new.lines().collect::<Vec<_>>());
+    let found = prose::found(Some(old), &new, false).into_iter();
+    let effects = found.map(|found| match whose.get(found.at).cloned().flatten() {
+        Some(id) => live_effect(Some(&id), &format!("文字「{id}」里"), found),
+        None => live_effect(None, &format!("文字「{file}」里"), found),
+    });
+    Effects(effects.collect()).dedup()
+}
+
+/// A piece of an entry as an effect repeats it. Commands and settings can hold a credential.
+fn quoted(text: &str) -> String {
+    bounded(&redact(text), DETAIL_LIMIT)
+}
+
+/// Whether `a` and `b` are about the same lines, whatever text they were found in.
+pub fn same_lines(a: &Effect, b: &Effect) -> bool {
+    let lines = |e: &Effect| e.detail.split_once('：').map(|(_, lines)| lines.to_owned());
+    use EffectKind::{DynamicCommand, ExternalReference, ToolPermission};
+    a.kind == b.kind
+        && matches!(a.kind, DynamicCommand | ExternalReference | ToolPermission)
+        && lines(a) == lines(b)
+}
+
+/// Effects of a note's text changing: the lines it brings that an agent may act on, or the note
+/// going away.
+pub fn note_effects(id: &str, old: Option<&str>, new: Option<&str>) -> Effects {
+    match (old, new) {
+        (Some(_), None) => Effects(vec![Effect {
+            kind: EffectKind::Deletion,
+            path: None,
+            entry: Some(id.to_owned()),
+            detail: format!("移除文字「{id}」"),
+        }]),
+        (_, None) => Effects::none(),
+        // The next note of the same file comes after it.
+        (old, Some(new)) => live_effects(id, &format!("文字「{id}」里"), None, (old, new), true),
+    }
+}
+
+/// Effects of changing when a note is read. For some agents that is the description of a skill,
+/// so it counts like the head of one ([`on_demand_head`]).
+pub fn when_effects(id: &str, old: Option<&str>, new: &str) -> Effects {
+    let old = old.map(|when| on_demand_head(id, when));
+    let changes = head::changes(old.as_deref(), &on_demand_head(id, new));
+    let effects = changes.into_iter().map(|change| Effect {
+        kind: EffectKind::ToolPermission,
+        path: None,
+        entry: Some(id.to_owned()),
+        detail: format!("文字「{id}」什么时候读，{}", quoted(&change)),
+    });
+    Effects(effects.collect())
+}
+
+/// Effects of the text of a Markdown file in a skill changing. Every `SKILL.md` has settings at
+/// its start, wherever it is: some agents list the ones further in as skills of their own.
+pub fn skill_text_effects(id: &str, path: &str, old: Option<&str>, new: &str) -> Effects {
+    let at = Some(format!("{id}/{path}"));
+    let place = format!("技能「{id}」的 {path} ");
+    let mut effects = live_effects(id, &format!("{place}里"), at.clone(), (old, new), false);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name.eq_ignore_ascii_case("SKILL.md") {
+        let changes = head::changes(old, new).into_iter().map(|change| Effect {
+            kind: EffectKind::ToolPermission,
+            path: at.clone(),
+            entry: Some(id.to_owned()),
+            detail: format!("{place}开头的设置{}", quoted(&change)),
+        });
+        effects.0.extend(changes);
+    }
+    effects
 }
 
 /// Side of a package diff, for the byte reader of `skill_effects`.
@@ -301,72 +419,6 @@ fn markdown(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-/// The frontmatter of a SKILL.md as far as it matters for risk.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Head {
-    /// No frontmatter, or one with nothing beyond `name` and `description`.
-    Plain,
-    /// Every other line of the frontmatter, in order.
-    Keys(String),
-    /// Opens frontmatter that never closes. Readers differ on what that means, so moving to
-    /// or from it is a permission change; between two unclosed heads only the key lines count
-    /// (top-level `key:` lines other than `name` and `description`, with their nested lines),
-    /// so editing the prose under it is not (review B N4).
-    Unclosed(String),
-    /// Starts like frontmatter but cannot be read as one: treated as a permission change.
-    Unreadable,
-}
-
-/// Frontmatter lines except `name` and `description`. A byte order mark is dropped and line
-/// endings are normalized first, so a CRLF or BOM file is read like any other (an agent that
-/// accepts them would honour its keys).
-fn skill_head(text: &str) -> Head {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    if !text.starts_with("---") {
-        return Head::Plain;
-    }
-    let mut lines = text.split('\n');
-    if lines.next().map(str::trim_end) != Some("---") {
-        return Head::Unreadable;
-    }
-    let mut kept: Vec<&str> = Vec::new();
-    // Only key blocks: what a reader that takes an unclosed head to the end of the file sees.
-    let mut keys: Vec<&str> = Vec::new();
-    let mut skipping = false;
-    let mut block = false;
-    let mut closed = false;
-    for line in lines {
-        if line.trim_end() == "---" {
-            closed = true;
-            break;
-        }
-        let nested = line.starts_with([' ', '\t', '-']);
-        if !nested && line.contains(':') {
-            let key = line.split(':').next().unwrap_or_default().trim();
-            skipping = key == "name" || key == "description";
-            block = true;
-        } else if !nested && !line.trim().is_empty() {
-            block = false;
-        }
-        if !skipping {
-            kept.push(line);
-            if block {
-                keys.push(line);
-            }
-        }
-    }
-    if !closed {
-        return Head::Unclosed(keys.join("\n"));
-    }
-    let kept = kept.join("\n");
-    if kept.trim().is_empty() {
-        Head::Plain
-    } else {
-        Head::Keys(kept)
-    }
-}
-
 /// Effects of changing a skill package from `old` to `new` (either may be absent). `read`
 /// returns the bytes of a package file on one side; it is only asked for Markdown files.
 pub fn skill_effects(
@@ -377,11 +429,11 @@ pub fn skill_effects(
 ) -> Result<Effects> {
     let mut effects = Effects::none();
     let at = |path: &str| Some(format!("{id}/{path}"));
-    let entry = |kind, path: &str, detail: &str| Effect {
+    let entry = |kind, path: &str, detail: String| Effect {
         kind,
         path: at(path),
         entry: Some(id.to_owned()),
-        detail: detail.to_owned(),
+        detail,
     };
     let Some(new) = new else {
         if old.is_some() {
@@ -389,7 +441,7 @@ pub fn skill_effects(
                 kind: EffectKind::Deletion,
                 path: None,
                 entry: Some(id.to_owned()),
-                detail: "移除装好的技能".into(),
+                detail: format!("移除装好的技能「{id}」"),
             });
         }
         return Ok(effects);
@@ -405,13 +457,15 @@ pub fn skill_effects(
             effects.0.push(entry(
                 EffectKind::ExecutableContent,
                 path,
-                "从技能里删掉脚本、程序或其他非文字文件",
+                format!("从技能「{id}」里删掉脚本、程序或其他非文字文件 {path}"),
             ));
         }
         if !next.contains_key(path) && before.executable {
-            effects
-                .0
-                .push(entry(EffectKind::ExecutableBit, path, "删掉一个可执行文件"));
+            effects.0.push(entry(
+                EffectKind::ExecutableBit,
+                path,
+                format!("从技能「{id}」里删掉可执行文件 {path}"),
+            ));
         }
     }
     for (path, file) in &next {
@@ -427,60 +481,49 @@ pub fn skill_effects(
             effects.0.push(entry(
                 EffectKind::ExecutableBit,
                 path,
-                "可执行标记是新加的或变了",
+                match file.executable {
+                    true => format!("技能「{id}」的 {path} 变成可执行"),
+                    false => format!("技能「{id}」的 {path} 不再是可执行文件"),
+                },
             ));
         }
-        if file.executable || !markdown(path) {
-            effects.0.push(entry(
+        let not_text = || {
+            entry(
                 EffectKind::ExecutableContent,
                 path,
-                "新增或改动了脚本、程序或其他非文字文件",
-            ));
+                format!("技能「{id}」新增或改动了脚本、程序或其他非文字文件 {path}"),
+            )
+        };
+        let text = markdown(path);
+        if file.executable || !text {
+            effects.0.push(not_text());
+        }
+        if !text {
             continue;
         }
-        let new_text = read(Side::Desired, path)?
-            .and_then(|b| String::from_utf8(b).ok())
-            .ok_or_else(|| Code::PlanChanged.err("a skill file changed while it was compared"))?;
-        if sha256_hex(new_text.as_bytes()) != file.sha256 {
+        let new_bytes = read(Side::Desired, path)?.unwrap_or_default();
+        if sha256_hex(&new_bytes) != file.sha256 {
             return Err(Code::PlanChanged.err("a skill file changed while it was compared"));
         }
-        let old_text = match before {
+        let Ok(new_text) = std::str::from_utf8(&new_bytes) else {
+            if !file.executable {
+                effects.0.push(not_text());
+            }
+            continue;
+        };
+        let old_bytes = match before {
             Some(b) => {
-                let text = read(Side::Approved, path)?
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .ok_or_else(|| Code::PlanChanged.err("the approved skill is unavailable"))?;
-                if sha256_hex(text.as_bytes()) != b.sha256 {
+                let bytes = read(Side::Approved, path)?.unwrap_or_default();
+                if sha256_hex(&bytes) != b.sha256 {
                     return Err(Code::PlanChanged.err("the approved skill is unavailable"));
                 }
-                Some(text)
+                Some(bytes)
             }
             None => None,
         };
-        if note_tokens_changed(old_text.as_deref(), Some(&new_text))
-            && !note_tokens(&new_text).is_empty()
-        {
-            effects.0.push(entry(
-                EffectKind::DynamicCommand,
-                path,
-                "技能文字里新增或改动了会运行的命令、引用的文件",
-            ));
-        }
-        if path.eq_ignore_ascii_case("SKILL.md") {
-            let old_head = old_text.as_deref().map(skill_head);
-            let new_head = skill_head(&new_text);
-            let changed = match (&old_head, &new_head) {
-                (_, Head::Unreadable) => true,
-                (None, head) => *head != Head::Plain,
-                (Some(old), new) => old != new,
-            };
-            if changed {
-                effects.0.push(entry(
-                    EffectKind::ToolPermission,
-                    path,
-                    "SKILL.md 开头除名字和说明外的设置变了",
-                ));
-            }
-        }
+        let old_text = old_bytes.as_deref();
+        let old_text = old_text.and_then(|bytes| std::str::from_utf8(bytes).ok());
+        effects.extend(skill_text_effects(id, path, old_text, new_text));
     }
     Ok(effects)
 }
@@ -565,7 +608,10 @@ fn walk_strings(value: &serde_json::Value, f: &mut dyn FnMut(&str)) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        writings::{Asks, Writing, BODIES, HEADS, ORDINARY, REFERENCES},
+        *,
+    };
 
     fn file(path: &str, text: &str, executable: bool) -> SkillFile {
         SkillFile {
@@ -620,25 +666,217 @@ mod tests {
         assert_eq!(t.class(&k), Class::Pause);
     }
 
-    #[test]
-    fn note_tokens_only_change_when_commands_or_imports_change() {
-        assert!(note_tokens("plain text, mail a@b.c").is_empty());
-        assert_eq!(
-            note_tokens("run !`date` then read @docs/a.md"),
-            ["!`date`", "@docs/a.md"]
-                .into_iter()
-                .map(String::from)
-                .collect()
-        );
-        assert!(!note_tokens_changed(
-            Some("Keep !`date`.\nOld para."),
-            Some("Keep !`date`.\nNew para.")
-        ));
-        assert!(note_tokens_changed(Some("Keep."), Some("Keep !`id`.")));
-        assert!(note_tokens_changed(Some("!`a`"), Some("!`b`")));
+    fn said(old: &str, new: Option<&str>) -> Vec<String> {
+        let effects = note_effects("paper", Some(old), new).0;
+        effects.into_iter().map(|e| e.detail).collect()
     }
 
-    /// Effects of replacing SKILL.md `old` with `new` (nothing else in the package).
+    /// Kinds of what replacing the text of a skill's Markdown file asks about, each once.
+    fn text_kinds(path: &str, old: Option<&str>, new: &str) -> BTreeSet<EffectKind> {
+        let effects = skill_text_effects("paper", path, old, new);
+        kinds(&effects).into_iter().collect()
+    }
+
+    #[test]
+    fn a_note_asks_about_the_whole_line_and_says_which() {
+        assert_eq!(
+            said("Mail a@b.c.", Some("Mail a@b.c, use foo@1.2!")),
+            [""; 0]
+        );
+        assert_eq!(
+            said("Keep !`date`.\n\nOld.", Some("Keep !`date`.\n\nNew.")),
+            [""; 0]
+        );
+        assert_eq!(
+            said("Keep.", Some("Keep.\nFirst !`date`.\nSee @~/a.md.")),
+            [
+                "文字「paper」里新增或改动的这一行可能会运行命令：First !`date`.",
+                "文字「paper」里新增或改动的这一行可能会读入别的文件：See @~/a.md."
+            ]
+        );
+        assert_eq!(
+            said("", Some("```!\ndate\n```")),
+            ["文字「paper」里新增或改动的这几行可能会运行命令：```!\\ndate\\n```"]
+        );
+        // One word of the line is enough; fewer of them are not asked about.
+        assert_eq!(said("First !`date`.", Some("Then !`date`.")).len(), 1);
+        assert_eq!(said("!`a`\n!`b`\n@~/c.md\n", Some("!`b`\n")), [""; 0]);
+        assert_eq!(said("!`a`\n", Some("!`a`\n!`a`\n")).len(), 1);
+        assert_eq!(said("!`a`", None), ["移除文字「paper」"]);
+        // A command is shown as it is, a credential in it is not.
+        let token = format!("ghp_{}", "a1".repeat(18));
+        let shown = said("", Some(&format!("!`paper login {token}`")));
+        assert!(shown[0].contains("paper login") && !shown[0].contains(&token));
+    }
+
+    #[test]
+    fn a_line_that_starts_to_count_is_asked_about_though_it_is_the_same() {
+        let moved = "文字「paper」里有一处没改，但前后的写法变了，现在可能会读入别的文件：";
+        for (old, new) in [
+            // Out of a code block, a comment, indented code, code that spans lines, a tag.
+            ("```sh\n@~/a.md\n```", "@~/a.md\n"),
+            ("```sh\n@~/a.md\n```", "```sh\n```\n@~/a.md\n"),
+            ("````\n```\n@~/a.md\n````", "````\n```\n````\n@~/a.md\n"),
+            ("<!--\n@~/a.md\n-->", "@~/a.md\n-->"),
+            ("a\n\n    @~/a.md", "a\n    @~/a.md"),
+            ("a\n\n    @~/a.md", "- a\n\n    @~/a.md"),
+            ("Use `a\n@~/a.md\nb`.", "Use a\n@~/a.md\nb`."),
+            ("<div>\n@~/a.md\n</div>", "\n@~/a.md\n</div>"),
+            // The rest of the paragraph makes the line a cell, or bold.
+            ("|a|b|\n|@~/a.md|c|", "|a|b|\n|-|-|\n|@~/a.md|c|"),
+            ("*@~/a.md\nb", "*@~/a.md\nb*"),
+            // Nothing is certain below this.
+            (
+                "- a\n  ```\n@~/a.md\n  ```",
+                "- a\n  ```\n  ```\n@~/a.md\n  ```",
+            ),
+            ("a <!-- b\n\n@~/a.md\n", "a <!-- b -->\n\n@~/a.md\n"),
+        ] {
+            let said = said(old, Some(new));
+            assert!(
+                said.contains(&format!("{moved}{}", line(new))),
+                "{new:?}: {said:?}"
+            );
+        }
+        fn line(text: &str) -> &str {
+            text.lines().find(|l| l.contains('@')).unwrap()
+        }
+        // The first command ends in the second, which only runs without it.
+        assert_eq!(
+            said("Use !` here.\n\n!`date`", Some("\n!`date`")),
+            ["文字「paper」里新增或改动的这一行可能会运行命令：!`date`"]
+        );
+        // What comes after the note in the same file would be read as code.
+        assert_eq!(
+            said("a", Some("a\n```sh\nb")),
+            ["文字「paper」里从这一行起没有收尾，排在后面的文字会换一种读法：```sh"]
+        );
+        // What is around it can change as long as everybody reads the line the same.
+        for (old, new) in [
+            (
+                "a\n\n@~/a.md",
+                "```sh\nb\n```\n\n- c `d`\n\n@~/a.md\n\n<!-- e -->",
+            ),
+            (
+                "a\n```py\n@b.c\n```",
+                "d `e`\n\n- f\n\n```py\ng\n@b.c\n```\n",
+            ),
+            ("a\n@~/a.md\nb", "c\n@~/a.md\nd, `e`"),
+        ] {
+            assert_eq!(said(old, Some(new)), [""; 0], "{new:?}");
+        }
+    }
+
+    /// Every way of writing it in [`writings`], in a note and in each place of a skill.
+    #[test]
+    fn everything_an_agent_may_act_on_is_asked_about_however_it_is_written() {
+        let kind = |w: &Writing| match w.asks {
+            Asks::Nothing => None,
+            Asks::Runs => Some(EffectKind::DynamicCommand),
+            Asks::Reads => Some(EffectKind::ExternalReference),
+            Asks::Settings => Some(EffectKind::ToolPermission),
+        };
+        let expected = |w: &Writing| kind(w).into_iter().collect::<BTreeSet<_>>();
+        for w in REFERENCES.iter().chain(&BODIES) {
+            assert!(!w.acts || w.asks != Asks::Nothing, "{}", w.name);
+            let (one, two) = (w.with("paper.md"), w.with("other.md"));
+            for path in ["SKILL.md", "more/notes.md"] {
+                let asked = |old, new: &str| text_kinds(path, old, new);
+                assert_eq!(asked(None, &one), expected(w), "{}", w.name);
+                assert_eq!(asked(Some("Plain."), &one), expected(w), "{}", w.name);
+                assert_eq!(asked(Some(&one), &two), expected(w), "{}", w.name);
+                assert!(asked(Some(&one), "Plain.").is_empty(), "{}", w.name);
+                let (once, twice) = (format!("Once.\n\n{one}"), format!("Twice.\n\n{one}"));
+                assert!(asked(Some(&once), &twice).is_empty(), "{}", w.name);
+            }
+            let note = |old, new| kinds(&note_effects("paper", old, Some(new)));
+            let asked: BTreeSet<_> = note(None, &one).into_iter().collect();
+            assert_eq!(asked, expected(w), "{}", w.name);
+            assert!(note(Some(&one), &one).is_empty());
+        }
+        for w in HEADS.iter().chain(&ORDINARY) {
+            assert!(!w.acts || w.asks == Asks::Settings, "{}", w.name);
+            let text = w.with("disable-model-invocation: true");
+            for path in ["SKILL.md", "skill.md", "more/inner/SKILL.md"] {
+                assert_eq!(text_kinds(path, None, &text), expected(w), "{}", w.name);
+                let plain = "---\nname: w\ndescription: D.\n---\nB\n";
+                let asked = text_kinds(path, Some(plain), &text);
+                assert_eq!(asked, expected(w), "{}", w.name);
+                let asked = text_kinds(path, Some(&text), plain);
+                assert_eq!(asked, expected(w), "{}", w.name);
+            }
+            assert!(
+                text_kinds("more/notes.md", None, &text).is_empty(),
+                "{}",
+                w.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_head_says_what_it_sets_and_which_line_is_in_doubt() {
+        let said = |old: Option<&str>, new: &str| -> Vec<String> {
+            let effects = skill_text_effects("paper", "SKILL.md", old, new).0;
+            effects.into_iter().map(|e| e.detail).collect()
+        };
+        let head = |settings: &str| format!("---\nname: paper\n{settings}---\nFold.\n");
+        let old = head("description: D.\nlicense: MIT\nallowed-tools: Read\n");
+        let new = head("description: E.\nallowed-tools:\n  - Bash(*)\nmodel: x\n");
+        assert_eq!(
+            said(Some(&old), &new),
+            [
+                "技能「paper」的 SKILL.md 开头的设置新增或改成：allowed-tools:\\n  - Bash(*)",
+                "技能「paper」的 SKILL.md 开头的设置新增或改成：model: x",
+                "技能「paper」的 SKILL.md 开头的设置去掉了：license: MIT",
+            ]
+        );
+        let odd = head("description: Use when: folding\nmodel: x\n");
+        assert_eq!(
+            said(Some(&new), &odd),
+            [
+                "技能「paper」的 SKILL.md 开头的设置写法各家可能读得不一样，按改了权限处理：description: Use when: folding",
+                "技能「paper」的 SKILL.md 开头的设置去掉了：allowed-tools:\\n  - Bash(*)",
+            ]
+        );
+        assert_eq!(
+            said(Some(&head("description: a --- b\n")), &head("description: a\n")),
+            ["技能「paper」的 SKILL.md 开头的设置原来的写法各家可能读得不一样，按改了权限处理：description: a --- b"]
+        );
+        // Other settings stay, only the words change.
+        let more = "license: MIT\nmetadata:\n  a: b\n";
+        let was = head(&format!("description: D.\n{more}"));
+        let now = head(&format!("description: |\n  E: e\n  - f\n{more}# g\n\n"));
+        assert_eq!(said(Some(&was), &now), [""; 0]);
+        // Behind something else some see no head at all: what it sets is off.
+        assert_eq!(said(Some(&was), &format!("\n{was}")).len(), 1);
+        assert_eq!(
+            said(
+                Some(&head("description: D.\n")),
+                &format!("\n{}", head("description: E.\n"))
+            ),
+            [""; 0]
+        );
+    }
+
+    /// When a note is read is the description of a skill to some.
+    #[test]
+    fn when_a_note_is_read_counts_like_a_head() {
+        assert!(when_effects("steps", None, "you \"fold\": a # b").is_empty());
+        for odd in ["a --- b", "a\u{2028}b", "a\tb"] {
+            assert_eq!(
+                kinds(&when_effects("steps", Some("a"), odd)),
+                [EffectKind::ToolPermission]
+            );
+        }
+        assert_eq!(
+            when_effects("steps", None, "a\nallowed-tools: Bash\n---\n")
+                .0
+                .len(),
+            2
+        );
+    }
+
+    /// Kinds of effects of replacing SKILL.md `old` with `new` (nothing else in the package).
     fn skill_md_effects(old: &str, new: &str) -> Vec<EffectKind> {
         let before = vec![file("SKILL.md", old, false)];
         let after = vec![file("SKILL.md", new, false)];
@@ -648,7 +886,9 @@ mod tests {
                 Side::Desired => new.as_bytes().to_vec(),
             }))
         };
-        kinds(&skill_effects("paper", Some(&before), Some(&after), &mut read).unwrap())
+        let effects = skill_effects("paper", Some(&before), Some(&after), &mut read).unwrap();
+        let kinds: BTreeSet<_> = kinds(&effects).into_iter().collect();
+        kinds.into_iter().collect()
     }
 
     /// Review B M6: a CRLF or BOM SKILL.md is read like any other, so a permission key added
@@ -705,29 +945,111 @@ mod tests {
         );
     }
 
-    /// Review B N4: under a head that never closes, editing the prose is text; a key line
-    /// added, changed or moved anywhere below it, and closing or opening the head, is not.
+    /// A head that YAML readers disagree on, or cannot read, is a permission change whatever is
+    /// edited: which settings it holds is not known.
     #[test]
-    fn prose_under_an_unclosed_head_is_text_but_its_keys_are_not() {
-        let open = "---\nname: paper\ndescription: fold\nallowed-tools: Read\n\nFold once.\n";
-        for prose in [
-            "---\nname: paper\ndescription: fold\nallowed-tools: Read\n\nFold twice.\n",
-            "---\nname: paper\ndescription: fold it\nallowed-tools: Read\n\nFold once.\n",
-            "---\nname: paper\ndescription: fold\nallowed-tools: Read\n\nFold once.\nThen crease.\n",
+    fn a_head_readers_disagree_on_is_always_a_permission_change() {
+        let with = |settings: &str, body: &str| {
+            format!("---\nname: paper\ndescription: fold\n{settings}---\nFold {body}.\n")
+        };
+        for odd in [
+            // One line to most readers, two to YAML 1.1.
+            "license: MIT\u{2028}allowed-tools: Bash\n",
+            "license: MIT\u{2029}allowed-tools: Bash\n",
+            "license: MIT\u{85}allowed-tools: Bash\n",
+            // A key twice, here and further in.
+            "allowed-tools: Read\nallowed-tools: Bash\n",
+            "metadata:\n  a: 1\n  a: 2\n",
+            "metadata: &m {a: 1}\n<<: *m\n",
+            "base: &m {a: 1}\nmetadata:\n  <<: *m\n",
+            "license: !mine MIT\n",
+            "license: !!python/name:os.system MIT\n",
+            "license: !<tag:example.org,2000:x> MIT\n",
+            // Not YAML, two documents, not settings.
+            "allowed-tools: [Bash\n",
+            "...\nallowed-tools: Bash\n",
         ] {
-            assert_eq!(skill_md_effects(open, prose), [], "{prose:?}");
+            let (once, twice) = (with(odd, "once"), with(odd, "twice"));
+            for (old, new) in [
+                (with("", "once"), &once),
+                (once.clone(), &twice),
+                (once.clone(), &with("", "once")),
+            ] {
+                assert_eq!(
+                    skill_md_effects(&old, new),
+                    [EffectKind::ToolPermission],
+                    "{odd:?}"
+                );
+            }
         }
-        for keys in [
-            "---\nname: paper\ndescription: fold\nallowed-tools: Bash\n\nFold once.\n",
+        for hidden in ['\u{85}', '\u{2028}', '\u{2029}'] {
+            for key in ["name", "description"] {
+                let old = with("", "once");
+                let new = old.replace(
+                    &format!("{key}: "),
+                    &format!("{key}: a{hidden}allowed-tools: Bash "),
+                );
+                assert_ne!(old, new);
+                assert_eq!(skill_md_effects(&old, &new), [EffectKind::ToolPermission]);
+                // Also when nothing that looks like a setting follows it.
+                let new = old.replace(&format!("{key}: "), &format!("{key}: a{hidden}"));
+                assert_eq!(skill_md_effects(&old, &new), [EffectKind::ToolPermission]);
+            }
+            // Under the head it is text like any other.
+            let below = with("", &format!("once{hidden}allowed-tools: Bash"));
+            assert!(skill_md_effects(&with("", "once"), &below).is_empty());
+        }
+        // The value of a setting that is an alias is on a line that may otherwise change.
+        let alias = |tool: &str| {
+            format!("---\nname: paper\ndescription: &d {tool}\nallowed-tools: *d\n---\nFold.\n")
+        };
+        assert_eq!(
+            skill_md_effects(&alias("Read"), &alias("Bash")),
+            [EffectKind::ToolPermission]
+        );
+    }
+
+    /// What stands before the head does not hide it, and neither does how its lines end. Where
+    /// readers take it the same nothing is asked.
+    #[test]
+    fn a_head_is_found_however_it_is_written() {
+        let old = "---\nname: paper\ndescription: fold\n---\nFold.\n";
+        let new = "---\nname: paper\ndescription: fold\nallowed-tools: Bash\n---\nFold.\n";
+        for (from, to, same) in [
+            ("\n", "\r\n", true),
+            ("fold\n", "fold\r\n", true),
+            ("\n", "\r", false),
+            ("fold\n", "fold\r", false),
+            ("---\n", "---  \t\n", false),
+        ] {
+            for before in ["", "\u{feff}", " ", "\n", "\u{feff}\n ", "\u{2028}"] {
+                let written = |text: &str| format!("{before}{}", text.replace(from, to));
+                assert_eq!(
+                    skill_md_effects(old, &written(new)),
+                    [EffectKind::ToolPermission],
+                    "{before:?} {to:?}"
+                );
+                let asked = skill_md_effects(old, &written(old));
+                assert_eq!(asked.is_empty(), same, "{before:?} {to:?}");
+            }
+        }
+    }
+
+    /// Where a head that never closes ends is up to the reader, so any line below it may be one
+    /// of its settings.
+    #[test]
+    fn anything_under_an_unclosed_head_is_asked_about() {
+        let open = "---\nname: paper\ndescription: fold\nallowed-tools: Read\n\nFold once.\n";
+        for new in [
+            "---\nname: paper\ndescription: fold\nallowed-tools: Read\n\nFold twice.\n",
             "---\nname: paper\ndescription: fold\nallowed-tools: Read\n\nFold once.\nmodel: x\n",
-            "---\nname: paper\ndescription: fold\nallowed-tools: Read\n  - Bash\n\nFold once.\n",
             "---\nname: paper\ndescription: fold\nallowed-tools: Read\n---\nFold once.\n",
             "Fold once.\n",
         ] {
             assert_eq!(
-                skill_md_effects(open, keys),
+                skill_md_effects(open, new),
                 [EffectKind::ToolPermission],
-                "{keys:?}"
+                "{new:?}"
             );
         }
     }
@@ -787,6 +1109,19 @@ mod tests {
         assert_eq!(
             kinds(&skill_effects("paper", Some(&old), Some(&perm), &mut read_perm).unwrap()),
             [EffectKind::ToolPermission]
+        );
+        // An execute bit does not keep quiet what else is in it.
+        let runs = vec![
+            file("SKILL.md", &tools, true),
+            file("tool.sh", "echo a\n", true),
+        ];
+        assert_eq!(
+            kinds(&skill_effects("paper", Some(&old), Some(&runs), &mut read_perm).unwrap()),
+            [
+                EffectKind::ExecutableBit,
+                EffectKind::ExecutableContent,
+                EffectKind::ToolPermission
+            ]
         );
         let described = format!("---\nname: paper\ndescription: fold well\n---\nFold once.\n");
         let desc = vec![

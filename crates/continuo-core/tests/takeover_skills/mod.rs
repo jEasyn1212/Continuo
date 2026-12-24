@@ -186,8 +186,10 @@ fn imported_skill_directories_are_taken_over_settled_and_given_back() {
             })
         };
     assert!(has("deletion", &place) && has("external_reference", &place));
-    assert!(has("executable_content", &place.join("scripts/run.sh")));
-    assert!(has("executable_content", &copy.join("scripts/run.sh")));
+    // Once by the skill it is in, wherever that goes.
+    let script = "技能「guide」新增或改动了脚本、程序或其他非文字文件 scripts/run.sh";
+    let said = preview["effects"].as_array().unwrap().iter();
+    assert_eq!(said.filter(|e| e["detail"] == script).count(), 1);
     assert!(has("deletion", &category));
     assert_eq!(a.agents(), before);
     a.deny("local.takeover", json!({"plan": preview["plan"]}));
@@ -283,6 +285,9 @@ impl Device {
         }
         let git = |args: &[&str]| Git::default().run(&kit, args, None).unwrap();
         git(&["init", "--template=", "-b", "main"]);
+        // Git 2.47 and later goes on tidying in the background after a commit, with lock files
+        // that come and go while this folder is compared.
+        git(&["config", "maintenance.auto", "false"]);
         let from = "https://source.invalid/art/paper-kit.git";
         git(&["remote", "add", "origin", from]);
         git(&["add", "--", "."]);
@@ -526,4 +531,35 @@ fn an_import_names_the_linked_directory_it_will_not_read_through() {
     fs::rename(a.at(".codex"), a.at("elsewhere/codex")).unwrap();
     std::os::unix::fs::symlink(a.at("elsewhere/codex"), a.at(".codex")).unwrap();
     refused(batch("codex", "~/.codex"), "~/.codex");
+}
+
+/// A link to a directory with a part Codex keeps to itself (`skills/.system`): that part is not
+/// read, not even to find out that it is what the library has.
+#[test]
+fn what_an_agent_keeps_to_itself_is_not_read_through_a_link() {
+    let a = Device::with_agents();
+    let (place, shelf) = (a.at(".claude/skills/guide"), a.at(".codex/skills"));
+    fs::create_dir_all(&place).unwrap();
+    fs::write(place.join("SKILL.md"), GUIDE).unwrap();
+    a.import_all(&[]);
+    fs::remove_dir_all(&place).unwrap();
+    fs::create_dir_all(&shelf).unwrap();
+    fs::write(shelf.join("SKILL.md"), GUIDE).unwrap();
+    symlink(&shelf, &place).unwrap();
+    let preview = |a: &Device| a.call("local.takeover_preview", json!({})).unwrap();
+    let same = preview(&a);
+    assert_eq!(same["ready"], true, "{:#}", same["blockers"]);
+
+    a.reviewed("skills/guide/.system/card.md", CARD);
+    fs::create_dir(shelf.join(".system")).unwrap();
+    fs::write(shelf.join(".system/card.md"), CARD).unwrap();
+    let before = a.agents();
+    let kept = preview(&a);
+    assert_eq!(kept["ready"], false, "{kept:#}");
+    let blockers = kept["blockers"].as_array().unwrap();
+    assert_eq!(blockers.len(), 1, "{blockers:#?}");
+    assert_eq!(blockers[0]["kind"], "unverified_link");
+    assert_eq!(blockers[0]["path"], json!(place));
+    assert_eq!(blockers[0]["behind"], "different");
+    assert_eq!(a.agents(), before);
 }

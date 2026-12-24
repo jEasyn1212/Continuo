@@ -170,6 +170,28 @@ export function onChecked(listener: () => void): () => void {
   return () => window.removeEventListener("continuo:checked", listener);
 }
 
+export interface LastCheck {
+  /** Seconds since 1970. */
+  at: number;
+  error: ServiceError | null;
+}
+/** App only: how the look the App last took by itself ended; `null` before the first one. */
+export async function lastCheck(): Promise<LastCheck | null> {
+  if (!desktopAvailable) return null;
+  const last = await invoke<{ at: number; error: Failure | null } | null>(
+    "last_check",
+  );
+  const error = last?.error;
+  return (
+    last && {
+      at: last.at,
+      error: error
+        ? new ServiceError(error.code, error.message, error.details, "sync.run")
+        : null,
+    }
+  );
+}
+
 async function send<T>(
   command: "api_call" | "api_confirm",
   method: Method,
@@ -212,7 +234,9 @@ function unwrap<T>(method: Method, result: Envelope<T>): T {
     code: "service_unavailable",
     message: "no error body",
   };
-  if (code !== "needs_local_confirmation")
+  // Nothing to confirm right now: the system verification is paused (`describeError` says why).
+  const paused = String(details.reason).startsWith("owner_");
+  if (code !== "needs_local_confirmation" || paused)
     throw new ServiceError(code, message, details, method);
   const binding = String(details.binding ?? "");
   throw new NeedsLocalConfirmation({

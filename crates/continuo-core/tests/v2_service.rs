@@ -154,6 +154,14 @@ impl Lab {
         let home = tmp.path().join("home");
         let claude = home.join(".claude");
         fs::create_dir_all(&claude).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         fs::write(claude.join("CLAUDE.md"), instructions).unwrap();
         fs::create_dir_all(home.join(".continuo")).unwrap();
         fs::write(home.join(".continuo/sentinel.txt"), b"0.7 data\n").unwrap();
@@ -180,6 +188,14 @@ impl Lab {
     fn ok(&self, method: &str, params: Value) -> Value {
         self.call(method, params)
             .unwrap_or_else(|e| panic!("{method}: {e} {:?}", e.details))
+    }
+
+    /// The first apply of a landing is confirmed also for plain text: it starts the automatic
+    /// writes there.
+    fn first_apply(&self) -> Value {
+        self.fail("local.apply", json!({}), "needs_local_confirmation");
+        self.confirmed("local.apply", json!({}))
+            .unwrap_or_else(|e| panic!("local.apply: {e} {:?}", e.details))
     }
 
     fn fail(&self, method: &str, params: Value, code: &str) -> Error {
@@ -313,7 +329,7 @@ fn unreviewed_worktree_changes_never_reach_a_native_file() {
     lab.fail("local.plan", json!({}), "blocked");
     fs::remove_file(lab.library().join("notes/claude-code-instructions.md.age")).unwrap();
 
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     lab.sentinel_intact();
 }
 
@@ -368,7 +384,7 @@ fn hand_edits_inside_a_managed_block_are_never_overwritten() {
             .any(|s| s.as_str().unwrap().contains("原文仍在，接管前会出现重复")),
         "{steps:?}"
     );
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     let written = fs::read_to_string(lab.claude_md()).unwrap();
 
     // Edits outside the block (a CRLF preface, a suffix without a newline) are kept.
@@ -405,7 +421,7 @@ fn a_managed_block_this_machine_has_no_record_of_is_not_taken_over() {
     let lab = Lab::new(ORIGINAL);
     lab.init();
     lab.import();
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     let written = fs::read(lab.claude_md()).unwrap();
     // The file carries a managed block, but this machine holds no receipt for it. The
     // effective ledger is no longer the one the newest receipt wrote, so C4 refuses first.
@@ -423,7 +439,7 @@ fn removing_the_last_reference_is_a_deletion_that_waits_for_confirmation() {
     let lab = Lab::new(ORIGINAL);
     lab.init();
     lab.import();
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     // An ordinary reviewed edit of the note: plain text, applied without confirmation.
     lab.reviewed_edit(
         NOTE,
@@ -642,7 +658,7 @@ fn a_rendered_file_this_machine_cannot_read_back_is_never_written() {
     let lab = Lab::new(&sized(small));
     lab.init();
     lab.import();
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     // Original kept outside plus the block around the same text: twice the note, plus markers.
     let overhead = fs::metadata(lab.claude_md()).unwrap().len() as usize - 2 * small;
     assert_eq!(lab.ok("local.apply", json!({}))["writes"], 0);
@@ -728,12 +744,13 @@ fn an_untracked_neighbour_does_not_break_an_import_or_get_published() {
 
 const PENDING: &str = "state/import/pending.toml";
 
-/// A real interruption after the commit: the approved-root record cannot be written (a
-/// directory stands where the effective ledger goes), so the import stops at stage `local`
-/// with `main` and the worktree at the new commit and no `local.toml`. Returns the preview
-/// digest and the commit; the obstacle is gone afterwards.
+/// A real interruption after the commit: a directory stands where the effective ledger goes, so
+/// nobody can say what approved connections would load from the new version, and the import stops
+/// before the worktree moves. `main` is at the new commit, the worktree is not, and there is no
+/// `local.toml`. Returns the preview digest and the commit; the obstacle is gone afterwards.
 fn interrupted_import(lab: &Lab) -> (String, String) {
     lab.init_with_remote();
+    let worktree = lab.worktree_head();
     let obstacle = lab.config().join("effective.json");
     fs::create_dir_all(&obstacle).unwrap();
     let preview = lab.ok(
@@ -748,9 +765,10 @@ fn interrupted_import(lab: &Lab) -> (String, String) {
         "external_change",
     );
     let details = e.details.unwrap();
-    assert_eq!(details["stage"], "local");
+    assert_eq!(details["stage"], "checkout");
     let commit = details["commit"].as_str().unwrap().to_owned();
     assert_eq!(lab.head(), commit);
+    assert_eq!(lab.worktree_head(), worktree);
     assert!(!lab.config().join("local.toml").exists());
     assert!(lab.config().join(PENDING).is_file());
     fs::remove_dir(&obstacle).unwrap();
@@ -778,6 +796,7 @@ fn an_interrupted_import_is_finished_by_the_request_that_started_it() {
         json!({"agent": "claude-code", "root": "~/.claude", "preview": digest}),
     );
     assert_eq!(finished["commit"], commit.as_str());
+    assert_eq!(lab.worktree_head(), commit);
     assert!(lab.config().join("local.toml").is_file());
     assert!(lab.config().join("effective.json").is_file());
     assert!(!lab.config().join(PENDING).exists());
@@ -793,6 +812,7 @@ fn an_interrupted_import_is_finished_by_the_request_that_started_it() {
 fn another_root_or_digest_never_finishes_an_interrupted_import() {
     let lab = Lab::new(ORIGINAL);
     let (digest, commit) = interrupted_import(&lab);
+    let worktree = lab.worktree_head();
     let second = lab.home.join(".second");
     fs::create_dir_all(&second).unwrap();
     fs::write(second.join("CLAUDE.md"), b"# Second\n\nDifferent rules.\n").unwrap();
@@ -809,7 +829,7 @@ fn another_root_or_digest_never_finishes_an_interrupted_import() {
         assert_eq!(details["root"], "~/.claude", "{params}");
         assert_eq!(details["digest"], digest.as_str(), "{params}");
         assert_eq!(lab.head(), commit, "{params}");
-        assert_eq!(lab.worktree_head(), commit, "{params}");
+        assert_eq!(lab.worktree_head(), worktree, "{params}");
         assert!(!lab.config().join("local.toml").exists(), "{params}");
         assert!(!lab.config().join("effective.json").exists(), "{params}");
         assert_eq!(fs::read(lab.config().join(PENDING)).unwrap(), record);
@@ -821,7 +841,7 @@ fn another_root_or_digest_never_finishes_an_interrupted_import() {
         lab.fail("sync.run", json!({}), "blocked");
         assert_eq!(remote_main(&lab.remote), None, "{params}");
     }
-    lab.fail("local.plan", json!({}), "not_found");
+    lab.fail("local.plan", json!({}), "blocked");
     // The original request still finishes it.
     lab.ok(
         "import.commit",
@@ -844,7 +864,7 @@ fn a_commit_no_import_made_is_never_finished_or_published() {
     let request =
         json!({"agent": "claude-code", "root": "~/.claude", "preview": preview["digest"]});
     lab.ok("import.commit", request.clone());
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     let worktree = lab.worktree_head();
     let native = fs::read(lab.claude_md()).unwrap();
     let local = fs::read(lab.config().join("local.toml")).unwrap();
@@ -982,7 +1002,7 @@ fn paused_unknown_and_unsupported_local_choices_stop_the_plan() {
     lab.fail("local.plan", json!({}), "invalid_format_v1");
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
     fs::write(&local, &text).unwrap();
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -993,7 +1013,7 @@ fn a_named_receipt_must_belong_to_the_named_target() {
     let lab = Lab::new(ORIGINAL);
     lab.init();
     lab.import();
-    let receipt = lab.ok("local.apply", json!({}))["receipt"].clone();
+    let receipt = lab.first_apply()["receipt"].clone();
     let written = fs::read(lab.claude_md()).unwrap();
     lab.fail(
         "local.rollback",
@@ -1030,7 +1050,7 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
             after: Some(NodeState::file("rewritten\n")),
         };
         Writer::new(&paths)
-            .with_fault(|phase, step| (phase, step) == ("node", "fsync"))
+            .with_fault(|phase, step| (phase, step) == ("node", "rename"))
             .apply(
                 &lock,
                 &Changeset {
@@ -1066,11 +1086,14 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
     assert_eq!(details["paths"], json!(["~/.claude"]));
     assert_eq!(details["moved"], json!(["~/.claude"]));
     let next = details["next"].as_str().unwrap();
-    assert!(next.contains("Move the original directory back"));
+    assert!(next.contains("Move the original ones back"), "{next}");
+    let aside = "~/.config/continuo/state/writer/places.json";
+    assert_eq!(details["aside"], aside);
+    assert!(next.contains("gone for good"), "{next}");
     fs::remove_dir_all(&dir).unwrap();
     fs::rename(&away, &dir).unwrap();
     fs::write(lab.claude_md(), ORIGINAL).unwrap();
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1090,7 +1113,7 @@ fn the_duplicate_hint_only_counts_text_outside_the_managed_block() {
             .any(|s| s.as_str().unwrap().contains("原文仍在"))
     };
     assert!(hint(&lab.ok("local.plan", json!({}))));
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     // Only the managed block is left; its marker line also contains the word `note`.
     let written = fs::read_to_string(lab.claude_md()).unwrap();
     let block = &written[written.find(START).unwrap()..];

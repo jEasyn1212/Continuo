@@ -22,6 +22,7 @@ use continuo_core::{
 };
 use serde_json::{json, Map, Value};
 use std::{
+    collections::BTreeSet,
     io::{Read, Write},
     path::PathBuf,
 };
@@ -43,17 +44,18 @@ continuo layout list | preview --layout ID | select --layout ID --plan SHA256
 continuo layout vars [--layout ID]
 continuo layout set [NAME=VALUE]... [--unset NAME]... [--plan SHA256]
 continuo encrypt notes/ID.md | skills/ID
-continuo vendor update ID [--branch NAME] | ID --commit OID [--plan SHA256]
+continuo vendor update ID [--branch NAME] [--commit OID [--plan SHA256]]
 continuo sync [--background]
 continuo sync status | check
 continuo sync resolve --entry KIND/ID --choice local|remote [--version SHA256]
 continuo sync repair --action review_main|resume_import|abandon|normalize_paths
 continuo sync remove-path-backup --commit OID
 continuo sync rebuild [--path PATH]...
-continuo unpin --item TARGET:SLOT:ID
+continuo unpin --item TARGET:SLOT:ID [--item ITEM]...
 continuo acknowledge [--kind notices|summary|disclosure]
 continuo held
 continuo decide --item TARGET:SLOT:ID --decision accept|defer|revoke [--version SHA256] [--plan SHA256]
+continuo decide --item ITEM --item ITEM ... --decision ...   (what one change of library code stopped)
 continuo undo --record ID [--revert-repository]
 continuo describe | version
 continuo call METHOD [--input FILE|-]
@@ -126,6 +128,19 @@ fn require(params: &Map<String, Value>, keys: &[&str]) -> Result<()> {
         Ok(())
     } else {
         Err(usage("a required flag is missing; see --help"))
+    }
+}
+
+/// `item` when `--item` was given once, else `items`.
+fn item_or_items(params: &mut Map<String, Value>) {
+    let Some(Value::Array(mut items)) = params.remove("item") else {
+        return;
+    };
+    if items.len() == 1 {
+        params.insert("item".into(), items.remove(0));
+    } else {
+        let items = items.into_iter().map(|item| json!({ "item": item }));
+        params.insert("items".into(), items.collect());
     }
 }
 
@@ -345,10 +360,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
             )?;
             params.insert("id".into(), json!(id));
             let update = params.contains_key("commit");
-            if params.contains_key(if update { "branch" } else { "plan" }) {
-                return Err(usage(
-                    "vendor update takes --branch, or --commit and --plan",
-                ));
+            if !update && params.contains_key("plan") {
+                return Err(usage("vendor update takes --plan only with --commit"));
             }
             let method = if update {
                 "vendor.update"
@@ -358,8 +371,9 @@ pub fn parse(args: &[String]) -> Result<Command> {
             (method, (params, set))
         }
         "unpin" => {
-            let parsed = flags(rest, &[("--item", "item", false)], &[])?;
+            let mut parsed = flags(rest, &[("--item", "item", true)], &[])?;
             require(&parsed.0, &["item"])?;
+            item_or_items(&mut parsed.0);
             ("sync.unpin", parsed)
         }
         "acknowledge" => (
@@ -376,10 +390,10 @@ pub fn parse(args: &[String]) -> Result<Command> {
         }
         "held" => ("sync.held", flags(rest, none, &[])?),
         "decide" => {
-            let parsed = flags(
+            let mut parsed = flags(
                 rest,
                 &[
-                    ("--item", "item", false),
+                    ("--item", "item", true),
                     ("--decision", "decision", false),
                     ("--version", "version", false),
                     ("--plan", "plan", false),
@@ -387,6 +401,12 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 &[],
             )?;
             require(&parsed.0, &["item", "decision"])?;
+            item_or_items(&mut parsed.0);
+            if parsed.0.contains_key("items") && parsed.0.contains_key("version") {
+                return Err(usage(
+                    "--version goes with one --item; use --plan for several",
+                ));
+            }
             ("sync.decide", parsed)
         }
         "undo" => {
@@ -519,16 +539,30 @@ pub fn main() -> i32 {
     if let Some(error) = envelope.get("error") {
         diagnose(error);
     }
-    // Things the person has to do by hand (for example a duplicate the takeover removes).
-    for step in envelope["data"]["manual_steps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        eprintln!("continuo: note: {}", step.as_str().unwrap_or_default());
+    for note in notes(&envelope["data"]) {
+        eprintln!("continuo: note: {note}");
     }
     println!("{envelope}");
     code
+}
+
+/// Things the person has to do by hand (for example a duplicate the takeover removes), and the
+/// agents nothing is written for because of their version: a round goes on without them, so
+/// the exit code does not tell.
+fn notes(data: &Value) -> BTreeSet<String> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let steps = list(&data["manual_steps"]).into_iter();
+    let steps = steps.filter_map(|step| Some(step.as_str()?.to_owned()));
+    // `sync.run`, `sync.held` and `local.status`.
+    let landings = list(&data["targets"]).into_iter();
+    let stopped = (list(&data["apply"]["stopped"]).into_iter())
+        .chain(list(&data["stopped"]))
+        .chain(landings.map(|landing| landing["stopped"].clone()));
+    let stopped = stopped.filter_map(|s| {
+        let (what, next) = (s["what"].as_str()?, s["next"].as_str()?);
+        Some(format!("{what}，先不写它。{next}"))
+    });
+    steps.chain(stopped).collect()
 }
 
 /// One stderr line per error, plus what to do next when the service says so (an interrupted
@@ -560,6 +594,22 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn an_agent_that_is_not_written_is_named_with_what_to_do() {
+        let stopped = json!({"agent": "codex", "reason": "version_unknown",
+            "what": "认不出 Codex 的版本", "next": "放一个链接。"});
+        let said = BTreeSet::from(["认不出 Codex 的版本，先不写它。放一个链接。".to_owned()]);
+        for data in [
+            json!({"apply": {"stopped": [stopped, stopped]}}),
+            json!({"held": [], "stopped": [stopped]}),
+            json!({"targets": [{"target": "a", "stopped": stopped}, {"target": "b"}]}),
+        ] {
+            assert_eq!(notes(&data), said, "{data}");
+        }
+        assert_eq!(notes(&json!({"manual_steps": ["x"]})).len(), 1);
+        assert!(notes(&Value::Null).is_empty());
     }
 
     #[test]
@@ -623,12 +673,12 @@ mod tests {
         let update = parse(&args("vendor update fold --commit abc")).unwrap();
         assert_eq!(update.method, "vendor.update");
         assert_eq!(update.params, json!({"id": "fold", "commit": "abc"}));
-        for bad in [
-            "",
-            " --commit abc",
-            " fold --plan x",
-            " fold --commit a --branch b",
-        ] {
+        let follow = parse(&args("vendor update fold --commit abc --branch next")).unwrap();
+        assert_eq!(
+            follow.params,
+            json!({"id": "fold", "commit": "abc", "branch": "next"})
+        );
+        for bad in ["", " --commit abc", " fold --plan x"] {
             assert!(parse(&args(&format!("vendor update{bad}"))).is_err());
         }
         let rebuild = parse(&args("sync rebuild --path notes/a.md --path notes/b.md")).unwrap();
@@ -638,9 +688,16 @@ mod tests {
             json!({"paths": ["notes/a.md", "notes/b.md"]})
         );
         assert_eq!(
-            parse(&args("unpin --item x:always:y")).unwrap().method,
-            "sync.unpin"
+            parse(&args("unpin --item x:always:y")).unwrap().params,
+            json!({"item": "x:always:y"})
         );
+        let both = parse(&args("unpin --item a:mcp:y --item b:mcp:y")).unwrap();
+        assert_eq!(both.method, "sync.unpin");
+        assert_eq!(
+            both.params,
+            json!({"items": [{"item": "a:mcp:y"}, {"item": "b:mcp:y"}]})
+        );
+        assert!(parse(&args("unpin")).is_err());
         assert_eq!(
             parse(&args("acknowledge --kind notices")).unwrap().method,
             "sync.acknowledge"
@@ -661,6 +718,12 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(d.params["version"], "abc");
+        let two = "decide --item a:mcp:fold --item b:mcp:fold --decision accept --plan abc";
+        assert_eq!(
+            parse(&args(two)).unwrap().params,
+            json!({"items": [{"item": "a:mcp:fold"}, {"item": "b:mcp:fold"}], "decision": "accept", "plan": "abc"})
+        );
+        assert!(parse(&args(&format!("{two} --version abc"))).is_err());
         assert_eq!(
             parse(&args("undo --record r1")).unwrap().params["record"],
             "r1"

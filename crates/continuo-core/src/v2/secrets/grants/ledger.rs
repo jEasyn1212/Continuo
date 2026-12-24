@@ -1,17 +1,86 @@
-//! The only persistent grant data is a set of fingerprints bound to the
-//! actual installed entry. Use A3 for the ledger and native file together.
+//! The only persistent grant data is, per place, a set of fingerprints bound to the
+//! actual installed entry, and who was confirmed to read it. Digests only. Use A3 for the
+//! ledger and native file together.
 //! Restoring an old ledger file cannot grant access: the latest writer
-//! receipt must match and must not be a rollback.
-use super::*;
-type Records = BTreeMap<String, String>;
+//! receipt must match, and after a rollback only the records this module left for it count.
+use super::{
+    keep::{gone, remains},
+    *,
+};
+
+/// What was confirmed for one place (`Route`).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    /// Landing → how it was bound. One that leaves is forgotten: it is confirmed anew when it
+    /// comes back.
+    readers: BTreeMap<String, String>,
+    /// Slot fingerprint → the entry that was there.
+    grants: BTreeMap<String, String>,
+    /// The receipt whose rollback left this record alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<String>,
+}
+type Records = BTreeMap<String, Record>;
+
+fn place(r: &Route) -> Result<String> {
+    at(&r.path, &r.pointer)
+}
+fn at(path: &Path, pointer: &str) -> Result<String> {
+    digest_json(&(path, pointer))
+}
+fn parse(node: &Option<NodeState>) -> Records {
+    match node {
+        // Our own file, as the receipt says. What an earlier version wrote does not say who
+        // reads a place, so nothing of it counts.
+        Some(NodeState::File { content, .. }) => {
+            serde_json::from_slice(content).unwrap_or_default()
+        }
+        _ => Records::new(),
+    }
+}
+
+impl Record {
+    fn new(r: &Route) -> Result<Self> {
+        let mut readers = BTreeMap::new();
+        for id in r.readers() {
+            // Taking the connection later is more than reading the file.
+            let bound = match r.takers.get(id) {
+                Some(Some(bound)) => bound.clone(),
+                _ => digest_json(&"reads the file")?,
+            };
+            readers.insert(sha256_hex(id.as_bytes()), bound);
+        }
+        Ok(Self {
+            readers,
+            ..Self::default()
+        })
+    }
+
+    /// Everybody who reads the place now was confirmed, as it is bound now. One that is switched
+    /// off or leaves asks for nothing, so having been confirmed is enough.
+    fn knows(&self, r: &Route) -> bool {
+        r.readers().into_iter().all(|id| {
+            let confirmed = self.readers.get(&sha256_hex(id.as_bytes()));
+            match r.takers.get(id) {
+                Some(Some(bound)) => confirmed == Some(bound),
+                _ => confirmed.is_some(),
+            }
+        })
+    }
+}
 pub(super) struct Ledger {
     path: PathBuf,
     before: Option<NodeState>,
     revision: String,
     grants: Records,
 }
+/// The record of what is released where.
+pub fn record_path(paths: &crate::v2::contract::LocalPaths) -> PathBuf {
+    paths.config_dir().join("grants.json")
+}
 fn path(env: &ServiceEnv) -> PathBuf {
-    env.paths().config_dir().join("grants.json")
+    record_path(env.paths())
 }
 impl Ledger {
     pub fn load(env: &ServiceEnv) -> Result<Self> {
@@ -28,16 +97,19 @@ impl Ledger {
             return Err(pending());
         }
         let revision = digest_json(&(latest.map(|(r, _)| &r.id), actual))?;
-        let grants = match (&before, latest) {
-            (Some(NodeState::File { content, .. }), Some((r, _))) if r.reverts.is_none() => {
-                let map: Records = serde_json::from_slice(content).map_err(|_| pending())?;
-                if map.iter().any(|(k, v)| !is_sha256(k) || !is_sha256(v)) {
-                    return Err(pending());
-                }
-                map
-            }
-            _ => Records::new(),
-        };
+        let mut grants = parse(&before);
+        let digests =
+            |m: &BTreeMap<String, String>| m.iter().all(|(k, v)| is_sha256(k) && is_sha256(v));
+        if grants
+            .iter()
+            .any(|(k, r)| !is_sha256(k) || !digests(&r.readers) || !digests(&r.grants))
+        {
+            return Err(pending());
+        }
+        // The bytes a rollback restores say what counted then, not now.
+        if let Some(reverted) = latest.and_then(|(r, _)| r.reverts.as_ref()) {
+            grants.retain(|_, r| r.kept.as_ref() == Some(reverted));
+        }
         Ok(Self {
             path,
             before,
@@ -51,45 +123,118 @@ impl Ledger {
     pub fn clear(&mut self) {
         self.grants.clear();
     }
-    pub fn retain(&mut self, routes: &[Route]) -> Result<()> {
+    pub fn has(&self, path: &Path, pointer: &str) -> bool {
+        at(path, pointer).is_ok_and(|at| self.grants.contains_key(&at))
+    }
+    pub fn forget(&mut self, path: &Path, pointer: &str) -> Result<()> {
+        self.grants.remove(&at(path, pointer)?);
+        Ok(())
+    }
+    /// Without the places receipt `id` released something in. What was released elsewhere, and
+    /// what was released since, has nothing to do with it.
+    fn rolled_back(env: &ServiceEnv, writer: &Writer, id: &str) -> Result<Option<FileChange>> {
+        let now = Self::load(env)?;
+        let receipts = writer.receipts()?;
+        let writes = |r: &&crate::v2::contract::Receipt| {
+            let mut entries = r.entries.iter();
+            entries.any(|e| e.written && e.path == now.path)
+        };
+        let mut later = receipts.iter().skip_while(|r| r.id != id).skip(1);
+        let then = match later.find(writes) {
+            Some(next) => parse(&writer.backed_up(&next.id, &now.path)?),
+            None => parse(&now.before),
+        };
+        let was = parse(&writer.backed_up(id, &now.path)?);
+        let mut left = now.grants;
+        left.retain(|at, _| {
+            let was = was.get(at).map(|r| &r.grants);
+            let then = then.get(at).into_iter().flat_map(|r| &r.grants);
+            then.into_iter()
+                .all(|(key, entry)| was.and_then(|was| was.get(key)) == Some(entry))
+        });
+        for record in left.values_mut() {
+            record.kept = Some(id.to_owned());
+        }
+        if now.before.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(FileChange {
+            path: now.path,
+            before: now.before,
+            after: Some(NodeState::file_mode(serde_json::to_vec(&left)?, 0o600)),
+            fragments: vec![],
+        }))
+    }
+    pub fn retain(&mut self, batch: &Batch) -> Result<()> {
         let mut live = Records::new();
-        for r in routes {
-            if !r.active
-                || r.before
-                    .as_ref()
-                    .and_then(NodeState::mode)
-                    .is_some_and(|m| m != 0o600)
-            {
+        for r in &batch.routes {
+            let at = place(r)?;
+            let private = r.before.as_ref().and_then(NodeState::mode);
+            let Some(mut record) = self.grants.remove(&at).filter(|record| {
+                r.active() && private.is_none_or(|mode| mode == 0o600) && record.knows(r)
+            }) else {
                 continue;
+            };
+            let readers: BTreeSet<String> = r
+                .readers()
+                .into_iter()
+                .map(|id| sha256_hex(id.as_bytes()))
+                .collect();
+            record.readers.retain(|id, _| readers.contains(id));
+            let keys = (0..r.asks.slots.len())
+                .map(|n| r.key(n))
+                .collect::<Result<BTreeSet<_>>>()?;
+            record
+                .grants
+                .retain(|key, now| keys.contains(key) && *now == r.current);
+            if !record.grants.is_empty() {
+                live.insert(at, record);
             }
-            for n in 0..r.slots.len() {
-                let key = r.key(n)?;
-                if self.grants.get(&key) == Some(&r.current) {
-                    live.insert(key, r.current.clone());
-                }
+        }
+        // A place that says nothing right now loses nothing.
+        for s in batch.stopped.iter().filter(|s| s.unsettled) {
+            let reader = sha256_hex(s.target.as_bytes());
+            let mut rest = Records::new();
+            for (at, record) in std::mem::take(&mut self.grants) {
+                match record.readers.contains_key(&reader) {
+                    true => live.insert(at, record),
+                    false => rest.insert(at, record),
+                };
             }
+            self.grants = rest;
         }
         self.grants = live;
         Ok(())
     }
     pub fn approve(&mut self, r: &Route, n: usize) -> Result<()> {
-        self.grants.insert(r.key(n)?, r.current.clone());
+        let at = place(r)?;
+        // What was confirmed for other readers does not count for these.
+        let mut record = match self.grants.remove(&at).filter(|record| record.knows(r)) {
+            Some(record) => record,
+            None => Record::new(r)?,
+        };
+        record.grants.insert(r.key(n)?, r.current.clone());
+        self.grants.insert(at, record);
         Ok(())
     }
     pub fn approved(&self, r: &Route, n: usize) -> Result<bool> {
-        Ok(self.grants.get(&r.key(n)?) == Some(&r.current))
+        let record = self.grants.get(&place(r)?).filter(|record| record.knows(r));
+        let key = r.key(n)?;
+        Ok(record.is_some_and(|record| record.grants.get(&key) == Some(&r.current)))
     }
     pub fn ready(&self, r: &Route) -> Result<bool> {
-        for n in 0..r.slots.len() {
+        for n in 0..r.asks.slots.len() {
             if !self.approved(r, n)? {
                 return Ok(false);
             }
         }
-        Ok(!r.slots.is_empty())
+        Ok(!r.asks.slots.is_empty())
     }
     pub fn installed(&mut self, r: &Route, after: String) -> Result<()> {
-        for n in 0..r.slots.len() {
-            self.grants.insert(r.key(n)?, after.clone());
+        if let Some(record) = self.grants.get_mut(&place(r)?) {
+            for n in 0..r.asks.slots.len() {
+                record.grants.insert(r.key(n)?, after.clone());
+            }
         }
         Ok(())
     }
@@ -127,7 +272,11 @@ impl Ledger {
     }
 }
 
-fn install(writer: &Writer, lock: &TxLock, changes: &Changeset) -> Result<Option<String>> {
+pub(super) fn install(
+    writer: &Writer,
+    lock: &TxLock,
+    changes: &Changeset,
+) -> Result<Option<String>> {
     match writer.apply(lock, changes) {
         Ok(receipt) => Ok(receipt.map(|r| r.id)),
         Err(error) => {
@@ -142,7 +291,8 @@ fn install(writer: &Writer, lock: &TxLock, changes: &Changeset) -> Result<Option
 }
 
 /// Use this in place of Writer::rollback_plan in the service. Keep the
-/// writer's CAS checks. A previous grant is never a rollback payload, and
+/// writer's CAS checks. A previous grant is never a rollback payload, the
+/// grants of other places are left alone ([`Ledger::rolled_back`]), and
 /// neither a raw credential nor a live environment reference may return
 /// from backup. Only restore a changed server from its reviewed handle-only
 /// plan. If the former source isn't available for verification, freeze.
@@ -157,21 +307,15 @@ pub fn rollback_plan_except(
     skip: &dyn Fn(&std::path::Path) -> bool,
 ) -> Result<Changeset> {
     let writer = Writer::new(env.paths());
-    let mut plan = writer.rollback_plan_except(id, skip)?;
     let ledger = path(env);
-    if !plan.changes.iter().any(|c| c.path == ledger) {
+    let mut plan = writer.rollback_plan_except(id, &|p| p == ledger || skip(p))?;
+    let receipt = writer.receipt(id)?.ok_or_else(pending)?;
+    let writes = |e: &crate::v2::contract::ReceiptEntry| e.written && e.path == ledger;
+    if !receipt.entries.iter().any(writes) {
         return Ok(plan);
     }
-    let receipt = writer.receipt(id)?.ok_or_else(pending)?;
     let mut batch = None;
     for change in &mut plan.changes {
-        if change.path == ledger {
-            change.after = change
-                .after
-                .as_ref()
-                .map(|_| NodeState::file_mode(b"{}".to_vec(), 0o600));
-            continue;
-        }
         let entry = receipt
             .entries
             .iter()
@@ -182,32 +326,43 @@ pub fn rollback_plan_except(
                 continue;
             }
             if batch.is_none() {
-                batch = Some(
-                    Batch::read(env).map_err(|e| match Code::ProbeFailed.is(&e) {
+                let host = host(env)?;
+                batch = Some(Batch::read(env, host).map_err(
+                    |e| match Code::ProbeFailed.is(&e) {
                         true => e,
                         false => pending(),
-                    })?,
-                );
+                    },
+                )?);
             }
-            let route = batch
-                .as_ref()
-                .ok_or_else(pending)?
-                .routes
-                .iter()
-                .find(|r| {
-                    r.op.op.path() == change.path
-                        && Some(&r.pointer) == previous.locator.as_ref()
-                        && r.op.sources == previous.sources
-                        && previous.readers == [r.target.as_str()]
-                })
-                .ok_or_else(pending)?;
-            let op = &route.op.op;
+            let batch = batch.as_ref().ok_or_else(pending)?;
+            let reads = |id: &String| previous.readers.contains(id);
+            let route = batch.routes.iter().find(|r| {
+                r.path == change.path
+                    && Some(&r.pointer) == previous.locator.as_ref()
+                    && r.asks.op.sources == previous.sources
+                    && r.takers.keys().any(reads)
+            });
+            let Some(route) = route else {
+                let silent = batch.stopped.iter().find(|s| reads(&s.target));
+                return Err(match silent.map(|s| &s.error) {
+                    Some(e) if Code::ProbeFailed.is(e) => e.clone(),
+                    _ => pending(),
+                });
+            };
+            let op = &route.asks.op.op;
+            let backup = private::Node(change.after.take());
             change.after =
-                transforms::materialize(op, change.after.as_ref()).map_err(|_| pending())?;
+                transforms::materialize(op, backup.0.as_ref()).map_err(|e| theirs(e, pending))?;
+            for was in [&change.before, &backup.0] {
+                if !gone(op, was.as_ref(), change.after.as_ref()).map_err(|_| pending())? {
+                    return Err(remains(&change.path, &route.server));
+                }
+            }
             previous.sha256 =
                 transforms::fragment_sha256(op, change.after.as_ref()).map_err(|_| pending())?;
         }
     }
+    plan.changes.extend(Ledger::rolled_back(env, &writer, id)?);
     Ok(plan)
 }
 

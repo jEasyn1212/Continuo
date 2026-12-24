@@ -186,6 +186,31 @@ test.each([
   },
 );
 
+test.each([
+  [{ reason: "owner_paused", wait_seconds: 252 }, "再等 5 分钟"],
+  [{ reason: "owner_paused", wait_seconds: 9 }, "再等 9 秒"],
+  [
+    { reason: "owner_count_unreadable", file: "~/state/count.json" },
+    "~/state/count.json",
+  ],
+])(
+  "While macOS is not asked (%j) nothing sends the person to a terminal, and later it goes on",
+  async (details, text) => {
+    invoke
+      .mockResolvedValueOnce(needs({ assurance: "owner", ...details }))
+      .mockResolvedValueOnce(needs({ assurance: "owner" }))
+      .mockResolvedValueOnce(needs({ assurance: "owner", ...details }));
+    await click("切换");
+    expect(screen.getByRole("alertdialog").textContent).toContain(text);
+    await click("再试一次");
+    await click("去确认");
+    expect(screen.getByRole("alertdialog").textContent).toContain(text);
+    await click("关闭");
+    expect(await outcome).toEqual({ status: "cancelled" });
+    expect(commands()).toEqual(["api_call", "api_call", "api_confirm"]);
+  },
+);
+
 test("Trying again asks core again instead of reusing the old binding", async () => {
   invoke
     .mockResolvedValueOnce(needs())

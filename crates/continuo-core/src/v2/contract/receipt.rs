@@ -5,7 +5,7 @@
 //! ownership-only receipt with `writes: 0`; one that changes neither gets no receipt at all.
 use super::plan::{dir_mode_changed, node_sha256, Fragment, NodeState};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -19,6 +19,10 @@ pub struct Receipt {
     /// For a rollback receipt, the receipt it reverted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverts: Option<String>,
+    /// All this did was take permissions on files from other accounts. A rollback never gives
+    /// them back, and one of an earlier receipt looks past this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tightens: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +51,18 @@ pub struct ReceiptEntry {
     pub fragments: Vec<Fragment>,
 }
 
+/// The digest at `path` once the `later` receipts that only took permissions from other accounts
+/// followed the one that left it at `digest`.
+pub fn tightened(later: &[Receipt], path: &Path, digest: &Option<String>) -> Option<String> {
+    let mut at = digest.clone();
+    for entry in later.iter().filter(|r| r.tightens).flat_map(|r| &r.entries) {
+        if entry.path == path && entry.before == at {
+            at.clone_from(&entry.after);
+        }
+    }
+    at
+}
+
 impl ReceiptEntry {
     /// `node` is what this entry left at its path.
     pub fn left(&self, node: &Option<NodeState>) -> bool {
@@ -60,6 +76,10 @@ pub struct RecoveryReport {
     /// Journal ID that was found, if any.
     pub journal: Option<String>,
     pub action: Recovery,
+    /// With `RolledBack`: nodes the transaction had not written yet and somebody else changed,
+    /// and new directories those are in. They were left as they are; everything else is back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +91,8 @@ pub enum Recovery {
     Completed { receipt: String },
     /// Nodes were returned to their journaled `before` state.
     RolledBack,
-    /// Some node matches neither state; nothing was touched and the journal stays.
+    /// A node that was written, or may have been, matches neither state; nothing was touched and
+    /// the journal stays.
     Blocked { paths: Vec<PathBuf> },
 }
 

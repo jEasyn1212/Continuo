@@ -175,12 +175,20 @@ fn format_env_ref(value: &str, style: SecretStyle) -> String {
 
 /// Find every `${secret:<id>}` handle occurring inside a JSON value.
 pub fn find_secret_handles(value: &Value) -> Vec<SecretHandle> {
-    let mut out = BTreeSet::new();
+    let mut out = Vec::new();
     collect_handles(value, &mut out);
-    out.into_iter().map(SecretHandle).collect()
+    let distinct: BTreeSet<String> = out.into_iter().collect();
+    distinct.into_iter().map(SecretHandle).collect()
 }
 
-fn collect_handles(value: &Value, out: &mut BTreeSet<String>) {
+/// In how many places a JSON value has a handle; the same secret counts each time.
+pub fn count_secret_handles(value: &Value) -> usize {
+    let mut out = Vec::new();
+    collect_handles(value, &mut out);
+    out.len()
+}
+
+fn collect_handles(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(s) => {
             let mut rest = s.as_str();
@@ -189,7 +197,7 @@ fn collect_handles(value: &Value, out: &mut BTreeSet<String>) {
                 if let Some(end) = after.find('}') {
                     let id = &after[..end];
                     if !id.is_empty() {
-                        out.insert(id.to_string());
+                        out.push(id.to_string());
                     }
                     rest = &after[end + 1..];
                 } else {

@@ -14,7 +14,7 @@ use crate::Result;
 use fs2::FileExt;
 use std::{
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -200,6 +200,16 @@ impl LegacyDirs {
     }
 }
 
+/// Whether `home` is the home directory of the account this process runs as, and nobody said
+/// otherwise. What belongs to the machine and not to HOME (the login keychain, programs every
+/// account shares) is out of reach for a test, a redirected HOME or another user's home.
+pub(crate) fn login_home(home: &Path) -> bool {
+    !cfg!(test)
+        && std::env::var_os("CONTINUO_TEST").is_none()
+        && std::env::var_os("HOME").as_deref() == Some(home.as_os_str())
+        && account_home().as_deref() == Some(home)
+}
+
 /// `path` with every symbolic link in its deepest existing prefix resolved (macOS `/var` →
 /// `/private/var`, an automounted home); the part that does not exist yet is kept as written.
 /// Relative paths are returned unchanged. Read-only I/O.
@@ -232,13 +242,13 @@ fn legacy_refused() -> crate::Error {
 
 /// Physical identity of a directory.
 #[cfg(unix)]
-fn identity(meta: &fs::Metadata) -> (u64, u64) {
+pub(crate) fn identity(meta: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
 }
 
 #[cfg(not(unix))]
-fn identity(_: &fs::Metadata) -> (u64, u64) {
+pub(crate) fn identity(_: &fs::Metadata) -> (u64, u64) {
     (0, 0)
 }
 
@@ -251,6 +261,21 @@ fn owned_by_root(meta: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn owned_by_root(_: &fs::Metadata) -> bool {
     false
+}
+
+/// `node` is a symbolic link nobody approved: not one at or above `home`, and not the system's.
+fn unapproved(home: &Path, node: &Path, meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() && !home.starts_with(node) && !owned_by_root(meta)
+}
+
+/// The first unapproved symbolic link on the way to `path`, or `path` itself: what is behind it
+/// is not looked at ([`PathGuard::verify`]).
+pub fn link_on_the_way(home: &Path, path: &Path) -> Option<PathBuf> {
+    let mut nodes: Vec<&Path> = path.ancestors().collect();
+    nodes.reverse();
+    let link =
+        |node: &&Path| fs::symlink_metadata(node).is_ok_and(|meta| unapproved(home, node, &meta));
+    nodes.into_iter().find(link).map(Path::to_path_buf)
 }
 
 /// The one gate for every v2 local path: configuration, state, staging, worktree and
@@ -366,10 +391,7 @@ impl PathGuard {
                 }
                 Err(e) => return Err(e.into()),
             };
-            if meta.file_type().is_symlink()
-                && !self.home.starts_with(&prefix)
-                && !owned_by_root(&meta)
-            {
+            if unapproved(&self.home, &prefix, &meta) {
                 let link = match prefix.strip_prefix(&self.home) {
                     Ok(rest) => format!("~/{}", rest.display()),
                     Err(_) => prefix.display().to_string(),
@@ -438,20 +460,136 @@ impl PathGuard {
     }
 }
 
+/// The home directory of the account this process runs as, whatever HOME says.
+#[cfg(unix)]
+pub(crate) fn account_home() -> Option<PathBuf> {
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
+    };
+    let mut buffer = vec![0; 16384];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    // SAFETY: getpwuid_r stores the returned strings in our live buffer.
+    let home = unsafe {
+        if libc::getpwuid_r(
+            libc::geteuid(),
+            pwd.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        ) != 0
+            || found.is_null()
+            || (*found).pw_dir.is_null()
+        {
+            return None;
+        }
+        PathBuf::from(OsStr::from_bytes(
+            CStr::from_ptr((*found).pw_dir).to_bytes(),
+        ))
+    };
+    home.is_absolute().then_some(home)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn account_home() -> Option<PathBuf> {
+    None
+}
+
+/// Largest local state file read in one piece.
+const STATE_LIMIT: u64 = 64 * 1024;
+
+/// A private state file as text, `None` when there is none. Never through a link.
+pub(crate) fn read_private(guard: &PathGuard, path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(Code::OutOfScope.err("a local state file is not a regular file")),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    guard.verify_node(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut bytes = Vec::new();
+    options
+        .open(path)?
+        .take(STATE_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > STATE_LIMIT {
+        return Err(Code::TooLarge.err("a local state file is too large"));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| Code::InvalidFormat.err("a local state file is not UTF-8 text"))
+}
+
+/// Letters or digits at the end of the name of a temporary file.
+const RANDOM: usize = 6;
+
+/// Take away the files in `dir` that a killed [`write_private`] with this `unfinished` left.
+/// Only under its lock. What does not go stays for the next time.
+pub(crate) fn sweep(dir: &Path, unfinished: &str) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = (name.to_str().and_then(|n| n.strip_prefix(unfinished)))
+            .is_some_and(|n| n.len() == RANDOM && n.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Write `text` to `path` as a private file (0600) in a private directory (0700): same-directory
+/// temporary file, fsync, rename, directory fsync. Only under a lock; `unfinished` begins the
+/// name of the temporary file, another one for every lock, so that who holds it can [`sweep`].
+pub(crate) fn write_private(
+    guard: &PathGuard,
+    path: &Path,
+    text: &str,
+    unfinished: &str,
+) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Code::Internal.err("a state file needs a directory"))?;
+    guard.create_dir_all(dir)?;
+    guard.verify_node(path)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(unfinished)
+        .rand_bytes(RANDOM)
+        .tempfile_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .map_err(|e| crate::Error::from(e.error))?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 /// One exclusively locked file. Released on drop, before the place in line is given up, so the
 /// next in line finds the file free.
 #[derive(Debug)]
-struct Held {
+pub(super) struct Held {
     file: fs::File,
     _place: Place,
 }
 
 impl Held {
     /// Verifies the configuration root through `guard`, creates `state/` (0700) when missing,
-    /// repairs its mode only when it differs, opens the lock file without following a link
-    /// (created 0600) and waits at most `wait` for another holder. Callers of this process are
-    /// served in order; a thread that already holds the file is refused at once.
-    fn take(
+    /// repairs its mode only when it differs, opens the lock file (created 0600) without
+    /// following a link or waiting for a reader, and waits at most `wait` for another holder.
+    /// Callers of this process are served in order; a thread that already holds the file is
+    /// refused at once.
+    pub(super) fn take(
         guard: &PathGuard,
         paths: &LocalPaths,
         path: &Path,
@@ -473,7 +611,9 @@ impl Held {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            // Opening a pipe would wait for whoever reads it.
+            let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+            options.mode(0o600).custom_flags(flags);
         }
         let file = options.open(path).map_err(|e| {
             if is_loop(&e) {
@@ -482,6 +622,9 @@ impl Held {
                 crate::Error::from(e)
             }
         })?;
+        if !file.metadata()?.is_file() {
+            return Err(Code::OutOfScope.err("the lock file is not a regular file"));
+        }
         let place = lock_line::take(path, wait, cancel::cancelled, || {
             file.try_lock_exclusive().is_ok()
         })

@@ -4,7 +4,7 @@ use super::HostView;
 use crate::{
     v2::{
         adapter::transforms,
-        contract::{Code, FileOp, NodeKind, NodeState, ReadOnlyView, StructFormat},
+        contract::{Code, FileOp, NodeKind, NodeState, ReadOnlyView},
     },
     Result,
 };
@@ -61,7 +61,7 @@ impl MaterializeView<'_> {
         self.view.list(dir)
     }
 
-    pub(in crate::v2::adapter) fn current(&self, op: &FileOp) -> Result<Option<NodeState>> {
+    pub(in crate::v2) fn current(&self, op: &FileOp) -> Result<Option<NodeState>> {
         let path = op.path();
         let (Some(host), FileOp::StructKey { format, .. }) = (self.native, op) else {
             return transforms::current_node(self.view, path);
@@ -92,23 +92,7 @@ impl MaterializeView<'_> {
         if let Some(host) = self.native {
             check_operation(host, op)?;
         }
-        let mut next = transforms::materialize(op, current)?;
-        // Keep the codec's semantics, but splice only the changed JSON member into the
-        // native text. Re-serializing a whole account document loses escapes and formatting.
-        if let (
-            Some(_),
-            FileOp::StructKey {
-                format: StructFormat::Json,
-                pointer,
-                ..
-            },
-            Some(NodeState::File { content: old, .. }),
-            Some(NodeState::File { content: new, .. }),
-        ) = (self.native, op, current, &mut next)
-        {
-            *new = super::json_splice::preserve(old, new, pointer)?;
-        }
-        Ok(next)
+        transforms::materialize(op, current)
     }
 }
 

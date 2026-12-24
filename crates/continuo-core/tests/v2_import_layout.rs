@@ -3,7 +3,10 @@
 //! against a temporary HOME with fictional configurations.
 #![cfg(unix)]
 
+mod given_back;
 mod grades;
+mod not_installed;
+mod not_started;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
@@ -63,7 +66,9 @@ impl House {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap().join("home");
         fs::create_dir(&home).unwrap();
-        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None))
+            .unwrap()
+            .with_programs_in([home.join("brew/bin")]);
         let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
         let house = Self {
             _tmp: tmp,
@@ -72,6 +77,10 @@ impl House {
             staging,
         };
         // Read from the install metadata: no launcher to start on a busy machine.
+        house.put(
+            ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        );
         house.put(
             ".local/lib/node_modules/@openai/codex/package.json",
             r#"{"name":"@openai/codex","version":"0.177.4"}"#,
@@ -942,7 +951,11 @@ fn a_new_agent_is_connected_without_importing_anything() {
     );
     assert_eq!(moved(&house, &before), ["layouts/default.toml"]);
     let plan = house.ok("local.plan", json!({"target": "codex"}));
-    assert_eq!(plan["tier"], "auto", "the import read this root: {plan}");
+    // The import read this root, so the place itself is nothing new: only the first write asks.
+    let effects = plan["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{plan}");
+    let detail = effects[0]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("第一次写进落点 codex"), "{plan}");
 }
 
 /// A connection that came with a secret is recognised without looking at the value.

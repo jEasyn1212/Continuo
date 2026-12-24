@@ -41,8 +41,16 @@ fn instance(home: &Path) -> Instance {
         agent: "claude-code".into(),
         home: home.to_path_buf(),
         native_profile: None,
-        version: None,
+        version: Some("2.1.143".into()),
         read_only: false,
+    }
+}
+
+/// What `detect` finds; the host asks for the version afterwards.
+fn detected(home: &Path) -> Instance {
+    Instance {
+        version: None,
+        ..instance(home)
     }
 }
 
@@ -426,7 +434,7 @@ fn detect_looks_only_at_declared_roots() {
     let view = MemoryView::new().file("/h/.claude/CLAUDE.md", "x");
     assert_eq!(
         cc.detect(&host, &view).unwrap(),
-        [instance(Path::new("/h/.claude"))]
+        [detected(Path::new("/h/.claude"))]
     );
     let view = MemoryView::new().file("/elsewhere/CLAUDE.md", "x");
     assert!(cc.detect(&host, &view).unwrap().is_empty());
@@ -447,7 +455,7 @@ fn detect_looks_only_at_declared_roots() {
         .file("/h/.claude/CLAUDE.md", "x");
     assert_eq!(
         cc.detect(&host, &view).unwrap(),
-        [instance(Path::new("/w/claude-work"))]
+        [detected(Path::new("/w/claude-work"))]
     );
     let relative = HostEnv {
         roots: vec!["claude".into()],
@@ -536,6 +544,18 @@ fn import_classifies_edge_cases_without_reading_more() {
         kinds,
         [EffectKind::DynamicCommand, EffectKind::ExternalReference]
     );
+    // Whatever stands before the import.
+    for before in ["\u{feff}", "See\u{2028}", "See\u{85}", "See\r"] {
+        let text = format!("{before}@~/notes/extra.md\n");
+        let view = MemoryView::new().file(&path, text);
+        let kinds: Vec<_> = cc.import(&inst, &view).unwrap().items[0]
+            .effects
+            .0
+            .iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, [EffectKind::ExternalReference], "{before:?}");
+    }
     assert!(cc
         .import(&inst, &MemoryView::new().file(&path, "plain\n"))
         .unwrap()
@@ -696,12 +716,8 @@ fn render_reports_effects_and_blocks_what_the_manifest_does_not_declare() {
             (EffectKind::DynamicCommand, Some("status".into())),
         ]
     );
-    assert!(plan
-        .effects
-        .0
-        .iter()
-        .all(|e| !e.detail.contains("git branch")));
     assert!(plan.effects.0[0].detail.contains("@~/notes/extra.md"));
+    assert!(plan.effects.0[1].detail.contains("git branch"));
     assert_eq!(plan.effects.tier(), Tier::Confirm);
     assert!(!plan.blocked());
 
@@ -812,8 +828,8 @@ fn round_trip_on_disk_keeps_outside_bytes_and_reapply_writes_nothing() {
     };
     let detect_view = ScopedView::new(&cc.detect_scope(&host).unwrap()).unwrap();
     let found = cc.detect(&host, &detect_view).unwrap();
-    assert_eq!(found, [instance(&home)]);
-    let inst = &found[0];
+    assert_eq!(found, [detected(&home)]);
+    let inst = &instance(&home);
     let scope = cc.scope(inst).unwrap();
     let view = ScopedView::new(&scope.read).unwrap();
     let untouched = snapshot(dir.path());
@@ -898,6 +914,7 @@ fn round_trip_on_disk_keeps_outside_bytes_and_reapply_writes_nothing() {
             },
         ],
         reverts: None,
+        tightens: false,
     };
     let block = "<!-- continuo:note tone -->\nBe brief.\n";
     let owned = cc.read_owned(inst, &view, &receipt).unwrap();
@@ -1022,6 +1039,7 @@ fn read_owned_ignores_entries_it_does_not_own() {
             entry(path.clone(), Some(marked::START)),
         ],
         reverts: None,
+        tightens: false,
     };
     // File gone: the region is reported as missing.
     let owned = cc

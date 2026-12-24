@@ -49,7 +49,7 @@ const edited = () =>
 
 test("An update is previewed as a real difference, written with that plan, and read again", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   edited();
   await machine();
   const detail = await panel("Claude Code");
@@ -79,7 +79,7 @@ test("An update is previewed as a real difference, written with that plan, and r
 
 test("A plan that is out of date is not written; the new one has to be looked at", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   edited();
   await machine();
   const detail = await panel("Claude Code");
@@ -107,7 +107,7 @@ test("A plan that is out of date is not written; the new one has to be looked at
 
 test("A lost answer is never called unchanged: the page reads again and shows what is there", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   edited();
   await machine();
   const detail = await panel("Claude Code");
@@ -126,7 +126,7 @@ test("A lost answer is never called unchanged: the page reads again and shows wh
 test("A new landing needs a confirmation a browser cannot give, and says so", async () => {
   lab.codex();
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   lab.reviewed({
     "layouts/default.toml": `${lab.read("library/layouts/default.toml")}\n[[targets]]\nid = "codex"\nagent = "codex"\nhome = "~/.codex"\n`,
   });
@@ -146,7 +146,7 @@ test("A new landing needs a confirmation a browser cannot give, and says so", as
 
 test("A hand edit comes first and stops the write", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   lab.put(
     ".claude/CLAUDE.md",
     lab.read(".claude/CLAUDE.md").replaceAll("Write the test", "Skip the test"),
@@ -161,7 +161,7 @@ test("A hand edit comes first and stops the write", async () => {
 
 test("Read-only admin sees the difference but gets no button", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   edited();
   await machine({ admin: true });
   const detail = await panel("Claude Code");
@@ -172,7 +172,7 @@ test("Read-only admin sees the difference but gets no button", async () => {
 
 test("Switching says what stays, what is left alone and why something is paused", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   lab.reviewed({
     "layouts/travel.toml":
       'title = "旅途轻装"\n\n[[targets]]\nid = "road"\nagent = "claude-code"\nhome = "${var:road}/cc"\n',
@@ -181,8 +181,10 @@ test("Switching says what stays, what is left alone and why something is paused"
   await click("预览切换到 旅途轻装");
   const preview = await panel("切换预览");
   await within(preview).findByRole("button", { name: "切换到这个布局" }, LONG);
-  expect(preview.textContent).toContain("离开 1 个：claude-code");
-  expect(preview.textContent).toMatch(/暂时不写 1 个：road（要先设置 .*road/);
+  expect(preview.textContent).toContain("离开 1 个：Claude Code");
+  expect(preview.textContent).toMatch(
+    /暂时不写 1 个：Claude Code（road）（要先设置 .*road/,
+  );
   expect(preview.textContent).toContain("接受以后会移除 1 处");
   await click("取消", within(preview));
   expect(screen.queryByRole("region", { name: "切换预览" })).toBeNull();
@@ -191,11 +193,16 @@ test("Switching says what stays, what is left alone and why something is paused"
 
 test("Taking over is one page: why not yet, then the whole plan", async () => {
   lab.library();
+  // Codex is here but not in the layout; Hermes is not installed.
+  lab.put(".codex/config.toml", "");
   await machine();
   await click("预览接管");
   const preview = await panel("接管计划");
   expect(preview.textContent).toContain("还不能接管");
-  expect(preview.textContent).toContain("缺少必需的 agent 落点");
+  expect(preview.textContent).toContain("布局里还没有接它");
+  const skipped = within(preview).getByRole("list", { name: "跳过的 agent" });
+  expect(skipped.textContent).toContain("这台电脑上没装 Hermes，跳过");
+  expect(skipped.textContent).not.toContain("Codex");
   expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
   // Old tools are named with how to stop them, and never said to be stopped.
   expect(preview.textContent).toContain("要你自己停用");

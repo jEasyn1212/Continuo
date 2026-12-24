@@ -2,6 +2,7 @@
 //! Changes are serialized through the integrator; see `docs/m1-interfaces.md`.
 pub mod adapter;
 pub mod api;
+mod attempts;
 pub(crate) mod b64;
 pub mod caller;
 pub mod cancel;
@@ -26,6 +27,7 @@ pub use adapter::{
     Adapter, AdapterInfo, Capabilities, Capability, HostEnv, Instance, InstanceScope, Resource,
 };
 pub use age::secrecy::{ExposeSecret, SecretString};
+pub(crate) use attempts::boot;
 pub use caller::{
     ApprovedBinding, Caller, Decision, LocalConfirmer, LocalInput, Origin, Policy, Secret,
 };

@@ -4,12 +4,16 @@
 //! the same is asked again before anything is written ([`Probes::settle`]).
 use super::version_probe::{self, Answer};
 use crate::{
-    v2::contract::{error::Code, PathGuard},
+    v2::{
+        contract::{error::Code, PathGuard},
+        programs::Programs,
+    },
     Error, Result,
 };
 use serde_json::json;
 use std::{
     collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -25,6 +29,8 @@ type Heard = BTreeMap<String, Answer>;
 #[derive(Debug, Clone)]
 pub struct Probes {
     patience: Duration,
+    /// Other directories in the place of the shared ones ([`Programs`]).
+    shared: Option<Vec<PathBuf>>,
     heard: Option<Arc<Mutex<Heard>>>,
 }
 
@@ -32,6 +38,7 @@ impl Default for Probes {
     fn default() -> Self {
         Self {
             patience: LOOKING,
+            shared: None,
             heard: None,
         }
     }
@@ -43,6 +50,30 @@ impl Probes {
         Self {
             patience: if writes { WRITING } else { LOOKING },
             heard: Some(Arc::default()),
+            ..Self::default()
+        }
+    }
+
+    /// The same for one operation of the machine this one is about.
+    pub fn next_operation(&self, writes: bool) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            ..Self::for_operation(writes)
+        }
+    }
+
+    /// Test seam: look for programs in `shared` instead of the directories every account
+    /// shares. No environment variable, setting or request parameter does this.
+    #[doc(hidden)]
+    pub fn looking_in(mut self, shared: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.shared = Some(shared.into_iter().collect());
+        self
+    }
+
+    pub(super) fn programs(&self, home: &Path) -> Programs {
+        match &self.shared {
+            Some(shared) => Programs::with_shared(home, shared.clone()),
+            None => Programs::of(home),
         }
     }
 
@@ -52,9 +83,11 @@ impl Probes {
     }
 
     fn run(&self, agent: &str, guard: &PathGuard) -> Option<Answer> {
+        let programs = self.programs(guard.home());
         match agent {
-            "hermes" => Some(version_probe::hermes(guard, self.patience)),
-            "codex" => Some(version_probe::codex(guard, self.patience)),
+            "claude-code" => Some(version_probe::claude(guard, &programs, self.patience)),
+            "hermes" => Some(version_probe::hermes(guard, &programs, self.patience)),
+            "codex" => Some(version_probe::codex(guard, &programs, self.patience)),
             _ => None,
         }
     }

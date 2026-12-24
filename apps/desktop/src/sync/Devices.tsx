@@ -1,13 +1,15 @@
 import { useState, type FormEvent } from "react";
 import {
-  agentName,
   ErrorNotice,
+  type Loaded,
+  oneLine,
   Panel,
+  secretName,
   useAgents,
   useConnection,
+  useNames,
   useTitle,
   visible,
-  type Loaded,
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
 import { type DeviceList, type Recipients, type SecretList } from "./model";
@@ -237,6 +239,8 @@ function Members({
 }) {
   const change = useChange(reread);
   const [asking, setAsking] = useState<string | null>(null);
+  const nameOf = useNames();
+  const named = (id: string) => secretName(id, secrets?.uses, nameOf);
   const recipients: Recipients | null = list.recipients;
   if (!recipients)
     return (
@@ -301,7 +305,7 @@ function Members({
                 <p>
                   撤销之后，新的密钥不再给它；它已经拿到过的收不回来，要去各个网站换新的：
                   {secrets
-                    ? secrets.published.map(visible).join("、") ||
+                    ? secrets.published.map(named).join("；") ||
                       "目前没有发布过密钥"
                     : "密钥列表还没读出来"}
                   。
@@ -481,10 +485,73 @@ function ThisDevice({
   );
 }
 
+type Use = NonNullable<SecretList["uses"]>[number];
+const sameConnection = (use: Use) => (other: Use) =>
+  other.id === use.id && other.entry === use.entry;
+
+/** One connection in one file: who has it, who else reads the file, and what can be done. */
+function Release({
+  use,
+  all,
+  busy,
+  grant,
+  revoke,
+}: {
+  use: Use;
+  all: Use[];
+  busy: boolean;
+  grant: () => void;
+  revoke: () => void;
+}) {
+  const title = useTitle();
+  const nameOf = useNames();
+  const { can } = useConnection();
+  const having = all.filter(sameConnection(use));
+  const takes = (target: string) => having.some((u) => u.target === target);
+  const shared = (use.with ?? []).filter(takes);
+  const readers = (use.with ?? []).filter((target) => !takes(target));
+  const { status } = use;
+  return (
+    <li>
+      <span>
+        {[use.target, ...shared].map(title).join("、")}
+        {use.entry && <small>{nameOf("mcp", use.entry)}</small>}
+        {shared.length > 0 && <small>读的是同一个文件，放行一次就都能用</small>}
+        {readers.length > 0 && (
+          <small>{readers.map(title).join("、")} 也读得到这个文件</small>
+        )}
+        {status === "lapsed" && (
+          <small className="warn-text">放行已失效，文件里还留着密钥</small>
+        )}
+        {status === "unknown" && (
+          <small>
+            这条连接有改动在等决定，或者还没推送。文件里可能还留着以前放行的密钥
+          </small>
+        )}
+      </span>
+      <span className="actions">
+        {status === "granted" && <span className="tag done">已放行</span>}
+        {status === "unknown" && <span className="tag">现在说不准</span>}
+        {(status === "pending" || status === "lapsed") && (
+          <button type="button" disabled={busy} onClick={grant}>
+            {status === "lapsed" ? "重新放行" : "放行"}
+          </button>
+        )}
+        {status !== "pending" && can("secret.revoke") === "ready" && (
+          <button type="button" disabled={busy} onClick={revoke}>
+            {status === "lapsed" ? "现在就收回" : "收回"}
+          </button>
+        )}
+      </span>
+    </li>
+  );
+}
+
 function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const change = useChange(reread);
-  const { layout, titles } = useAgents();
+  const { layout } = useAgents();
   const title = useTitle();
+  const nameOf = useNames();
   const { can } = useConnection();
   const [name, setName] = useState("");
   const [target, setTarget] = useState("");
@@ -493,22 +560,36 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
     ...new Set([...list.published, ...list.local_only, ...list.drafts]),
   ].sort();
   const targets = layout?.targets ?? [];
-  const landing = (id: string) => {
-    const found = targets.find((t) => t.id === id);
-    if (titles.has(id)) return title(id);
-    if (!found) return visible(id);
-    const agent = agentName(found.agent);
-    return found.id === found.agent ? agent : `${agent}（${visible(id)}）`;
-  };
+  const named = (id: string) => secretName(id, list.uses, nameOf);
   const set = (id: string) =>
     change.change(
       () => change.run("secret.set", { id }),
-      `${visible(id)} 填好了，只在这台电脑上。点「发布」才会加密后存进私有仓。`,
+      `${named(id)} 填好了，只在这台电脑上。点「发布」才会加密后存进私有仓。`,
     );
-  const grant = (id: string, to: string) =>
+  /** The landings that have the connection, as the answer names them. */
+  const users = (use: { target: string }, targets?: string[]) =>
+    (targets?.length ? targets : [use.target]).map(title).join("、");
+  const grant = (use: { id: string; target: string; entry?: string }) =>
     void change.change(
-      () => change.run("secret.grant", { id, target: to }),
-      `${visible(id)} 可以在这台电脑上给 ${landing(to)} 用了。到「本机应用」写入后生效。`,
+      () =>
+        change.run<{ targets?: string[] } | null>("secret.grant", {
+          id: use.id,
+          target: use.target,
+          ...(use.entry && { entry: use.entry }),
+        }),
+      (done) =>
+        `${named(use.id)} 可以在这台电脑上给 ${users(use, done?.targets)}${use.entry ? ` 的 ${nameOf("mcp", use.entry)} ` : " "}用了，已经写进配置文件。在 agent 里开一个新会话就能用。`,
+    );
+  const revoke = (use: Use) =>
+    void change.change(
+      () =>
+        change.run<{ targets?: string[] } | null>("secret.revoke", {
+          id: use.id,
+          target: use.target,
+          ...(use.entry && { entry: use.entry }),
+        }),
+      (done) =>
+        `收回了，配置文件里不再有它的密钥。${users(use, done?.targets)} 用不了${use.entry ? ` ${nameOf("mcp", use.entry)} ` : "这条连接"}了，要再用就重新放行。`,
     );
   return (
     <Panel title="密钥" aside={<span className="muted">{ids.length} 个</span>}>
@@ -544,11 +625,23 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
       )}
       <ul className="rows">
         {ids.map((id) => {
-          const uses = list.uses?.filter((use) => use.id === id);
+          // Landings that read one place are one row: they are released together.
+          const uses = list.uses
+            ?.filter((use) => use.id === id)
+            .filter(
+              (use, index, all) =>
+                all.findIndex(
+                  (other) =>
+                    other.entry === use.entry &&
+                    (other.target === use.target ||
+                      other.with?.includes(use.target)),
+                ) === index,
+            );
           return (
             <li key={id}>
               <span>
-                <strong>{visible(id)}</strong>
+                <strong>{named(id)}</strong>
+                {named(id) !== oneLine(id) && <small>编号 {oneLine(id)}</small>}
                 <small>
                   {list.drafts.includes(id)
                     ? "填好了，还没发布"
@@ -584,34 +677,22 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                     <p>
                       放行之后，这台电脑会把它写进那个 agent
                       的配置文件。确认框里会写明交给哪个程序、连到哪里。
+                      {can("secret.revoke") === "ready" &&
+                        uses?.some((use) => use.status !== "pending") &&
+                        "收回就是把密钥从文件里拿掉，那条连接就用不了了；收回不能回滚，要用就重新放行。"}
                     </p>
                     {uses ? (
                       uses.length ? (
                         <ul className="rows">
                           {uses.map((use) => (
-                            <li key={`${use.target}:${use.entry}`}>
-                              <span>
-                                {landing(use.target)}
-                                {use.entry && (
-                                  <small>{visible(use.entry)}</small>
-                                )}
-                              </span>
-                              {use.status === "granted" ? (
-                                <span className="tag done">已放行</span>
-                              ) : use.status === "unknown" ? (
-                                <span className="tag">
-                                  这条连接的改动还在等决定
-                                </span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={change.busy}
-                                  onClick={() => grant(id, use.target)}
-                                >
-                                  放行
-                                </button>
-                              )}
-                            </li>
+                            <Release
+                              key={`${use.target}:${use.entry}`}
+                              use={use}
+                              all={list.uses ?? []}
+                              busy={change.busy}
+                              grant={() => grant(use)}
+                              revoke={() => revoke(use)}
+                            />
                           ))}
                         </ul>
                       ) : (
@@ -627,14 +708,14 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                           <option value="">选一个落点</option>
                           {targets.map((t) => (
                             <option key={t.id} value={t.id}>
-                              {landing(t.id)}
+                              {title(t.id)}
                             </option>
                           ))}
                         </select>
                         <button
                           type="button"
                           disabled={!target || change.busy}
-                          onClick={() => grant(id, target)}
+                          onClick={() => grant({ id, target })}
                         >
                           放行
                         </button>
@@ -653,7 +734,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                         onClick={() =>
                           void change.change(
                             () => change.run("secret.forget", { id }),
-                            `移除了 ${visible(id)}。`,
+                            `移除了 ${named(id)}。`,
                           )
                         }
                       >

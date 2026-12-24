@@ -90,6 +90,12 @@ impl Seen {
     fn is_dir(&self) -> bool {
         self.node.as_ref().is_some_and(NodeState::is_dir)
     }
+
+    fn litter(&self) -> bool {
+        self.node
+            .as_ref()
+            .is_some_and(|n| swap::litter(&self.path, n))
+    }
 }
 
 /// The skills of the approved commit, now and in its history.
@@ -454,7 +460,7 @@ impl Shelf<'_> {
         if !whole || !found.restorable(target, &tree) {
             return Ok(());
         }
-        for seen in tree {
+        for seen in tree.into_iter().filter(|seen| !seen.litter()) {
             // A copy goes into the directory: what the skill no longer has would stay there.
             let stays = skill.install == SkillInstall::Symlink || kept(&seen);
             let Some(node) = seen.node else { continue };
@@ -599,13 +605,18 @@ impl Shelf<'_> {
             // The text behind the link was imported as a note. Whatever else is here was not,
             // and stays.
             let stem = to.file_stem().and_then(|n| n.to_str()).unwrap_or("");
-            let alone = tree.len() == 2;
+            let alone = tree.iter().filter(|seen| !seen.litter()).count() == 2;
             let behind = self.behind(&file, |real, tree| self.any_note(landing, real, tree))?;
             if found.goes(target, &file, &to, leaf(&place), stem, behind, named)
                 && (!alone || found.restorable(target, &tree))
             {
                 found.remove(target, file, NodeState::Symlink { target: to });
                 if alone {
+                    for seen in tree.into_iter().filter(Seen::litter) {
+                        if let Some(node) = seen.node {
+                            found.remove(target, seen.path, node);
+                        }
+                    }
                     found.remove(target, place, node);
                 }
             }
@@ -702,12 +713,21 @@ impl Shelf<'_> {
         self.walk(dir, None)
     }
 
-    /// [`Self::tree`] without what is below `except`.
+    /// [`Self::tree`] without what is below `except`. What Continuo may not read is named, and
+    /// neither read nor entered.
     fn walk(&self, dir: &Path, except: Option<&Path>) -> Result<Vec<Seen>> {
         let mut out = Vec::new();
         let mut open = vec![dir.to_path_buf()];
         while let Some(path) = open.pop() {
             if except == Some(path.as_path()) {
+                continue;
+            }
+            if !view::allowed(&self.reach, &path) {
+                out.push(Seen {
+                    path,
+                    node: None,
+                    entry: None,
+                });
                 continue;
             }
             let node = self.node(&path)?;
@@ -783,12 +803,16 @@ impl Shelf<'_> {
     }
 }
 
-/// Files of `tree` that `package` does not have like this, and files only `package` has.
+/// Files of `tree` that `package` does not have like this, and files only `package` has. What
+/// Finder left is no difference.
 fn compare(dir: &Path, tree: &[Seen], package: &Package) -> Vec<PathBuf> {
     let mut missing: BTreeSet<PathBuf> = package.keys().map(|rel| dir.join(rel)).collect();
     let mut out = Vec::new();
     for seen in tree.iter().filter(|seen| !seen.is_dir()) {
         missing.remove(&seen.path);
+        if seen.litter() {
+            continue;
+        }
         let rel = seen.path.strip_prefix(dir).ok().and_then(Path::to_str);
         let expected = rel.and_then(|rel| package.get(rel));
         if expected.is_none() || expected != seen.entry.as_ref() {

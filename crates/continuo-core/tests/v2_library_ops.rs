@@ -9,6 +9,7 @@
 mod codex_landings;
 mod grades;
 mod layout_vars;
+mod writings;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
@@ -101,6 +102,14 @@ impl Lab {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         fs::create_dir_all(home.join(".claude")).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         fs::write(home.join(".claude/CLAUDE.md"), ORIGINAL).unwrap();
         fs::create_dir_all(home.join(".continuo")).unwrap();
         fs::write(home.join(".continuo/sentinel.txt"), b"0.7 data\n").unwrap();
@@ -190,20 +199,46 @@ impl Lab {
         fs::read_to_string(self.home.join(".claude/CLAUDE.md")).unwrap()
     }
 
-    /// Reviewed files in one commit, as a later sync would land them (`true` = executable).
+    /// Reviewed files in one commit, as a later sync would land them (`true` = executable). The
+    /// checkout goes along, unless this machine keeps it behind.
     fn reviewed(&self, files: &[(&str, &[u8], bool)]) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let library = self.library();
+        if git(&library, &["rev-parse", "HEAD"]) != self.head() {
+            return self.landed(files);
+        }
+        self.committed(&library, files)
+    }
+
+    /// The same commit as another device sends it: the checkout is left to the next round.
+    fn landed(&self, files: &[(&str, &[u8], bool)]) -> String {
+        let desk = self._tmp.path().join("desk");
+        let at = desk.to_str().unwrap();
+        let staging = self.staging();
+        git(
+            &staging,
+            &["worktree", "add", "--quiet", "--detach", at, "main"],
+        );
+        let head = self.committed(&desk, files);
+        git(&staging, &["worktree", "remove", "--force", at]);
+        // As receiving it does: the round is to go on from there.
+        git(&staging, &["update-ref", "refs/continuo/reviewed", &head]);
+        head
+    }
+
+    fn committed(&self, checkout: &Path, files: &[(&str, &[u8], bool)]) -> String {
+        use std::os::unix::fs::PermissionsExt;
         for (path, bytes, executable) in files {
-            let file = library.join(path);
+            let file = checkout.join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(&file, bytes).unwrap();
             let mode = if *executable { 0o755 } else { 0o644 };
             fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-            git(&library, &["add", "--", path]);
         }
-        git(&library, &["commit", "--quiet", "-m", "edit: reviewed"]);
-        let head = git(&library, &["rev-parse", "HEAD"]);
+        let mut add = vec!["add", "--"];
+        add.extend(files.iter().map(|(path, ..)| *path));
+        git(checkout, &add);
+        git(checkout, &["commit", "--quiet", "-m", "edit: reviewed"]);
+        let head = git(checkout, &["rev-parse", "HEAD"]);
         git(&self.staging(), &["update-ref", "refs/heads/main", &head]);
         head
     }
@@ -756,12 +791,13 @@ fn a_layout_edit_shows_new_targets_and_asks() {
         .find(|t| t["target"] == "trip")
         .unwrap_or_else(|| panic!("{preview}"));
     assert_eq!(target["title"], "Claude Code · Work desk");
-    assert_eq!(target["class"], "confirm");
+    assert_eq!(target["reasons"], json!([{"reason": "not_started"}]));
     assert_eq!(target["budget"]["before"], Value::Null);
     let out = done(grades::check("library.write layout", || {
         lab.confirmed("library.write", write)
     }));
     assert!(out["apply"]["error"].is_null(), "{out}");
+    assert_eq!(out["apply"]["not_started"], json!(["trip"]));
     // A title alone changes no binding.
     let read = lab.read("layout", "default");
     let titled = format!(
@@ -775,13 +811,14 @@ fn a_layout_edit_shows_new_targets_and_asks() {
     assert_eq!(preview["effects"], json!([]), "{preview}");
 }
 
-/// Right after an import the first edit of anything also brings the imported entries live. The
-/// preview says so, with the file that is written, and nothing else is.
+/// The first edit of anything also brings live what the library got meanwhile. The preview says
+/// so, with the file that is written, and nothing else is.
 #[test]
 fn the_preview_names_what_the_round_takes_along() {
-    let lab = Lab::imported();
-    let common = format!("always = [\"{RULES}\"]\nmcp = [\"press\"]\n");
+    let lab = Lab::live();
+    let common = format!("always = [\"{RULES}\", \"tools\"]\nmcp = [\"press\"]\n");
     lab.reviewed(&[
+        ("notes/tools.md", b"Oil the press.\n", false),
         ("mcp/press.toml", PRESS.as_bytes(), false),
         ("sets/common.toml", common.as_bytes(), false),
     ]);
@@ -800,14 +837,14 @@ fn the_preview_names_what_the_round_takes_along() {
             .unwrap_or_else(|| panic!("no {item} in {target}"))["class"]
             .clone()
     };
-    assert_eq!(also(&format!("claude-code:always:{RULES}")), "auto");
+    assert_eq!(also("claude-code:always:tools"), "auto");
     assert_eq!(also("claude-code:mcp:press"), "confirm");
     let files = target["files"].as_array().unwrap();
     assert_eq!(files.len(), 1, "a connection waits: {files:?}");
     assert!(files[0]["path"].as_str().unwrap().ends_with("CLAUDE.md"));
 
     let written = lab.ok("library.write", edit);
-    assert_eq!(written["apply"]["applied"][0]["id"], RULES, "{written}");
+    assert_eq!(written["apply"]["applied"][0]["id"], "tools", "{written}");
     let shown: String = files[0]["diff"]
         .as_str()
         .unwrap()
@@ -816,10 +853,10 @@ fn the_preview_names_what_the_round_takes_along() {
         .filter(|l| !l.starts_with('-'))
         .map(|l| format!("{}\n", &l[1..]))
         .collect();
-    assert_eq!(
-        lab.claude_md(),
-        shown,
-        "the file is what the preview showed"
+    let file = lab.claude_md();
+    assert!(
+        file.ends_with(&shown),
+        "the preview showed {shown}, the file has {file}"
     );
     let held = lab.ok("sync.held", json!({}))["held"].clone();
     assert_eq!(held[0]["item"], "claude-code:mcp:press", "{held}");
@@ -1001,7 +1038,7 @@ fn adapters_are_listed_with_versions_and_landing_titles() {
         ["Claude Code · Work desk", "Claude Code · personal"]
     );
     assert_eq!(claude["instances"].as_array().unwrap().len(), 3, "{claude}");
-    assert_eq!(claude["instances"][0]["support"], "unknown", "{claude}");
+    assert_eq!(claude["instances"][0]["support"], "supported", "{claude}");
     // A landing that cannot be set up here yet is listed with the reason.
     let codex = adapter("codex");
     assert_eq!(codex["landings"][0]["title"], "Codex");

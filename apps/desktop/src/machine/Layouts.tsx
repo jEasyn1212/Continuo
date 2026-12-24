@@ -3,16 +3,19 @@ import {
   call,
   ErrorNotice,
   Fold,
-  oneLine,
+  type KeptPackage,
+  KeptPackages,
+  type Landing,
   Panel,
   PathText,
   patient,
+  plainText,
+  Said,
   useAgents,
   useConnection,
   useLoad,
-  KeptPackages,
-  type KeptPackage,
-  type Landing,
+  useTitle,
+  useTitleIn,
 } from "../common";
 import { useChange } from "./change";
 import { keyOf, NextStep, Outcome, type Round } from "./parts";
@@ -55,7 +58,7 @@ function why(status: Landing["status"]): string {
   if (status.state === "disabled") return "本机已停用";
   if (status.state === "pending")
     return `要先设置 ${status.missing.join("、")}`;
-  return status.state === "blocked" ? oneLine(status.reason) : "";
+  return status.state === "blocked" ? plainText(status.reason) : "";
 }
 
 /**
@@ -70,6 +73,8 @@ export function Layouts({
   reread: () => void;
 }) {
   const { layouts } = useAgents();
+  const title = useTitle();
+  const titleIn = useTitleIn();
   const { can } = useConnection();
   const change = useChange(reread);
   const [wanted, setWanted] = useState<string | null>(null);
@@ -84,6 +89,7 @@ export function Layouts({
   const allowed =
     can("layout.preview_switch") === "ready" &&
     can("layout.select") === "ready";
+  const next = layouts.find((l) => l.id === wanted);
   const nameOf = (id: string) => layouts.find((l) => l.id === id)?.title ?? id;
 
   return (
@@ -105,7 +111,12 @@ export function Layouts({
                 {layout.needs.length > 0 &&
                   ` · 要先设置 ${layout.needs.join("、")}`}
               </small>
-              {layout.problem && <small>{oneLine(layout.problem)}</small>}
+              {layout.problem && (
+                <small>
+                  这个布局现在用不了：
+                  <Said text={layout.problem} />
+                </small>
+              )}
             </span>
             {layout.selected ? (
               <span className="tag done">正在用</span>
@@ -137,24 +148,26 @@ export function Layouts({
             <>
               <h3>换成「{nameOf(wanted)}」以后</h3>
               <Group
-                name="新增"
-                items={preview.added.map((t) => ({ id: t.id }))}
+                what="新增"
+                items={preview.added.map((t) => ({
+                  name: titleIn(t.id, next),
+                }))}
               />
               <Group
-                name="保留"
+                what="保留"
                 items={preview.kept.map((t) => ({
-                  id: t.id,
+                  name: titleIn(t.id, next),
                   note: t.changes.map((c) => DIFFERENCES[c] ?? c).join("、"),
                 }))}
               />
               <Group
-                name="离开"
-                items={preview.removed.map((id) => ({ id }))}
+                what="离开"
+                items={preview.removed.map((id) => ({ name: title(id) }))}
               />
               <Group
-                name="暂时不写"
+                what="暂时不写"
                 items={preview.paused.map((t) => ({
-                  id: t.id,
+                  name: titleIn(t.id, next),
                   note: why(t.status),
                 }))}
               />
@@ -231,17 +244,19 @@ function retiring(retire: Switch["retire"]): string {
 }
 
 function Group({
-  name,
+  what,
   items,
 }: {
-  name: string;
-  items: { id: string; note?: string }[];
+  what: string;
+  items: { name: string; note?: string }[];
 }) {
   if (!items.length) return null;
   return (
     <p>
-      {name} {items.length} 个：
-      {items.map(({ id, note }) => (note ? `${id}（${note}）` : id)).join("、")}
+      {what} {items.length} 个：
+      {items
+        .map(({ name, note }) => (note ? `${name}（${note}）` : name))
+        .join("、")}
     </p>
   );
 }

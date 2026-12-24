@@ -351,6 +351,14 @@ mod tests {
         fn import(&self) {
             let claude = self.home.join(".claude");
             std::fs::create_dir_all(&claude).unwrap();
+            // What npm leaves: the version without starting a program.
+            let package = self.home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(
+                package.join("package.json"),
+                r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+            )
+            .unwrap();
             std::fs::write(claude.join("CLAUDE.md"), "Fold on paper lines.\n").unwrap();
             let mut params = json!({"agent": "claude-code", "root": "~/.claude"});
             let preview = present(self.env(), "import.preview", params.clone());
@@ -360,7 +368,8 @@ mod tests {
         }
 
         fn created(&self) -> bool {
-            Path::new(&self.home).join(".config").exists()
+            let state = Path::new(&self.home).join(".config/continuo/state");
+            state.join("repo.toml").exists() || Path::new(&self.home).join("library").exists()
         }
     }
 
@@ -429,6 +438,33 @@ mod tests {
         let prompts = take_shown();
         assert_eq!(prompts.len(), 4);
         assert!(prompts.iter().all(|p| p.contains(code)), "{prompts:?}");
+    }
+
+    /// After three dialogs that did not pass neither window comes up again for a while, and the
+    /// page learns how long already when it asks for the preview.
+    #[test]
+    fn after_three_refusals_no_dialog_comes_up_for_a_while() {
+        let lab = Lab::new();
+        let binding = lab.preview()["binding"].as_str().unwrap().to_owned();
+        let pressed = dialog(true);
+        for _ in 0..3 {
+            script([Outcome::Cancel]);
+            let answer = lab.confirm(&pressed, &binding);
+            assert_eq!(answer["error"]["code"], "confirmation_declined", "{answer}");
+        }
+        let _ = take_shown();
+        for answer in [
+            lab.confirm(&pressed, &binding),
+            present(lab.env(), "repo.init", lab.params.clone()),
+        ] {
+            assert_eq!(answer["error"]["code"], "needs_local_confirmation");
+            let details = &answer["error"]["details"];
+            assert_eq!(details["reason"], "owner_paused", "{answer}");
+            assert!(details["wait_seconds"].as_u64().unwrap() > 0, "{answer}");
+        }
+        assert_eq!(pressed.1.load(Ordering::SeqCst), 3);
+        assert!(take_shown().is_empty());
+        assert!(!lab.created());
     }
 
     /// The files below `dir` that have `text` in them.

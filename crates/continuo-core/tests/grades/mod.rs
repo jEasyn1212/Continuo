@@ -48,6 +48,7 @@ pub const TABLE: &[Row] = &[
     row("secret.publish", &[("secret.publish", Owner)]),
     row("secret.forget", &[("secret.forget", Owner)]),
     row("secret.grant", &[("secret.grant", Owner)]),
+    row("secret.revoke", &[("secret.revoke", Owner)]),
     row("library.encrypt", &[("library.encrypt", Owner)]),
     // Native configuration changing hands.
     row("import.batch_commit mcp", &[("import.batch_commit", Owner)]),
@@ -61,6 +62,8 @@ pub const TABLE: &[Row] = &[
         &[("local.takeover_revert", Owner)],
     ),
     // Writing a layout and taking it back are graded by what they do to the native files.
+    // The first one of a landing starts the automatic writes there: that alone is confirmed.
+    row("local.apply first", &[("local.apply", Presence)]),
     row("local.apply text", &[]),
     row("local.apply mcp and script", &[("local.apply", Owner)]),
     row("local.rollback text", &[]),

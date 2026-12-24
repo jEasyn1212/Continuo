@@ -4,7 +4,7 @@ use super::{changed, nodes, places::Places, Code, NodeState, Receipt, Result, Wr
 use crate::v2::contract::{
     digest_json,
     plan::{dir_mode_changed, node_sha256},
-    Changeset, ReceiptEntry,
+    Changeset, FileChange, ReceiptEntry,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
@@ -39,9 +39,20 @@ pub(super) struct Journal {
     pub seq: u64,
     pub receipt: Receipt,
     pub changes: Changeset,
-    /// Where the nodes are. Journals of earlier versions do not say.
+    /// Where the nodes are, as an earlier version kept it: `None` now that it has its own file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub places: Option<Places>,
+}
+
+/// What a node was before the pending write.
+pub struct Earlier {
+    pub path: PathBuf,
+    /// `nothing`, `file`, `link` or `directory`.
+    pub was: &'static str,
+    /// Its permissions, which have to be the same as well.
+    pub mode: Option<u32>,
+    /// Where that is kept: a [`NodeState`] as JSON below `data`.
+    pub backup: Option<PathBuf>,
 }
 
 pub(super) fn backup_name(id: &str, index: usize) -> String {
@@ -115,8 +126,24 @@ pub(super) fn make_receipt(
         id,
         writes: changes.effective().count(),
         entries,
+        tightens: reverts.is_none() && only_tightens(changes),
         reverts,
     })
+}
+
+/// The files written keep their text, and only other accounts lose permissions on them.
+fn only_tightens(changes: &Changeset) -> bool {
+    let tighter = |c: &FileChange| match (&c.before, &c.after) {
+        (
+            Some(NodeState::File { content, mode }),
+            Some(NodeState::File {
+                content: same,
+                mode: left,
+            }),
+        ) => content == same && left & !mode == 0 && (mode ^ left) & !0o077 == 0,
+        _ => false,
+    };
+    !changes.is_noop() && changes.effective().all(tighter)
 }
 
 fn decoded<T: DeserializeOwned + Serialize>(node: Option<NodeState>) -> Result<Option<T>> {
@@ -150,6 +177,14 @@ impl Writer {
         )
     }
 
+    /// [`Self::save`] over an earlier one.
+    pub(super) fn save_over(&self, phase: &str, name: &str, data: &impl Serialize) -> Result<()> {
+        let path = self.dir.join(name);
+        let temp = format!(".continuo-{}.tmp", Uuid::new_v4());
+        let now = nodes::read(&path)?;
+        self.replace(phase, &path, &now, &encoded(data)?, &temp, None)
+    }
+
     pub(super) fn check_pending(&self) -> Result<()> {
         if nodes::read(&self.dir.join("journal.json"))?.is_some() {
             return Err(Code::JournalPending.err("recover the pending writer transaction first"));
@@ -163,6 +198,8 @@ impl Writer {
         };
         let r = &j.receipt;
         let mut made = make_receipt(r.id.clone(), &j.changes, r.reverts.clone())?;
+        // An earlier version did not mark these.
+        made.tightens &= r.tightens;
         // An earlier version kept no permissions of directories.
         let silent = |e: &ReceiptEntry| e.before_mode.is_none() && e.after_mode.is_none();
         if r.entries.iter().all(silent) {
@@ -176,12 +213,14 @@ impl Writer {
         Ok(Some(j))
     }
 
-    pub(super) fn prepare(&self, j: &Journal) -> Result<()> {
+    pub(super) fn prepare(&self, j: &Journal, places: &Places) -> Result<()> {
         for (entry, change) in j.receipt.entries.iter().zip(&j.changes.changes) {
             if let (Some(name), Some(before)) = (&entry.backup, &change.before) {
                 self.save("backup", name, before)?;
             }
         }
+        self.start_progress(j)?;
+        self.save_places(j, places)?;
         self.save("journal", "journal.json", j)
     }
 
@@ -259,7 +298,36 @@ impl Writer {
             &None,
             "",
             None,
-        )
+        )?;
+        self.end_progress();
+        self.end_places();
+        Ok(())
+    }
+
+    /// For each of `paths` the pending write was about to change: what it was before, and which
+    /// of this writer's files has it.
+    pub fn earlier(&self, paths: &[PathBuf]) -> Result<Vec<Earlier>> {
+        let Some(j) = self.journal()? else {
+            return Ok(Vec::new());
+        };
+        let changes = j.receipt.entries.iter().zip(&j.changes.changes);
+        Ok(changes
+            .filter(|(_, c)| paths.contains(&c.path))
+            .map(|(entry, c)| Earlier {
+                path: c.path.clone(),
+                was: match &c.before {
+                    None => "nothing",
+                    Some(NodeState::File { .. }) => "file",
+                    Some(NodeState::Symlink { .. }) => "link",
+                    Some(NodeState::Dir | NodeState::DirMode { .. }) => "directory",
+                },
+                mode: match &c.before {
+                    Some(NodeState::File { mode, .. } | NodeState::DirMode { mode }) => Some(*mode),
+                    _ => None,
+                },
+                backup: entry.backup.as_ref().map(|name| self.dir.join(name)),
+            })
+            .collect())
     }
 
     // A sequence assigned under TxLock gives a stable order even across clock changes.

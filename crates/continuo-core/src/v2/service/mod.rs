@@ -36,6 +36,7 @@ mod state;
 mod sync_ops;
 mod takeover_ops;
 mod targets;
+mod unchanged;
 mod vars_ops;
 mod vendor_ops;
 
@@ -49,7 +50,7 @@ use super::{
     diff::Differ,
     git::{control::Git, publish::Staging},
     secrets::sealed::Confidential,
-    writer::Writer,
+    writer::{SwitchOutcome, Writer},
 };
 use crate::{Error, Result};
 use serde_json::{json, Value};
@@ -131,6 +132,14 @@ impl ServiceEnv {
         self
     }
 
+    /// Test seam: look for the agents' programs in `shared` instead of the directories every
+    /// account of this machine shares. No environment variable, setting or parameter does this.
+    #[doc(hidden)]
+    pub fn with_programs_in(mut self, shared: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.probes = self.probes.looking_in(shared);
+        self
+    }
+
     fn upstream_url<'a>(&'a self, repo: &'a str) -> &'a str {
         self.mirrors.get(repo).map_or(repo, String::as_str)
     }
@@ -161,7 +170,7 @@ impl ServiceEnv {
     fn for_operation(&self, method: &str) -> Self {
         let writes = Service::handler_kind(method) == Some(HandlerKind::Mutate);
         Self {
-            probes: Probes::for_operation(writes),
+            probes: self.probes.next_operation(writes),
             ..self.clone()
         }
     }
@@ -200,7 +209,15 @@ impl ServiceEnv {
 
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
-        TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)
+        let lock = TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?;
+        state::sweep(&lock);
+        super::secrets::grants::refresh();
+        Ok(lock)
+    }
+
+    /// `<config>/programs.toml` as it is now (see `handlers::local_programs`).
+    pub(crate) fn programs(&self) -> Result<Option<String>> {
+        state::read_state(self, &self.paths.config_dir().join("programs.toml"))
     }
 
     /// Become the one operation that talks to the remote. Never while holding `lock()`.
@@ -232,6 +249,8 @@ pub struct Ctx<'a> {
     /// `prepare` (D1), and the first one on a machine with local state. `None` otherwise; a
     /// handler that needs a lock there takes and drops its own.
     pub lock: Option<&'a TxLock>,
+    /// The first `prepare` of this call, for the second one: what the person has confirmed.
+    pub confirmed: Option<&'a Prepared>,
 }
 
 /// Output of a mutating handler's side-effect-free first phase.
@@ -249,8 +268,8 @@ pub struct Prepared {
 }
 
 /// The transaction a `commit` runs in: the held lock and what recovery found.
-pub struct Tx {
-    pub lock: TxLock,
+pub struct Tx<'a> {
+    pub lock: &'a TxLock,
     /// Writer recovery run before the second `prepare` (`Recovery::None` when there was no
     /// writer state yet).
     pub writer: RecoveryReport,
@@ -310,10 +329,13 @@ impl Service {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
         let result = super::contract::cancel::scope(caller.cancel(), || {
-            with_local_input(caller, || {
-                handlers::with_grant_host(&env, method, || {
-                    Self::run(&env, caller, method, params, |m| handlers::handler(m))
-                })?
+            serving(&env, caller, || {
+                super::git::control::reading(|| {
+                    handlers::with_grant_host(&env, method, || {
+                        Self::run(&env, caller, method, params, |m| handlers::handler(m))
+                            .map_err(|e| env.adapters().explain(e))
+                    })?
+                })
             })
         });
         // The operation is over, whatever came of it; its result stands as it is.
@@ -338,7 +360,7 @@ impl Service {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
-            with_local_input(caller, || {
+            serving(&env, caller, || {
                 Self::run(&env, caller, method, params, move |_| handler.take())
             })
         })
@@ -383,6 +405,7 @@ impl Service {
             caller,
             op,
             lock: None,
+            confirmed: None,
         };
         match handler {
             Handler::Read(read) => read(&ctx, &params),
@@ -522,10 +545,16 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     let again = prepare(
         &Ctx {
             lock: Some(&lock),
+            confirmed: Some(&prepared),
             ..*ctx
         },
         params,
-    )?;
+    )
+    // A release that could be confirmed and cannot be made now is a changed one too.
+    .map_err(|e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
+        true => changed.err("what this release depends on changed after it was confirmed; nothing was written, preview it again"),
+        false => e,
+    })?;
     if again.binding != prepared.binding || again.effects != prepared.effects {
         let message = if typed.is_some() {
             "the plan changed while something was being typed; what was typed is discarded"
@@ -544,11 +573,11 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     caller.cancel().check()?;
     super::contract::cancel::uncancellable(|| {
         let tx = Tx {
-            lock,
+            lock: &lock,
             writer,
             typed,
         };
-        commit(ctx, tx, again, confirmation)
+        commit(ctx, tx, again, confirmation).map_err(|cause| put_back(env, &lock, cause))
     })
 }
 
@@ -563,6 +592,11 @@ fn readable(home: &Path, effects: &Effects, summary: &[String]) -> (Effects, Vec
         effect.path = effect.path.as_deref().map(|p| differ.short(p));
     }
     (effects, summary.iter().map(|l| differ.short(l)).collect())
+}
+
+/// What a confirmation of this call needs around it.
+fn serving<T>(env: &ServiceEnv, caller: &Caller, call: impl FnOnce() -> T) -> T {
+    super::contract::owner::within(env.home(), || with_local_input(caller, call))
 }
 
 /// Install the confirming host's secure input for one call (C2 `with_local_input`).
@@ -595,49 +629,67 @@ fn with_local_input<T>(caller: &Caller, call: impl FnOnce() -> T) -> T {
 /// or revert goes first: C5 finishes or rolls back its own journal (running the writer's and
 /// C4's switch recovery itself) and only then restores legacy entries.
 fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
+    let writer = end_writes(env, lock)?;
+    // A revert that was interrupted before its round.
+    if env.paths().takeover_state().exists() {
+        takeover_ops::catch_up(env, lock)?;
+    }
+    Ok(writer)
+}
+
+/// Every write that stopped halfway is finished or taken back. Nothing new is started, so this
+/// can also end what such a round left.
+fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     let paths = env.paths();
     if paths.takeover_state().exists() {
         takeover_ops::recover(env, lock)?;
     }
     let writer = if paths.writer_state().exists() {
-        Writer::new(paths).recover(lock)?
+        Writer::new(paths)
+            .recover(lock)
+            .map_err(|e| left_open(env, e))?
     } else {
         RecoveryReport {
             journal: None,
             action: Recovery::None,
+            kept: Vec::new(),
         }
     };
     if let Recovery::Blocked { paths: blocked } = &writer.action {
-        let home = env.home();
-        let shown = |paths: &[PathBuf]| -> Vec<String> {
-            let show = |p: &PathBuf| match p.strip_prefix(home) {
-                Ok(rest) => format!("~/{}", rest.display()),
-                Err(_) => p.display().to_string(),
-            };
-            paths.iter().map(show).collect()
-        };
-        let moved = Writer::new(paths).displaced()?;
-        let mut next = "each listed file holds bytes that match neither the state before nor \
-                        after the interrupted write. Put back the bytes you want (the backup \
-                        under the writer state keeps the earlier version), or move away what \
-                        was not there before, then run the command again; nothing else is \
-                        changed until then"
+        let shown = |paths: &[PathBuf]| shortened(env.home(), json!(paths));
+        let before: Vec<Value> = (Writer::new(paths).earlier(blocked)?.into_iter())
+            .map(|e| {
+                let mut row = json!({"path": below_home(env.home(), &e.path), "was": e.was});
+                if let Some(mode) = e.mode {
+                    row["mode"] = json!(format!("{mode:04o}"));
+                }
+                if let Some(backup) = &e.backup {
+                    row["backup"] = json!(below_home(env.home(), backup));
+                }
+                row
+            })
+            .collect();
+        let mut next = "each listed file was changed after the interrupted write, or it is not \
+                        known that it was not. Keep a copy of what you want of it, then make it \
+                        what it was before that write, with the same permissions; no other \
+                        content will do. `before` says what that was: `nothing` means move away \
+                        what is there now; of a `file` the `backup` holds the bytes as base64 \
+                        in `data.content`, of a `link` where it led in `data.target`. Then run \
+                        the command again; nothing else is changed until then"
             .to_owned();
-        if !moved.is_empty() {
-            next = format!(
-                "the directories in `moved` are not the ones the interrupted write was made in: \
-                 they were moved, replaced or removed meanwhile, and what is in them cannot be \
-                 confirmed. Move the original directory back to its place. For the rest, {next}"
-            );
+        let mut details = json!({
+            "journal": writer.journal,
+            "paths": shown(blocked),
+            "moved": [],
+            "before": before,
+        });
+        if let Some(how) = not_in_place(env, &mut details)? {
+            next = format!("{how}. For the rest, {next}");
         }
+        details["next"] = json!(next);
         return Err(Code::JournalPending
             .err("an interrupted write left files in an unknown state; resolve them first")
-            .details(json!({
-                "journal": writer.journal,
-                "paths": shown(blocked),
-                "moved": shown(&moved),
-                "next": next,
-            })));
+            .details(details));
     }
     if paths.git_state().exists() {
         Staging::new(paths, Git::default()).recover(lock)?;
@@ -649,9 +701,144 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
             .switch_pending()?
             .is_some_and(|s| s.kind.starts_with("sync."))
     {
-        effective_ops::with_engine(env, lock, |e| e.recover())?;
+        effective_ops::with_engine(env, lock, |e| e.recover()).map_err(|e| left_open(env, e))?;
     }
     Ok(writer)
+}
+
+/// Puts the directories that are not the ones an interrupted write was made in into `details`,
+/// and says what to do about them.
+fn not_in_place(env: &ServiceEnv, details: &mut Value) -> Result<Option<String>> {
+    let writer = Writer::new(env.paths());
+    let moved = writer.displaced()?;
+    if moved.is_empty() {
+        return Ok(None);
+    }
+    details["moved"] = shortened(env.home(), json!(moved));
+    let mut how = "the directories in `moved` are not the ones the interrupted write was made in: \
+                   they were moved, replaced or removed meanwhile, and what is in them cannot be \
+                   confirmed. Move the original ones back to their place, then run sync.run"
+        .to_owned();
+    if let Some(file) = writer.places_file()? {
+        details["aside"] = json!(below_home(env.home(), &file));
+        how.push_str(
+            ". When one is gone for good, move the file `aside` out of its directory instead and \
+             run sync.run: it then goes by what is at each path now, and names what else has to \
+             be put back",
+        );
+    }
+    Ok(Some(how))
+}
+
+fn below_home(home: &Path, path: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// `value` with every path below `home` as `~/…`.
+fn shortened(home: &Path, value: Value) -> Value {
+    match value {
+        Value::String(text) => json!(below_home(home, Path::new(&text))),
+        Value::Array(items) => items.into_iter().map(|v| shortened(home, v)).collect(),
+        Value::Object(map) => map
+            .into_iter()
+            .map(|(key, v)| (key, shortened(home, v)))
+            .collect(),
+        other => other,
+    }
+}
+
+/// An error about a file on this machine, which is named as `~/…`.
+fn at_home(home: &Path, mut error: Error) -> Error {
+    let Some(Value::String(path)) = error.details.as_mut().and_then(|d| d.get_mut("path")) else {
+        return error;
+    };
+    let shown = below_home(home, Path::new(path.as_str()));
+    error.message = error.message.replace(path.as_str(), &shown);
+    *path = shown;
+    error
+}
+
+/// A write that can neither be finished nor taken back for now: which files it is stuck on, and
+/// how it ends. Any other error says enough itself.
+fn left_open(env: &ServiceEnv, error: Error) -> Error {
+    if !Code::JournalPending.is(&error) && !Code::ExternalChange.is(&error) {
+        return error;
+    }
+    let mut details = error.details.unwrap_or_else(|| json!({}));
+    details["next"] = match not_in_place(env, &mut details).unwrap_or_default() {
+        Some(how) => json!(how),
+        None if details["next"].is_string() => details["next"].clone(),
+        None => json!(
+            "run sync.run: it finishes the interrupted write or takes it back before anything \
+             else. When it cannot, first undo what keeps the files in `paths` from going back: \
+             missing permissions, a locked file or a later edit"
+        ),
+    };
+    Code::JournalPending
+        .err(error.message)
+        .details(shortened(env.home(), details))
+}
+
+/// Refused while a write is neither finished nor taken back: some files are of one version and
+/// some of the other, and none of them says so.
+fn settled(env: &ServiceEnv) -> Result<()> {
+    let writer = Writer::new(env.paths());
+    writer.settled().map_err(|e| {
+        let paths = writer.unfinished().unwrap_or_default();
+        left_open(env, e.details(json!({ "paths": paths })))
+    })
+}
+
+/// What a failed operation left half written goes back at once, not with the next call: until
+/// then agents would read some files of one version and some of the other. The error says what
+/// became of it, with the files somebody else changed meanwhile, which stay as they are. Only when
+/// some cannot go back either does the write stay open (`journal_pending`), and it names those. A
+/// takeover puts its own batch back and is settled by now.
+pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, cause: Error) -> Error {
+    let writer = Writer::new(env.paths());
+    if !env.paths().writer_state().exists() || writer.settled().is_ok() {
+        return cause;
+    }
+    let ended = || -> Result<(bool, Vec<PathBuf>)> {
+        let switch = writer.switch_pending()?;
+        let report = end_writes(env, lock)?;
+        let finished = match switch {
+            Some(switch) => writer
+                .switch_receipts()?
+                .iter()
+                .any(|r| r.switch.id == switch.id && r.outcome == SwitchOutcome::Completed),
+            None => matches!(report.action, Recovery::Completed { .. }),
+        };
+        Ok((finished, report.kept))
+    };
+    let mut details = match &cause.details {
+        Some(details) if details.is_object() => shortened(env.home(), details.clone()),
+        _ => json!({}),
+    };
+    let said = match ended() {
+        Ok((false, kept)) => {
+            details["rolled_back"] = json!(true);
+            if kept.is_empty() {
+                "writing stopped halfway and everything is back as it was"
+            } else {
+                details["kept"] = shortened(env.home(), json!(kept));
+                "writing stopped halfway; what was written is back as it was, and what somebody else changed meanwhile was kept"
+            }
+        }
+        Ok((true, _)) => {
+            details["finished"] = json!(true);
+            "writing was interrupted and has been finished; read the state again before trying once more"
+        }
+        Err(stuck) => {
+            let mut details = stuck.details.unwrap_or_else(|| json!({}));
+            details["cause"] = json!({"code": cause.code, "message": cause.message});
+            return Code::JournalPending.err(stuck.message).details(details);
+        }
+    };
+    Error::new(&cause.code, format!("{said}: {}", cause.message)).details(details)
 }
 
 fn permitted(op: &Operation, caller: &Caller) -> bool {

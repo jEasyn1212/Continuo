@@ -1,6 +1,9 @@
 //! Rolling back one of several landings that read the same file (§12.16): the others keep what
 //! they read, whether they came later or approved a newer text since.
-use super::*;
+use super::{
+    install::{folded, install, is_link},
+    *,
+};
 
 const AGENTS: &str = ".codex/AGENTS.md";
 
@@ -235,6 +238,37 @@ fn shared_skills_and_connections_stay_with_their_readers() {
     assert_eq!(fs::read_link(&link).unwrap(), target);
 }
 
+/// The last reader of a copied skill goes back, and a file of the person is in its folder: the
+/// skill stays as a whole, and both the preview and the question say so.
+#[test]
+fn a_skill_with_something_of_the_person_in_it_stays_and_is_named() {
+    let (lab, edge) = super::install::folded();
+    super::install::install(&lab, &["codex", "codex/work"].map(|id| (id, "copy")));
+    let first = apply(&lab, "codex");
+    let second = apply(&lab, "codex/work");
+    back(&lab, &first);
+    fs::write(edge.join("mine.txt"), "Scissors in the drawer.\n").unwrap();
+
+    let receipt = json!({ "receipt": second["receipt"] });
+    let preview = lab.ok("local.rollback_preview", receipt.clone());
+    let kept = preview["kept_packages"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{preview:#}");
+    assert_eq!(kept[0]["entry"], "fold");
+    assert_eq!(kept[0]["targets"], json!(["codex/work"]));
+    let files = kept[0]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{preview:#}");
+    assert_eq!(files[0]["reason"], "foreign");
+    let gone = |p: &Value| p["effects"].to_string().contains("skills/fold");
+    assert!(!gone(&preview), "{preview:#}");
+
+    let (rolled, shown) = lab.confirmed("local.rollback", receipt);
+    rolled.unwrap();
+    let told = |line: &String| line.contains("skills/fold 整个留下") && line.contains("mine.txt");
+    assert!(shown[0].summary.iter().any(told), "{:?}", shown[0].summary);
+    assert_eq!(fs::read_to_string(edge.join("SKILL.md")).unwrap(), FOLD);
+    assert!(!text(&lab, AGENTS).contains(HOUSE));
+}
+
 /// A hand edit that `restore` replaced comes back with that receipt, but not under a landing
 /// that took over the library's text since.
 #[test]
@@ -272,4 +306,48 @@ fn a_replaced_hand_edit_does_not_come_back_under_another_landing() {
     );
     assert_eq!(e.details.unwrap()["targets"], json!(["codex/work"]));
     assert_eq!(text(&lab, AGENTS), ours);
+}
+
+/// Three landings change from a link to a copy, or back, one after the other. The first write
+/// alone would need both in one place, and the preview says so and whose way it is.
+#[test]
+fn a_change_of_install_others_followed_is_not_taken_back_alone() {
+    const TRIO: [&str; 3] = ["codex", "codex/work", "codex/personal"];
+    for (old, new) in [("symlink", "copy"), ("copy", "symlink")] {
+        let (lab, edge) = folded();
+        install(&lab, &TRIO.map(|t| (t, old)));
+        TRIO.map(|t| apply(&lab, t));
+        install(&lab, &TRIO.map(|t| (t, new)));
+        let [first, second, third] = TRIO.map(|t| apply(&lab, t));
+        let linked = is_link(&edge);
+        assert_eq!(linked, new == "symlink");
+        let ledger = text(&lab, ".config/continuo/effective.json");
+
+        let params = json!({ "receipt": first["receipt"] });
+        let preview = lab.fail("local.rollback_preview", params.clone(), "blocked");
+        let (rolled, shown) = lab.confirmed("local.rollback", params);
+        assert!(shown.is_empty(), "{shown:?}");
+        for error in [preview, rolled.unwrap_err()] {
+            assert_eq!(error.code, "blocked", "{error}");
+            let details = error.details.unwrap();
+            let conflicts = details["conflicts"].as_array().unwrap();
+            assert_eq!(conflicts.len(), 1, "{details}");
+            assert_eq!(conflicts[0]["kind"], "install_mode");
+            assert_eq!(
+                conflicts[0]["targets"],
+                json!(["codex/personal", "codex/work"])
+            );
+            let path = conflicts[0]["path"].as_str().unwrap();
+            assert!(path.ends_with(".agents/skills/fold"), "{path}");
+        }
+        assert_eq!(is_link(&edge), linked);
+        assert_eq!(text(&lab, ".config/continuo/effective.json"), ledger);
+
+        // What it says to do first.
+        for applied in [&third, &second, &first] {
+            back(&lab, applied);
+        }
+        assert_eq!(is_link(&edge), old == "symlink");
+        assert!(edge.join("SKILL.md").is_file());
+    }
 }

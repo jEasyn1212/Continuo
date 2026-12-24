@@ -12,14 +12,21 @@ import {
   ServiceError,
   useConnection,
   useLoad,
+  useNames,
   useTitle,
   visible,
 } from "../common";
 import type { Change } from "./change";
 import { keyOf, ReceiptId, WritesOff } from "./parts";
-import type { Reclaimed, ReclaimAction, ReclaimPreview, Region } from "./types";
+import type {
+  LeftBehind,
+  Reclaimed,
+  ReclaimAction,
+  ReclaimPreview,
+  Region,
+} from "./types";
 
-const ACTIONS: Record<
+export const ACTIONS: Record<
   ReclaimAction,
   { name: string; about: string; go: string; done: string }
 > = {
@@ -51,12 +58,29 @@ const RESTORE = {
     go: "从本机移除",
     done: "已从本机移除，原来的内容有备份",
   },
+  left: {
+    name: "从本机移除",
+    about: "布局已经不用这处内容。现在的内容会先备份，再移除。",
+    go: "从本机移除",
+    done: "已从本机移除，原来的内容有备份",
+  },
+  leaving: {
+    name: "恢复成上次批准的样子",
+    about: "本机这份改动不要了。现在的内容会先备份。",
+    go: "恢复这一处",
+    done: "已恢复成上次批准的样子，原来的内容有备份。现在可以去同步页接受移除",
+  },
   waiting: {
     name: "恢复成上次批准的样子",
     about: "本机这份改动不要了。现在的内容会先备份。",
     go: "恢复这一处",
     done: "已恢复成上次批准的样子，原来的内容有备份。再同步一次，新版本就会接着处理",
   },
+};
+const LEFT = {
+  left: "这一处被手改过，所以没有跟着移除。可以移除，也可以留给自己管。",
+  waiting:
+    "这一处被手改过。先恢复成上次批准的样子，才能在同步页接受这个落点的移除。",
 };
 /** Why the edit cannot simply go into the library, when it cannot. */
 function limits(
@@ -79,15 +103,22 @@ function limits(
 /** One place changed by hand: what changed, the ways to settle it, then the real preview. */
 export function LocalEdit({
   region: { region, actions, other_targets, candidates, desired },
+  left,
+  byHand,
   round,
   change,
 }: {
   region: Region;
+  /** The layout no longer has this landing here: what became of the rest of it. */
+  left?: LeftBehind["state"];
+  /** The file has to be put right by hand first; the landing says how. */
+  byHand?: boolean;
   round: number;
   change: Change;
 }) {
   const { can } = useConnection();
   const title = useTitle();
+  const nameOf = useNames();
   const [chosen, setChosen] = useState<ReclaimAction | null>(null);
   const address = {
     target: region.target,
@@ -100,11 +131,13 @@ export function LocalEdit({
   const about = (action: ReclaimAction) =>
     action !== "restore"
       ? ACTIONS[action]
-      : waiting
-        ? RESTORE.waiting
-        : desired === null
-          ? RESTORE.gone
-          : ACTIONS.restore;
+      : left
+        ? RESTORE[left === "waiting" ? "leaving" : "left"]
+        : waiting
+          ? RESTORE.waiting
+          : desired === null
+            ? RESTORE.gone
+            : ACTIONS.restore;
   // What was changed is the same whichever way it is settled, so it is shown before choosing;
   // without an action the service answers nothing else.
   const seen = useLoad(previewing ? `edit#${round}` : null, () =>
@@ -123,7 +156,11 @@ export function LocalEdit({
         }),
       ),
   );
-  const limit = limits(actions, candidates.length, other_targets.length > 0);
+  const limit = left
+    ? LEFT[left]
+    : byHand
+      ? "先照上面写的手工改这个文件，再点「刷新」。"
+      : limits(actions, candidates.length, other_targets.length > 0);
   const name = `处理 ${place(region.path)}`;
   return (
     <section className="inset" aria-label={name}>
@@ -132,8 +169,11 @@ export function LocalEdit({
       </h3>
       <p className="muted">
         {keyOf(region.locator)}
-        来自 {candidates.map((c) => c.id).join("、") || "知识库"}
-        {other_targets.length > 0 &&
+        来自{" "}
+        {candidates.map((c) => nameOf(c.kind, c.id)).join("、") || "知识库"}
+        {/* Nobody uses what a landing left; there it names who has the same entry elsewhere. */}
+        {left !== "left" &&
+          other_targets.length > 0 &&
           ` · ${other_targets.map(title).join("、")} 也在用`}
       </p>
       {seen.loading && <p role="status">正在看改了什么…</p>}
@@ -190,7 +230,7 @@ export function LocalEdit({
           )}
           <h4>本机文件会改</h4>
           <Files files={data.native} empty="本机文件不动。" />
-          {data.other_targets.length > 0 && (
+          {left !== "left" && data.other_targets.length > 0 && (
             <p>也会影响：{data.other_targets.map(title).join("、")}。</p>
           )}
           <Effects effects={data.effects} />
@@ -222,7 +262,13 @@ export function LocalEdit({
   );
 }
 
-function ReclaimReceipt({ done, what }: { done: Reclaimed; what: string }) {
+export function ReclaimReceipt({
+  done,
+  what,
+}: {
+  done: Reclaimed;
+  what: string;
+}) {
   const failure = done.apply?.error;
   return (
     <>

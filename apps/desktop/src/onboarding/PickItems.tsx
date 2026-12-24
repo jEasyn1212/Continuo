@@ -4,11 +4,12 @@ import {
   agentName,
   call,
   ErrorNotice,
-  Reload,
+  type Instance,
   PathText,
+  Reload,
+  Said,
   useAgents,
   useShell,
-  type Instance,
 } from "../common";
 import {
   agentNames,
@@ -27,6 +28,7 @@ import type { Pick, Progress, Update } from "./progress";
 import { isExternal, Vendors, VendorSource } from "./Vendors";
 import { Needs, useFresh } from "./steps";
 import type {
+  VendorView,
   BatchPreview,
   Destination,
   Difference,
@@ -373,6 +375,7 @@ export function PickItems({
                       update={update}
                       problem={problems[item.key]}
                       both={differences[item.key]}
+                      vendor={found.data?.vendors.find((v) => v.id === item.id)}
                       set={(patch) => set(item, patch)}
                     />
                   ))}
@@ -452,6 +455,7 @@ function Row({
   agents,
   problem,
   both,
+  vendor: found,
   set,
   update,
 }: {
@@ -460,6 +464,8 @@ function Row({
   agents: string[];
   problem?: string;
   both?: Difference[];
+  /** What was found where the person said this third-party skill lies. */
+  vendor?: VendorView;
   set: (patch: Partial<Pick>) => void;
   update: Update;
 }) {
@@ -520,14 +526,16 @@ function Row({
       </label>
       <div className="ob-more">
         {item.column.reason && (
-          <p className="warn-text">{item.column.reason}</p>
+          <p className="warn-text">
+            <Said text={item.column.reason} />
+          </p>
         )}
         {both && <Both id={item.id} items={both} />}
-        <VendorSource item={item} update={update} />
+        <VendorSource item={item} view={found} update={update} />
         {why && <p className="muted">{why}</p>}
         {item.warnings.map((warning, index) => (
           <p key={index} className="warn-text">
-            {warning}
+            <Said text={warning} />
           </p>
         ))}
         <ul className="ob-sources" aria-label={`${item.id} 的来源`}>
@@ -699,7 +707,9 @@ function Skipped({ skipped }: { skipped: BatchPreview["skipped"] }) {
             {skipped
               .filter((s) => s.reason === reason)
               .map((s, index) => (
-                <code key={index}>{s.path}</code>
+                <div key={index}>
+                  <PathText path={s.path} />
+                </div>
               ))}
           </li>
         ))}

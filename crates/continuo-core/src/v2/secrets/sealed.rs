@@ -10,8 +10,8 @@ use super::{encrypt, publish::Reader, LIST};
 use crate::{
     v2::{
         contract::{
-            sha256_hex, Changeset, Code, EffectKind, Effects, EntryKind, FileChange, Fragment,
-            FragmentSource, NodeState, Ownership, RepoBlob,
+            sha256_hex, Changeset, Code, Effect, EffectKind, Effects, EntryKind, FileChange,
+            Fragment, FragmentSource, NodeState, Ownership, RepoBlob,
         },
         git::publish::Staging,
         service::ServiceEnv,
@@ -21,7 +21,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -243,8 +243,58 @@ pub struct Confidential {
 /// Shown when a file holding encrypted content stops being readable by other users.
 const TIGHTENED: &str = "因为含加密内容，权限会收紧为仅本人可读";
 
+/// Kinds whose description quotes the text: a command, a file it refers to, or a setting in the
+/// head of a skill.
+fn quotes(kind: EffectKind) -> bool {
+    matches!(
+        kind,
+        EffectKind::DynamicCommand | EffectKind::ExternalReference | EffectKind::ToolPermission
+    )
+}
+
+/// Effects of native text that is not an entry yet. It may be about to be encrypted, or repeat
+/// text that is, and nothing here can tell: what it says is never quoted.
+pub fn unquoted(effects: &mut Effects) {
+    for e in effects.0.iter_mut().filter(|e| quotes(e.kind)) {
+        e.detail = match e.kind {
+            EffectKind::DynamicCommand => "文字里有会运行的命令",
+            EffectKind::ToolPermission => "SKILL.md 开头除了名字和说明，还有别的设置",
+            _ => "文字里引用了外部文件",
+        }
+        .into();
+    }
+    *effects = std::mem::take(effects).dedup();
+}
+
 /// Permission bits of everyone but the owner.
-const OTHERS: u32 = 0o077;
+pub(super) const OTHERS: u32 = 0o077;
+
+/// Managed native files with text from a source `of` picks that other users have permissions on.
+pub(super) fn open_to_others<'o>(
+    owned: &'o Ownership,
+    of: impl Fn(&FragmentSource) -> bool + 'o,
+    read: impl Fn(&Path) -> Option<NodeState> + 'o,
+) -> impl Iterator<Item = (&'o PathBuf, NodeState)> {
+    let holds = move |fragments: &[Fragment]| {
+        let mut live = fragments.iter().filter(|f| f.sha256.is_some());
+        live.any(|f| f.sources.iter().any(&of))
+    };
+    owned
+        .iter()
+        .filter(move |(_, fragments)| holds(fragments))
+        .filter_map(move |(path, _)| {
+            let node = read(path)?;
+            let open = matches!(node, NodeState::File { mode, .. } if mode & OTHERS != 0);
+            open.then_some((path, node))
+        })
+}
+
+/// `effect` without the text it may quote.
+pub fn hide(effect: &mut Effect) {
+    if quotes(effect.kind) {
+        effect.detail = "来自整份加密的条目，内容不显示".into();
+    }
+}
 
 impl Confidential {
     pub fn load(staging: &Staging) -> Self {
@@ -354,20 +404,18 @@ impl Confidential {
         false
     }
 
-    /// Effects as they may be shown: what an encrypted entry imports or declares is not quoted.
+    /// Effects as they may be shown: what an encrypted entry runs, imports or sets is not quoted.
+    /// Every preview and confirmation whose effects an adapter or a package file described comes
+    /// through here first.
     pub fn screen(&self, effects: &mut Effects) {
         for e in &mut effects.0 {
-            let quotes = matches!(
-                e.kind,
-                EffectKind::ExternalReference | EffectKind::ToolPermission
-            );
             let hidden = e.entry.as_ref().is_some_and(|id| {
                 [EntryKind::Note, EntryKind::Skill]
                     .iter()
                     .any(|kind| self.holds(*kind, id))
             });
-            if quotes && hidden {
-                e.detail = "来自整份加密的条目，内容不显示".into();
+            if hidden {
+                hide(e);
             }
         }
     }
@@ -404,7 +452,8 @@ impl Confidential {
             }
             if !idle {
                 *mode &= !OTHERS;
-                if c.before.as_ref().and_then(NodeState::mode).is_some() {
+                let before = c.before.as_ref().and_then(NodeState::mode);
+                if before.is_some_and(|mode| mode & OTHERS != 0) {
                     lines.push(format!("{}：{TIGHTENED}", c.path.display()));
                 }
             }
@@ -429,20 +478,8 @@ impl Confidential {
     /// Managed native files that hold encrypted content and that other users may read (another
     /// program changed the permissions). They are tightened with the next write.
     pub fn exposed(&self, owned: &Ownership) -> Vec<PathBuf> {
-        owned
-            .iter()
-            .filter(|(_, fragments)| {
-                fragments
-                    .iter()
-                    .filter(|f| f.sha256.is_some())
-                    .any(|f| f.sources.iter().any(|s| self.hides(s)))
-            })
-            .filter(|(path, _)| {
-                matches!(
-                    crate::v2::effective::held::read_node(path),
-                    Ok(Some(NodeState::File { mode, .. })) if mode & OTHERS != 0
-                )
-            })
+        let read = |path: &Path| crate::v2::effective::held::read_node(path).ok().flatten();
+        open_to_others(owned, |s| self.hides(s), read)
             .map(|(path, _)| path.clone())
             .collect()
     }

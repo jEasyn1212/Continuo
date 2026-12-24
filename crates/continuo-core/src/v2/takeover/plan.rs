@@ -18,19 +18,23 @@ use crate::{
         adapter::{
             host::{AdapterStatus, HostView},
             planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
-            transforms::{self, marked},
+            transforms::{self, marked, swap},
         },
         contract::{
             digest_json, is_id, node_sha256, redact::redact, view, Changeset, Code,
-            ConfirmationBinding, Degradation, Effect, EffectKind, Effects, FieldRule, FileChange,
-            FileOp, Fragment, Instance, MemoryView, NodeState, Ownership, PathScope, ReadOnlyView,
-            ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
+            ConfirmationBinding, Degradation, Effect, EffectKind, Effects, EntryKind, FieldRule,
+            FileChange, FileOp, Fragment, Instance, MemoryView, NodeState, Ownership, PathScope,
+            ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
         },
         diff::Differ,
         effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
-        effects::{self as fx, EntryKey, Slot},
+        effects::{self as fx, EntryKey, Reason, Slot},
         import::batch as import_batch,
-        secrets::sealed::{Confidential, Reach},
+        secrets::{
+            grants,
+            sealed::{Confidential, Reach},
+        },
+        sync::{between, graded},
     },
     Result,
 };
@@ -121,6 +125,36 @@ pub struct Blocker {
     pub detail: String,
 }
 
+/// Why a takeover has no landing for a required agent ([`super::Hooks::without`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Without {
+    /// It is not on this machine. `targets`: the landings the layout has for it.
+    NotInstalled { targets: Vec<String> },
+    /// It is, or nobody can tell: the takeover waits until this is dealt with.
+    Blocked {
+        target: Option<String>,
+        detail: String,
+    },
+}
+
+/// A required agent this takeover passes over because it is not on this machine. Once it is, a
+/// further takeover includes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skipped {
+    pub agent: String,
+    /// The landings the layout has for it; without one it has to be added to the layout too.
+    pub targets: Vec<String>,
+    pub detail: String,
+}
+
+/// The name people know a built-in agent by.
+pub(crate) fn agent_name(agent: &str) -> String {
+    match crate::v2::adapter::builtin_manifest(agent) {
+        Ok(manifest) => manifest.info.name,
+        Err(_) => agent.to_owned(),
+    }
+}
+
 /// Native capability that has not been verified against live external agent binaries
 /// (must be listed separately; never claimed taken over from simulation alone).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +223,7 @@ pub struct OwnershipPreview {
     pub after: Vec<Fragment>,
 }
 
-/// Complete single-page preview of taking over all three agents together.
+/// Complete single-page preview of taking over all the agents of this machine together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeoverPreview {
     /// True ONLY when every precondition passed and the entire batch can execute atomically.
@@ -204,6 +238,9 @@ pub struct TakeoverPreview {
     pub effects: Effects,
     pub summary: Vec<String>,
     pub targets: Vec<TargetPreview>,
+    /// Required agents that are not on this machine.
+    #[serde(default)]
+    pub skipped: Vec<Skipped>,
     pub resources: Vec<ResourcePreview>,
     pub links: Vec<LinkPreview>,
     /// Links of `replace_links` that go although nobody could check them.
@@ -524,17 +561,30 @@ impl Takeover<'_> {
 
         let landings = self.hooks.landings(&commit)?;
         let required_agents = self.hooks.required_agents();
-        for req in &required_agents {
-            let has_ready = landings
-                .iter()
-                .any(|l| l.instance.agent == *req && l.readiness == LandingReadiness::Ready);
-            if !has_ready {
-                blockers.push(blocker(
+        let mut skipped = Vec::new();
+        for agent in &required_agents {
+            // A landing that is not ready names its own reason below.
+            if landings.iter().any(|l| l.instance.agent == *agent) {
+                continue;
+            }
+            match self.hooks.without(agent)? {
+                Without::NotInstalled { targets } => {
+                    let next = match targets.is_empty() {
+                        true => "装好以后，先在知识库页「再导入」，把它接进布局，再接管一次",
+                        false => "装好并运行过以后，再接管一次",
+                    };
+                    skipped.push(Skipped {
+                        agent: agent.clone(),
+                        detail: format!("这台电脑上没装 {}，跳过；{next}", agent_name(agent)),
+                        targets,
+                    });
+                }
+                Without::Blocked { target, detail } => blockers.push(blocker(
                     BlockerKind::MissingRequiredResource,
+                    target.as_deref(),
                     None,
-                    None,
-                    format!("缺少必需的 agent 落点：{}", req),
-                ));
+                    detail,
+                )),
             }
         }
         if landings.is_empty() {
@@ -555,7 +605,7 @@ impl Takeover<'_> {
         let mut field_rules: Vec<FieldRule> = Vec::new();
         let mut mem_sources = MemoryView::new();
         let mut held_copy_changes: BTreeMap<PathBuf, FileChange> = BTreeMap::new();
-        let mut always_bodies_by_path: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        let mut always_by_path: BTreeMap<PathBuf, BTreeMap<String, String>> = BTreeMap::new();
         let mut symlink_marked_ops: Vec<(
             String,
             PathBuf,
@@ -714,33 +764,19 @@ impl Takeover<'_> {
                     continue;
                 }
             }
+            if let Some(stopped) = self.host.stopped(&landing.instance) {
+                let (kind, then) = match stopped.reason {
+                    Reason::NoAnswer => (BlockerKind::AgentSilent, ""),
+                    _ => (BlockerKind::AdapterReadOnly, "改好以后重新预览。"),
+                };
+                let (what, next) = (stopped.what, stopped.next);
+                let detail = format!("{what}，整批停在预览。{next}{then}");
+                blockers.push(blocker(kind, Some(&tid), None, detail));
+                target_previews.push(preview_entry);
+                continue;
+            }
+
             let prepared_instance = self.host.prepare_instance(&landing.instance);
-            if self.host.silent(&landing.instance) {
-                blockers.push(blocker(
-                    BlockerKind::AgentSilent,
-                    Some(&tid),
-                    None,
-                    format!(
-                        "这次没有问到 `{}` 的版本，请稍后重新预览",
-                        landing.instance.agent
-                    ),
-                ));
-                target_previews.push(preview_entry);
-                continue;
-            }
-            if prepared_instance.read_only {
-                blockers.push(blocker(
-                    BlockerKind::AdapterReadOnly,
-                    Some(&tid),
-                    None,
-                    format!(
-                        "适配器 `{}` 当前处于只读模式（版本未知或不受支持），整体停在预览",
-                        landing.instance.agent
-                    ),
-                ));
-                target_previews.push(preview_entry);
-                continue;
-            }
 
             // Verify every third-party skill keeps BOTH lock.toml AND verified snapshot in `commit`
             // (never downgrade to source-only).
@@ -1012,11 +1048,9 @@ impl Takeover<'_> {
             for planned_op in plan.ops {
                 if let FileOp::MarkedBlock { path, .. } = &planned_op.op {
                     let phys = resolver.resolve(path)?;
-                    let bodies = always_bodies_by_path.entry(phys.clone()).or_default();
+                    let notes = always_by_path.entry(phys.clone()).or_default();
                     for note in &rendered_target.always {
-                        if !bodies.iter().any(|b| b == &note.body) {
-                            bodies.push(note.body.clone());
-                        }
+                        notes.insert(note.id.clone(), note.body.clone());
                     }
                     if let Some(NodeState::Symlink {
                         target: link_target,
@@ -1120,6 +1154,7 @@ impl Takeover<'_> {
                 legacy_entries,
                 driver_snapshots,
                 target_previews,
+                skipped,
                 manual_steps,
                 reload_required,
                 unverified,
@@ -1154,6 +1189,7 @@ impl Takeover<'_> {
                     legacy_entries,
                     driver_snapshots,
                     target_previews,
+                    skipped,
                     manual_steps,
                     reload_required,
                     unverified,
@@ -1182,6 +1218,7 @@ impl Takeover<'_> {
                 legacy_entries,
                 driver_snapshots,
                 target_previews,
+                skipped,
                 manual_steps,
                 reload_required,
                 unverified,
@@ -1275,6 +1312,7 @@ impl Takeover<'_> {
                     legacy_entries,
                     driver_snapshots,
                     target_previews,
+                    skipped,
                     manual_steps,
                     reload_required,
                     unverified,
@@ -1315,6 +1353,7 @@ impl Takeover<'_> {
                 legacy_entries,
                 driver_snapshots,
                 target_previews,
+                skipped,
                 manual_steps,
                 reload_required,
                 unverified,
@@ -1406,7 +1445,8 @@ impl Takeover<'_> {
         changes.extend(found.removed.into_values());
 
         // Post-process MarkedBlock regular files: strip legacy `my-hub` / `my-skills` blocks and
-        // exact verbatim duplicates of imported always notes outside the managed block (so the
+        // exact verbatim duplicates of imported always notes outside the managed block, as they
+        // are now or were when they were imported: the library goes on before a takeover (so the
         // agent never reads imported content twice and no legacy markers remain after takeover!).
         let mut legacy_blocks_by_path: BTreeMap<PathBuf, Vec<LegacyBlock>> = BTreeMap::new();
         let mut deduped_by_path: BTreeMap<PathBuf, usize> = BTreeMap::new();
@@ -1482,10 +1522,16 @@ impl Takeover<'_> {
                         continue;
                     }
                 };
-            let bodies: Vec<&str> = always_bodies_by_path
-                .get(&change.path)
-                .map(|v| v.iter().map(String::as_str).collect())
-                .unwrap_or_default();
+            let mut bodies = BTreeSet::new();
+            for (id, body) in always_by_path.get(&change.path).into_iter().flatten() {
+                bodies.insert(body.clone());
+                if !outside_before.trim().is_empty() {
+                    bodies.extend(self.staging.past_notes(&commit, id)?);
+                }
+            }
+            // A version may be the beginning of a longer one.
+            let mut bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+            bodies.sort_by_key(|body| std::cmp::Reverse(body.len()));
             match strip_legacy_and_imported(&outside_before, &bodies) {
                 Ok((cleaned_outside, legacy_blocks, deduped)) => {
                     if !legacy_blocks.is_empty() || deduped > 0 {
@@ -1561,13 +1607,67 @@ impl Takeover<'_> {
             changes,
             reverts: None,
         };
+        // What an earlier takeover wrote and was released since stays released.
+        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
+        let live = &loaded_ledger.ledger;
+        let mut there: BTreeMap<_, _> = (live.landings.iter())
+            .map(|(id, l)| (id, &l.instance))
+            .collect();
+        there.extend(logical_landings.iter().map(|(id, l)| (id, &l.instance)));
+        let keep = grants::Keep {
+            released: grants::Released {
+                live,
+                host: self.host,
+                paths: self.paths,
+            },
+            owned: &real_owned,
+            readers: grants::Readers::new(self.host, there),
+            read: &|path| read_node(self.guard, path),
+        };
+        let all: Vec<_> = target_plans.iter().map(|p| &p.plan).collect();
+        let mut kept = keep.run(&all, &mut native_changeset, &|_| false)?;
+        keep.settle(&mut native_changeset, &mut kept, &[])?;
+        kept.say_left();
+        for left in &kept.left {
+            if left.remains {
+                blockers.push(blocker(
+                    BlockerKind::HandEdit,
+                    None,
+                    Some(left.path.clone()),
+                    left.error.message.clone(),
+                ));
+            }
+            // What this file holds stays the approved version; everything else is taken over.
+            for (id, _, server) in left.holds.iter().filter(|h| h.1 == EntryKind::Mcp) {
+                if let Some(landing) = logical_landings.get_mut(id) {
+                    landing.keep_connection(server, live.landings.get(id));
+                }
+            }
+        }
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native_changeset, &real_owned, Reach::All);
         let mut manual_steps = manual_steps;
+        manual_steps.extend(kept.steps());
         manual_steps.extend(tightened.iter().cloned());
-        confidential.screen(&mut effects);
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
+        let mut taken = loaded_ledger.ledger.clone();
+        taken.landings.extend(logical_landings.clone());
+        let entries = between(
+            self.staging,
+            self.worktree,
+            self.guard.home(),
+            self.paths,
+            &loaded_ledger.ledger,
+            &taken,
+        )?;
+        let mut effects = graded(
+            &native_changeset,
+            &real_owned,
+            entries,
+            effects,
+            &confidential,
+        )?;
         // The batch hands every agent's native configuration to Continuo at once (review B M3):
         // whatever it renders, macOS verifies the device owner before it is confirmed.
         effects.push(
@@ -1626,6 +1726,7 @@ impl Takeover<'_> {
                 legacy_entries,
                 driver_snapshots,
                 target_previews,
+                skipped,
                 manual_steps,
                 reload_required,
                 unverified,
@@ -1634,7 +1735,6 @@ impl Takeover<'_> {
         }
 
         // Load and compute next C4 `effective::Ledger`.
-        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
         let mut next_ledger = loaded_ledger.ledger.clone();
         next_ledger.format = effective::FORMAT;
         next_ledger.applied = Some(commit.clone());
@@ -1665,6 +1765,7 @@ impl Takeover<'_> {
                     },
                 });
             }
+            next_ledger.start(tid, &landing.instance);
             next_ledger.landings.insert(tid.clone(), landing.clone());
         }
         next_ledger.held.clear();
@@ -1681,6 +1782,7 @@ impl Takeover<'_> {
                 .collect(),
             undo: None,
             left: Vec::new(),
+            order: BTreeMap::new(),
         });
         next_ledger.prune(self.now);
 
@@ -1690,10 +1792,9 @@ impl Takeover<'_> {
         let mut ownership_preview = Vec::new();
         let mut backed_nodes = Vec::with_capacity(native_changeset.changes.len());
         let mut original_links = BTreeMap::new();
-        let diffs =
-            Differ::new(self.host.user_home(), confidential).files(&native_changeset, &real_owned);
+        let differ = Differ::new(self.host.user_home(), confidential);
 
-        for (c, shown) in native_changeset.changes.iter().zip(diffs) {
+        for c in &native_changeset.changes {
             let targets: Vec<String> = c
                 .fragments
                 .iter()
@@ -1741,6 +1842,10 @@ impl Takeover<'_> {
                 targets: targets.clone(),
             });
 
+            if swap::swept(c) {
+                continue;
+            }
+            let shown = differ.file(c, &real_owned);
             resources.push(ResourcePreview {
                 path: c.path.clone(),
                 targets,
@@ -1764,6 +1869,7 @@ impl Takeover<'_> {
                 .iter()
                 .filter_map(|c| c.path.to_str().map(str::to_owned)),
         );
+        scope.extend(skipped.iter().map(|s| format!("skipped:{}", s.agent)));
         scope.extend(legacy_entries.iter().map(|e| format!("legacy:{}", e.id)));
         scope.extend(
             replaced_links
@@ -1787,8 +1893,8 @@ impl Takeover<'_> {
         let target_version = digest_json(&(&layout, &commit))?;
         let mut held_changes_vec: Vec<FileChange> = held_copy_changes.into_values().collect();
         // Include missing parent directories under `out/held/` as explicit `NodeState::Dir`
-        // changes so A3 removes them cleanly on rollback/revert (otherwise an empty held dir
-        // would fail `held::verify_dir` on retry).
+        // changes so A3 removes them cleanly on rollback/revert (otherwise empty held
+        // directories stay behind).
         let held_root = held::root(self.paths);
         let held_existing: BTreeSet<PathBuf> =
             held_changes_vec.iter().map(|c| c.path.clone()).collect();
@@ -1850,6 +1956,7 @@ impl Takeover<'_> {
                 legacy_entries.len()
             ),
         ];
+        summary.extend(skipped.iter().map(|s| s.detail.clone()));
         if !driver_snapshots.is_empty() {
             summary.push(format!("核对过 {} 个合并程序", driver_snapshots.len()));
         }
@@ -1886,6 +1993,7 @@ impl Takeover<'_> {
             effects: redact_effects(&effects),
             summary,
             targets: target_previews,
+            skipped,
             resources,
             links,
             replaced_links: replaced_links.into_values().collect(),
@@ -1925,6 +2033,7 @@ impl Takeover<'_> {
         legacy_entries: Vec<LegacyEntry>,
         drivers: Vec<DriverSnapshot>,
         targets: Vec<TargetPreview>,
+        skipped: Vec<Skipped>,
         manual_steps: Vec<String>,
         reload_required: Vec<String>,
         unverified_native_capabilities: Vec<UnverifiedCapability>,
@@ -1944,6 +2053,7 @@ impl Takeover<'_> {
             effects: Effects::none(),
             summary,
             targets,
+            skipped,
             resources: Vec::new(),
             links: Vec::new(),
             replaced_links: Vec::new(),

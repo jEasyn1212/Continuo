@@ -34,6 +34,14 @@ mod sealed_retention;
 /// In every encrypted entry, and in nothing else. No operation may return it, and nothing but
 /// owner-only native files and local copies may hold it.
 const MARK: &str = "quokka lantern";
+/// A file the encrypted text refers to, in the middle of a sentence, and a setting in the head
+/// of the encrypted skill. What describes an effect names both, up to the next space, so they
+/// have none.
+const REFERENCE: &str = "confidential-waypoint";
+const FIELD: &str = "ledger-of-cranes";
+const MARKS: [&str; 3] = [MARK, REFERENCE, FIELD];
+/// What stands where the description of an effect would quote one of them.
+const HIDDEN: &str = "来自整份加密的条目，内容不显示";
 /// What a preview and a confirmation say about a file that stops being readable by others.
 const TIGHTENED: &str = "因为含加密内容，权限会收紧为仅本人可读";
 const AGENTS: [&str; 3] = ["claude-code", "codex", "hermes"];
@@ -44,8 +52,7 @@ const SKILLS: [&str; 3] = [
     ".agents/skills/paper",
     ".hermes/skills/paper",
 ];
-const SKILL: &str =
-    "---\nname: paper\ndescription: Fold paper.\n---\nFold it by the quokka lantern.\n";
+const SKILL: &str = "---\nname: paper\ndescription: Fold paper.\nledger-of-cranes: true\n---\nFold it by the quokka lantern.\n";
 const SCRIPT: &str = "#!/bin/sh\necho 'quokka lantern'\n";
 
 thread_local! {
@@ -54,15 +61,40 @@ thread_local! {
     static SHOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Whether text holds the mark, as it is or inside base64.
-fn quotes(text: &str) -> bool {
+/// Whether bytes hold one of the marks, as it is or inside base64.
+fn holds(bytes: &[u8]) -> bool {
     use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
-    text.contains(MARK)
-        || (0..3).any(|shift| {
-            // Whole groups in the middle of the encoding do not depend on what surrounds them.
-            let encoded = STANDARD_NO_PAD.encode(&MARK.as_bytes()[shift..]);
-            text.contains(&encoded[..encoded.len() / 4 * 4 - 4])
-        })
+    let has = |part: &str| bytes.windows(part.len()).any(|w| w == part.as_bytes());
+    MARKS.iter().any(|mark| {
+        has(mark)
+            || (0..3).any(|shift| {
+                // Whole groups in the middle of the encoding do not depend on what surrounds
+                // them.
+                let encoded = STANDARD_NO_PAD.encode(&mark.as_bytes()[shift..]);
+                has(&encoded[..encoded.len() / 4 * 4 - 4])
+            })
+    })
+}
+fn quotes(text: &str) -> bool {
+    holds(text.as_bytes())
+}
+/// The instructions one agent starts with, and what is imported from them. `word` is `MARK`
+/// when they are going to be encrypted; they then refer to a file too.
+fn rules(agent: &str, word: &str) -> String {
+    let see = match word {
+        MARK => format!("Start from @{REFERENCE}.md when in doubt.\n"),
+        _ => String::new(),
+    };
+    format!("Paper rules of {agent}, {word}.\n{see}")
+}
+/// A package file for `word`: without the marks when it stays plain.
+fn package(text: &str, word: &str) -> String {
+    match word {
+        MARK => text.to_owned(),
+        _ => text
+            .replace(MARK, word)
+            .replace(&format!("{FIELD}: true\n"), ""),
+    }
 }
 
 /// Records what a confirmation shows; nothing it shows may quote an encrypted entry.
@@ -131,6 +163,11 @@ impl Device {
         // Versions come from installed metadata: nothing runs, so a busy machine cannot make a
         // probe time out in the middle of a test.
         d.write(
+            ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+            0o644,
+        );
+        d.write(
             ".local/lib/node_modules/@openai/codex/package.json",
             "{\"name\":\"@openai/codex\",\"version\":\"0.177.4\"}",
             0o644,
@@ -194,17 +231,13 @@ impl Device {
     /// `word` is `MARK` when the text is going to be encrypted.
     fn natives(&self, word: &str) {
         for (path, agent) in NATIVES.iter().zip(AGENTS) {
-            self.write(path, &format!("Paper rules of {agent}, {word}.\n"), 0o644);
+            self.write(path, &rules(agent, word), 0o644);
         }
         let skill = SKILLS[0];
-        self.write(
-            &format!("{skill}/SKILL.md"),
-            &SKILL.replace(MARK, word),
-            0o644,
-        );
+        self.write(&format!("{skill}/SKILL.md"), &package(SKILL, word), 0o644);
         self.write(
             &format!("{skill}/scripts/run.sh"),
-            &SCRIPT.replace(MARK, word),
+            &package(SCRIPT, word),
             0o755,
         );
     }
@@ -310,6 +343,8 @@ impl Device {
                 ".hermes/",
                 ".config/continuo/out/held/",
                 ".config/continuo/state/writer/",
+                // The agents' own files as they were before a takeover.
+                ".config/continuo/state/takeover/",
                 ".config/continuo/effective.json",
             ];
             assert!(
@@ -329,9 +364,6 @@ impl Device {
     }
 }
 
-fn holds(bytes: &[u8]) -> bool {
-    bytes.windows(MARK.len()).any(|w| w == MARK.as_bytes())
-}
 fn git(dir: &Path, args: &[&str], input: Option<&[u8]>) -> String {
     String::from_utf8(Git::default().run(dir, args, input).unwrap())
         .unwrap()
@@ -511,10 +543,7 @@ fn origin(layout: &[Edit]) -> Device {
 /// executable, and the package is a copy: `mode` refuses links.
 fn landed(d: &Device, i: usize) {
     let text = d.text(NATIVES[i]);
-    assert!(
-        text.contains(&format!("Paper rules of claude-code, {MARK}.\n")),
-        "{text}"
-    );
+    assert!(text.contains(&rules("claude-code", MARK)), "{text}");
     assert_eq!(d.mode(NATIVES[i]), 0o600);
     let (skill, scripts) = (SKILLS[i], format!("{}/scripts", SKILLS[i]));
     assert_eq!((d.mode(skill), d.mode(&scripts)), (0o700, 0o700), "{skill}");
@@ -528,9 +557,7 @@ fn demanded(d: &Device, i: usize) {
         "{}/hermes/SKILL.md",
         SKILLS[i].strip_suffix("/paper").unwrap()
     );
-    assert!(d
-        .text(&doc)
-        .contains(&format!("Paper rules of hermes, {MARK}.\n")));
+    assert!(d.text(&doc).contains(&rules("hermes", MARK)));
     assert_eq!(d.mode(&doc), 0o600);
 }
 
@@ -613,7 +640,7 @@ fn a_machine_without_recovery_only_misses_the_encrypted_landing() {
         .unwrap_or_else(|| panic!("{index}"));
     let note = Path::new(note.trim_start_matches("~/"));
     let note = note.strip_prefix(&a.home).unwrap_or(note).to_str().unwrap();
-    assert_eq!(a.text(note), format!("Paper rules of hermes, {MARK}.\n"));
+    assert_eq!(a.text(note), rules("hermes", MARK));
     assert_eq!(a.mode(note), 0o600);
     assert_eq!(
         a.mode(Path::new(note).parent().unwrap().to_str().unwrap()),
@@ -623,6 +650,8 @@ fn a_machine_without_recovery_only_misses_the_encrypted_landing() {
     a.private();
 
     let c = Device::joined(&a);
+    // Claude Code has run here, so a takeover does not pass it over as not installed.
+    c.write(".claude.json", "{}\n", 0o600);
     c.select();
     for m in ["local.plan", "local.apply"] {
         let e = c.blocked(m, json!({"target":"claude-code"}));
@@ -665,11 +694,11 @@ fn files_with_encrypted_text_stay_private_and_commands_still_ask() {
     let (target, file) = (AGENTS[0], NATIVES[0]);
     // What it said before is encrypted now; only the managed block repeats it.
     a.write(file, "My own line.\n", 0o644);
-    a.apply(target);
+    AGENTS.iter().for_each(|target| drop(a.apply(target)));
     a.timed();
     landed(&a, 0);
     let version = |tail: &str| {
-        let text = format!("Paper rules of claude-code, {MARK}.\n{tail}\n");
+        let text = format!("{}{tail}\n", rules("claude-code", MARK));
         let bytes = seal(&a.remote(), text.as_bytes());
         push(&a.remote(), &[("notes/claude-code.md.age", bytes)], true);
     };
@@ -769,8 +798,14 @@ fn files_with_encrypted_text_stay_private_and_commands_still_ask() {
     a.timed();
     a.clean(&[target]);
     a.private();
-    // Copies of versions nothing uses any more are gone.
+    // Copies of versions nothing uses any more are gone: the other two still have the first.
     let copies = a.home.join(".config/continuo/out/held/skills-paper");
+    assert_eq!(fs::read_dir(&copies).unwrap().count(), 2);
+    for other in &AGENTS[1..] {
+        let item = format!("{other}:skill:paper");
+        a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
+    }
+    a.timed();
     assert_eq!(fs::read_dir(copies).unwrap().count(), 1);
 
     // Without encrypted text the file keeps the permissions it has.
@@ -795,7 +830,7 @@ fn files_with_encrypted_text_stay_private_and_commands_still_ask() {
 fn rollback_and_takeover_give_back_the_original_files() {
     let a = origin(SHARED);
     let original = |i: usize| {
-        let text = format!("Paper rules of {}, {MARK}.\n", AGENTS[i]);
+        let text = rules(AGENTS[i], MARK);
         assert_eq!((a.text(NATIVES[i]), a.mode(NATIVES[i])), (text, 0o644));
         assert!(!a.home.join(SKILLS[i]).exists());
     };
@@ -835,11 +870,11 @@ fn rollback_and_takeover_give_back_the_original_files() {
 #[test]
 fn damaged_or_replaced_ciphertext_keeps_the_approved_version() {
     let a = origin(SHARED);
-    a.apply("codex");
+    AGENTS.iter().for_each(|target| drop(a.apply(target)));
     a.timed();
     landed(&a, 1);
     let path = "notes/claude-code.md.age";
-    let text = format!("Paper rules of claude-code, {MARK}.\nNew.\n");
+    let text = format!("{}New.\n", rules("claude-code", MARK));
     let good = seal(&a.remote(), text.as_bytes());
     let other = seal(&a.remote(), b"Other text.\n");
     let stranger = {
@@ -908,10 +943,7 @@ fn encrypted_entries_leave_the_agents_only_when_they_were_removed() {
     };
 
     // The same sync takes the package out of the set and damages a note next to it.
-    let good = seal(
-        &remote,
-        format!("Paper rules of codex, {MARK}.\n").as_bytes(),
-    );
+    let good = seal(&remote, rules("codex", MARK).as_bytes());
     let note = "notes/codex.md.age";
     push(&remote, &[(note, seal(&remote, b"\xff\xfe\x00"))], true);
     let less = "always = [\"claude-code\", \"codex\"]\n\n[[on_demand]]\nnote = \"hermes\"\nwhen = \"packing paper\"\n";
@@ -992,6 +1024,66 @@ fn encrypted_entries_leave_the_agents_only_when_they_were_removed() {
                 || NATIVES.contains(&p.as_str())),
         "{left:?}"
     );
+}
+
+/// Taking a hand edit or a write back brings the commands and imports of an encrypted entry
+/// back: the kinds are named, what they run and load is not.
+#[test]
+fn what_an_encrypted_entry_imports_is_not_quoted_when_it_comes_back() {
+    // One word, so that no scanner cuts it short.
+    const WORD: &str = "wallaby-lantern";
+    let a = origin(SHARED);
+    let lines = format!("!`echo {WORD}`\n@~/{WORD}.md\n");
+    let text = format!("Paper rules.\n\n{lines}");
+    let sealed = seal(&a.remote(), text.as_bytes());
+    a.apply("claude-code");
+    push(&a.remote(), &[("notes/claude-code.md.age", sealed)], true);
+    a.timed();
+    let item = "claude-code:always:claude-code";
+    a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
+    let with = a.text(NATIVES[0]);
+    assert!(with.contains(&lines), "{with}");
+    let named = |v: &Value| {
+        for kind in ["dynamic_command", "external_reference"] {
+            let mut found = v["effects"].as_array().unwrap().iter();
+            let entry = found.find(|e| e["kind"] == kind).map(|e| &e["entry"]);
+            assert_eq!(entry, Some(&json!("claude-code")), "{kind}: {v}");
+        }
+        assert!(!v["effects"].to_string().contains(WORD), "{v}");
+    };
+    let quiet = || {
+        let asked = shown();
+        assert!(asked.contains("assurance: Owner"), "{asked}");
+        assert!(!asked.contains(WORD), "{asked}");
+    };
+
+    let edited = with.replace(&lines, "");
+    fs::write(a.home.join(NATIVES[0]), edited).unwrap();
+    let place = format!("~/{}", NATIVES[0]);
+    let restore = json!({"target":"claude-code","path":place,"action":"restore"});
+    named(&a.ok("local.reclaim_preview", restore.clone()));
+    shown();
+    a.ok("local.reclaim", restore);
+    quiet();
+    assert_eq!(a.text(NATIVES[0]), with);
+
+    a.edit(&[
+        ("notes/open.md", Some("Open paper rules.\n")),
+        ("sets/common.toml", Some("always = [\"open\"]\n")),
+    ]);
+    let done = a.apply("claude-code");
+    assert!(!a.text(NATIVES[0]).contains(WORD));
+    let back = json!({"receipt":done["receipt"]});
+    named(&a.ok("local.rollback_preview", back.clone()));
+    for caller in [Caller::mcp(Policy::FULL), Caller::background(Policy::FULL)] {
+        let e = a.by(&caller, "local.rollback", back.clone()).unwrap_err();
+        assert_eq!(e.code, "needs_local_confirmation", "{e}");
+        assert!(!format!("{e} {:?}", e.details).contains(WORD), "{e}");
+    }
+    shown();
+    a.ok("local.rollback", back);
+    quiet();
+    assert_eq!(a.text(NATIVES[0]), with);
 }
 
 const PLAIN: &str = "paper lamp";
@@ -1100,7 +1192,9 @@ fn the_first_write_of_a_target_is_confirmed_once() {
     let b = Device::joined(&a);
     b.select();
     b.timed();
-    assert!(b.held("").len() > 3, "every entry waits: {:?}", b.held(""));
+    let round = b.ok("sync.run", json!({}));
+    assert_eq!(round["apply"]["not_started"], json!(AGENTS));
+    assert_eq!(b.held(""), [""; 0]);
     for target in AGENTS {
         let plan = b.ok("local.plan", json!({"target":target}));
         assert_eq!(plan["tier"], "confirm", "{plan}");
@@ -1133,7 +1227,8 @@ fn the_first_write_of_a_target_is_confirmed_once() {
     assert_eq!(b.held(""), [""; 0]);
     b.clean(&AGENTS);
 
-    // Written and then taken back, or no longer managed: decided entry by entry as before.
+    // Taking the first write back takes the start back too: all of it is confirmed again. One
+    // that is no longer managed is decided entry by entry as before.
     b.ok("local.rollback", json!({"target":"codex"}));
     let edited = b.text(NATIVES[2]).replace("Later.", "Now.");
     fs::write(b.home.join(NATIVES[2]), edited).unwrap();
@@ -1143,18 +1238,22 @@ fn the_first_write_of_a_target_is_confirmed_once() {
     commit(&a.remote(), &[("notes/codex.md", Some(note.into_bytes()))]);
     b.timed();
     println!("held {:?}", b.held(""));
-    for (i, target) in [(1, "codex"), (2, "hermes")] {
-        let native = b.home.join(NATIVES[i]);
-        let before = fs::read(&native).ok();
-        println!(
-            "{target}: {:?}",
-            b.call("local.plan", json!({"target":target}))
-        );
-        let e = b.call("local.apply", json!({"target":target}));
-        println!("{target}: {e:?}");
-        assert_eq!(e.unwrap_err().code, "blocked");
-        assert_eq!(fs::read(&native).ok(), before);
-    }
+    let round = b.ok("sync.run", json!({}));
+    assert_eq!(round["apply"]["not_started"], json!(["codex"]), "{round}");
+    assert_eq!(b.held("codex"), [""; 0]);
+    let codex = json!({"target":"codex"});
+    let alone = b.by(
+        &Caller::background(Policy::FULL),
+        "local.apply",
+        codex.clone(),
+    );
+    assert_eq!(alone.unwrap_err().code, "needs_local_confirmation");
+    assert!(!b.home.join(NATIVES[1]).exists());
+    let native = b.home.join(NATIVES[2]);
+    let before = fs::read(&native).ok();
+    let e = b.call("local.apply", json!({"target":"hermes"}));
+    assert_eq!(e.unwrap_err().code, "blocked");
+    assert_eq!(fs::read(&native).ok(), before);
 }
 
 /// Plain packages are installed as links. Returns two machines that both have one, both on the
@@ -1207,13 +1306,10 @@ fn still_linked(d: &Device) {
     assert!(d.home.join(SKILLS[0]).is_symlink());
     assert_eq!(
         d.text(&format!("{}/SKILL.md", SKILLS[0])),
-        SKILL.replace(MARK, PLAIN)
+        package(SKILL, PLAIN)
     );
     let run = d.home.join(SKILLS[0]).join("scripts/run.sh");
-    assert_eq!(
-        fs::read_to_string(&run).unwrap(),
-        SCRIPT.replace(MARK, PLAIN)
-    );
+    assert_eq!(fs::read_to_string(&run).unwrap(), package(SCRIPT, PLAIN));
     assert_ne!(fs::metadata(&run).unwrap().permissions().mode() & 0o100, 0);
 }
 /// The link became an owner-only copy of the encrypted package.
@@ -1223,13 +1319,10 @@ fn copied(d: &Device) {
         format!("{}/scripts/run.sh", SKILLS[0]),
     );
     assert_eq!(d.mode(SKILLS[0]), 0o700);
-    assert_eq!(
-        (d.text(&doc), d.mode(&doc)),
-        (SKILL.replace(MARK, PLAIN), 0o600)
-    );
+    assert_eq!((d.text(&doc), d.mode(&doc)), (package(SKILL, PLAIN), 0o600));
     assert_eq!(
         (d.text(&run), d.mode(&run)),
-        (SCRIPT.replace(MARK, PLAIN), 0o700)
+        (package(SCRIPT, PLAIN), 0o700)
     );
     assert_eq!(d.apply("claude-code")["writes"], 0);
     d.clean(&["claude-code"]);
@@ -1247,6 +1340,7 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
     let readers = json!(["claude-code", "codex", "hermes"]);
     assert_eq!(seen["readers"], readers, "{seen}");
     assert_eq!(seen["notice"], "历史里的明文仍然看得到");
+    assert_eq!(seen["tightens"], json!([]), "a link is not followed");
     assert_eq!(
         (&seen["plan"], &seen["next_version"]),
         (&json!(null), &json!(null))
@@ -1291,6 +1385,204 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
     a.timed();
     a.ok("sync.decide", json!({"item":LINKED,"decision":"accept"}));
     copied(&a);
+}
+
+/// What `library.encrypt` does at once to the files that already hold the entry.
+mod encrypting_an_entry_closes_the_files_that_hold_it {
+    use super::*;
+    use continuo_core::v2::{secrets::publish::Vault, writer::Writer};
+
+    const NOTE: &str = "codex";
+    fn encrypt() -> Value {
+        json!({"kind": "note", "id": NOTE})
+    }
+
+    /// Three agents read the note as plain text, in files everybody may read.
+    fn open() -> Device {
+        let a = Device::new();
+        a.publish();
+        a.natives(PLAIN);
+        a.enroll();
+        import(&a, false);
+        fs::remove_dir_all(a.home.join(SKILLS[0])).unwrap();
+        AGENTS.iter().for_each(|target| drop(a.apply(target)));
+        a.timed();
+        assert_eq!(modes(&a), [0o644; 3]);
+        a
+    }
+    fn modes(a: &Device) -> [u32; 3] {
+        NATIVES.map(|file| a.mode(file))
+    }
+    fn paths(a: &Device) -> Vec<Value> {
+        NATIVES.map(|file| json!(a.home.join(file))).to_vec()
+    }
+    fn all(a: &Device) -> [String; 3] {
+        NATIVES.map(|file| a.text(file))
+    }
+    fn receipts(a: &Device) -> Value {
+        a.ok("local.receipts", json!({}))["receipts"].clone()
+    }
+
+    #[test]
+    fn once_it_is_published_and_no_rollback_opens_them_again() {
+        let a = open();
+        // One more version, applied by hand for one agent and by a round for the others.
+        let second = "Second paper lamp.\n";
+        a.edit(&[("notes/codex.md", Some(second))]);
+        a.apply(AGENTS[0]);
+        let round = a.timed();
+        let texts = all(&a);
+        assert!(texts.iter().all(|t| t.contains(second)), "{texts:?}");
+        assert_eq!(modes(&a), [0o644; 3]);
+        let undo = receipts(&a);
+
+        let mut look = encrypt();
+        look["action"] = json!("encrypt");
+        let seen = a.ok("library.preview", look);
+        let row = |path: Value| json!({"path": path, "from": "0644"});
+        let rows: Vec<Value> = paths(&a).into_iter().map(row).collect();
+        assert_eq!(seen["tightens"], json!(rows), "{seen}");
+        assert_eq!(modes(&a), [0o644; 3], "a preview changes nothing");
+
+        shown();
+        let done = a.ok("library.encrypt", encrypt());
+        let asked = shown();
+        for file in NATIVES {
+            let line = format!("推送成功后把 ~/{file} 的权限从 0644 收紧为 0600，只有你能读");
+            assert!(asked.contains(&line), "{asked}");
+        }
+        assert!(asked.contains("assurance: Owner"), "{asked}");
+        assert_eq!(done["tightened"], json!(paths(&a)), "{done}");
+        assert_eq!(done["not_tightened"], json!([]), "{done}");
+        assert_eq!((modes(&a), all(&a)), ([0o600; 3], texts));
+
+        // Nothing of it is a hand edit, and nothing writes the files again.
+        a.timed();
+        assert!(a.clean(&AGENTS)["readable_by_others"].is_null());
+        assert_eq!(a.held(""), [""; 0]);
+        assert_eq!(modes(&a), [0o600; 3]);
+
+        // Each file has a receipt and a backup nobody else reads. None of them is offered.
+        assert_eq!(receipts(&a), undo);
+        let writer = Writer::new(a.svc.env().paths());
+        let closed: Vec<_> = (writer.receipts().unwrap().into_iter())
+            .filter(|r| r.tightens)
+            .collect();
+        assert_eq!(closed.len(), 3);
+        for receipt in &closed {
+            assert_eq!((receipt.writes, receipt.entries.len()), (1, 1));
+            assert!(receipt.entries[0].backup.is_some());
+            let e = a.call("local.rollback", json!({"receipt": receipt.id}));
+            assert_eq!(e.unwrap_err().code, "not_found");
+        }
+        for file in fs::read_dir(writer.dir()).unwrap() {
+            let file = file.unwrap();
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{:?} is {mode:o}", file.file_name());
+        }
+
+        // The writes before it still go back, to text that is encrypted by now.
+        a.ok("local.rollback", json!({"target": AGENTS[0]}));
+        let record = round["apply"]["record"].as_str().unwrap();
+        a.ok("sync.undo_apply", json!({"record": record}));
+        let texts = all(&a);
+        assert!(!texts.iter().any(|t| t.contains(second)), "{texts:?}");
+        assert!(texts.iter().all(|t| t.contains(&rules("codex", PLAIN))));
+        assert_eq!(modes(&a), [0o600; 3]);
+        let status = a.ok("local.status", json!({}));
+        assert!(status["readable_by_others"].is_null(), "{status}");
+        for word in ["\"edited\"", "\"conflict\""] {
+            assert!(!status.to_string().contains(word), "{status}");
+        }
+    }
+
+    /// The person confirms; meanwhile each file becomes something else.
+    struct Meanwhile(PathBuf);
+    impl LocalConfirmer for Meanwhile {
+        fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            let file = |i: usize| self.0.join(NATIVES[i]);
+            let text = fs::read_to_string(file(0)).unwrap();
+            fs::write(file(0), format!("{text}Mine.\n")).unwrap();
+            fs::rename(file(1), self.0.join("elsewhere.md")).unwrap();
+            std::os::unix::fs::symlink(self.0.join("elsewhere.md"), file(1)).unwrap();
+            let locked = fs::Permissions::from_mode(0o500);
+            fs::set_permissions(file(2).parent().unwrap(), locked).unwrap();
+            Yes.confirm(r)
+        }
+        fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+            Yes.local_input()
+        }
+    }
+
+    #[test]
+    fn except_those_that_changed_after_the_confirmation() {
+        let a = open();
+        let meanwhile = Box::new(Meanwhile(a.home.clone()));
+        let caller = Caller::cli_interactive(Policy::FULL, meanwhile);
+        let done = a.by(&caller, "library.encrypt", encrypt());
+        a.chmod(".hermes", 0o755);
+        let done = done.unwrap();
+        assert_eq!(done["tightened"], json!([]), "{done}");
+        let rows = paths(&a).into_iter().zip(["edited", "edited", "denied"]);
+        let rows: Vec<Value> = rows
+            .map(|(path, reason)| json!({"path": path, "reason": reason}))
+            .collect();
+        assert_eq!(done["not_tightened"], json!(rows), "{done}");
+        // The entry is encrypted all the same, and the files are as they were found.
+        let remote = git(&a.remote(), &["ls-tree", "-r", "--name-only", "main"], None);
+        assert!(remote.contains("notes/codex.md.age") && !remote.contains("notes/codex.md\n"));
+        assert!(a.text(NATIVES[0]).ends_with("Mine.\n"));
+        assert_eq!((a.mode(NATIVES[0]), a.mode(NATIVES[2])), (0o644, 0o644));
+        assert!(a.home.join(NATIVES[1]).is_symlink());
+        assert_eq!(a.mode("elsewhere.md"), 0o644);
+        // Nothing is left half done: the next apply closes what it may write.
+        a.timed();
+        a.apply(AGENTS[2]);
+        assert_eq!(a.mode(NATIVES[2]), 0o600);
+    }
+
+    #[test]
+    fn but_not_before_the_push_is_known_to_have_arrived() {
+        let a = open();
+        let hook = |name: &str, script: String| {
+            let file = a.remote().join("hooks").join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, script).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+            file
+        };
+        // Refused.
+        let refuse = hook("pre-receive", "#!/bin/sh\nexit 1\n".into());
+        let e = a.call("library.encrypt", encrypt()).unwrap_err();
+        assert!(e.details.is_none_or(|d| d["tightened"].is_null()));
+        assert_eq!(modes(&a), [0o644; 3]);
+        fs::remove_file(refuse).unwrap();
+
+        // Received, but nobody could tell: the connection breaks before the answer, and the
+        // remote is gone when it is asked again.
+        let (here, away) = (a.remote(), a.remote().with_extension("away"));
+        let lose = format!(
+            "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nmv '{}' '{}'\nkill -9 $PPID\n",
+            here.display(),
+            away.display()
+        );
+        let lose = hook("reference-transaction", lose);
+        let e = a.call("library.encrypt", encrypt()).unwrap_err();
+        assert!(e.details.is_none_or(|d| d["tightened"].is_null()));
+        assert_eq!(modes(&a), [0o644; 3]);
+        fs::rename(away, here).unwrap();
+        fs::remove_file(lose).unwrap();
+        // One of them is edited before the answer is known.
+        let mine = format!("{}Mine.\n", a.text(NATIVES[0]));
+        fs::write(a.home.join(NATIVES[0]), &mine).unwrap();
+        let env = a.svc.env();
+        Vault::open(env)
+            .unwrap()
+            .reconcile(&env.lock().unwrap())
+            .unwrap();
+        assert_eq!(modes(&a), [0o644, 0o600, 0o600]);
+        assert_eq!(a.text(NATIVES[0]), mine);
+    }
 }
 
 /// Every operation in the catalog, called with parameters that reach an encrypted entry. An
@@ -1396,18 +1688,22 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         | "local.receipts"
         | "local.rollback_preview" => targets(),
         "local.reclaim" | "local.reclaim_preview" => [
-            json!("reclaim"),
-            json!("restore"),
-            json!("unmanage"),
+            Some("reclaim"),
+            Some("restore"),
+            Some("unmanage"),
             // The edit alone.
-            Value::Null,
+            None,
         ]
         .iter()
         .flat_map(|action| {
             [0, 1].into_iter().flat_map(move |i| {
-                [NATIVES[i].to_owned(), format!("{}/SKILL.md", SKILLS[i])].map(
-                    |path| json!({"target":AGENTS[i],"path":format!("~/{path}"),"action":action}),
-                )
+                [NATIVES[i].to_owned(), format!("{}/SKILL.md", SKILLS[i])].map(|path| {
+                    let mut p = json!({"target":AGENTS[i],"path":format!("~/{path}")});
+                    if let Some(action) = action {
+                        p["action"] = json!(action);
+                    }
+                    p
+                })
             })
         })
         .collect(),
@@ -1445,12 +1741,14 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
                     .map(move |item| json!({"item":item,"decision":decision}))
             })
             .collect(),
-        "sync.undo_apply" => d.ok("sync.status", none)["notices"]
+        // The newest ones: what was accepted, then what a round applied by itself.
+        "sync.undo_apply" => d.ok("sync.held", none)["records"]
             .as_array()
             .unwrap()
             .iter()
-            .flat_map(|n| {
-                [false, true].map(|source| json!({"record":n["record"],"revert_repository":source}))
+            .take(3)
+            .flat_map(|r| {
+                [false, true].map(|source| json!({"record":r["id"],"revert_repository":source}))
             })
             .collect(),
         "sync.unpin" => vec![json!({"item":"claude-code:always:claude-code"})],
@@ -1471,7 +1769,7 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         }
         "repo.remote" => vec![json!({"remote":d.home.join("other.git")})],
         "secret.set" | "secret.forget" => vec![json!({"id":"lamp"})],
-        "secret.grant" => vec![json!({"id":"lamp","target":"claude-code"})],
+        "secret.grant" | "secret.revoke" => vec![json!({"id":"lamp","target":"claude-code"})],
         "device.setup" => vec![json!({"backend":"file"})],
         "device.approve" | "device.revoke" => vec![json!({"device":"bravo"})],
         "device.confirm_recipient" => vec![json!({"generation":1})],
@@ -1488,11 +1786,35 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
     }
 }
 
+/// What a [`sweep`] reached. A guard that only meets refusals proves nothing.
+#[derive(Debug, Default)]
+struct Reached {
+    /// Operations that answered.
+    done: BTreeSet<&'static str>,
+    /// Operations that got as far as showing a confirmation.
+    asked: BTreeSet<&'static str>,
+    /// Operations whose answer or confirmation names an effect and leaves its text out.
+    hid: BTreeSet<&'static str>,
+}
+impl Reached {
+    fn all(&self, done: &[&str], asked: &[&str], hid: &[&str]) {
+        for (what, found, wanted) in [
+            ("answers", &self.done, done),
+            ("asks", &self.asked, asked),
+            ("hides", &self.hid, hid),
+        ] {
+            for method in wanted {
+                assert!(found.contains(method), "{method} never {what}: {self:?}");
+            }
+        }
+    }
+}
+
 /// Call every operation `wanted` as an MCP client, a background round and a person who
-/// declines. Returns the operations that got as far as showing a confirmation.
-fn sweep(d: &Device, wanted: impl Fn(&str) -> bool) -> BTreeSet<&'static str> {
+/// declines.
+fn sweep(d: &Device, wanted: impl Fn(&str) -> bool) -> Reached {
     let policy = Policy::FULL;
-    let mut asked = BTreeSet::new();
+    let mut reached = Reached::default();
     // Reads first: what they return must not depend on what a later call changes.
     let mut operations: Vec<_> = catalog().iter().filter(|o| wanted(o.method)).collect();
     operations.sort_by_key(|o| o.confirm != Confirm::Never);
@@ -1505,8 +1827,15 @@ fn sweep(d: &Device, wanted: impl Fn(&str) -> bool) -> BTreeSet<&'static str> {
             ] {
                 shown();
                 let out = d.by(&caller, op.method, params.clone());
-                if !shown().is_empty() {
-                    asked.insert(op.method);
+                let asked = shown();
+                if !asked.is_empty() {
+                    reached.asked.insert(op.method);
+                }
+                if out.is_ok() {
+                    reached.done.insert(op.method);
+                }
+                if asked.contains(HIDDEN) || format!("{out:?}").contains(HIDDEN) {
+                    reached.hid.insert(op.method);
                 }
                 println!(
                     "{} {params}: {}",
@@ -1516,37 +1845,122 @@ fn sweep(d: &Device, wanted: impl Fn(&str) -> bool) -> BTreeSet<&'static str> {
             }
         }
     }
-    asked
+    reached
+}
+
+/// Giving up a hand edit shows what the text written back does, and nothing of the rest of the
+/// landing. What an encrypted entry refers to or sets is not quoted, to anyone.
+#[test]
+fn restoring_encrypted_text_shows_its_own_effects_and_quotes_nothing() {
+    let a = origin(SHARED);
+    AGENTS.iter().for_each(|target| drop(a.apply(target)));
+    a.timed();
+    let doc = format!("{}/SKILL.md", SKILLS[0]);
+    let run = format!("{}/scripts/run.sh", SKILLS[0]);
+    for (file, from, kinds) in [
+        (
+            NATIVES[0],
+            "Paper rules of codex",
+            vec!["external_reference"],
+        ),
+        (&doc, "Fold it", vec!["tool_permission"]),
+        (&run, "echo", vec!["executable_bit", "executable_content"]),
+    ] {
+        let written = a.text(file);
+        assert!(written.contains(from), "{written}");
+        fs::write(a.home.join(file), written.replace(from, "Mine")).unwrap();
+        let params = json!({"target":"claude-code","path":format!("~/{file}"),"action":"restore"});
+        let mut bindings = BTreeSet::new();
+        for caller in [
+            Caller::mcp(Policy::FULL),
+            Caller::cli_interactive(Policy::FULL, Box::new(No)),
+        ] {
+            let preview = a.by(&caller, "local.reclaim_preview", params.clone());
+            let preview = preview.unwrap_or_else(|e| panic!("{file}: {e} {:?}", e.details));
+            bindings.insert(preview["binding"].as_str().unwrap().to_owned());
+            let effects = preview["effects"].as_array().unwrap();
+            let found: BTreeSet<_> = effects
+                .iter()
+                .map(|e| e["kind"].as_str().unwrap())
+                .collect();
+            assert_eq!(found, kinds.iter().copied().collect(), "{preview}");
+            for e in effects {
+                assert_eq!(e["path"], json!(a.home.join(file)), "{preview}");
+                assert_eq!(e["detail"] == HIDDEN, file != run, "{preview}");
+            }
+        }
+        assert_eq!(bindings.len(), 1);
+        shown();
+        let no = Caller::cli_interactive(Policy::FULL, Box::new(No));
+        a.by(&no, "local.reclaim", params.clone()).unwrap_err();
+        let asked = shown();
+        assert!(asked.contains("assurance: Owner"), "{asked}");
+        assert_eq!(asked.contains("run.sh"), file == run, "{asked}");
+        assert_eq!(asked.contains(HIDDEN), file != run, "{asked}");
+        a.ok("local.reclaim", params);
+        assert_eq!(a.text(file), written);
+    }
+    a.clean(&["claude-code"]);
+    a.private();
 }
 
 /// Whatever an operation returns or asks, to a person, a background round or an MCP client, it
 /// never quotes an encrypted entry: `Device::by` and `record` check every result, error and
 /// confirmation. Three states make the operations get past their first check: nothing written
 /// yet; applied, with an automatic apply to undo and a hand edit; and changes to decide.
-#[test]
-fn no_operation_returns_the_text_of_an_encrypted_entry() {
-    let a = origin(SHARED);
-    let first = |m: &str| m.starts_with("local.") || m == "compose.preview";
-    let asked = sweep(&a, first);
-    assert!(
-        asked.contains("local.apply") && asked.contains("local.takeover"),
-        "{asked:?}"
-    );
+///
+/// Nearly all of the time goes into the git processes each call starts, so every state is a
+/// test of its own, and the last one is two: `local.*`, and the rest of the catalog.
+mod no_operation_returns_the_text_of_an_encrypted_entry {
+    use super::*;
 
-    a.apply("claude-code");
-    a.apply("codex");
-    a.timed();
-    let version = |path, text: String| {
+    fn local(method: &str) -> bool {
+        method.starts_with("local.")
+    }
+
+    fn version(a: &Device, path: &str, text: String) {
         push(
             &a.remote(),
             &[(path, seal(&a.remote(), text.as_bytes()))],
             true,
         );
         a.timed();
-    };
-    // One note of the managed block, and one file of the installed package. The entries that
-    // were not edited keep arriving.
-    let edit = |i: usize| {
+    }
+
+    /// Every agent has its files, what arrived was applied by itself, and one more change was
+    /// accepted.
+    fn applied() -> Device {
+        let a = origin(SHARED);
+        // The note read on demand arrives after the first apply, so undoing it takes it away.
+        let set = SHARED[0].1.unwrap();
+        let (before, _) = set.split_once("\n[[on_demand]]").unwrap();
+        a.edit(&[("sets/common.toml", Some(before))]);
+        AGENTS.iter().for_each(|target| drop(a.apply(target)));
+        a.edit(SHARED);
+        a.timed();
+        version(
+            &a,
+            "notes/claude-code.md.age",
+            format!("{}Fold twice.\n", rules("claude-code", MARK)),
+        );
+        // Another reference is asked about, on the way in and on the way back.
+        version(
+            &a,
+            "notes/claude-code.md.age",
+            rules("claude-code", MARK).replace(REFERENCE, &format!("{REFERENCE}-two")),
+        );
+        for target in ["claude-code", "codex"] {
+            let item = format!("{target}:always:claude-code");
+            shown();
+            a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
+            assert!(shown().contains(HIDDEN), "{item}");
+        }
+        a
+    }
+
+    /// One note of the managed block, and one file of the installed package. The entries that
+    /// were not edited keep arriving.
+    fn edit(a: &Device, i: usize) {
         let doc = format!("{}/SKILL.md", SKILLS[i]);
         for (path, from) in [(NATIVES[i], "Paper rules of codex"), (&doc, "Fold it")] {
             let text = a.text(path);
@@ -1554,31 +1968,95 @@ fn no_operation_returns_the_text_of_an_encrypted_entry() {
             let text = text.replace(from, &format!("Edited by the {MARK}."));
             fs::write(a.home.join(path), text).unwrap();
         }
-    };
-    version(
-        "notes/claude-code.md.age",
-        format!("Rules by the {MARK}.\nFold twice.\n"),
-    );
-    let asked = sweep(&a, |m| m == "local.rollback" || m == "sync.undo_apply");
-    assert_eq!(asked.len(), 2, "{asked:?}");
-    edit(1);
-    let asked = sweep(&a, |m| m.starts_with("local."));
-    assert!(asked.contains("local.reclaim"), "{asked:?}");
+    }
 
-    version(
-        "notes/codex.md.age",
-        format!("Codex by the {MARK}.\n\n!`echo {MARK}`\n@~/{MARK}.md\n"),
-    );
-    edit(0);
-    assert!(a
-        .held("claude-code")
-        .contains(&"claude-code:always:codex".to_owned()));
-    let asked = sweep(&a, |_| true);
-    assert!(
-        asked.contains("sync.decide") && asked.contains("library.write"),
-        "{asked:?}"
-    );
-    a.private();
+    /// [`applied`] and edited by hand, with changes that wait for a decision.
+    fn waiting() -> Device {
+        let a = applied();
+        edit(&a, 1);
+        version(
+            &a,
+            "notes/codex.md.age",
+            format!("Codex by the {MARK}, see @{REFERENCE}.md.\n\n!`echo {MARK}`\n@~/{MARK}.md\n"),
+        );
+        edit(&a, 0);
+        assert!(a
+            .held("claude-code")
+            .contains(&"claude-code:always:codex".to_owned()));
+        a
+    }
+
+    #[test]
+    fn before_anything_is_written() {
+        let a = origin(SHARED);
+        sweep(&a, |m| local(m) || m == "compose.preview").all(
+            &[
+                "compose.preview",
+                "local.plan",
+                "local.status",
+                "local.takeover_preview",
+            ],
+            &["local.apply", "local.takeover"],
+            &[
+                "local.plan",
+                "local.apply",
+                "local.takeover_preview",
+                "local.takeover",
+            ],
+        );
+    }
+
+    #[test]
+    fn when_an_apply_is_taken_back() {
+        let a = applied();
+        let undo = ["sync.undo_apply"];
+        sweep(&a, |m| undo.contains(&m)).all(&[], &undo, &undo);
+        sweep(&a, |m| m == "local.rollback").all(&[], &["local.rollback"], &[]);
+    }
+
+    #[test]
+    fn after_a_hand_edit() {
+        let a = applied();
+        edit(&a, 1);
+        sweep(&a, local).all(
+            &[
+                "local.status",
+                "local.receipts",
+                "local.rollback_preview",
+                "local.reclaim_preview",
+            ],
+            &["local.reclaim"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn on_this_machine_while_changes_wait() {
+        let a = waiting();
+        sweep(&a, local).all(
+            &["local.reclaim_preview"],
+            &["local.reclaim"],
+            &["local.reclaim_preview", "local.reclaim"],
+        );
+        a.private();
+    }
+
+    #[test]
+    fn anywhere_else_while_changes_wait() {
+        let a = waiting();
+        sweep(&a, |m| !local(m)).all(
+            &[
+                "sync.held",
+                "library.list",
+                "library.read",
+                "library.preview",
+                "layout.preview_switch",
+            ],
+            &["sync.decide", "library.write"],
+            &["sync.decide"],
+        );
+        a.private();
+    }
 }
 
 /// Three Codex landings read one link to a package that becomes encrypted: accepting it for one
@@ -1631,7 +2109,7 @@ fn a_package_several_landings_link_becomes_a_private_copy_for_all_at_once() {
         assert_eq!(a.mode(SKILLS[1]), 0o700);
         assert_eq!(a.mode(&file("SKILL.md")), 0o600);
         assert_eq!(a.mode(&file("scripts/run.sh")), 0o700);
-        assert_eq!(a.text(&file("SKILL.md")), SKILL.replace(MARK, PLAIN));
+        assert_eq!(a.text(&file("SKILL.md")), package(SKILL, PLAIN));
         for target in codex {
             assert_eq!(a.apply(target)["writes"], 0, "{target}");
         }
@@ -1644,7 +2122,7 @@ fn a_package_several_landings_link_becomes_a_private_copy_for_all_at_once() {
     assert_eq!(waits(), []);
     assert_eq!(
         a.text(&format!("{}/SKILL.md", SKILLS[1])),
-        SKILL.replace(MARK, PLAIN)
+        package(SKILL, PLAIN)
     );
     assert!(edge.is_symlink());
     // Following the library again for one of them says which ones still keep the link.

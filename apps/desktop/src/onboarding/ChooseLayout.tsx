@@ -6,6 +6,7 @@ import {
   useAgents,
   useLocalAction,
   useShell,
+  useTitleIn,
 } from "../common";
 import { Ended, Needs, Recheck, useChange, useFresh } from "./steps";
 import type { LayoutChange } from "./types";
@@ -15,6 +16,7 @@ export function ChooseLayout() {
   const { layouts, layoutsError, loading, reload } = useAgents();
   const { sync } = useShell();
   const run = useLocalAction();
+  const title = useTitleIn();
   const change = useChange();
   const [chosen, setChosen] = useState<string | null>(null);
   const id =
@@ -23,7 +25,8 @@ export function ChooseLayout() {
   const preview = useFresh(id && sync ? `${id}@${sync.head}` : null, () =>
     call<LayoutChange>("layout.preview_switch", { layout: id }),
   );
-  const name = layouts.find((l) => l.id === id)?.title ?? id;
+  const picked = layouts.find((l) => l.id === id);
+  const name = picked?.title ?? id;
 
   async function select(plan: string) {
     await change.go(() => run("layout.select", { layout: id, plan }));
@@ -59,7 +62,7 @@ export function ChooseLayout() {
               <small>
                 {layout.problem
                   ? "这个布局有问题，先不能用"
-                  : `装进 ${layout.targets.map((t) => t.id).join("、") || "（空）"}`}
+                  : `装进 ${layout.targets.map((t) => title(t.id, layout)).join("、") || "（空）"}`}
                 {layout.needs.length > 0 &&
                   ` · 要先在本机设置 ${layout.needs.join("、")}`}
               </small>
@@ -74,7 +77,9 @@ export function ChooseLayout() {
         preview.data && (
           <p>
             选「{name}」以后，本机会管理{" "}
-            {preview.data.added.map((t) => t.id).join("、") || "0 个 agent"}。
+            {preview.data.added.map((t) => title(t.id, picked)).join("、") ||
+              "0 个 agent"}
+            。
           </p>
         )
       )}

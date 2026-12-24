@@ -31,6 +31,9 @@ use tempfile::TempDir;
 
 /// Long enough for every read in line on a busy machine.
 const TURN: Duration = Duration::from_secs(240);
+/// For an answer that does not wait its turn: far less than [`TURN`], which is how long it would
+/// take otherwise.
+const SOON: Duration = Duration::from_secs(30);
 /// For the calls that all start together: the last one's turn takes all of them.
 const LINE: Duration = Duration::from_secs(2400);
 const SHORT: Duration = Duration::from_millis(50);
@@ -138,6 +141,14 @@ impl Lab {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         fs::create_dir_all(home.join(".claude")).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         fs::write(home.join(".claude/CLAUDE.md"), note(0)).unwrap();
         let lab = Self { _tmp: tmp, home };
         let service = lab.service(TURN);
@@ -435,6 +446,7 @@ fn waiting_ends_when_the_call_is_cancelled() {
     let _other = Holder::new(&lab);
     let service = lab.service(TURN);
     let cancel = Cancel::new();
+    let cancelled = std::sync::OnceLock::new();
     thread::scope(|s| {
         for (method, params) in [
             ("sync.held", json!({})),
@@ -444,15 +456,16 @@ fn waiting_ends_when_the_call_is_cancelled() {
             ),
         ] {
             let caller = Caller::mcp(Policy::FULL).with_cancel(cancel.clone());
-            let service = &service;
+            let (service, cancelled) = (&service, &cancelled);
             s.spawn(move || {
-                let started = Instant::now();
                 let e = service.call(&caller, method, params).unwrap_err();
                 assert_eq!(e.code, "cancelled", "{method}");
-                assert!(started.elapsed() < TURN, "{method}");
+                let since: &Instant = cancelled.get().expect("not before it was cancelled");
+                assert!(since.elapsed() < SOON, "{method}");
             });
         }
         thread::sleep(Duration::from_millis(200));
+        cancelled.set(Instant::now()).unwrap();
         cancel.cancel();
     });
 }
@@ -469,7 +482,7 @@ fn a_background_round_does_not_wait() {
         .call(&background, "sync.run", json!({}))
         .unwrap_err();
     assert_eq!(e.code, "busy");
-    assert!(started.elapsed() < TURN / 2);
+    assert!(started.elapsed() < SOON);
     drop(other);
     service.call(&background, "sync.run", json!({})).unwrap();
 }

@@ -3,6 +3,9 @@ import {
   call,
   describeError,
   ErrorNotice,
+  mergedText,
+  outcomeUnknown,
+  Unknown,
   NotYet,
   Panel,
   PathText,
@@ -14,14 +17,14 @@ import {
   useConnection,
   useShell,
   visible,
+  type LastCheck,
   type LocalStatus,
 } from "../common";
 import { Can, Outcome, useChange, type Change } from "./change";
 import {
   duration,
-  entryName,
+  useEntryName,
   findingsOf,
-  mergedText,
   ruleText,
   time,
   type DeviceList,
@@ -40,6 +43,7 @@ export function Overview({
   local,
   held,
   devices,
+  last,
   openTab,
   reread,
 }: {
@@ -47,6 +51,8 @@ export function Overview({
   local?: LocalStatus;
   held?: HeldList;
   devices?: DeviceList;
+  /** The last look the App took by itself. */
+  last: LastCheck | null;
   openTab: (tab: TabId) => void;
   reread: () => void;
 }) {
@@ -95,6 +101,9 @@ export function Overview({
       />
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
+        {last?.error && !sync.result && (
+          <Unattended at={last.at} error={last.error} openTab={openTab} />
+        )}
         <Can method="sync.run" />
         <div className="actions">
           <Can method="sync.check" quiet>
@@ -201,6 +210,13 @@ function After({
           text={`${apply.held.length} 项改动没有自动应用，等你确认`}
           action="去看看"
           onClick={() => openTab("waiting")}
+        />
+      )}
+      {!!apply.left?.length && (
+        <Todo
+          text="有落点离开布局以后，还留着一些内容没有移除"
+          action="去本机应用"
+          onClick={() => openPage("machine")}
         />
       )}
       {(!!takeover?.alerts?.length || !!takeover?.error) && (
@@ -476,6 +492,37 @@ function Disclosure({
   );
 }
 
+/** The last look the App took by itself did not work out. Nobody was watching, so it is said here. */
+function Unattended({
+  at,
+  error,
+  openTab,
+}: {
+  at: number;
+  error: ServiceError;
+  openTab: (tab: TabId) => void;
+}) {
+  const listed = (name: string) => {
+    const list = error.details[name];
+    return Array.isArray(list) && list.length > 0;
+  };
+  // Conflicts are under 等你处理 for as long as they are open; unsaved files in the way are not.
+  if (listed("conflicts") && !listed("drafts")) return null;
+  return (
+    <section className="sync-last" aria-label="最近一次自动同步">
+      <p>
+        <strong>最近一次自动同步没有成功</strong>（{time(at)}
+        ）。App 会自己再试，也可以点「立即同步」。
+      </p>
+      {outcomeUnknown(error) ? (
+        <Unknown error={error} />
+      ) : (
+        <Stopped error={error} openTab={openTab} />
+      )}
+    </section>
+  );
+}
+
 /** Why a check or a sync stopped: which entry, and what to do about it. */
 function Stopped({
   error,
@@ -607,7 +654,7 @@ const entryOf = (path: string) => {
   return name ? `${layer}/${name.replace(/\.(md|toml)(\.age)?$/, "")}` : path;
 };
 function EntryText({ entry }: { entry: string }) {
-  const { name, layer } = entryName(entry);
+  const { name, layer } = useEntryName()(entry);
   return (
     <>
       {layer && <span className="muted">{layer} </span>}

@@ -25,8 +25,9 @@ pub mod status;
 use crate::{
     v2::{
         contract::{
-            digest_json, Code, Effects, EntryKind, FileChange, Instance, LocalPaths, NodeState,
-            ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
+            digest_json, paths::physical_path, Code, Effects, EntryKind, FileChange, Instance,
+            LocalPaths, NodeState, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill,
+            ResolvedTarget,
         },
         effects::{Class, EntryKey, Reason, Slot},
         writer::Writer,
@@ -35,6 +36,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
@@ -96,11 +98,12 @@ impl Item {
         matches!(self, Item::OnDemand(_) | Item::Skill(_))
     }
 
-    /// Text of a note item.
-    pub fn body(&self) -> Option<&str> {
+    /// What agents read of a note: an on-demand one is announced by its title and by when to
+    /// read it.
+    pub fn text(&self) -> Option<Cow<'_, str>> {
         match self {
-            Item::Always(n) => Some(&n.body),
-            Item::OnDemand(n) => Some(&n.body),
+            Item::Always(n) => Some(Cow::Borrowed(&n.body)),
+            Item::OnDemand(n) => Some(Cow::Owned(format!("{}\n{}\n{}", n.title, n.when, n.body))),
             _ => None,
         }
     }
@@ -188,6 +191,13 @@ pub fn identity(instance: &Instance, target: &ResolvedTarget) -> Result<String> 
     ))
 }
 
+/// The same root of the same agent, whatever the layout calls it.
+pub fn same_place(a: &Instance, b: &Instance) -> bool {
+    a.agent == b.agent
+        && a.native_profile == b.native_profile
+        && physical_path(&a.home) == physical_path(&b.home)
+}
+
 /// Live state of one entry on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,7 +250,44 @@ impl Landing {
         ) != (&now.agent, &now.home, &now.native_profile)
     }
 
-    /// This landing without its entries: where it is, for [`Record::left`].
+    /// The same landing at the same directory.
+    pub fn same_place(&self, other: &Landing) -> bool {
+        self.target.id == other.target.id && !self.moved_to(&other.instance)
+    }
+
+    /// See [`Ledger::rendered`].
+    pub fn rendered(&self, paths: &LocalPaths) -> Result<ResolvedTarget> {
+        let mut t = self.target.clone();
+        for m in &mut t.mcp {
+            let bound = self.bound.get(&m.id).cloned().unwrap_or_default();
+            exec::expand(&mut m.fields, &mut |id| {
+                let b = bound.iter().find(|b| b.skill.id == id).ok_or_else(|| {
+                    Code::Blocked.err("an approved connection lost its skill copy")
+                })?;
+                held::verify_skill(paths, &b.skill)
+            })?;
+        }
+        Ok(t)
+    }
+
+    /// The connection `id` stays what it was in `old`, or away when it was not there.
+    pub fn keep_connection(&mut self, id: &str, old: Option<&Landing>) {
+        let key = slot_key(Slot::Mcp, id);
+        self.target.mcp.retain(|m| m.id != id);
+        self.commits.remove(&key);
+        self.bound.remove(id);
+        let Some(old) = old else {
+            return;
+        };
+        let was = old.target.mcp.iter().filter(|m| m.id == id);
+        self.target.mcp.extend(was.cloned());
+        let commit = old.commits.get(&key).cloned();
+        self.commits.extend(commit.map(|c| (key, c)));
+        let bound = old.bound.get(id).cloned();
+        self.bound.extend(bound.map(|b| (id.to_owned(), b)));
+    }
+
+    /// This landing without its entries: where it is, for [`Record::left`] and [`Ledger::left`].
     pub fn place(&self) -> Landing {
         let mut target = self.target.clone();
         target.always.clear();
@@ -274,6 +321,17 @@ pub struct Held {
     /// Effects that hold it (details redacted when shown).
     #[serde(default)]
     pub effects: Effects,
+    /// Nothing but library code is another one: what one change of it stopped can be decided
+    /// at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_code: bool,
+    /// A connection that loads code from the library checkout, for which the library has other
+    /// code. There is one checkout, so all of these are decided together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loads: bool,
+    /// One of these that loads nothing from there any more once it is accepted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unloads: bool,
 }
 
 /// An entry undone on this machine: it stays at the restored version until it is unpinned,
@@ -285,6 +343,10 @@ pub struct Pin {
     pub undone: Option<String>,
     pub record: String,
     pub at: u64,
+    /// For a connection that loads code from the library checkout, the code that was refused or
+    /// taken back. It goes on being refused when the connection changes in another way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// One entry moved by a record.
@@ -332,6 +394,18 @@ pub struct Record {
     /// entries: an undo finds here where their entries go back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Landing>,
+    /// Landings that got their notes in another order: an undo puts the old one back.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub order: BTreeMap<String, Turned>,
+}
+
+/// A new order of the notes of a landing that was accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Turned {
+    /// Its notes in the order before.
+    pub before: Vec<(Slot, String)>,
+    /// What was accepted, as [`Held::candidate`].
+    pub candidate: Option<String>,
 }
 
 /// Records and backups are kept for at least the 50 newest and at least 30 days.
@@ -349,6 +423,11 @@ pub struct Ledger {
     pub checkout: Option<String>,
     #[serde(default)]
     pub landings: BTreeMap<String, Landing>,
+    /// Landings the person applied or took over on this machine, and where: only these are
+    /// written by a round. An import records a landing above before anyone does, so this is its
+    /// own record. `None` in a ledger from before it was kept ([`Self::starts`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<BTreeMap<String, Instance>>,
     /// Hashes only. Maps an approved symbolic MCP operation to its exact
     /// materialized fragment. This is evidence of installation, never authority
     /// to release a value. C3 still requires a fresh destination grant.
@@ -360,6 +439,10 @@ pub struct Ledger {
     pub pins: Vec<Pin>,
     #[serde(default)]
     pub records: Vec<Record>,
+    /// Places a landing left while something of it stayed there, oldest first and without
+    /// entries (`drift::left`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Landing>,
 }
 
 /// The ledger as loaded, with the node it was read from (the writer's `before`).
@@ -447,6 +530,36 @@ impl Ledger {
             .collect()
     }
 
+    /// See `started`. An older ledger tells them by their approved entries: only an apply, a
+    /// takeover or a round put any there.
+    pub fn starts(&self) -> BTreeMap<String, Instance> {
+        self.started.clone().unwrap_or_else(|| {
+            let written = self
+                .landings
+                .iter()
+                .filter(|(_, l)| !items(&l.target).is_empty());
+            written
+                .map(|(id, l)| (id.clone(), l.instance.clone()))
+                .collect()
+        })
+    }
+
+    /// Whether the person has the landing `target` at `instance` written on this machine. The
+    /// same place under another name in the layout counts.
+    pub fn started(&self, target: &str, instance: &Instance) -> bool {
+        self.starts()
+            .iter()
+            .any(|(id, at)| id == target || same_place(at, instance))
+    }
+
+    /// The person applied or took over the landing `target`. Part of the ledger write that goes
+    /// with it, so it holds exactly when that succeeded.
+    pub fn start(&mut self, target: &str, instance: &Instance) {
+        let mut starts = self.starts();
+        starts.insert(target.to_owned(), instance.clone());
+        self.started = Some(starts);
+    }
+
     pub fn held(&self, key: &EntryKey) -> Option<&Held> {
         self.held.iter().find(|h| &h.key == key)
     }
@@ -463,21 +576,10 @@ impl Ledger {
     /// verified held copies each connection is bound to. What is live on this machine, and what
     /// hand edits are judged against.
     pub fn rendered(&self, paths: &LocalPaths) -> Result<Vec<(Instance, ResolvedTarget)>> {
-        let mut out = Vec::new();
-        for landing in self.landings.values() {
-            let mut t = landing.target.clone();
-            for m in &mut t.mcp {
-                let bound = landing.bound.get(&m.id).cloned().unwrap_or_default();
-                exec::expand(&mut m.fields, &mut |id| {
-                    let b = bound.iter().find(|b| b.skill.id == id).ok_or_else(|| {
-                        Code::Blocked.err("an approved connection lost its skill copy")
-                    })?;
-                    held::verify_skill(paths, &b.skill)
-                })?;
-            }
-            out.push((landing.instance.clone(), t));
-        }
-        Ok(out)
+        let landings = self.landings.values();
+        landings
+            .map(|l| Ok((l.instance.clone(), l.rendered(paths)?)))
+            .collect()
     }
 
     /// Entries of `target` that wait for a decision on this machine or that it undid: C4

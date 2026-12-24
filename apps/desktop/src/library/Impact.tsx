@@ -7,7 +7,9 @@ import {
   Fold,
   oneLine,
   PathText,
+  Said,
   UnresolvedList,
+  useItemName,
   visible,
 } from "../common";
 import { refused } from "./connection";
@@ -149,10 +151,14 @@ function Landing({ row }: { row: Reached }) {
 
 /** Everything a preview says: landings with their budget, native files, library files. */
 export function ImpactView({ preview }: { preview: Preview }) {
+  const itemName = useItemName();
   const rows = reached(preview);
   const files = spots(preview);
   const also = preview.targets.flatMap((t) =>
-    (t.also ?? []).map((a) => ({ ...item(a.item), landing: landingName(t) })),
+    (t.also ?? []).map((a) => ({
+      name: itemName(a.item).name,
+      landing: landingName(t),
+    })),
   );
   return (
     <div className="library-impact">
@@ -206,7 +212,7 @@ export function ImpactView({ preview }: { preview: Preview }) {
           <ul className="bullets">
             {also.map((a, index) => (
               <li key={index}>
-                {a.landing}：{a.id}
+                {a.landing}：{a.name}
               </li>
             ))}
           </ul>
@@ -242,7 +248,9 @@ export function LiveImpact({ impact }: { impact: Impact }) {
     return (
       <div className="notice error" role="alert">
         <strong>有一处填得不对，还不能保存</strong>
-        <p>{oneLine(no.why)}</p>
+        <p>
+          <Said text={no.why} />
+        </p>
         <p className="muted">改好以后会自动重新算影响。</p>
       </div>
     );

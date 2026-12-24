@@ -1,5 +1,7 @@
 // Switching layouts and an edit nobody can place, in the App against the real service.
-import { cleanup, screen, within } from "@testing-library/react";
+import { existsSync, lstatSync, renameSync, symlinkSync } from "node:fs";
+import path from "node:path";
+import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { Lab, ownerDouble } from "../common/lab.testing";
 import {
@@ -69,7 +71,7 @@ confirming(
     await click("去决定");
     const fold = await card("fold");
     expect(fold.textContent).toContain("换了位置，内容没变");
-    expect(fold.textContent).toContain("一起等着的 5 项会同时生效");
+    expect(fold.textContent).toContain("会一起接受另外 4 项");
     await click("接受", fold);
     await answer("去确认");
     await says(/接受了，已经写到新的目录/);
@@ -87,10 +89,9 @@ confirming(
     written();
     await switchTo("另一处");
     await click("去决定");
-    // The same entries wait twice: to be removed there, and to be written here.
-    const going = (
-      await screen.findAllByRole("article", { name: "fold" }, LONG)
-    ).find((c) => c.textContent!.includes("会从这个 agent 里移除"))!;
+    // Only what is to be removed waits; the new landing is for the person to write.
+    const going = await card("fold");
+    expect(going.textContent).toContain("会从这个 agent 里移除");
     expect(going.textContent).toContain("知识库不受影响");
     await click("接受", going);
     await answer("去确认");
@@ -100,12 +101,103 @@ confirming(
     expect(lab.read("library/notes/catalog.md")).toContain("先编号");
     expect(lab.read(NEW)).toBe("# new\n");
 
-    await says(/有还没写过的落点/);
-    await click("去本机应用");
+    await click("本机应用");
     await click("写入到这个 agent");
     await answer("去确认");
     await says(/已写入 \d+ 个文件/);
     expect(lab.read(NEW)).toContain("先编号，再上架。");
+  },
+);
+
+confirming(
+  "A folder left behind and then replaced by a link is let go of, the link stays",
+  async () => {
+    written();
+    const fold = path.join(lab.home, ".claude/skills/fold");
+    lab.put(".claude/skills/fold/mine.txt", "mine\n");
+    await switchTo("另一处");
+    await click("去决定");
+    const going = (
+      await screen.findAllByRole("article", { name: "fold" }, LONG)
+    ).find((c) => c.textContent!.includes("mine.txt"))!;
+    await click("接受", going);
+    await answer("去确认");
+    await says(/接受了/);
+    renameSync(fold, path.join(lab.home, "aside"));
+    symlinkSync(path.join(lab.home, "aside"), fold);
+
+    await click("本机应用");
+    const left = await region("claude-code 留下的内容");
+    const list = await within(left).findByRole(
+      "list",
+      { name: "现在看不到的" },
+      LONG,
+    );
+    expect(list.children).toHaveLength(1);
+    expect(left.textContent).not.toContain("手改过");
+    await click("不再管理这一处", list);
+    await within(list).findByText(/文件和链接都不动/);
+    await click("不再管理这一处", list);
+    await answer("去确认");
+    await says(/这一处以后不归 Continuo 管/);
+    expect(lstatSync(fold).isSymbolicLink()).toBe(true);
+    expect(lab.read("aside/mine.txt")).toBe("mine\n");
+    expect(lab.read("aside/SKILL.md")).toContain("先对折。");
+    await waitFor(
+      () => expect(screen.queryByText(/现在看不到/)).toBeNull(),
+      LONG,
+    );
+  },
+);
+
+confirming(
+  "A folder with the person's file stays, and goes once that is moved away",
+  async () => {
+    written();
+    const own = path.join(lab.home, ".claude/skills/fold/mine.txt");
+    lab.put(".claude/skills/fold/mine.txt", "mine\n");
+    await switchTo("另一处");
+    await click("去决定");
+    const going = (
+      await screen.findAllByRole("article", { name: "fold" }, LONG)
+    ).find((c) => c.textContent!.includes("mine.txt"))!;
+    await click("接受", going);
+    await answer("去确认");
+    await says(/接受了/);
+    await click("本机应用");
+    const left = await region("离开布局后留下的内容");
+    expect(left.textContent).toContain("整个文件夹都会留下");
+    expect(left.textContent).toContain("mine.txt 不是 Continuo 写的");
+    expect(
+      within(left).queryByRole("button", { name: "移除这些内容" }),
+    ).toBeNull();
+
+    renameSync(own, path.join(lab.home, "mine.txt"));
+    await click("刷新");
+    await click("移除这些内容", left);
+    await answer("取消");
+    expect(lab.read(`.claude/${FOLD}`)).toContain("先对折。");
+    await click("移除这些内容", left);
+    await answer("去确认");
+    await says("已移除，原来的内容有备份");
+    expect(existsSync(path.dirname(own))).toBe(false);
+    expect(lab.read("mine.txt")).toBe("mine\n");
+    await click("知道了", left);
+
+    const past = await region("最近移除的");
+    await waitFor(
+      () =>
+        expect(
+          screen.queryByRole("region", { name: "claude-code 留下的内容" }),
+        ).toBeNull(),
+      LONG,
+    );
+    await click("预览退回", past);
+    // Only plain text comes back, so the preview was all there is to ask.
+    await click("退回这次移除", past);
+    await says(/^已退回，写回了/);
+    expect(lab.read(`.claude/${FOLD}`)).toContain("先对折。");
+    await region("claude-code 留下的内容");
   },
 );
 

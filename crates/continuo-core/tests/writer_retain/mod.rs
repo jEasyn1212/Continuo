@@ -240,7 +240,7 @@ fn files_of_writes_without_a_receipt_go_after_thirty_days() {
     assert_eq!((e.code.as_str(), h.names()), ("journal_pending", all));
     h.writer.recover(&h.lock).unwrap();
     let both = since();
-    assert!(both.len() > early.len());
+    assert!(!both.is_subset(&early));
 
     // Names that only look like them, and one that leads elsewhere.
     let (id, dir) = (Uuid::new_v4(), h.writer.dir().to_path_buf());

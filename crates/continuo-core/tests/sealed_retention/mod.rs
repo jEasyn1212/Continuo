@@ -1,4 +1,4 @@
-//! The writer's stored copies with text of an encrypted entry (docs/m1-interfaces.md §12.29):
+//! The writer's stored copies with text of an encrypted entry (docs/m1-interfaces.md §12.40):
 //! they go after 30 days, however few writes followed and although one of them could still be
 //! rolled back. Only a takeover that was not given back, and what drift compares, keep them.
 use super::*;

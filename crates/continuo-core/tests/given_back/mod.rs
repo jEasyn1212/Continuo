@@ -1,0 +1,466 @@
+//! After `local.takeover_revert`: the landings it gave back are the person's. Sync, layout
+//! changes and decisions leave them alone until the person applies them or takes them over
+//! again, and everything else on this machine follows the library's latest commit.
+use super::*;
+use continuo_core::v2::{
+    adapter::host::AdapterHost,
+    takeover::{Hooks, LegacyController, ManualOnlyLegacy, Takeover, TakeoverLanding},
+    writer::Writer,
+};
+use std::{
+    os::unix::fs::{symlink, PermissionsExt},
+    panic::{catch_unwind, AssertUnwindSafe},
+};
+
+pub(super) const FOLD: &str = "---\nname: fold\ndescription: Fold\n---\n\nOnce.\n";
+const CRANE: &str = "---\nname: crane\ndescription: Crane\n---\n\nTwice.\n";
+const TARGETS: [&str; 3] = ["claude-code", "codex", "hermes"];
+
+/// Shows the confirmation and turns it down.
+struct Refuse;
+
+impl LocalConfirmer for Refuse {
+    fn confirm(&self, _: &ConfirmationRequest) -> Decision {
+        Decision::Decline
+    }
+}
+
+/// Three agents with a text each and one skill that is a folder of Claude Code's own.
+fn desk() -> Value {
+    json!([
+        {"agent": "claude-code", "root": "~/paper/cc"},
+        {"agent": "codex", "root": "~/paper/cx"},
+        {"agent": "hermes", "root": "~/paper/hm"}
+    ])
+}
+
+pub(super) fn furnished() -> House {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cc/skills/fold/SKILL.md", FOLD);
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.import_all();
+    house
+}
+
+impl House {
+    pub(super) fn import_all(&self) {
+        let mut sources = desk();
+        let there = |s: &Value| {
+            let root = s["root"].as_str().unwrap().trim_start_matches("~/");
+            self.home.join(root).exists()
+        };
+        sources.as_array_mut().unwrap().retain(there);
+        let found = self.ok("import.batch_preview", json!({"sources": sources}));
+        self.import(sources, self.suggested(&found));
+    }
+
+    pub(super) fn take_over(&self) -> Value {
+        let plan = self.ok("local.takeover_preview", json!({}));
+        assert_eq!(plan["ready"], true, "{:#}", plan["blockers"]);
+        self.ok("local.takeover", json!({"plan": plan["plan"]}))["batch_id"].clone()
+    }
+
+    fn give_back(&self, batch: &Value) -> (Value, Value) {
+        let shown = self.ok("local.takeover_revert_preview", json!({"batch": batch}));
+        let done = self.ok(
+            "local.takeover_revert",
+            json!({"batch": batch, "plan": shown["plan"]}),
+        );
+        (shown, done)
+    }
+
+    /// The landings `local.status` says are left to the person.
+    fn left(&self) -> Vec<String> {
+        let status = self.ok("local.status", json!({}));
+        let of = |v: &Value| v["target"].as_str().unwrap().to_owned();
+        let listed: Vec<String> = status["takeover"]["given_back"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(of)
+            .collect();
+        for row in status["targets"].as_array().unwrap() {
+            let marked = !row["given_back"].is_null();
+            assert_eq!(marked, listed.contains(&of(row)), "{row}");
+        }
+        listed
+    }
+
+    /// The active worktree is at the library's latest commit and nothing asks for a repair.
+    pub(super) fn follows(&self) {
+        let status = self.ok("sync.status", json!({}));
+        assert_eq!(status["head"], status["checkout"]);
+        let round = self.ok("sync.run", json!({}));
+        assert_eq!(round["apply"]["error"], Value::Null, "{round:#}");
+        assert_eq!(round["head"], round["apply"]["checkout"]);
+    }
+
+    /// Another device pushes `text` as `path`.
+    pub(super) fn pushed_by_another(&self, path: &str, text: &str) {
+        let other = self.home.join("other-device");
+        let git = Git::default();
+        if !other.exists() {
+            let (from, to) = (self.home.join("origin.git"), other.to_str().unwrap());
+            let args = ["clone", "--quiet", from.to_str().unwrap(), to];
+            git.run(&self.home, &args, None).unwrap();
+        }
+        git.run(&other, &["pull", "--quiet", "--ff-only"], None)
+            .unwrap();
+        put(other.join(path), text);
+        git.run(&other, &["add", "--", path], None).unwrap();
+        let commit = [
+            "-c",
+            "user.name=other",
+            "-c",
+            "user.email=other@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "other device",
+        ];
+        git.run(&other, &commit, None).unwrap();
+        git.run(&other, &["push", "--quiet", "origin", "HEAD:main"], None)
+            .unwrap();
+    }
+
+    pub(super) fn times(&self, path: &str, text: &str) -> usize {
+        self.read(path).matches(text).count()
+    }
+}
+
+/// The library went on after the takeover, and goes on after the revert: this machine follows
+/// without a folder moved away by hand, and what was there before the takeover stays as it is.
+#[test]
+fn sync_goes_on_after_a_revert_and_leaves_the_files_alone() {
+    let house = furnished();
+    let original = everything(&house);
+    let batch = house.take_over();
+    house.put("paper/cc/skills/crane/SKILL.md", CRANE);
+    house.import_all();
+    let mut before = original.clone();
+    let crane = house.home.join("paper/cc/skills/crane/SKILL.md");
+    before.insert(crane, CRANE.into());
+
+    let (shown, done) = house.give_back(&batch);
+    assert_eq!(shown["gives_back"], json!(TARGETS));
+    assert_eq!(done["apply"]["given_back"], json!(TARGETS), "{done:#}");
+    assert_eq!(done["apply"]["applied"], json!([]));
+    assert_eq!(everything(&house), before);
+    assert_eq!(house.left(), TARGETS);
+    house.follows();
+    assert_eq!(house.ok("local.takeover_preview", json!({}))["ready"], true);
+
+    // Text edited here, a script from another device, and a new entry: all of it is fetched,
+    // merged and pushed, nothing waits, and nothing is written.
+    let id = "codex-instructions";
+    let entry = house.ok("library.read", json!({"kind": "note", "id": id}));
+    let edit = json!({
+        "kind": "note", "id": id, "content": "New codex rules.\n", "expected": entry["version"],
+    });
+    let mut look = edit.clone();
+    look["action"] = json!("write");
+    let impact = house.ok("library.preview", look);
+    for row in impact["targets"].as_array().unwrap() {
+        assert_eq!(row["reasons"], json!([{"reason": "given_back"}]), "{row:#}");
+        assert_eq!(
+            (&row["class"], &row["files"]),
+            (&json!("pause"), &json!([]))
+        );
+    }
+    assert!(!impact["targets"].as_array().unwrap().is_empty());
+    let written = house.ok("library.write", edit);
+    assert_eq!(written["apply"]["held"], json!([]));
+    house.follows();
+    house.pushed_by_another("skills/fold/scripts/run.sh", "#!/bin/sh\necho fold\n");
+    house.pushed_by_another("notes/codex-instructions.md", "Newer codex rules.\n");
+    house.follows();
+    assert!(house.at_main("skills/fold/scripts/run.sh").is_some());
+    assert_eq!(house.ok("sync.held", json!({}))["held"], json!([]));
+    assert_eq!(everything(&house), before);
+    assert_eq!(house.left(), TARGETS);
+}
+
+/// Only a confirmed apply of the landing that succeeds, or another takeover, ends it.
+#[test]
+fn a_landing_given_back_is_written_again_once_the_person_applies_it() {
+    let house = furnished();
+    let original = everything(&house);
+    let batch = house.take_over();
+    house.give_back(&batch);
+
+    let soul = json!({"target": "hermes"});
+    let plan = house.ok("local.plan", soul.clone());
+    assert_ne!(plan["tier"], "auto");
+    // The text that is there would be there twice: the plan says so.
+    let steps = plan["manual_steps"].to_string();
+    assert!(steps.contains("SOUL.md"), "{steps}");
+    let refuse = Caller::cli_interactive(Policy::FULL, Box::new(Refuse));
+    assert!(house
+        .service
+        .call(&refuse, "local.apply", soul.clone())
+        .is_err());
+    let mcp = Caller::mcp(Policy::FULL);
+    let e = house
+        .service
+        .call(&mcp, "local.apply", soul.clone())
+        .unwrap_err();
+    assert_eq!(e.code, "needs_local_confirmation");
+    // Its own folder is in the way of the skill, as before a first apply.
+    let e = house
+        .call("local.apply", json!({"target": "claude-code"}))
+        .unwrap_err();
+    assert_eq!(e.code, "blocked");
+    assert_eq!(everything(&house), original);
+    assert_eq!(house.left(), TARGETS);
+
+    house.ok("local.apply", soul);
+    assert_eq!(house.left(), ["claude-code", "codex"]);
+    house.write_note("hermes-soul", "A calmer soul.\n");
+    assert_eq!(house.times("paper/hm/SOUL.md", "A calmer soul."), 1);
+    assert_eq!(house.read("paper/cx/AGENTS.md"), "Codex rules.\n");
+
+    house.take_over();
+    assert_eq!(house.left(), Vec::<String>::new());
+    house.write_note("codex-instructions", "New codex rules.\n");
+    assert_eq!(house.times("paper/cx/AGENTS.md", "New codex rules."), 1);
+    assert_eq!(house.times("paper/cx/AGENTS.md", "Codex rules."), 0);
+}
+
+/// A landing that was in use before the takeover: neither a decision, an undo, a layout that
+/// drops it nor one that renames it writes there. Its links left the active worktree with the
+/// revert, so what they lead to does not change with the library either.
+#[test]
+fn decisions_and_layout_changes_leave_what_was_given_back_alone() {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cc/skills/fold/SKILL.md", FOLD);
+    house.import_all();
+    fs::remove_dir_all(house.home.join("paper")).unwrap();
+    fs::create_dir_all(house.home.join("paper/cc")).unwrap();
+    house.ok("local.apply", json!({"target": "claude-code"}));
+    house.write_note("claude-code-instructions", "Second rules.\n");
+    let undo = json!({"record": house.ok("sync.held", json!({}))["records"][0]["id"]});
+    assert!(undo["record"].is_string(), "{undo}");
+    let texts = |house: &House| {
+        (
+            house.read("paper/cc/CLAUDE.md"),
+            house.read("paper/cc/skills/fold/SKILL.md"),
+        )
+    };
+    let before = texts(&house);
+
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.follows();
+    house.import_all();
+    let batch = house.take_over();
+    house.give_back(&batch);
+    assert_eq!(texts(&house), before);
+    let link = fs::read_link(house.home.join("paper/cc/skills/fold")).unwrap();
+    assert!(!link.starts_with(house.home.join("library")), "{link:?}");
+
+    house.pushed_by_another("skills/fold/SKILL.md", &FOLD.replace("Once.", "Thrice."));
+    house.follows();
+    assert_eq!(texts(&house), before);
+    let files = everything(&house);
+    let e = house.call("sync.undo_apply", undo).unwrap_err();
+    assert_eq!(
+        (e.code.as_str(), &e.details.unwrap()["target"]),
+        ("blocked", &json!("claude-code"))
+    );
+
+    let layout = house.at_main("layouts/default.toml").unwrap();
+    house.pushed_by_another(
+        "layouts/default.toml",
+        &layout.replace("\"claude-code\"", "\"desk\""),
+    );
+    house.follows();
+    assert_eq!(house.ok("sync.held", json!({}))["held"], json!([]));
+    assert_eq!(everything(&house), files);
+    let mut parsed: toml::Table = layout.parse().unwrap();
+    let targets = parsed["targets"].as_array_mut().unwrap();
+    targets.retain(|t| t["id"].as_str() != Some("claude-code"));
+    house.pushed_by_another(
+        "layouts/default.toml",
+        &toml_edit::ser::to_string(&parsed).unwrap(),
+    );
+    house.follows();
+    assert_eq!(everything(&house), files);
+}
+
+/// The library has the notes of a landing in another order by the time it is given back. The round
+/// that belongs to the revert leads its links to approved copies, and writes the file no other way
+/// than it was: the new order comes with the person's own apply.
+#[test]
+fn the_order_of_what_was_given_back_stays() {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cc/skills/fold/SKILL.md", FOLD);
+    house.import_all();
+    let (one, other) = ("\"claude-code-instructions\",", "\"extra\",");
+    let set = house.at_main("sets/common.toml").unwrap();
+    house.pushed_by_another("notes/extra.md", "---\ntitle: Extra\n---\n\nMore rules.\n");
+    house.pushed_by_another(
+        "sets/common.toml",
+        &set.replacen(one, &format!("{one} {other}"), 1),
+    );
+    house.follows();
+    // In use before the takeover, so the notes are still Continuo's after the revert.
+    fs::remove_dir_all(house.home.join("paper")).unwrap();
+    fs::create_dir_all(house.home.join("paper/cc")).unwrap();
+    house.ok("local.apply", json!({"target": "claude-code"}));
+    let text = house.read("paper/cc/CLAUDE.md");
+    let at = |text: &str, line| text.find(line).unwrap();
+    assert!(at(&text, "Desk rules.") < at(&text, "More rules."));
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.follows();
+    house.import_all();
+    let batch = house.take_over();
+    house.follows();
+
+    let set = house.at_main("sets/common.toml").unwrap();
+    let turned = (set.replacen(one, "one", 1).replacen(other, one, 1)).replacen("one", other, 1);
+    house.pushed_by_another("sets/common.toml", &turned);
+    house.follows();
+    let now = house.read("paper/cc/CLAUDE.md");
+    assert!(at(&now, "More rules.") < at(&now, "Desk rules."));
+    house.give_back(&batch);
+    assert_eq!(house.read("paper/cc/CLAUDE.md"), text);
+    let link = fs::read_link(house.home.join("paper/cc/skills/fold")).unwrap();
+    assert!(!link.starts_with(house.home.join("library")), "{link:?}");
+    house.follows();
+    assert_eq!(house.read("paper/cc/CLAUDE.md"), text);
+    assert_eq!(house.left(), TARGETS);
+    house.ok("local.apply", json!({"target": "claude-code"}));
+    assert_eq!(house.read("paper/cc/CLAUDE.md"), now);
+}
+
+/// A link of the person's own that led into the library's checkout: the checkout moves on, what
+/// the link shows does not, and a second takeover and revert keep it so.
+#[test]
+fn a_link_into_the_checkout_keeps_its_content_after_a_revert() {
+    let house = furnished();
+    let link = house.home.join("paper/cc/skills/fold");
+    fs::remove_dir_all(&link).unwrap();
+    symlink(house.home.join("library/skills/fold"), &link).unwrap();
+    for text in ["Thrice.", "Four times."] {
+        let batch = house.take_over();
+        let (shown, _) = house.give_back(&batch);
+        let to = fs::read_link(&link).unwrap();
+        assert!(!to.starts_with(house.home.join("library")), "{to:?}");
+        if text == "Thrice." {
+            assert_eq!(shown["fixed_links"], json!([link]));
+            assert!(shown["summary"].to_string().contains("固定副本"));
+        }
+        house.pushed_by_another("skills/fold/SKILL.md", &FOLD.replace("Once.", text));
+        house.follows();
+        house.follows();
+        let library = fs::read_to_string(house.home.join("library/skills/fold/SKILL.md")).unwrap();
+        assert!(library.contains(text));
+        assert_eq!(house.read("paper/cc/skills/fold/SKILL.md"), FOLD);
+    }
+}
+
+/// The round that belongs to a revert cannot write another landing: it is tried once, its files
+/// are back as they were, and the next sync writes them when it can.
+#[test]
+fn a_round_after_a_revert_that_cannot_write_is_tried_once() {
+    let house = House::new();
+    house.uninstall("hermes");
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.import_all();
+    house.take_over();
+    house.put(".hermes/hermes-agent/VERSION", "0.22.5\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.import_all();
+    let batch = house.take_over();
+
+    let dir = house.home.join("paper/cx");
+    let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    house.pushed_by_another("notes/codex-instructions.md", "New codex rules.\n");
+    mode(0o500);
+    let stopped = |apply: &Value| {
+        let error = &apply["error"];
+        assert_eq!(error["details"]["rolled_back"], true, "{error:#}");
+    };
+    stopped(&house.ok("sync.run", json!({}))["apply"]);
+    let (_, done) = house.give_back(&batch);
+    stopped(&done["apply"]);
+    mode(0o755);
+    assert_eq!(house.times("paper/cx/AGENTS.md", "New codex rules."), 0);
+    // Once would not have been enough to give up on it.
+    let round = house.ok("sync.run", json!({}));
+    assert_eq!(round["apply"]["error"], Value::Null, "{round:#}");
+    house.follows();
+    assert_eq!(house.left(), ["hermes"]);
+    assert_eq!(house.times("paper/cx/AGENTS.md", "New codex rules."), 1);
+    assert_eq!(house.read("paper/hm/SOUL.md"), "Soul.\n");
+}
+
+/// Only what a revert asks of the host.
+struct Dies;
+
+impl Hooks for Dies {
+    fn commit(&self) -> Result<String> {
+        unreachable!()
+    }
+    fn layout(&self) -> Result<String> {
+        unreachable!()
+    }
+    fn landings(&self, _: &str) -> Result<Vec<TakeoverLanding>> {
+        unreachable!()
+    }
+    fn legacy(&self) -> &dyn LegacyController {
+        &ManualOnlyLegacy
+    }
+    fn fault(&self, step: &str) -> bool {
+        assert_ne!(step, "after_revert_checkout", "the process dies here");
+        false
+    }
+}
+
+/// The process dies once the files and the checkout went back: the next change on this
+/// machine finishes the revert and the round that belongs to it.
+#[test]
+fn a_revert_that_dies_is_finished_with_its_round() {
+    let house = furnished();
+    let original = everything(&house);
+    let batch = house.take_over();
+    house.write_note("hermes-soul", "A calmer soul.\n");
+    house.follows();
+    let worktree = house.home.join("library");
+    let live = house.staging.worktree_head(&worktree).unwrap();
+    let died = catch_unwind(AssertUnwindSafe(|| {
+        let env = ServiceEnv::new(house.home.clone(), LegacyDirs::new(&house.home, None)).unwrap();
+        let writer = Writer::new(env.paths());
+        let host = AdapterHost::new(&house.home);
+        let revert = Takeover {
+            paths: env.paths(),
+            guard: env.guard(),
+            staging: &house.staging,
+            writer: &writer,
+            host: &host,
+            worktree: &worktree,
+            hooks: &Dies,
+            now: 1_800_000_000,
+        };
+        let lock = env.lock().unwrap();
+        let id = batch.as_str().unwrap();
+        let preview = revert.preview_revert(id, &[]).unwrap();
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(Approve::default()));
+        let proof = revert.authorize_revert(&caller, &preview).unwrap();
+        revert.revert(&lock, id, &[], &proof)
+    }));
+    assert!(died.is_err());
+    assert_ne!(house.staging.worktree_head(&worktree).unwrap(), live);
+    house.ok("sync.run", json!({}));
+    assert_eq!(house.left(), TARGETS);
+    assert_eq!(house.staging.worktree_head(&worktree).unwrap(), live);
+    assert_eq!(everything(&house), original);
+    house.follows();
+    assert_eq!(everything(&house), original);
+}
