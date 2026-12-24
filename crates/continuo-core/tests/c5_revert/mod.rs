@@ -1,7 +1,10 @@
 //! `local.takeover_revert` when it does not go through at once: a failure in the middle, a
 //! process that dies, files changed since the takeover, and the retry that finishes it.
 use super::*;
-use continuo_core::v2::takeover::{RevertPreview, RevertReport};
+use continuo_core::v2::{
+    takeover::{store, BatchRecord, RevertIncomplete, RevertPreview, RevertReport},
+    writer::SwitchReceipt,
+};
 use std::{
     cell::Cell,
     os::unix::process::ExitStatusExt,
@@ -910,4 +913,381 @@ fn a_revert_stopped_after_any_write_goes_on() {
 #[test]
 fn a_takeover_stopped_after_any_write_can_be_given_back() {
     stopped_halfway(true);
+}
+
+thread_local!(static SEEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) });
+
+/// The process dies at the `at`-th place where the writer's own files differ from the place
+/// before; without `at`, the places are counted: all of them, and up to the last agent's file.
+fn cut(lab: &mut Lab, at: Option<usize>) {
+    LEFT.set(at.unwrap_or(0));
+    SEEN.set((0, 0));
+    lab.writer = lab.env.writer().with_fault(|phase, step| {
+        // Before the receipt of the switch, only the record of the takeover itself is new.
+        let differs = ["rename", "remove", "mkdir"].contains(&step) || step == "receipt";
+        if !differs {
+            return false;
+        }
+        let (all, files) = SEEN.get();
+        SEEN.set((all + 1, if phase == "node" { all + 1 } else { files }));
+        assert_ne!(all + 1, LEFT.get(), "the process dies here");
+        false
+    });
+}
+
+/// Dead at each place between the last file and the record of the batch. Whatever is on disk by
+/// then, a takeover is in force afterwards: it is given back as a whole, and an old tool that
+/// writes again is noticed. A revert is through. Once the switch has its receipt, a file somebody
+/// changes in between is an edit, not a reason to forget what was done.
+fn stopped_at_the_end(taking: bool) {
+    let mut lab = Lab::new();
+    let before = lab.machine();
+    let batch = (!taking).then(|| lab.take_over());
+    let saved = Saved::of(&lab);
+    let run = |lab: &Lab| match &batch {
+        Some(batch) => drop(lab.revert(batch, &[], |_| false).unwrap()),
+        None => drop(lab.take_over()),
+    };
+    cut(&mut lab, None);
+    run(&lab);
+    let ((all, files), mut closed) = (SEEN.get(), 0);
+    assert!(all > files && files > 0, "{all} {files}");
+    for (at, edit) in (files + 1..=all).flat_map(|at| [(at, false), (at, true)]) {
+        if edit && closed == 0 {
+            // `stopped_halfway` has these.
+            continue;
+        }
+        let case = format!("taking over {taking}, {at} of {files} to {all}, edited {edit}");
+        saved.put_back(&mut lab);
+        cut(&mut lab, Some(at));
+        assert!(catch_unwind(AssertUnwindSafe(|| run(&lab))).is_err());
+        lab.writer = lab.env.writer();
+        let journal = lab.state().pending.expect(&case);
+        let receipts = lab.writer.switch_receipts().unwrap();
+        let its = |r: &SwitchReceipt| Some(&r.switch.id) == journal.switch_id.as_ref();
+        closed += usize::from(!edit && receipts.iter().any(its));
+        let edited = lab.claude_md();
+        if edit {
+            fs::write(&edited, EDIT).unwrap();
+        }
+        let done = lab.with(|_| false, |t, lock| t.recover(lock));
+        assert!(
+            matches!(done, Ok(Some(RecoveryOutcome::Completed { .. }))),
+            "{case}: {done:?}"
+        );
+        let batch = journal.batch_id;
+        assert!(lab.writer.switch_pending().unwrap().is_none(), "{case}");
+        if taking {
+            let state = lab.state();
+            assert_eq!(state.active_batch.as_ref(), Some(&batch), "{case}");
+            assert_eq!(state.batch(&batch).unwrap().status, BatchStatus::Active);
+            assert!(state.pending.is_none() && state.writer_switched && !state.background_paused);
+            let now = fs::read(&edited).unwrap();
+            let marked = format!("{MY_HUB_START}\nold\n{MY_HUB_END}\n");
+            fs::write(&edited, [&now[..], marked.as_bytes()].concat()).unwrap();
+            let seen = lab.with(|_| false, |t, _| t.writeback().unwrap());
+            assert_eq!(seen.paused_targets, ["claude-work"], "{case}");
+            fs::write(&edited, now).unwrap();
+            let keep = match edit {
+                true => std::slice::from_ref(&edited),
+                false => &[],
+            };
+            let conflicts = lab.preview(&batch, &[]).unwrap().external_conflicts;
+            assert_eq!(conflicts, keep, "{case}");
+            lab.revert(&batch, keep, |_| false).unwrap();
+        }
+        let mut now = lab.machine();
+        if edit {
+            assert_eq!(fs::read_to_string(&edited).unwrap(), EDIT, "{case}");
+            now.0.insert(edited.clone(), before.0[&edited].clone());
+        }
+        assert_eq!(now, before, "{case}");
+        lab.closed(&batch);
+    }
+    assert!(closed > 1, "{closed}");
+}
+
+#[test]
+fn a_takeover_stopped_before_its_batch_is_on_record_is_in_force() {
+    stopped_at_the_end(true);
+}
+
+#[test]
+fn a_revert_stopped_before_it_is_on_record_is_through() {
+    stopped_at_the_end(false);
+}
+
+/// A takeover or a revert that fails with everything written, and so puts it all back.
+fn failing(lab: &Lab, batch: Option<&String>) {
+    let failed = match batch {
+        Some(batch) => lab
+            .revert(batch, &[], |s| s == "after_revert_checkout")
+            .unwrap_err(),
+        None => lab.with(
+            |s| s == "after_checkout",
+            |t, lock| {
+                let preview = t.preview().unwrap();
+                let shown = app_confirm(preview.binding.as_ref().unwrap());
+                let proof = t.authorize_takeover(&shown, &preview).unwrap();
+                t.execute(lock, &preview.plan, &proof).unwrap_err()
+            },
+        ),
+    };
+    assert_eq!(failed.details.unwrap()["rolled_back"], true);
+}
+
+/// What the switch of the unfinished attempt says became of it.
+fn told(lab: &Lab) -> Option<SwitchOutcome> {
+    let id = lab.state().pending.unwrap().switch_id.unwrap();
+    let receipts = lab.writer.switch_receipts().unwrap();
+    let its = receipts.into_iter().find(|r| r.switch.id == id);
+    its.map(|r| r.outcome)
+}
+
+/// Failed, and dead at each place between the last file that went back and the record of it.
+/// Nobody else touched a file, so nobody is asked anything: all is as before the attempt, and
+/// the next one goes through. A file somebody changed is the only one that is named, and only
+/// until the switch has its receipt.
+fn stopped_while_going_back(taking: bool) {
+    let mut lab = Lab::new();
+    let before = lab.machine();
+    let batch = (!taking).then(|| lab.take_over());
+    let start = lab.machine();
+    let saved = Saved::of(&lab);
+    cut(&mut lab, None);
+    failing(&lab, batch.as_ref());
+    let ((all, files), mut seen) = (SEEN.get(), BTreeSet::new());
+    assert!(all > files && files > 0, "{all} {files}");
+    // In the middle the writer notes one file after the other and nothing else differs: some of
+    // these places stand for all of them.
+    let ends = |at: usize| at <= files + 2 || at + 6 > all;
+    let places = (files + 1..=all).filter(|at| ends(*at) || at % 8 == 0);
+    for (at, edit) in places.flat_map(|at| [(at, false), (at, true)]) {
+        if edit && !ends(at) {
+            continue;
+        }
+        saved.put_back(&mut lab);
+        cut(&mut lab, Some(at));
+        let run = AssertUnwindSafe(|| failing(&lab, batch.as_ref()));
+        assert!(catch_unwind(run).is_err());
+        lab.writer = lab.env.writer();
+        let told = told(&lab);
+        let case = format!("taking over {taking}, {at} of {files} to {all}, {edit}, {told:?}");
+        assert_ne!(told, Some(SwitchOutcome::Completed), "{case}");
+        let left = lab.writer.switch_pending().unwrap().is_some();
+        seen.insert((told.is_some(), left));
+        let batch = lab.state().pending.unwrap().batch_id;
+        let edited = lab.claude_md();
+        if edit {
+            fs::write(&edited, EDIT).unwrap();
+        }
+        // The last write is not on record either yet: [`stopped_halfway`] has these.
+        let open = lab.with(|_| false, |t, _| t.writer.unfinished(t.guard).unwrap());
+        let open = open.is_some_and(|u| !u.unknown.is_empty());
+        let done = lab.with(|_| false, |t, lock| t.recover(lock));
+        if edit && told.is_none() {
+            let e = done.unwrap_err();
+            let code = [Code::ExternalChange, Code::JournalPending][usize::from(open)];
+            assert!(code.is(&e), "{case}: {e}");
+            let mark = lab.state().revert_incomplete.expect(&case);
+            assert_eq!(mark.paths, [edited.clone()], "{case}");
+        } else {
+            assert!(
+                matches!(done, Ok(Some(RecoveryOutcome::RolledBack { .. }))),
+                "{case}: {done:?}"
+            );
+            assert!(lab.writer.switch_pending().unwrap().is_none(), "{case}");
+            let state = lab.state();
+            assert!(state.pending.is_none() && state.revert_incomplete.is_none());
+            assert!(!state.background_paused, "{case}");
+            assert_eq!(state.active_batch.is_some(), !taking, "{case}");
+            assert_eq!(state.legacy_paused, !taking, "{case}");
+            let mut now = lab.machine();
+            if edit {
+                assert_eq!(fs::read_to_string(&edited).unwrap(), EDIT, "{case}");
+                now.0.insert(edited.clone(), start.0[&edited].clone());
+            }
+            assert_eq!(now, start, "{case}");
+        }
+        let marked = lab.state().revert_incomplete.is_some();
+        let batch = match taking && !marked {
+            true => lab.take_over(),
+            false => batch,
+        };
+        // A takeover of the edited file has the edit as what was there before.
+        let keep = match edit && (marked || !taking) {
+            true => std::slice::from_ref(&edited),
+            false => &[],
+        };
+        let conflicts = lab.preview(&batch, &[]).unwrap().external_conflicts;
+        assert_eq!(conflicts, keep, "{case}");
+        let done = lab.revert(&batch, keep, |_| false);
+        done.unwrap_or_else(|e| panic!("{case}: {e} {:?}", e.details));
+        let mut now = lab.machine();
+        if edit {
+            assert_eq!(fs::read_to_string(&edited).unwrap(), EDIT, "{case}");
+            now.0.insert(edited.clone(), before.0[&edited].clone());
+        }
+        assert_eq!(now, before, "{case}");
+        lab.closed(&batch);
+    }
+    // Without a receipt of the switch, with one next to its journal, and with one alone.
+    assert_eq!(seen, [(false, true), (true, true), (true, false)].into());
+}
+
+#[test]
+fn a_failed_takeover_stopped_while_going_back_is_undone() {
+    stopped_while_going_back(true);
+}
+
+#[test]
+fn a_failed_revert_stopped_while_going_back_leaves_the_takeover_in_force() {
+    stopped_while_going_back(false);
+}
+
+/// Bring `lab` to where a failed attempt has its receipt, "rolled back", and its journal is not
+/// cleared yet.
+fn rolled_back_but_open(lab: &mut Lab, batch: Option<&String>) {
+    let saved = Saved::of(lab);
+    cut(lab, None);
+    failing(lab, batch);
+    let (all, files) = SEEN.get();
+    for at in (files + 1..=all).rev() {
+        saved.put_back(lab);
+        cut(lab, Some(at));
+        let run = AssertUnwindSafe(|| failing(lab, batch));
+        assert!(catch_unwind(run).is_err());
+        lab.writer = lab.env.writer();
+        if told(lab).is_some() && lab.writer.switch_pending().unwrap().is_some() {
+            return;
+        }
+    }
+    panic!("never stopped between the receipt and the journal");
+}
+
+/// The batch is marked while the journal of a failed attempt says "rolled back": giving it back
+/// closes that journal as its receipt has it, whatever step of that the process dies at.
+#[test]
+fn a_batch_marked_with_a_closed_attempt_is_given_back() {
+    for taking in [true, false] {
+        let mut lab = Lab::new();
+        let before = lab.machine();
+        let batch = (!taking).then(|| lab.take_over());
+        rolled_back_but_open(&mut lab, batch.as_ref());
+        // As an earlier version recovered it.
+        let mut state = lab.state();
+        let journal = state.pending.take().unwrap();
+        let batch = journal.batch_id;
+        state.revert_incomplete = Some(RevertIncomplete {
+            batch_id: batch.clone(),
+            label: "退回未完成".into(),
+            reason: "an interrupted revert met externally modified files".into(),
+            paths: vec![],
+            recorded_at: NOW,
+        });
+        (state.background_paused, state.legacy_paused) = (true, true);
+        if taking {
+            let backup = store::load_backup(&lab.env.paths, &batch).unwrap().unwrap();
+            let targets = backup.nodes.iter().flat_map(|n| n.targets.clone());
+            let targets: BTreeSet<String> = targets.collect();
+            state.batches.push(BatchRecord {
+                batch_id: batch.clone(),
+                layout: backup.layout,
+                commit: backup.commit,
+                targets: targets.into_iter().collect(),
+                status: BatchStatus::RevertIncomplete,
+                created_at: backup.created_at,
+                updated_at: NOW,
+                receipt_id: backup.receipt_id,
+                switch_id: backup.switch_id,
+                backup_path: store::backup_file(&lab.env.paths, &batch).unwrap(),
+            });
+        } else {
+            state.batches[0].status = BatchStatus::RevertIncomplete;
+        }
+        store::save_state(&lab.env.lock(), &state).unwrap();
+        let saved = Saved::of(&lab);
+        // Not at all, with the old journal still there, and with it just cleared.
+        for at in 0..=2 {
+            let case = format!("taking over {taking}, dead at {at}");
+            saved.put_back(&mut lab);
+            if at > 0 {
+                cut(&mut lab, Some(at));
+                let run = AssertUnwindSafe(|| lab.revert(&batch, &[], |_| false).map(drop));
+                assert!(catch_unwind(run).is_err(), "{case}");
+                lab.writer = lab.env.writer();
+                let done = lab.with(|_| false, |t, lock| t.recover(lock));
+                let done = done.unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert!(lab.writer.switch_pending().unwrap().is_none(), "{case}");
+                if matches!(done, Some(RecoveryOutcome::Completed { .. })) {
+                    assert_eq!(lab.machine(), before, "{case}");
+                    lab.closed(&batch);
+                    continue;
+                }
+            }
+            let done = lab.revert(&batch, &[], |_| false);
+            done.unwrap_or_else(|e| panic!("{case}: {e} {:?}", e.details));
+            assert_eq!(lab.machine(), before, "{case}");
+            lab.closed(&batch);
+        }
+    }
+}
+
+/// Only the receipt of the attempt itself is read to finish it: another one that is damaged is
+/// in nobody's way. Its own is named, nothing changes until it is whole again, and then the
+/// takeover is in force.
+#[test]
+fn only_a_damaged_receipt_of_its_own_stops_the_recovery() {
+    let mut lab = Lab::new();
+    let saved = Saved::of(&lab);
+    cut(&mut lab, None);
+    lab.take_over();
+    let (all, _) = SEEN.get();
+    saved.put_back(&mut lab);
+    cut(&mut lab, Some(all));
+    assert!(catch_unwind(AssertUnwindSafe(|| lab.take_over())).is_err());
+    lab.writer = lab.env.writer();
+    assert_eq!(told(&lab), Some(SwitchOutcome::Completed));
+    let journal = lab.state().pending.unwrap();
+    let name = |id: &str| format!("switch-receipt-{id}.json");
+    let dir = lab.env.paths.writer_state();
+    fs::write(dir.join(name(&uuid::Uuid::new_v4().to_string())), "{").unwrap();
+    let own = name(&journal.switch_id.unwrap());
+    let whole = fs::read(dir.join(&own)).unwrap();
+    fs::write(dir.join(&own), &whole[..whole.len() / 2]).unwrap();
+    let was = (lab.machine(), lab.state());
+    let e = lab.with(|_| false, |t, lock| t.recover(lock)).unwrap_err();
+    assert!(e.message.contains(&own), "{e}");
+    assert!(e.message.contains("切换回执"), "{e}");
+    assert_eq!((lab.machine(), lab.state()), was);
+    fs::write(dir.join(&own), whole).unwrap();
+    lab.with(|_| false, |t, lock| t.recover(lock)).unwrap();
+    assert_eq!(lab.state().active_batch, Some(journal.batch_id));
+}
+
+/// The journal of a switch that is not the one of the interrupted takeover is not closed for it.
+#[test]
+fn the_journal_of_another_switch_is_left_alone() {
+    let mut lab = Lab::new();
+    let before = lab.machine();
+    // The takeover is on record, its switch begins next.
+    lab.writer = lab.env.writer().with_fault(|phase, step| {
+        assert_ne!((phase, step), ("switch", "begin"), "the process dies here");
+        false
+    });
+    assert!(catch_unwind(AssertUnwindSafe(|| lab.take_over())).is_err());
+    lab.writer = lab.env.writer();
+    assert!(lab.state().pending.is_some());
+    let other: continuo_core::v2::writer::Switch = serde_json::from_value(serde_json::json!({
+        "id": uuid::Uuid::new_v4().to_string(), "kind": "round", "plan": "",
+        "worktree": lab.env.worktree, "from": null, "to": null, "changeset": "",
+        "receipts_before": 0, "nodes": [], "links": [], "held": [],
+        "ledger": {"path": Ledger::path(&lab.env.paths), "before": null, "after": null},
+    }))
+    .unwrap();
+    lab.writer.begin_switch(&lab.env.lock(), &other).unwrap();
+    let done = lab.with(|_| false, |t, lock| t.recover(lock)).unwrap();
+    assert!(matches!(done, Some(RecoveryOutcome::RolledBack { .. })));
+    assert_eq!(lab.writer.switch_pending().unwrap(), Some(other));
+    assert_eq!(lab.machine(), before);
 }
