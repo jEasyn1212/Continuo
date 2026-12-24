@@ -181,6 +181,14 @@ fn id() -> Value {
 fn sha256() -> Value {
     json!({"type": "string", "format": "sha256"})
 }
+/// Entries as `sync.held` lists them, each at the version that was seen. `more` is only there
+/// for whoever shows them.
+fn versioned_items() -> Value {
+    json!({"type": "array", "minItems": 1, "items": {
+        "type": "object", "additionalProperties": false, "required": ["item"],
+        "properties": {"item": string(), "version": sha256(), "more": {"type": "boolean"}},
+    }})
+}
 fn ids() -> Value {
     json!({"type": "array", "items": {"type": "string", "format": "id"}, "minItems": 1, "uniqueItems": true})
 }
@@ -489,13 +497,13 @@ fn build() -> Vec<Operation> {
         op("sync.decide", "C4", WA, Always,
             "Accept, defer or revoke one frozen change (`item`), or all or some `items` of one entry of `code_changes` in `sync.held`. Accepting one accepts what its `with` lists too",
             schema(&[("item", string()), ("decision", one_of(&["accept", "defer", "revoke"])), ("version", sha256()), ("plan", sha256()),
-                ("items", json!({"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"item": string(), "version": sha256()}, "required": ["item"], "additionalProperties": false}}))], &["decision"])),
+                ("items", versioned_items())], &["decision"])),
         op("sync.undo_apply", "C4", WA, Risk,
             "Undo one automatic apply on this machine without touching later changes",
             schema(&[("record", string()), ("revert_repository", json!({"type": "boolean"}))], &["record"])),
         op("sync.unpin", "C4", WA, Always,
-            "Remove a local pin and classify this entry again on the next sync",
-            schema(&[("item",string())],&["item"])),
+            "Remove the local pin of one entry (`item`) and classify it again on the next sync, or of the `items` of one entry of `declined` in `sync.held`: their code change is asked about again at once",
+            schema(&[("item",string()),("version",sha256()),("items",versioned_items())],&[])),
         op("sync.acknowledge", "C4", WA, Always,
             "Acknowledge the offline summary, automatic apply notices or first-use disclosure",
             schema(&[("kind",one_of(&["summary","notices","disclosure"])),("plan",sha256())],&[])),

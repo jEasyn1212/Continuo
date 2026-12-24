@@ -708,6 +708,17 @@ fn shortened(home: &Path, value: Value) -> Value {
     }
 }
 
+/// An error about a file on this machine, which is named as `~/…`.
+fn at_home(home: &Path, mut error: Error) -> Error {
+    let Some(Value::String(path)) = error.details.as_mut().and_then(|d| d.get_mut("path")) else {
+        return error;
+    };
+    let shown = below_home(home, Path::new(path.as_str()));
+    error.message = error.message.replace(path.as_str(), &shown);
+    *path = shown;
+    error
+}
+
 /// A write that can neither be finished nor taken back for now: which files it is stuck on, and
 /// how it ends. Any other error says enough itself.
 fn left_open(env: &ServiceEnv, error: Error) -> Error {

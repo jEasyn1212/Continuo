@@ -564,8 +564,7 @@ pub(super) fn commit_commit(
         }
         None => plan.head.clone(),
     };
-    staging
-        .checkout(&tx.lock, &plan.state.repo, &commit)
+    super::effective_ops::follow(ctx.env, &tx.lock, &commit)
         .map_err(|e| at_stage(e, "checkout", &commit))?;
     if let Some(layout) = &layout {
         if staging

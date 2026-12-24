@@ -207,7 +207,7 @@ fn engine<T>(
         hooks: &hooks,
         now: now(),
     };
-    f(&engine)
+    f(&engine).map_err(|e| super::at_home(env.home(), e))
 }
 
 /// The service's lock during the second `prepare`, a short one of its own otherwise.
@@ -237,6 +237,23 @@ pub(super) fn round(
 /// The same round when only the layout of this machine changed ([`Engine::list`]).
 pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Value> {
     reported(env, lock, |e| e.list(commit))
+}
+
+/// Bring the library checkout to `commit`, which an import just made. Where something this
+/// machine approved would read other files there, that is a round's to list, and the checkout
+/// stays as after any other change of the library.
+pub(super) fn follow(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<()> {
+    let at_once = with_engine(env, lock, |e| {
+        if e.may_follow(commit)? {
+            return e.staging.checkout(lock, e.worktree, commit).map(Some);
+        }
+        // It was confirmed here. With the checkout behind it, that has to be on record.
+        e.staging.note_reviewed(lock, commit).map(|_| None)
+    })?;
+    match at_once {
+        Some(()) => Ok(()),
+        None => listed(env, lock, commit).map(|_| ()),
+    }
 }
 
 /// A round's report. `held` is everything that waits on this machine, so each row says whether
@@ -289,37 +306,114 @@ fn reported(
 const FILES_NAMED: usize = 50;
 
 /// What one change of library code stopped, as one question: `items` is what `sync.decide`
-/// takes, all of them or some. `with` is [`Engine::accepted_with`], when it is known already.
+/// takes, all of them or some; those of `together` only all at once, and one that waits for
+/// something else as well has `more`. `with` is [`Engine::accepted_with`], when it is known.
 fn code_changes(e: &Engine<'_>, ledger: &Ledger, with: Option<&With>) -> Result<Vec<Value>> {
-    if ledger.held.iter().filter(|h| h.only_code).count() < 2 {
+    let any = |h: &&Held| h.only_code || h.loads;
+    if ledger.held.iter().filter(any).count() < 2 {
         return Ok(Vec::new());
     }
     let with = match with {
         Some(with) => with,
         None => &e.accepted_with(ledger)?,
     };
+    let whole = Engine::whole(ledger);
     e.one_change(ledger, with)?
         .iter()
         .map(|change| {
-            let items = change
-                .entries
-                .keys()
-                .map(|k| Ok(json!({"item": k.to_string(), "version": version(ledger, &with[k])?})))
-                .collect::<Result<Vec<_>>>()?;
-            let named = Named::new(change.entries.keys());
-            let files = change.files(change.entries.keys());
-            Ok(json!({
-                "items": items,
-                "connections": named.connections,
-                "skills": named.skills,
-                "targets": named.targets,
-                "files": {
-                    "total": files.len(),
-                    "paths": files.iter().take(FILES_NAMED).collect::<Vec<_>>(),
-                },
-            }))
+            let item = |k: &EntryKey| {
+                let mut row = json!({"item": k.to_string(), "version": version(ledger, &with[k])?});
+                if ledger.held(k).is_some_and(|h| !h.only_code) {
+                    row["more"] = json!(true);
+                }
+                Ok(row)
+            };
+            let items = change.entries.keys().map(item);
+            let items = items.collect::<Result<Vec<_>>>()?;
+            let keys = change.entries.keys().collect();
+            let mut row = about(&keys, items, &whole);
+            row["files"] = files(change, keys);
+            Ok(row)
         })
         .collect()
+}
+
+/// `items` for all of `keys`, and what they are. Of these, `whole` can only be decided at once.
+fn about(keys: &BTreeSet<&EntryKey>, items: Vec<Value>, whole: &BTreeSet<EntryKey>) -> Value {
+    let named = Named::new(keys.iter().copied());
+    let one: Vec<_> = keys.iter().filter(|k| whole.contains(**k)).collect();
+    let one: Vec<_> = one.iter().map(|k| k.to_string()).collect();
+    let together: Vec<_> = Some(one).into_iter().filter(|all| all.len() > 1).collect();
+    json!({
+        "items": items,
+        "together": together,
+        "connections": named.connections,
+        "skills": named.skills,
+        "targets": named.targets,
+    })
+}
+
+fn files(change: &OneChange, keys: BTreeSet<&EntryKey>) -> Value {
+    let files = change.files(keys);
+    json!({
+        "total": files.len(),
+        "paths": files.iter().take(FILES_NAMED).collect::<Vec<_>>(),
+    })
+}
+
+/// Code the person refused or took back, one row for each time: `items` is what `sync.unpin`
+/// takes to be asked again. The connections that load it from the checkout are in one row. With
+/// `full` each item has its `version` and the row its `files`, which carry library text.
+/// Without it this answers callers that may not read the library.
+pub(super) fn declined(
+    env: &ServiceEnv,
+    state: &RepoState,
+    ledger: &Ledger,
+    full: bool,
+) -> Result<Vec<Value>> {
+    let (change, whole) = code_kept(env, state, ledger)?;
+    let when = |k: &EntryKey| ledger.pin(k).map(|pin| (pin.at, &pin.record));
+    let all = whole.iter().filter_map(when).min();
+    let mut rows: BTreeMap<_, BTreeSet<&EntryKey>> = BTreeMap::new();
+    for key in change.entries.keys() {
+        let at = match whole.contains(key) {
+            true => all,
+            false => when(key),
+        };
+        rows.entry(at).or_default().insert(key);
+    }
+    let rows = rows
+        .into_iter()
+        .rev()
+        .filter_map(|(at, keys)| Some((at?, keys)));
+    rows.map(|((at, record), keys)| {
+        let item = |k: &&EntryKey| {
+            let mut row = json!({"item": k.to_string()});
+            if let Some(pin) = ledger.pin(k).filter(|_| full) {
+                row["version"] = json!(digest_json(pin)?);
+            }
+            Ok(row)
+        };
+        let items = keys.iter().map(item).collect::<Result<Vec<_>>>()?;
+        let mut row = about(&keys, items, &whole);
+        if full {
+            row["files"] = files(&change, keys);
+        }
+        row["at"] = json!(at);
+        row["by"] = json!(if record.is_empty() { "revoke" } else { "undo" });
+        row["record"] = json!(Some(record).filter(|r| !r.is_empty()));
+        Ok(row)
+    })
+    .collect()
+}
+
+fn code_kept(
+    env: &ServiceEnv,
+    state: &RepoState,
+    ledger: &Ledger,
+) -> Result<(OneChange, BTreeSet<EntryKey>)> {
+    let staging = trusted_staging(env, state);
+    sync::declined(&staging, &state.repo, env.home(), ledger)
 }
 
 /// The same for a caller without the engine, as far as `target` waits for it.
@@ -516,6 +610,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
             Ok(json!({
                 "held": held,
                 "code_changes": code_changes(e, &ledger, Some(&accepted))?,
+                "declined": declined(ctx.env, &active(ctx.env)?.state, &ledger, true)?,
                 "stopped": stops(ctx.env, &ledger),
                 "conflicts": conflicts,
                 "pins": e.pins()?.iter().map(|p| json!({
@@ -558,7 +653,7 @@ struct Decision {
     verdict: Verdict,
 }
 
-/// What `sync.decide` is about: `item`, or `items` with a `version` each.
+/// What `sync.decide` or `sync.unpin` is about: `item`, or `items` with a `version` each.
 fn asked(params: &Value) -> Result<(BTreeMap<EntryKey, Option<&str>>, bool)> {
     let Some(rows) = params["items"].as_array() else {
         let key = entry_key(text(params, "item").unwrap_or_default())?;
@@ -576,6 +671,23 @@ fn asked(params: &Value) -> Result<(BTreeMap<EntryKey, Option<&str>>, bool)> {
             .err("give either one item with its version, or items with a version in each"));
     }
     Ok((keys, true))
+}
+
+/// Some of the connections that load the same code from the checkout were named, and not all.
+fn only_whole(
+    missing: &BTreeSet<EntryKey>,
+    whole: &BTreeSet<EntryKey>,
+    version: impl Fn(&EntryKey) -> Result<Option<String>>,
+    method: &str,
+) -> crate::Error {
+    let row = |k: &EntryKey| json!({"item": k.to_string(), "version": version(k).ok().flatten()});
+    Code::InvalidParams
+        .err("这些连接跑的是知识库目录里的同一份代码，只能一起决定；没有做任何改动")
+        .details(json!({
+            "missing": missing.iter().map(EntryKey::to_string).collect::<Vec<_>>(),
+            "together": whole.iter().map(row).collect::<Vec<_>>(),
+            "next": format!("send all of `together` as `items` of {method}"),
+        }))
 }
 
 /// Several entries are one question only when one change of library code is all they wait for.
@@ -650,6 +762,12 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 true => Some(check_one_change(e, &ledger, &with, &keys)?),
                 false => None,
             };
+            let missing = Engine::left_out(&ledger, &keys, (decision == "accept").then_some(&with));
+            if !missing.is_empty() {
+                let whole = Engine::whole(&ledger);
+                let seen = |k: &EntryKey| with.get(k).map(|all| version(&ledger, all)).transpose();
+                return Err(only_whole(&missing, &whole, seen, "sync.decide"));
+            }
             let named = |first: &str| -> Vec<String> {
                 let Some(change) = &change else {
                     return Vec::new();
@@ -669,15 +787,16 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                     let plan = e.prepare_decide(&keys.iter().cloned().collect::<Vec<_>>())?;
                     let mut summary = named("一次接受同一处代码改动");
                     summary.extend(plan.summary.iter().cloned());
-                    if change.is_none() {
-                        let accepted: BTreeSet<EntryKey> = keys
-                            .iter()
-                            .filter_map(|k| with.get(k))
-                            .flatten()
-                            .cloned()
-                            .collect();
-                        summary.extend(accepted_files(ctx, e, &ledger, &accepted)?);
-                    }
+                    let mut accepted: BTreeSet<EntryKey> = keys
+                        .iter()
+                        .filter_map(|k| with.get(k))
+                        .flatten()
+                        .cloned()
+                        .collect();
+                    // What the first lines say already.
+                    let known = |k: &EntryKey| ledger.held(k).is_some_and(|h| h.only_code);
+                    accepted.retain(|k| change.is_none() || !known(k));
+                    summary.extend(accepted_files(ctx, e, &ledger, &accepted)?);
                     Ok(Prepared {
                         binding: plan.confirmation_binding().clone(),
                         effects: plan.effects.clone(),
@@ -726,6 +845,13 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                             ),
                             false => format!("{}先不决定，继续用现在的版本", key.words()),
                         });
+                    }
+                    if keys.iter().any(|k| ledger.held(k).is_some_and(|h| h.loads)) {
+                        let at = e.staging.worktree_head(e.worktree)?.unwrap_or_default();
+                        summary.push(format!(
+                            "知识库目录不动，从那里加载代码的连接继续跑现在的代码（版本 {}）",
+                            at.chars().take(12).collect::<String>()
+                        ));
                     }
                     Ok(Prepared {
                         binding,
@@ -924,7 +1050,11 @@ pub(super) fn ledger(env: &ServiceEnv) -> Result<Ledger> {
 }
 
 enum Release {
-    Pin(EntryKey),
+    Pins {
+        keys: BTreeSet<EntryKey>,
+        /// Whether library code was refused with one of them: that is asked again at once.
+        code: bool,
+    },
     Summary,
     Notices,
     Disclosure,
@@ -935,25 +1065,50 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         with_engine(ctx.env, lock, |e| {
             let status = e.status()?;
             let (release, scope, before, summary, details) = if ctx.op.method == "sync.unpin" {
-                let key = entry_key(text(params, "item").unwrap_or_default())?;
-                let pin = e
-                    .pins()?
-                    .into_iter()
-                    .find(|p| p.key == key)
-                    .ok_or_else(|| Code::NotFound.err("this entry is not pinned"))?;
-                let (name, words) = (key.to_string(), key.words());
+                let (asked, _) = asked(params)?;
+                let keys: BTreeSet<EntryKey> = asked.keys().cloned().collect();
+                let ledger = ledger(ctx.env)?;
+                let mut pins = Vec::new();
+                for (key, seen) in &asked {
+                    let which = || json!({ "item": key.to_string() });
+                    let pin = ledger.pin(key).ok_or_else(|| {
+                        Code::NotFound
+                            .err("this entry is not pinned")
+                            .details(which())
+                    })?;
+                    if seen.is_some() && digest_json(pin)?.as_str() != seen.unwrap_or_default() {
+                        return Err(Code::PlanChanged
+                            .err("this is not the decision that was listed; list it again")
+                            .details(which()));
+                    }
+                    pins.push(pin);
+                }
+                let (change, whole) = code_kept(ctx.env, &active(ctx.env)?.state, &ledger)?;
+                let missing: BTreeSet<_> = whole.difference(&keys).cloned().collect();
+                if !missing.is_empty() && !whole.is_disjoint(&keys) {
+                    let seen = |k: &EntryKey| ledger.pin(k).map(digest_json).transpose();
+                    return Err(only_whole(&missing, &whole, seen, ctx.op.method));
+                }
+                let names: Vec<String> = keys.iter().map(EntryKey::to_string).collect();
+                let held: Vec<_> = e.held()?;
+                let held: Vec<_> = held.iter().filter(|h| keys.contains(&h.key)).collect();
+                let code = keys.iter().any(|k| change.entries.contains_key(k));
+                let mut summary = match code {
+                    true => vec![
+                        "重新决定要不要知识库里现在的代码；决定之前，这些都保持现在的版本"
+                            .to_owned(),
+                    ],
+                    false => Vec::new(),
+                };
+                summary.extend(by_entry(&keys).into_iter().map(|words| match code {
+                    true => words,
+                    false => format!("{words}恢复跟随知识库，下次同步时重新判断要不要先问你"),
+                }));
                 (
-                    Release::Pin(key),
-                    name.clone(),
-                    digest_json(&(
-                        &pin,
-                        e.staging.head()?,
-                        e.held()?.into_iter().find(|h| h.key == pin.key),
-                    ))?,
-                    vec![format!(
-                        "{}恢复跟随知识库，下次同步时重新判断要不要先问你",
-                        words
-                    )],
+                    Release::Pins { keys, code },
+                    names.join(" "),
+                    digest_json(&(&pins, e.staging.head()?, &held))?,
+                    summary,
                     Vec::new(),
                 )
             } else {
@@ -1033,9 +1188,23 @@ pub(super) fn release_commit(
 ) -> Result<Value> {
     let scope = p.binding.target_version.clone();
     let release = downcast(p)?;
+    if let Release::Pins { keys, code } = &release {
+        with_engine(ctx.env, &tx.lock, |e| e.unpin(keys))?;
+        // It is released whatever comes of this: without an answer the next round asks.
+        let asked = match ledger(ctx.env)?.applied.filter(|_| *code) {
+            Some(commit) => listed(ctx.env, &tx.lock, &commit).ok(),
+            None => None,
+        };
+        return Ok(json!({
+            "method": ctx.op.method,
+            "scope": scope,
+            "items": keys.iter().map(EntryKey::to_string).collect::<Vec<_>>(),
+            "code_changes": asked.map(|report| report["code_changes"].clone()),
+        }));
+    }
     with_engine(ctx.env, &tx.lock, |e| {
         match release {
-            Release::Pin(key) => e.unpin(&key)?,
+            Release::Pins { .. } => {}
             Release::Summary => e.acknowledge_summary()?,
             Release::Notices => e.clear_notices()?,
             Release::Disclosure => e.acknowledge_disclosure()?,

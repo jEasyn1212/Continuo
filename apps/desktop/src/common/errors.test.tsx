@@ -143,6 +143,37 @@ test("Landings that want something else at one place are named with what they wa
   expect(text({ conflicts: other }).title).toBe(ERRORS.blocked[0]);
 });
 
+test("What keeps the library folder at its code is named, and so is what has to come along", () => {
+  const named = (landing: string) => ({ codex: "Codex" })[landing] ?? landing;
+  const said = (code: string, message: string, details: object) =>
+    describeError(new ServiceError(code, message, { ...details }), named);
+  const holds = said("blocked", "知识库目录现在换不到这份代码，所以……", {
+    item: "codex:mcp:crane",
+    next: "deal with what `holding` names",
+    holding: [
+      { item: "codex:mcp:press", reason: "它被手改过" },
+      { path: "~/library/skills/tool/server.py", reason: "里面有改动" },
+    ],
+  });
+  expect(holds.title).toBe("知识库目录现在换不到这份代码，没有做任何改动");
+  expect(holds.next).toBe(
+    "Codex 的 press：它被手改过；~/library/skills/tool/server.py：里面有改动。先处理这些，再试一次。",
+  );
+  const edited = said("external_change", "the native file was edited", {
+    holding: [{ item: "codex:mcp:press", reason: "它被手改过" }],
+  });
+  expect(edited.title).toContain("这份代码现在换不了，没有做任何改动");
+  expect(edited.next).toContain("Codex 的 press：它被手改过。");
+  const part = said("invalid_params", "raw", {
+    missing: ["codex:mcp:press", "claude-desk:mcp:press"],
+    together: [{ item: "codex:mcp:crane", version: "a" }],
+  });
+  expect(part.title).toContain("只能一起决定");
+  expect(part.next).toBe(
+    "还要一起选上：Codex 的 press、claude-desk 的 press。",
+  );
+});
+
 test("A shared connection that cannot be released says what differs or what is missing", () => {
   const said = (details: object) =>
     describeError(new ServiceError("blocked", "raw", { ...details }));

@@ -548,6 +548,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "applied": ledger.applied,
         "held": ledger.held.iter().map(|h| h.key.to_string()).collect::<Vec<_>>(),
         "pins": ledger.pins.iter().map(|p| p.key.to_string()).collect::<Vec<_>>(),
+        "declined": super::effective_ops::declined(ctx.env, &active.state, &ledger, false).ok(),
         "external_changes": external.len(),
         "conflicts": source.map(|s| s.conflicts.clone()).unwrap_or_default(),
         "source": source,
