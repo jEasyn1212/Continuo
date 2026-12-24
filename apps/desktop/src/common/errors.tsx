@@ -160,6 +160,10 @@ const REMOTE: Record<string, [title: string, next: string]> = {
     "私有仓不存在，或者现在登录的 GitHub 账号看不到它",
     "确认仓库没有被删除或改名，再确认 gh 登录的账号有权限。",
   ],
+  remote_empty: [
+    "私有仓里什么都没有，不能往里推",
+    "这台电脑记着以前那个私有仓的收件人名单，要对得上才能推。到「同步」页点「更换私有仓…」，换回原来那个，或者换成它的一份完整副本，再同步一次。",
+  ],
   local_git: [
     "这台电脑上保存的知识库历史读不出来，可能少了文件或文件坏了",
     "再同步一次。还是这样就先别删任何东西，留下排查信息。",
@@ -287,6 +291,13 @@ export function outcomeUnknown(error: unknown): boolean {
   );
 }
 
+/** Why an interrupted operation waits for the person. */
+const STOPS: Record<string, string> = {
+  built_on: "没有推上去，本机后来又在它上面保存过",
+  taken_back: "推上去过，后来私有仓被退回去了",
+  replaced: "推上去过，后来私有仓变了，现在里面没有它",
+};
+
 /** One place in a file only a person can put right; core's message says which and how. */
 const IN_FILE = ["duplicate_key", "unusual_format", "value_remains"];
 
@@ -303,11 +314,39 @@ export function describeError(
     };
   const { code, message, details, method } = error;
   // The push began; only the private repository knows how it ended.
+  if (details.publication === "unknown" && details.reason === "push_permission")
+    return {
+      title: "能从私有仓取回，但推不上去",
+      next: `${mergedText(details)}本机的改动都还在。检查这台电脑用的账号有没有这个仓库的推送权限，有了权限再同步一次；不想等，可以到「同步」页放弃这次操作。`,
+      detail: detailOf(code, message, details),
+    };
   if (details.publication === "unknown")
     return {
       title: `${code === "cancelled" ? "已取消；" : ""}还不能确定有没有推上去，下次同步会核对`,
       next: `${mergedText(details)}本机的改动都还在。下次同步会先查私有仓，已经推上去的不会再推一遍。`,
       detail: detailOf(code, message, details),
+    };
+  if (details.reason === "publication_unsettled") {
+    const operation = `上次的「${OPERATIONS[details.operation as keyof typeof OPERATIONS] ?? "敏感操作"}」`;
+    if (details.stop)
+      return {
+        title: `${operation}${STOPS[String(details.stop)] ?? "停下了，要你决定"}`,
+        next: "没有做任何改动。到「同步」页的「需要修复」里选怎么处理，处理完再来。",
+      };
+    return {
+      title: `${operation}推送时断了，还不知道有没有推上去`,
+      next: "没有做任何改动。联网后到「同步」页点「立即同步」，核对完再来；不想做了，也可以在那里放弃这次操作。",
+    };
+  }
+  if (details.reason === "publication_arrived")
+    return {
+      title: "这次操作已经推上去过，放弃不了",
+      next: `先到「同步」页点「立即同步」把它收尾。${String(details.undo ?? "要撤销，另外做一次相反的操作")}。`,
+    };
+  if (details.reason === "record_damaged")
+    return {
+      title: `本机的加密和设备记录坏了，读不出来：${String(details.file)}`,
+      next: "没有做任何改动。到「同步」页点「重建这份记录」，坏的那份会另存；有好的备份，也可以自己放回去。",
     };
   if (code === "confirmation_declined" && details.assurance === "owner") {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
@@ -315,7 +354,7 @@ export function describeError(
   }
   // Which agent, where it was looked for and what to do: core knows, and says it.
   const said = typeof details.next === "string" ? details.next : "";
-  if (said && waitsForAgent([{ reason: String(details.reason) }]))
+  if (said && waitsForAgent({ reasons: [{ reason: String(details.reason) }] }))
     return {
       title: message,
       next: said,

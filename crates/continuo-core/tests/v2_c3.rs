@@ -930,7 +930,7 @@ fn an_agent_that_does_not_answer_leaves_every_release_on_record() {
     fs::create_dir_all(&bin).unwrap();
     fs::write(bin.join("codex"), b"#!/bin/sh\nexit 3\n").unwrap();
     fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
-    let probes = Probes::for_operation(true);
+    let probes = Probes::for_operation();
     let answer = probes.ask("codex", a.env().guard());
     assert_eq!(answer, Some(Answer::Silent("failed")));
     let hears = a.host.adapters.clone();

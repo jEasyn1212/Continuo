@@ -1,5 +1,6 @@
 import {
   type Beside,
+  byWaiting,
   call,
   patient,
   ServiceError,
@@ -7,6 +8,7 @@ import {
   visible,
   type ConfirmationRequest,
   type HeldEntry,
+  type LocalStatus,
   type Stopped,
   type SyncStatus,
 } from "../common";
@@ -91,15 +93,42 @@ export interface HeldList {
   conflicts?: Conflict[];
 }
 export type RepairAction =
-  "review_main" | "resume_import" | "abandon" | "normalize_paths";
+  | "review_main"
+  | "resume_import"
+  | "abandon"
+  | "normalize_paths"
+  /** The three for an operation whose push was interrupted, and for the record of it. */
+  | "give_up"
+  | "publish_again"
+  | "rebuild_record";
+/** An operation nobody knows yet whether it was pushed. */
+export interface Unfinished {
+  title: string;
+  /** Why no sync settles it: only the person can decide. */
+  stop: "built_on" | "taken_back" | "replaced" | null;
+}
 export type Status = SyncStatus & {
   path_backups?: { commit: string; name: string; remove: string }[];
   source?: { stamp?: unknown; drafts?: string[] } | null;
   repair?: { action: RepairAction } | null;
+  publication?: Unfinished | null;
   external_paths?: string[];
   /** Landings that share a file and want different things in it, from an earlier version. */
   disagreeing?: Beside[];
 };
+/** What became of an operation whose push had been interrupted. */
+export interface Settled {
+  title: string;
+  publication: "published" | "not_published";
+  /** The person had given it up, and it had arrived nevertheless; `undo` says how to undo it. */
+  given_up?: boolean;
+  undo?: string;
+  /** Published, but what goes with it could not be done here; or why it was not taken. */
+  error?: { message: string };
+  /** Of an encryption: files of agents only this account reads now, and those left as they were. */
+  tightened?: string[];
+  not_tightened?: { path: string }[];
+}
 export interface RunReport {
   /** `null`: no remote is configured. */
   remote: string | null;
@@ -109,10 +138,11 @@ export interface RunReport {
   unpushed?: number | null;
   /** `false`: pushed, but this machine could not write that down; the next round does. */
   recorded?: boolean;
+  settled?: Settled;
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];
-    held?: unknown[];
+    held?: { reasons?: { reason: string }[] }[];
     /** Agents that were not written although there is something new for them. */
     stopped?: (Stopped & { target: string })[];
     /** Folders a landing left with something still in them. */
@@ -241,12 +271,10 @@ const REASONS: Record<string, string> = {
   layout: "这个落点是新的、被去掉了，或者它的位置和设置变了。",
   not_granted: "它要用的密钥还没有在这台电脑上放行。",
   no_answer:
-    "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问。",
+    "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问版本。",
+  version_unknown: "同步时认不出这个 agent 的版本，所以先不写它。",
+  version_unsupported: "Continuo 不支持这个 agent 同步时的版本，所以先不写它。",
   unreadable: "它的 SKILL.md 开头读不了，改好之前不会写进 agent。",
-  version_unknown:
-    "同步时认不出这个 agent 的版本，所以先不写它。认得出以后，再同步一次就会接着写。",
-  version_unsupported:
-    "Continuo 不支持这个 agent 同步时的版本，所以先不写它。版本对得上以后，再同步一次就会接着写。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
   summary: "它是离线期间积下的改动，要先看过汇总。",
@@ -286,6 +314,28 @@ export const ruleText = (rule: string) =>
 export function findingsOf(error: unknown): Finding[] {
   const found = error instanceof ServiceError && error.details.findings;
   return Array.isArray(found) ? (found as Finding[]) : [];
+}
+
+/**
+ * How many entries wait for a decision, and how many for the version of their agent. Until the
+ * list is read, the latter are those of the landings the machine's status says it about.
+ */
+export function waitingCounts(
+  status: Status,
+  held: HeldList | undefined,
+  local: LocalStatus | undefined,
+): { decide: number; version: number } {
+  if (held) {
+    const { decide, version } = byWaiting(held.held);
+    return { decide: decide.length, version: version.length };
+  }
+  const stopped =
+    local?.targets.filter((t) => t.stopped && t.stopped.reason !== "asking") ??
+    [];
+  const version = status.held.filter((item) =>
+    stopped.some((t) => item.startsWith(`${t.target}:`)),
+  ).length;
+  return { decide: status.held.length - version, version };
 }
 
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));

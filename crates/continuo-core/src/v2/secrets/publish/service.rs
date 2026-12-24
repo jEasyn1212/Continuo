@@ -169,7 +169,7 @@ fn this_device(
 pub(crate) fn list(ctx: &Ctx, _: &Value) -> Result<Value> {
     let v = Vault::open(ctx.env)?;
     let head = v.head()?;
-    let paused = v.state.hold.is_some() || v.state.pending.is_some();
+    let paused = v.state.hold.is_some() || v.unsettled().is_some();
     if ctx.op.method == "device.list" {
         let review = v
             .state
@@ -218,9 +218,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
     let v = Vault::open(ctx.env)?;
     let head = v.head()?;
-    if v.state.pending.is_some() {
-        return Err(blocked());
-    }
+    v.idle()?;
     let method = ctx.op.method;
     if !matches!(
         method,
@@ -514,7 +512,7 @@ impl Vault<'_> {
             &self.config,
             &remote,
         ))?;
-        Ok(self.head()? == plan.head && self.state.pending.is_none() && binding.before == now)
+        Ok(self.head()? == plan.head && self.idle().is_ok() && binding.before == now)
     }
 
     /// This device's key, when it may keep drafts: approved, with no recipient list to review.

@@ -439,10 +439,64 @@ test("An agent whose version is not known is named with what to do, and nothing 
   await screen.findByText(/认不出 Claude Code 的版本，所以先不写它/);
   expect(text()).toContain("只找 ~/.local/bin");
   expect(text()).toContain("因为版本，先不写");
+  expect(text()).toContain("能自动写入的就会接着写");
   expect(text()).not.toContain("认不出这处内容");
   expect(text()).not.toContain("在等你决定");
   expect(screen.queryByRole("region", { name: /^处理/ })).toBeNull();
   expect(calls("local.plan")).toHaveLength(0);
+});
+
+test("While an agent is asked for its version the page says so, and goes on by itself", async () => {
+  const landing = (more: object) => ({
+    target: "claude-code",
+    agent: "claude-code",
+    regions: [region("a.md", "clean")],
+    ...more,
+  });
+  status.targets = [
+    landing({
+      stopped: {
+        agent: "claude-code",
+        reason: "asking",
+        what: "正在问 Claude Code 的版本",
+        next: "问到以后这里会自己更新。",
+      },
+    }),
+  ];
+  Object.assign(status, { asking: ["claude-code"] });
+  await open();
+  await screen.findByText(/正在问 Claude Code 的版本…问到以后/);
+  expect(text()).not.toContain("先不写");
+  Object.assign(status, { asking: undefined });
+  status.targets = [landing({})];
+  await waitFor(() => expect(text()).not.toContain("正在问"), {
+    timeout: 5000,
+  });
+  expect(text()).toContain("一致");
+});
+
+test("A landing no round writes is not promised to go on once its version is known", async () => {
+  const stopped = {
+    agent: "claude-code",
+    reason: "version_unknown",
+    what: "认不出 Claude Code 的版本",
+    next: "放一个链接。",
+  };
+  for (const [more, title] of [
+    [{ not_started: true }, "还没写入"],
+    [{ given_back: { batch_id: "b", at: 1 } }, "已退回接管"],
+  ] as const) {
+    status.targets = [
+      { target: "claude-code", agent: "x", regions: [], stopped, ...more },
+    ];
+    await open();
+    await screen.findByText(/认不出 Claude Code 的版本，所以先不写它/);
+    expect(text()).toContain("改好以后也不会自动写，要你自己应用或者接管");
+    expect(text()).not.toContain("就会接着写");
+    expect(text()).toContain(title);
+    expect(text()).not.toContain("因为版本，先不写");
+    cleanup();
+  }
 });
 
 test("A landing that got another folder waits for a decision, not for a hand edit", async () => {

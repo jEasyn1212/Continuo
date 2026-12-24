@@ -18,6 +18,7 @@ import {
 import { Devices } from "./Devices";
 import {
   readHeld,
+  waitingCounts,
   type DeviceList,
   type SecretList,
   type Status,
@@ -71,7 +72,7 @@ export function SyncPage() {
 
   const waiting = status
     ? status.conflicts.length +
-      (held.data?.held.length ?? status.held.length) +
+      waitingCounts(status, held.data, local.data).decide +
       (status.summary ? 1 : 0)
     : 0;
   const keys =

@@ -17,7 +17,7 @@ use std::{collections::BTreeSet, path::Path};
 pub struct Stopped {
     pub agent: String,
     /// `no_answer`, `version_unknown` or `version_unsupported`, like the reason of an entry
-    /// that waits for it.
+    /// that waits for it; `asking` only where a page looks.
     #[serde(flatten)]
     pub reason: Reason,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,7 +76,13 @@ impl AdapterHost {
         };
         let name = &Adapter::info(&adapter).name;
         let version = &instance.version;
-        let (reason, what, next) = if self.silent(instance) {
+        let (reason, what, next) = if self.asking(instance) {
+            (
+                Reason::Asking,
+                format!("正在问 {name} 的版本"),
+                "问到以后这里会自己更新。".into(),
+            )
+        } else if self.silent(instance) {
             (
                 Reason::NoAnswer,
                 unheard(name),
@@ -160,7 +166,7 @@ fn real(agent: &str) -> String {
 /// Whether `program` leads to one of the small programs with which volta, asdf and mise start
 /// the version that is wanted where they are run. Asked with nothing of the person's
 /// environment, they find none.
-fn forwards(program: &Path) -> bool {
+pub(super) fn forwards(program: &Path) -> bool {
     let Ok(real) = program.canonicalize() else {
         return false;
     };

@@ -202,6 +202,9 @@ pub enum Reason {
     /// The agent did not say its version this time, so nothing is written for it. The next round
     /// asks again.
     NoAnswer,
+    /// It is still being asked. Only what a page shows says so: nothing that writes, and no
+    /// entry that waits.
+    Asking,
     /// Continuo cannot tell which version the agent of the target has, so nothing is written for
     /// it. Says nothing about the change itself.
     VersionUnknown,
@@ -231,7 +234,7 @@ impl Reason {
     pub fn of_the_agent(&self) -> bool {
         matches!(
             self,
-            Reason::NoAnswer | Reason::VersionUnknown | Reason::VersionUnsupported
+            Reason::NoAnswer | Reason::Asking | Reason::VersionUnknown | Reason::VersionUnsupported
         )
     }
 
@@ -249,6 +252,7 @@ impl Reason {
                 kind: EffectKind::Unknown,
             }
             | Reason::NoAnswer
+            | Reason::Asking
             | Reason::VersionUnknown
             | Reason::VersionUnsupported
             | Reason::GivenBack

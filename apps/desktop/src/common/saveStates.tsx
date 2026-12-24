@@ -201,11 +201,14 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
     count("edited", "conflict", "deleted", "blocked") +
     local.unavailable.length;
   if (trouble) return { tone: "warn", text: `有 ${trouble} 处要先处理` };
-  if (stopped.length)
+  const asking = stopped.filter((t) => t.stopped!.reason === "asking").length;
+  if (stopped.length > asking)
     return {
       tone: "warn",
-      text: `有 ${stopped.length} 个 agent 因为版本的原因先不写`,
+      text: `有 ${stopped.length - asking} 个 agent 因为版本的原因先不写`,
     };
+  if (asking)
+    return { tone: "unknown", text: `正在问 ${asking} 个 agent 的版本` };
   const known = count(
     "clean",
     "converged",
