@@ -1,6 +1,7 @@
 //! One question at a time to each program of this machine, and what it answered last. Kept in
 //! memory only: another process asks for itself.
-use super::version_probe::{Answer, Basis, Question};
+use super::version_probe::{Answer, Basis, Question, CANCELLED, TIMEOUT};
+use crate::v2::contract::cancel;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -11,6 +12,9 @@ use std::{
 /// How long a page may show an answer that cannot be remembered, so the reads that follow each
 /// other on one page rest on one question.
 const RECENT: Duration = Duration::from_secs(10);
+
+/// How often one that waits for somebody else's question looks whether its call was cancelled.
+const LOOK: Duration = Duration::from_millis(50);
 
 /// The answer of a page while the program is still being asked ([`Want::Shown`]).
 pub(super) const ASKING: &str = "asking";
@@ -33,6 +37,7 @@ struct Last {
     /// What the program was when it answered; `None` when nobody can tell whether it is still
     /// the same.
     basis: Option<Basis>,
+    asked: Instant,
     came: Instant,
 }
 
@@ -41,6 +46,23 @@ impl Last {
         let same = self.basis == *basis;
         let version = matches!(self.answer, Answer::Version(_));
         same && (version && basis.is_some() || recent && self.came.elapsed() < RECENT)
+    }
+
+    /// Good enough for one that waits since `began` and is about to write: the question was put
+    /// after that, or the program let the one before run out of time. Not asking it a second
+    /// time then costs nothing: without an answer nothing is written for it.
+    fn since(&self, began: Instant) -> bool {
+        self.asked >= began || self.came >= began && self.answer == Answer::Silent(TIMEOUT)
+    }
+}
+
+impl Want {
+    fn takes(self, last: &Last, basis: &Option<Basis>) -> bool {
+        match self {
+            Want::Fresh => false,
+            Want::Known { recent } => last.holds(basis, recent),
+            Want::Shown => last.holds(basis, true),
+        }
     }
 }
 
@@ -58,20 +80,25 @@ fn slots() -> MutexGuard<'static, Slots> {
     SLOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What needs no waiting: an answer the program gave before, if `want` takes it.
+pub(super) fn at_once(question: &Question, want: Want) -> Option<Answer> {
+    let basis = question.basis();
+    let slots = slots();
+    let last = slots.get(question.program())?.last.as_ref()?;
+    want.takes(last, &basis).then(|| last.answer.clone())
+}
+
 pub(super) fn ask(question: Question, patience: Duration, want: Want) -> Answer {
     let basis = question.basis();
     let mut slots = slots();
+    let began = Instant::now();
     let mut joined = false;
     loop {
         let slot = slots.entry(question.program().into()).or_default();
         if let Some(last) = &slot.last {
-            let usable = match want {
-                Want::Fresh => false,
-                Want::Known { recent } => last.holds(&basis, recent),
-                Want::Shown => last.holds(&basis, true),
-            };
             // One that was waited for counts whatever it is.
-            if usable || joined && !slot.asking {
+            let waited = joined && !slot.asking || want == Want::Fresh && last.since(began);
+            if waited || want.takes(last, &basis) {
                 return last.answer.clone();
             }
         }
@@ -84,7 +111,12 @@ pub(super) fn ask(question: Question, patience: Duration, want: Want) -> Answer 
             Want::Known { .. } => joined = true,
             Want::Fresh => {}
         }
-        slots = ANSWERED.wait(slots).unwrap_or_else(|e| e.into_inner());
+        // A cancelled call leaves the one before it alone and waits no longer.
+        if cancel::cancelled() {
+            return Answer::Silent(CANCELLED);
+        }
+        let woken = ANSWERED.wait_timeout(slots, LOOK);
+        slots = woken.unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(slots);
     let turn = Turn(question.program().into());
@@ -104,14 +136,18 @@ struct Turn(PathBuf);
 impl Turn {
     fn take(self, question: &Question, patience: Duration) -> Answer {
         let before = question.basis();
+        let asked = Instant::now();
         let answer = question.put(patience);
         let last = Last {
             answer: answer.clone(),
             // Replaced while it was asked: nobody knows which one answered.
             basis: before.filter(|b| question.basis().as_ref() == Some(b)),
+            asked,
             came: Instant::now(),
         };
-        slots().entry(self.0.clone()).or_default().last = Some(last);
+        // Whoever waits for this one asks again by themselves when it was cut short.
+        let cut = answer == Answer::Silent(CANCELLED);
+        slots().entry(self.0.clone()).or_default().last = (!cut).then_some(last);
         answer
     }
 }
@@ -277,6 +313,67 @@ mod tests {
             desk.ask(KNOWN);
             assert_eq!(desk.starts(), before + 2, "{head:?}");
         }
+    }
+
+    /// Several that are about to write wait for the one question that was put after all of them
+    /// began, not for one each. The one before them does not count.
+    #[test]
+    fn those_about_to_write_share_a_question_that_began_after_them() {
+        let desk = Desk::new();
+        thread::scope(|scope| {
+            assert_eq!(desk.ask(Want::Shown), Answer::Silent(ASKING));
+            let all: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| desk.ask(Want::Fresh)))
+                .collect();
+            thread::sleep(Duration::from_millis(300));
+            desk.put("open", "");
+            for one in all {
+                assert_eq!(one.join().unwrap(), said("0.22.5"));
+            }
+        });
+        // One more for somebody who came late to the first of them.
+        assert!((2..=3).contains(&desk.starts()), "{}", desk.starts());
+    }
+
+    /// A cancelled call stops waiting, and stops the program when it is the one that asked.
+    /// Whoever waited for that answer asks again.
+    #[test]
+    fn a_cancelled_question_ends_and_is_nobodys_answer() {
+        let desk = Desk::new();
+        let token = cancel::Cancel::new();
+        thread::scope(|scope| {
+            let cut = scope.spawn(|| cancel::scope(&token, || desk.ask(Want::Fresh)));
+            while desk.starts() == 0 {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let other = scope.spawn(|| desk.ask(KNOWN));
+            let waits = scope.spawn(|| cancel::scope(&token, || desk.ask(Want::Fresh)));
+            thread::sleep(Duration::from_millis(100));
+            token.cancel();
+            assert_eq!(cut.join().unwrap(), Answer::Silent(CANCELLED));
+            assert_eq!(waits.join().unwrap(), Answer::Silent(CANCELLED));
+            desk.put("open", "");
+            assert_eq!(other.join().unwrap(), said("0.22.5"));
+        });
+        assert_eq!(desk.starts(), 2);
+    }
+
+    /// One that lets the time run out while somebody waits to write is not asked again for them.
+    #[test]
+    fn a_question_that_ran_out_of_time_is_not_put_again_for_those_who_waited() {
+        let desk = Desk::new();
+        let short = Duration::from_secs(2);
+        assert_eq!(
+            ask(desk.question(), short, Want::Shown),
+            Answer::Silent(ASKING)
+        );
+        assert_eq!(
+            ask(desk.question(), short, Want::Fresh),
+            Answer::Silent(TIMEOUT)
+        );
+        assert_eq!(desk.starts(), 1);
+        desk.put("open", "");
+        assert_eq!(desk.ask(Want::Fresh), said("0.22.5"));
     }
 
     /// What did not answer is not remembered, only shown for a moment.

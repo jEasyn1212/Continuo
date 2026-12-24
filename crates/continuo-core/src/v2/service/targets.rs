@@ -30,10 +30,10 @@ use crate::{
         },
         compose::{self, Composition, Unreadable},
         contract::{
-            error::Code, paths::link_on_the_way, Instance, Ownership, Receipt, RepoEntry,
+            error::Code, paths::link_on_the_way, Fragment, Instance, Ownership, Receipt, RepoEntry,
             ResolvedTarget, TxLock,
         },
-        effective::{self, status::Unreachable, Ledger},
+        effective::{self, standing::Standing, status::Unreachable, Ledger},
         effects::Slot,
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
@@ -76,7 +76,7 @@ fn checked_out(
     let differ = staging.unreviewed(&active.state.repo, commit, &paths)?;
     if !differ.is_empty() {
         return Err(Code::Blocked
-            .err("the active worktree has changes that were never reviewed; nothing is rendered")
+            .err("知识库目录里有没经过确认的改动，什么都没写")
             .details(json!({"paths": differ})));
     }
     Ok(entries)
@@ -193,13 +193,13 @@ pub(super) fn pick(expansion: &Expansion, requested: Option<&str>) -> Result<Str
         return expansion
             .get(id)
             .map(|l| l.id.clone())
-            .ok_or_else(|| Code::NotFound.err("the selected layout has no such target"));
+            .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"));
     }
     let ids: Vec<&str> = expansion.landings.iter().map(|l| l.id.as_str()).collect();
     match ids.as_slice() {
         [only] => Ok((*only).to_owned()),
         _ => Err(Code::InvalidParams
-            .err("this layout has several targets; pass target")
+            .err("这个布局有好几个落点，请指明是哪一个（target）")
             .details(json!({"targets": ids}))),
     }
 }
@@ -212,11 +212,9 @@ fn ready(landing: &Landing) -> Result<ResolvedTarget> {
             .target
             .clone()
             .ok_or_else(|| Code::Internal.err("a ready landing without a target")),
-        Status::Disabled => Err(Code::Blocked.err(
-            "this target is paused on this machine (local.toml disabled); nothing is written",
-        )),
+        Status::Disabled => Err(Code::Blocked.err("这个落点在这台电脑上停用了，什么都没写")),
         other => Err(Code::Blocked
-            .err("this target cannot be rendered on this machine yet")
+            .err("这个落点在这台电脑上还没准备好")
             .details(json!({"target": landing.id, "status": other}))),
     }
 }
@@ -229,7 +227,7 @@ pub(super) fn compose_landing(
 ) -> Result<Composition> {
     let landing = expansion
         .get(id)
-        .ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
+        .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
     compose::resolve(view, ready(landing)?, None, &expansion.vars)
 }
 
@@ -288,21 +286,21 @@ fn resolve_among(
 ) -> Result<Resolved> {
     let landing = expansion
         .get(id)
-        .ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
+        .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
     let mut target = ready(landing)?;
-    root_open(env, id, &target.home)?;
+    root_open(env, id, &target.agent, &target.home, owned)?;
     checked(env, &target.home)?;
     let adapter = adapter::builtin(&target.agent)?;
     let instance = instances_at(env, adapter.as_ref(), &target.home)?
         .into_iter()
         .find(|i| i.native_profile == target.native_profile)
-        .ok_or_else(|| Code::NotFound.err("no configuration of this agent at that root"))?;
+        .ok_or_else(|| nothing_at(env, id, &target.home))?;
     let host = env.adapters();
     let shadowed = host.shadowed(&instance)?;
     if !shadowed.is_empty() {
         let shown: Vec<String> = shadowed.iter().map(|p| portable(env.home(), p)).collect();
         return Err(Code::Blocked
-            .err("another file replaces this agent's instruction file; the target is paused until it is removed or emptied")
+            .err("这个 agent 会改读另一个文件，不读 Continuo 写的那份；移走或清空它以前，这个落点先停着")
             .details(json!({"target": target.id, "shadowed_by": shown})));
     }
     skills_place(env, expansion, id, &instance)?;
@@ -317,12 +315,47 @@ fn resolve_among(
     })
 }
 
+/// Nothing of its agent is where landing `id` is: the directory is there without its
+/// configuration, or it is not there now.
+fn nothing_at(env: &ServiceEnv, id: &str, root: &Path) -> crate::Error {
+    if env.adapters().root_away(root).is_none() {
+        return Code::NotFound.err("这个目录里没有这个 agent 的配置");
+    }
+    let shown = portable(env.home(), root);
+    Code::NotFound
+        .err(format!(
+            "目录 {shown} 现在不在，这个落点先停着。移走了的，放回来；还没有的，先运行一次这个 agent，让它建好。然后同步一次就继续"
+        ))
+        .details(json!({ "target": id, "missing_directory": shown }))
+}
+
+/// The directory of a landing that is not there now, when that is what `e` says.
+pub(super) fn missing_directory(e: &crate::Error) -> Option<&str> {
+    e.details.as_ref()?.get("missing_directory")?.as_str()
+}
+
 /// Refuses a landing whose configuration root cannot be looked at: finding its agent there would
-/// only say that it is not there.
-fn root_open(env: &ServiceEnv, id: &str, root: &Path) -> Result<()> {
+/// only say that it is not there. So does a root that is not there although this machine wrote
+/// the landing: a disk may be away.
+fn root_open(
+    env: &ServiceEnv,
+    id: &str,
+    agent: &str,
+    root: &Path,
+    owned: &Ownership,
+) -> Result<()> {
     let host = env.adapters();
-    match host.root_obstacle(root) {
-        Some(o) => Err(host.barred(id, &o)),
+    let mut way = host.root_obstacle(root);
+    if way.is_none() && host.root_away(root).is_some() {
+        let live = effective_ops::ledger(env)?;
+        let here = live.landings.get(id).filter(|l| l.instance.home == root);
+        let its = |f: &Fragment| f.sha256.is_some() && f.readers.iter().any(|r| r == id);
+        if here.is_some() && owned.values().flatten().any(its) {
+            way = host.root_away(root);
+        }
+    }
+    match way {
+        Some(o) => Err(host.barred(id, agent, &o)),
         None => Ok(()),
     }
 }
@@ -332,7 +365,7 @@ fn root_open(env: &ServiceEnv, id: &str, root: &Path) -> Result<()> {
 fn places_open(env: &ServiceEnv, id: &str, instance: &Instance, owned: &Ownership) -> Result<()> {
     let host = env.adapters();
     match host.obstacles(id, instance, owned, &[])?.first() {
-        Some(o) => Err(host.barred(id, o)),
+        Some(o) => Err(host.barred(id, &instance.agent, o)),
         None => Ok(()),
     }
 }
@@ -350,11 +383,11 @@ fn skills_place(
     host.own_skills(instance, env.guard())?;
     let ledger = effective_ops::ledger(env)?;
     if let Some(approved) = ledger.landings.get(id) {
-        // Nobody has written it yet, or it was given back: the person starts it where it is now.
-        let given_back = load_state(env.paths())?
-            .given_back(id, &approved.instance)
-            .is_some();
-        if ledger.started(id, &approved.instance) && !given_back {
+        // Nobody has written it yet, or it was given back and not applied since: the person
+        // starts it where it is now.
+        let taken = load_state(env.paths())?;
+        let standing = Standing::of(&ledger, &taken, id, &approved.instance);
+        if ledger.started(id, &approved.instance) && standing != Standing::GivenBack {
             same_skills(env, id, &approved.instance, instance)?;
         }
     }
@@ -370,7 +403,7 @@ fn skills_place(
     }
     let shown = portable(env.home(), home);
     Err(Code::Blocked
-        .err("this target has its skills in the directory of another configuration root that is not written here")
+        .err("这个落点的技能目录是另一个配置目录的，那个目录这里没有在写")
         .details(json!({
             "target": id,
             "path": portable(env.home(), &instance.home),
@@ -397,7 +430,7 @@ pub(super) fn same_skills(
         None => "它自己的技能目录".to_owned(),
     };
     Err(Code::Blocked
-        .err("the skills directory of this target is not the one that was approved; it is paused")
+        .err("这个落点的技能目录和确认时不是同一个了，先停在这里")
         .details(json!({
             "target": id,
             "path": portable(env.home(), &approved.home),
@@ -423,13 +456,15 @@ pub(super) fn unreachable(landing: &Unopened) -> Option<Unreachable> {
         agent: landing.target.agent.clone(),
         path: of("path")?.to_owned(),
         reason: of("reason")?.to_owned(),
+        library: false,
     })
 }
 
 /// The same refusals for a landing that is written as it was approved, without looking for it
 /// again.
 pub(super) fn still_there(env: &ServiceEnv, id: &str, approved: &Instance) -> Result<()> {
-    root_open(env, id, &approved.home)?;
+    let owned = recorded(env)?;
+    root_open(env, id, &approved.agent, &approved.home, &owned)?;
     let adapter = adapter::builtin(&approved.agent)?;
     let now = instances_at(env, adapter.as_ref(), &approved.home)?
         .into_iter()
@@ -441,7 +476,7 @@ pub(super) fn still_there(env: &ServiceEnv, id: &str, approved: &Instance) -> Re
         }
         None => {}
     }
-    places_open(env, id, approved, &recorded(env)?)
+    places_open(env, id, approved, &owned)
 }
 
 /// For a rollback: a link that no longer leads where the earlier write went is for the person to
@@ -452,7 +487,7 @@ pub(super) fn led_away(env: &ServiceEnv, e: crate::Error) -> crate::Error {
         return e;
     };
     Code::Blocked
-        .err("a link this write went by no longer leads there; nothing was written")
+        .err("那次写入时经过的链接现在指到别处了，什么都没写")
         .details(json!({
             "path": portable(env.home(), Path::new(link)),
             "reason": "那次写入时它指向另一个配置目录的技能目录，现在不是了；先改回原来的样子，再恢复",
@@ -500,12 +535,17 @@ fn gone(home: &Path) -> bool {
 
 /// Whether this machine can tell what the agent of an approved landing reads now. The ledger
 /// keeps the version it was approved with; while the agent is gone or its version cannot be
-/// told, nothing it had is taken away, also when the layout drops the landing.
+/// told, nothing it had is taken away, also when the layout drops the landing. Where its whole
+/// configuration root is not there, nothing of it reads anything: what was in there keeps its
+/// record ([`retire::away`](crate::v2::adapter::planner::retire::away)).
 pub(super) fn judged(env: &ServiceEnv, landing: &effective::Landing) -> bool {
     let approved = &landing.instance;
+    let host = env.adapters();
+    if host.root_obstacle(&approved.home).is_none() && host.root_away(&approved.home).is_some() {
+        return stopped(env, approved).is_none();
+    }
     let now = adapter::builtin(&approved.agent)
         .and_then(|adapter| instances_at(env, adapter.as_ref(), &approved.home));
-    let host = env.adapters();
     now.unwrap_or_default()
         .iter()
         .filter(|i| i.native_profile == approved.native_profile)
@@ -526,7 +566,7 @@ pub(super) fn wanted(
 ) -> Result<ResolvedTarget> {
     let landing = expansion.get(id).and_then(|l| Some((l, l.target.clone()?)));
     let (landing, mut target) =
-        landing.ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
+        landing.ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
     target.install = env
         .adapters()
         .skill_install(instance, landing.requested_install)?;
@@ -585,6 +625,8 @@ pub(super) struct Landed {
     /// paused, agent missing, shadowed or unopened. Also those it no longer has whose agent
     /// cannot be judged now.
     pub absent: BTreeMap<String, Option<PathBuf>>,
+    /// Those the layout no longer has whose agent has no version Continuo writes for now.
+    pub stopped: BTreeMap<String, Stopped>,
     /// Those of `absent` that are neither `unopened` nor `unplaced`, with the reason.
     pub failed: Vec<Failed>,
     /// Every landing of the layout, whatever became of it.
@@ -620,7 +662,7 @@ pub(super) fn landed_at(
     let export = staging.export(lock, commit)?;
     let library = Library::open(export.path())?;
     if library.repo_id() != state.repo_id {
-        return Err(Code::RepoMismatch.err("that commit holds a different library"));
+        return Err(Code::RepoMismatch.err("那个提交是另一个知识库的"));
     }
     let view = library
         .reviewed(&entries)?
@@ -634,9 +676,13 @@ pub(super) fn landed_at(
             (id.clone(), target.map(|t| t.home.clone()))
         })
         .collect();
+    let mut stopped = BTreeMap::new();
     for (id, landing) in &effective_ops::ledger(env)?.landings {
         if expansion.get(id).is_none() && !judged(env, landing) {
             absent.insert(id.clone(), Some(landing.instance.home.clone()));
+            if let Some(why) = self::stopped(env, &landing.instance) {
+                stopped.insert(id.clone(), why);
+            }
         }
     }
     let (closed, failed): (Vec<_>, Vec<_>) = failed
@@ -688,6 +734,7 @@ pub(super) fn landed_at(
         unopened,
         unplaced,
         absent,
+        stopped,
         failed,
         listed: onlookers::listed(&expansion),
     })

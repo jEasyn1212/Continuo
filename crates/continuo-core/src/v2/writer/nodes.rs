@@ -22,9 +22,7 @@ use std::{
 };
 
 fn unsafe_path() -> crate::Error {
-    Code::OutOfScope.err(
-        "expected an absolute path without traversal, linked parents, hard links or special files",
-    )
+    Code::OutOfScope.err("这里不是普通的文件或目录，或者要经过一个链接才能到")
 }
 
 fn name(s: &OsStr) -> Result<CString> {
@@ -393,7 +391,7 @@ fn rename_new(_: &File, _: &CStr, _: &CStr) -> io::Result<()> {
 /// was written into it went along.
 pub(super) fn displaced(dir: &Path) -> crate::Error {
     Code::ExternalChange
-        .err("a directory was moved or replaced while it was being written in; the journal is kept")
+        .err("写的时候目录被挪走或者换掉了，写入的记录留着")
         .details(serde_json::json!({ "paths": [dir], "moved": [dir] }))
 }
 
@@ -401,11 +399,11 @@ pub(super) fn displaced(dir: &Path) -> crate::Error {
 fn not_placed(path: &Path, error: io::Error) -> crate::Error {
     match error.raw_os_error() {
         Some(libc::EEXIST) => Code::ExternalChange
-            .err("something else appeared where a node was about to be written; it was kept")
+            .err("要写的位置刚刚多了别的内容，那份内容留着，没有覆盖")
             .details(serde_json::json!({ "paths": [path] })),
         // `ENOTSUP` on macOS; Linux reports an unknown flag or system call.
         Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS) => Code::Blocked
-            .err("this file system cannot add a node without replacing what may be there")
+            .err("这个磁盘的格式没法保证不覆盖已有的内容，所以没有写")
             .details(serde_json::json!({ "paths": [path] })),
         _ => error.into(),
     }

@@ -6,13 +6,21 @@
 //! (nothing to do), or neither. A file that is neither is never overwritten by itself: the person
 //! puts it back, names it in `keep` to leave it as it is and restore the rest, or names it in
 //! `restore` to have the earlier content back, with what it holds now in the writer's backup.
-//! Both lists are part of what is confirmed. An attempt that fails is undone completely, so the batch stays what it
+//! Both lists are part of what is confirmed. What cannot be written now waits in the same way
+//! ([`aside`]). An attempt that fails is undone completely, so the batch stays what it
 //! was and can be tried again. The permanent backup is never removed.
 //!
 //! The landings it gives back are on record before anything is written ([`store::GivenBack`]):
 //! from then on only the person writes there again.
 use super::*;
-use crate::v2::{effective::held, secrets::sealed::Confidential, sync::graded, writer::Found};
+use crate::v2::{
+    adapter::host::{self, stuck},
+    effective::held,
+    secrets::sealed::Confidential,
+    sync::graded,
+    writer::{refused_node, Found},
+};
+use aside::{cannot_write, words, Aside};
 use std::{collections::BTreeMap, path::Component};
 
 /// A link of the person's own that led into the active worktree, and the held copy it is put
@@ -58,6 +66,8 @@ pub(super) struct RevertPlan {
     inconsistent: Vec<PathBuf>,
     /// Left as they are: `keep`, and directories that still hold something.
     left: BTreeSet<PathBuf>,
+    /// Those of `inconsistent` that cannot be written now.
+    unwritable: Vec<Unwritable>,
     /// Of `inconsistent`, files the earlier content can take the place of.
     restorable: Vec<PathBuf>,
     /// Those the person wants it for.
@@ -67,6 +77,14 @@ pub(super) struct RevertPlan {
     /// Active worktree commit now and after the revert.
     from: Option<String>,
     to: Option<String>,
+}
+
+impl RevertPlan {
+    /// Of `open`, what waits only because it cannot be written.
+    fn stuck(&self) -> Vec<&Unwritable> {
+        let open = |u: &&Unwritable| self.open.contains(&u.path);
+        self.unwritable.iter().filter(open).collect()
+    }
 }
 
 fn is_dir(node: &Option<NodeState>) -> bool {
@@ -119,14 +137,9 @@ impl Takeover<'_> {
             })?));
         }
         let own = |s: &Switch| Some(&s.id) == backup.switch_id.as_ref();
-        let switch = match self.writer.switch_pending()?.filter(own) {
-            Some(switch) => Some(switch),
-            None => self
-                .writer
-                .switch_receipts()?
-                .into_iter()
-                .map(|r| r.switch)
-                .find(own),
+        let switch = match (self.writer.switch_pending()?.filter(own), &backup.switch_id) {
+            (None, Some(id)) => self.writer.switch_receipt(id)?.map(|r| r.switch),
+            (switch, _) => switch,
         };
         match switch {
             Some(switch) => self.completed(&switch),
@@ -142,6 +155,30 @@ impl Takeover<'_> {
             .into_iter()
             .skip(switch.receipts_before)
             .find(|r| r.changeset == switch.changeset))
+    }
+
+    /// [`Self::completed`], unless what it wrote was taken back since.
+    pub(super) fn standing(&self, switch: &Switch) -> Result<Option<Receipt>> {
+        fn taken_back(all: &[Receipt], id: &str) -> bool {
+            all.iter()
+                .any(|r| r.reverts.as_deref() == Some(id) && !taken_back(all, &r.id))
+        }
+        let Some(receipt) = self.completed(switch)? else {
+            return Ok(None);
+        };
+        let all = self.writer.receipts()?;
+        Ok((!taken_back(&all, &receipt.id)).then_some(receipt))
+    }
+
+    /// Clear the journal an earlier attempt left, as its receipt has it when there is one.
+    fn close_earlier(&self, lock: &TxLock, old: &Switch) -> Result<()> {
+        let outcome = match self.writer.switch_receipt(&old.id)? {
+            Some(told) => told.outcome,
+            None if self.standing(old)?.is_some() => SwitchOutcome::Completed,
+            None => SwitchOutcome::RolledBack,
+        };
+        self.writer.finish_switch(lock, old, outcome, self.now)?;
+        Ok(())
     }
 
     /// The ledger as it was before the takeover, from the writer's own backups.
@@ -452,7 +489,12 @@ impl Takeover<'_> {
                 }
             }
         }
+        let mut aside = Aside::default();
         for node in &backup.nodes {
+            if matches!(look(&node.path), Ok(None)) && aside.away(&owned, &backup.nodes, &node.path)
+            {
+                continue;
+            }
             let above = |dir: &&Path| node.path != **dir && node.path.starts_with(dir);
             if let Some(dir) = closed.iter().find(|dir| above(dir)) {
                 if keep.contains(*dir) {
@@ -535,6 +577,9 @@ impl Takeover<'_> {
                 }
                 Err(e) => return Err(e),
             };
+            if !same && current.is_none() && aside.away(&owned, &backup.nodes, path) {
+                continue;
+            }
             if same {
                 // A directory made on the way to a file has no owner of its own.
                 let made = first.is_some_and(|(_, e)| e.written && e.before.is_none());
@@ -573,18 +618,29 @@ impl Takeover<'_> {
             }
         }
         // A directory Continuo created goes away only when nothing stays in it but what Finder
-        // left.
+        // left. What cannot be written stays, so it is taken out before, and once more for what
+        // Finder left.
+        aside.take(self.host, &mut changes);
         let children = |path: &Path| match &halfway {
             Some(halfway) => halfway.children(path),
             None => names(path),
         };
         swap::sweep_among(&mut changes, &children, |path| read(&managed, path))?;
+        aside.take(self.host, &mut changes);
+        for place in aside.places() {
+            inconsistent.push(place.clone());
+            if keep.contains(place) {
+                left.extend(aside.behind(place).cloned());
+            }
+        }
+        // Nothing can take their place before that is mended.
+        restorable.retain(|path| !aside.holds(path));
         while let Some(at) = occupied(&changes, &children)? {
             let path = changes[at].path.clone();
             let stays = changes[at].before.clone();
             changes[at].after = stays;
             for child in children(&path)? {
-                if !known.contains(child.as_path()) {
+                if !known.contains(child.as_path()) && !aside.holds(&child) {
                     inconsistent.push(child);
                 }
             }
@@ -610,7 +666,7 @@ impl Takeover<'_> {
         let extra: Vec<&PathBuf> = keep.iter().filter(|p| !inconsistent.contains(p)).collect();
         if !extra.is_empty() {
             return Err(Code::InvalidParams
-                .err("keep may only name files the revert preview lists as changed since the takeover")
+                .err("「留现在的」（keep）只能选退回预览里列出来的位置")
                 .details(serde_json::json!({"paths": extra, "allowed": inconsistent})));
         }
         let restorable = listed(restorable);
@@ -620,7 +676,7 @@ impl Takeover<'_> {
             .collect();
         if !extra.is_empty() {
             return Err(Code::InvalidParams
-                .err("restore may only name files the revert preview lists in restorable, and none that keep names")
+                .err("「换回接管前的」（restore）只能选退回预览的 restorable 里列出来的文件，也不能同时选「留现在的」")
                 .details(serde_json::json!({"paths": extra, "allowed": restorable})));
         }
         let mut changes = Changeset {
@@ -640,6 +696,7 @@ impl Takeover<'_> {
                 .cloned()
                 .collect(),
             inconsistent,
+            unwritable: aside.listed(),
             left,
             restorable,
             replaced,
@@ -673,7 +730,7 @@ impl Takeover<'_> {
         }
         let record = state
             .batch(batch_id)
-            .ok_or_else(|| Code::NotFound.err("takeover batch not found"))?;
+            .ok_or_else(|| Code::NotFound.err("找不到这次接管的记录"))?;
         if !record.revertible() {
             let (reason, why) = match record.status {
                 BatchStatus::Reverted => ("reverted", "这一批已经退回完了，不用再做什么"),
@@ -787,6 +844,7 @@ impl Takeover<'_> {
             batch_id: batch_id.to_owned(),
             ready: false,
             external_conflicts: plan.inconsistent.clone(),
+            unwritable: plan.unwritable.clone(),
             restorable: plan.restorable.clone(),
             replaced: plan.replaced.iter().cloned().collect(),
             taken_back,
@@ -805,10 +863,20 @@ impl Takeover<'_> {
             backup_path: store::backup_file(self.paths, batch_id)?,
         };
         if !plan.open.is_empty() {
-            preview.summary.push(format!(
-                "接管以后有 {} 个文件被别处改过，为了不丢改动，先不覆盖",
-                plan.open.len()
-            ));
+            let stuck = plan.stuck();
+            let edited = plan.open.len() - stuck.len();
+            if edited > 0 {
+                preview.summary.push(format!(
+                    "接管以后有 {edited} 个文件被别处改过，为了不丢改动，先不覆盖"
+                ));
+            }
+            if !stuck.is_empty() {
+                preview.summary.push(format!(
+                    "有 {} 处现在写不了：{}。也可以对它选「留现在的」，其余的照常退回",
+                    stuck.len(),
+                    words(stuck)
+                ));
+            }
         }
         if undecided > 0 {
             preview.summary.push(format!(
@@ -947,9 +1015,12 @@ impl Takeover<'_> {
         caller: &Caller,
         preview: &RevertPreview,
     ) -> Result<Confirmation> {
+        if let Some(e) = preview.only_unwritable() {
+            return Err(e);
+        }
         if !preview.ready {
             return Err(Code::ExternalChange
-                .err("takeover revert detected external edits; resolve conflicts before reverting")
+                .err("接管以后有文件被改过，怕丢改动，什么都没写，先处理它们")
                 .details(serde_json::json!({
                     "batch_id": preview.batch_id,
                     "conflicts": preview.external_conflicts,
@@ -995,9 +1066,7 @@ impl Takeover<'_> {
         if state.pending.is_some() && halfway.is_none()
             || leftover.as_ref().is_some_and(|s| !own(s))
         {
-            return Err(
-                Code::JournalPending.err("an earlier transaction is still pending; recover first")
-            );
+            return Err(Code::JournalPending.err(crate::v2::writer::UNFINISHED));
         }
         let (backup, fixed) = self.to_restore(batch_id)?;
         let backup_path = store::backup_file(self.paths, batch_id)?;
@@ -1006,6 +1075,11 @@ impl Takeover<'_> {
         // Re-check for external edits under the lock BEFORE writing anything.
         let plan = self.plan_revert(&backup, &fixed, keep)?;
         let gives_back = self.gives_back(&state, &backup);
+        // Nobody edited anything, and nothing is written yet: the batch is what it was.
+        let stuck = plan.stuck();
+        if !stuck.is_empty() && stuck.len() == plan.open.len() {
+            return Err(cannot_write(stuck));
+        }
         if !plan.open.is_empty() {
             return Err(self.mark_revert_incomplete(
                 lock,
@@ -1019,8 +1093,7 @@ impl Takeover<'_> {
         let undecided = |f: &Fixed| f.undecided() && !plan.left.contains(&f.link);
         let binding = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
         if fixed.iter().any(undecided) || binding.digest()? != proof.binding() {
-            return Err(Code::ConfirmationStale
-                .err("the revert plan changed after confirmation; preview again"));
+            return Err(Code::ConfirmationStale.err("确认以后情况又变了，请重新预览"));
         }
 
         let (backup, fixed, plan) = match halfway {
@@ -1041,8 +1114,7 @@ impl Takeover<'_> {
                 let plan = self.plan_revert(&backup, &fixed, keep)?;
                 let now = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
                 if now.digest()? != proof.binding() {
-                    return Err(Code::ConfirmationStale
-                        .err("the revert plan changed after confirmation; preview again"));
+                    return Err(Code::ConfirmationStale.err("确认以后情况又变了，请重新预览"));
                 }
                 (backup, fixed, plan)
             }
@@ -1104,23 +1176,21 @@ impl Takeover<'_> {
             .replace("整体退回执行中，两边自动写入保持暂停".into());
         sync_status.save(lock)?;
         if let Some(old) = leftover {
-            let outcome = match self.completed(&old)? {
-                Some(_) => SwitchOutcome::Completed,
-                None => SwitchOutcome::RolledBack,
-            };
-            self.writer.finish_switch(lock, &old, outcome, self.now)?;
+            self.close_earlier(lock, &old)?;
         }
 
         // Write C4 Switch journal for the revert.
         let switch = self.revert_switch(&switch_id, proof.binding(), &plan)?;
         self.writer.begin_switch(lock, &switch)?;
+        let readers = host::readers(&plan.changes, &self.writer.ownership()?);
         let written = (|| -> Result<Option<String>> {
             self.fault("before_revert_apply")?;
             let _by_hand = lock.by_hand();
             if !copies.changes.is_empty() {
                 self.writer.apply(lock, &copies)?;
             }
-            let receipt = self.writer.apply(lock, &plan.changes)?;
+            let receipt = self.writer.apply(lock, &plan.changes);
+            let receipt = receipt.map_err(|e| self.host.placed(e, &readers))?;
             self.fault("after_revert_apply")?;
             if let Some(to) = plan.to.as_ref().filter(|_| plan.to != plan.from) {
                 self.staging.checkout(lock, self.worktree, to)?;
@@ -1138,6 +1208,13 @@ impl Takeover<'_> {
         let receipt_id = match written {
             Ok(id) => id,
             Err(cause) => {
+                let mut details = serde_json::json!({
+                    "batch_id": batch_id,
+                    "rolled_back": true,
+                    "cause_code": cause.code,
+                    "cause": cause.details,
+                });
+                let why = because(&cause, &mut details);
                 let kept = match self.undo_revert(lock, &switch, BTreeSet::new()) {
                     Ok(kept) => kept,
                     Err(paths) => {
@@ -1146,7 +1223,7 @@ impl Takeover<'_> {
                             &mut state,
                             &mut sync_status,
                             &backup,
-                            &format!("revert execution failed: {}", cause.message),
+                            &format!("revert execution failed: {why}"),
                             paths,
                         )?);
                     }
@@ -1163,19 +1240,13 @@ impl Takeover<'_> {
                 } else {
                     Code::Io
                 };
-                let mut details = serde_json::json!({
-                    "batch_id": batch_id,
-                    "rolled_back": true,
-                    "cause_code": cause.code,
-                    "cause": cause.details,
-                });
                 if !kept.is_empty() {
                     details["kept"] = serde_json::json!(kept);
                 }
                 return Err(code
                     .err(format!(
                         "退回没有完成，本次写入已全部复原，可以再试：{}",
-                        redact(&cause.message)
+                        redact(&why)
                     ))
                     .details(details));
             }
@@ -1329,12 +1400,16 @@ impl Takeover<'_> {
             }
             paths
         };
-        if let Some(receipt) = self.completed(switch).map_err(unknown)? {
+        if let Some(receipt) = self.standing(switch).map_err(unknown)? {
             let _by_hand = lock.by_hand();
             self.writer
                 .rollback_plan(&receipt.id)
                 .and_then(|back| self.writer.apply(lock, &back))
-                .map_err(|_| changed(|n| &n.after))?;
+                .map_err(|e| {
+                    let mut paths = changed(|n| &n.after);
+                    paths.extend(refused_node(&e));
+                    paths
+                })?;
         }
         if let Some(from) = &switch.from {
             self.staging
@@ -1343,6 +1418,12 @@ impl Takeover<'_> {
         }
         let mut paths = changed(|n| &n.before);
         paths.retain(|path| !kept.contains(path));
+        // The writer reads no file with another name; whether its bytes are back can be told.
+        paths.retain(|path| {
+            let mut nodes = switch.nodes.iter().filter(|n| &n.path == path);
+            let now = verify::read_among(self.guard, &managed, path);
+            !now.is_ok_and(|now| nodes.any(|n| n.before == node_sha256(&now)))
+        });
         if !paths.is_empty() {
             return Err(paths);
         }
@@ -1363,7 +1444,23 @@ impl Takeover<'_> {
         paths: Vec<PathBuf>,
     ) -> Result<crate::Error> {
         let paths = listed(paths);
-        let reason = redact(reason);
+        let found: Vec<_> = paths.iter().map(|p| stuck(p)).collect();
+        let edited = found.iter().any(Option::is_none);
+        let places: BTreeMap<PathBuf, String> =
+            found.into_iter().flatten().map(|o| (o.at, o.why)).collect();
+        let row = |(path, reason)| Unwritable { path, reason };
+        let places: Vec<Unwritable> = places.into_iter().map(row).collect();
+        let cannot = format!("有写不了的位置（{}）", words(&places));
+        let (met, what) = match (places.is_empty(), edited) {
+            (true, _) => ("退回遇外部改动", "检测到外部改动".to_owned()),
+            (_, true) => ("退回遇外部改动", format!("检测到外部改动，还{cannot}")),
+            _ => ("退回遇到写不了的位置", cannot),
+        };
+        let reason = match places.is_empty() {
+            true => reason.to_owned(),
+            false => format!("{reason}; {}", words(&places)),
+        };
+        let reason = redact(&reason);
         state.background_paused = true;
         state.legacy_paused = true;
         state.pending = None;
@@ -1383,12 +1480,12 @@ impl Takeover<'_> {
         );
         store::save_state(lock, state)?;
         sync_status.paused = Some(format!(
-            "{REVERT_INCOMPLETE_LABEL}：退回遇外部改动，两边自动写入均保持暂停"
+            "{REVERT_INCOMPLETE_LABEL}：{met}，两边自动写入均保持暂停"
         ));
         sync_status.save(lock)?;
         Ok(Code::ExternalChange
             .err(format!(
-                "{REVERT_INCOMPLETE_LABEL}：退回过程中检测到外部改动，已保护现场，两边自动写入均保持暂停"
+                "{REVERT_INCOMPLETE_LABEL}：退回过程中{what}，已保护现场，两边自动写入均保持暂停"
             ))
             .details(serde_json::json!({
                 "status": REVERT_INCOMPLETE_LABEL,
@@ -1451,12 +1548,23 @@ impl Takeover<'_> {
     ) -> Result<Option<RecoveryOutcome>> {
         let (backup, _) = self.to_restore(&journal.batch_id)?;
         let left: BTreeSet<PathBuf> = journal.keep.iter().cloned().collect();
-        let switch = self
-            .writer
-            .switch_pending()?
-            .filter(|s| Some(&s.id) == journal.switch_id.as_ref());
+        let own = |s: &Switch| Some(&s.id) == journal.switch_id.as_ref();
+        let mut switch = self.writer.switch_pending()?;
+        // Interrupted before the journal of the attempt before it was cleared.
+        let earlier = |s: &Switch| !own(s) && s.kind.starts_with("local.takeover");
+        if let Some(old) = switch.take_if(|s| earlier(s)) {
+            self.close_earlier(lock, &old)?;
+        }
+        let switch = switch.filter(own);
         let batch_id = journal.batch_id.clone();
-        if self.check_restored(&backup, &left)?.ok() {
+        // Everything was checked when the receipt was written: a file that is different now was
+        // changed since, and the landings are what the receipt says all the same.
+        let told = self.told(journal)?;
+        let whole = match told {
+            Some(outcome) => outcome == SwitchOutcome::Completed,
+            None => self.check_restored(&backup, &left)?.ok(),
+        };
+        if whole {
             if let Some(switch) = &switch {
                 self.writer
                     .finish_switch(lock, switch, SwitchOutcome::Completed, self.now)?;
@@ -1471,7 +1579,9 @@ impl Takeover<'_> {
             }));
         }
         if let Some(switch) = &switch {
-            if let Err(paths) = self.undo_revert(lock, switch, kept) {
+            if let Some(outcome) = told {
+                self.writer.finish_switch(lock, switch, outcome, self.now)?;
+            } else if let Err(paths) = self.undo_revert(lock, switch, kept) {
                 return Err(self.mark_revert_incomplete(
                     lock,
                     state,

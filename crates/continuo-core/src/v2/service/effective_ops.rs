@@ -12,7 +12,7 @@ use super::{
     history_view::{version, History},
     leaving, onlookers,
     repo_ops::{downcast, text},
-    state::{active, trusted_staging, RepoState},
+    state::{active, shown, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
         },
         effects::{AutoApply, EntryKey, Reason, Slot},
         git::publish::Staging,
-        layout::single::Selection,
+        layout::single::{expand::Status as Bound, Selection},
         sync::{self, Absent, Engine, Hooks, OneChange, With},
         takeover::{
             store::{load_state, TakeoverState},
@@ -64,6 +64,9 @@ struct ServiceHooks<'a> {
     unreadable: RefCell<BTreeMap<String, sync::Unreadable>>,
     /// Per commit already resolved, the landings its layout has and the instances written here.
     listed: RefCell<BTreeMap<String, (BTreeMap<String, Instance>, Vec<(String, Instance)>)>>,
+    /// Per commit already resolved, the landings its layout dropped whose agent has no version
+    /// Continuo writes for now.
+    dropped: RefCell<BTreeMap<String, BTreeMap<String, Stopped>>>,
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
     /// previews in one call resolve the same commit).
     resolved: Option<RefCell<Resolved>>,
@@ -118,6 +121,9 @@ impl Hooks for ServiceHooks<'_> {
                 self.listed
                     .borrow_mut()
                     .insert(commit.to_owned(), (landed.listed, ready.collect()));
+                self.dropped
+                    .borrow_mut()
+                    .insert(commit.to_owned(), landed.stopped);
                 let ready = landed.ready.into_iter();
                 ready.map(|r| (r.instance, r.target)).collect()
             }
@@ -166,6 +172,18 @@ impl Hooks for ServiceHooks<'_> {
         }
         let known = self.unreadable.borrow();
         Ok(known.get(commit).cloned().unwrap_or_default())
+    }
+
+    fn dropped(&self, commit: &str) -> Result<BTreeMap<String, Stopped>> {
+        if !self.dropped.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        Ok(self
+            .dropped
+            .borrow()
+            .get(commit)
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn judged(&self, place: &Landing) -> bool {
@@ -267,6 +285,7 @@ fn engine<T>(
         absent: RefCell::default(),
         unreadable: RefCell::default(),
         listed: RefCell::default(),
+        dropped: RefCell::default(),
         resolved,
         takeover: load_state(env.paths())?,
     };
@@ -372,14 +391,10 @@ pub(super) fn remember(
         Ok(report) => {
             let rows = report["unreachable"].clone();
             let landings: Vec<Unreachable> = serde_json::from_value(rows).unwrap_or_default();
-            let each = landings
-                .iter()
-                .map(|l| format!("{}（{}：{}）", l.target, l.path, l.reason));
-            let each: Vec<String> = each.collect();
-            (!each.is_empty()).then(|| LastError {
+            (!landings.is_empty()).then(|| LastError {
                 at,
                 code: Code::Blocked.as_str().to_owned(),
-                message: format!("这些落点这次没有更新，别的照常：{}", each.join("；")),
+                message: format!("这些落点这次没有更新，别的照常：{}", shown(&landings)),
                 details: None,
                 landings,
             })
@@ -620,10 +635,27 @@ fn by_entry(keys: &BTreeSet<EntryKey>) -> Vec<String> {
         .collect()
 }
 
+/// The agents a round of this machine asks about: those of what is live here, of what landings
+/// left behind and of the selected layout. Read without the lock: one that is missing is only
+/// not asked for this time, and nothing is written for it.
+pub(super) fn agents(env: &ServiceEnv) -> BTreeSet<String> {
+    let ledger = ledger(env).unwrap_or_default();
+    let known = ledger.landings.into_values().chain(ledger.left);
+    let mut all: BTreeSet<String> = known.map(|l| l.instance.agent).collect();
+    let selected = || -> Result<Vec<String>> {
+        let (approved, _) = targets::Approved::readable(env)?;
+        let expansion = approved.expansion(env, &approved.view()?)?;
+        let ready = (expansion.landings.into_iter()).filter(|l| l.status == Bound::Ready);
+        Ok(ready.map(|l| l.agent).collect())
+    };
+    all.extend(selected().unwrap_or_default());
+    all
+}
+
 /// The landings that have entries waiting because of their agent, with what is wrong with it now
 /// and what to do. One the agent of which is fine again is not listed: the next round goes on
 /// with it.
-fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
+pub(super) fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
     let waits = |h: &&Held| h.reasons.iter().any(Reason::of_the_agent);
     let held = ledger.held.iter().filter(waits);
     let targets: BTreeSet<&str> = held.map(|h| h.key.target.as_str()).collect();
@@ -875,9 +907,7 @@ fn check_one_change(
 fn check_plan(params: &Value, binding: &ConfirmationBinding) -> Result<()> {
     let digest = binding.digest()?;
     if text(params, "plan").is_some_and(|p| p != digest) {
-        return Err(
-            Code::PlanChanged.err("the frozen change moved since it was listed; list it again")
-        );
+        return Err(Code::PlanChanged.err("列出来以后这个改动又变了，请刷新再决定"));
     }
     Ok(())
 }
@@ -899,7 +929,7 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 let now = with.get(key).map(|all| version(&ledger, all));
                 if now.transpose()?.as_deref() != Some(*seen) {
                     return Err(Code::PlanChanged
-                        .err("this frozen change is not the one that was listed; list it again")
+                        .err("列出来以后这个改动又变了，请刷新再决定")
                         .details(json!({ "item": key.to_string() })));
                 }
             }
@@ -960,7 +990,7 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                         .iter()
                         .map(|k| ledger.held(k))
                         .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                        .ok_or_else(|| Code::NotFound.err("这一条没有在等决定"))?;
                     // Bound to the candidates shown: a newer arrival makes the decision stale.
                     let candidates: Vec<_> = held.iter().map(|h| &h.candidate).collect();
                     let states: Vec<_> = held
@@ -1082,9 +1112,7 @@ pub(super) fn undo_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let repository = params["revert_repository"] == true;
     if repository {
         if !ctx.caller.can_confirm() {
-            return Err(
-                Code::NeedsLocalConfirmation.err("confirm the repository revert on this machine")
-            );
+            return Err(Code::NeedsLocalConfirmation.err("撤回知识库里的提交要在这台电脑上确认"));
         }
         super::repo_ops::sync_plan(ctx)?;
     }
@@ -1257,13 +1285,11 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 for (key, seen) in &asked {
                     let which = || json!({ "item": key.to_string() });
                     let pin = ledger.pin(key).ok_or_else(|| {
-                        Code::NotFound
-                            .err("this entry is not pinned")
-                            .details(which())
+                        Code::NotFound.err("这一条没有停在旧版本").details(which())
                     })?;
                     if seen.is_some() && digest_json(pin)?.as_str() != seen.unwrap_or_default() {
                         return Err(Code::PlanChanged
-                            .err("this is not the decision that was listed; list it again")
+                            .err("列出来以后这个决定又变了，请刷新再试")
                             .details(which()));
                     }
                     pins.push(pin);

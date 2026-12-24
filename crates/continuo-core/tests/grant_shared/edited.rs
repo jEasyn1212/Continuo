@@ -130,10 +130,11 @@ fn nobody_new_reads(case: Case) {
     let done = match copy {
         true => {
             let e = desk.call("secret.revoke", params.clone()).unwrap_err();
-            let why = e.details.unwrap();
+            let why = e.details.clone().unwrap();
             assert_eq!(why["reason"], "value_remains", "{why}");
             assert_eq!(why["lines"], json!([line(&edited, "# copy")]), "{why}");
             says(&e.message, &words);
+            assert!(e.message.ends_with("，再试一次"), "{e}");
             assert!(desk.asked().is_empty());
             assert_eq!(desk.text(CONFIG), edited);
             fs::write(&path, &whole).unwrap();
@@ -300,6 +301,111 @@ fn what_a_landing_left_behind_keeps_new_readers_out() {
     assert!(!left(&desk).contains("放行过的密钥"));
 }
 
+/// A landing leaves, and the value it was given stays behind for now: that is told wherever the
+/// file goes meanwhile, until the value is gone.
+#[test]
+fn a_value_that_stays_behind_is_told_until_it_is_gone() {
+    let (desk, home) = (Desk::new(), "claude-code-personal");
+    let path = desk.d.home.join(FILES[1]);
+    let root = path.parent().unwrap().to_owned();
+    let aside = desk.d.home.join("aside");
+    desk.release(home, "press");
+    desk.layout(|text| {
+        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let targets = doc["targets"].as_array_of_tables_mut().unwrap();
+        targets.retain(|t| t["id"].as_str() != Some(home));
+        doc.to_string()
+    });
+    let told = |state: &str, words: &[&str]| {
+        let status = desk.ok("local.status", json!({}));
+        let mut left = status["left"].as_array().unwrap().iter();
+        let left = left.find(|l| l["target"] == home).unwrap();
+        assert_eq!(left["state"], state);
+        says(&left["manual_steps"].to_string(), words);
+        let (status, said) = row(&desk, home, "press");
+        assert_eq!(status, "unknown");
+        says(&said, words);
+        assert!(!said.contains("手工改过"), "{said}");
+    };
+    let there = [
+        "「press」",
+        ".claude.json",
+        "放行过的密钥还在里面",
+        "secret.revoke",
+    ];
+    let hidden = ["「press」", "现在读不到", "可能还有放行过的密钥"];
+    told("waiting", &there);
+    // Closed, and open again.
+    let mode = |mode| fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0);
+    told("waiting", &hidden);
+    mode(0o755);
+    told("waiting", &there);
+    // The disk it is on is taken out, and the landing gone from here for good.
+    fs::rename(&root, &aside).unwrap();
+    told("waiting", &hidden);
+    desk.accept_all();
+    told("left", &hidden);
+    desk.d.timed().unwrap();
+    told("left", &hidden);
+    fs::rename(&aside, &root).unwrap();
+    let at = format!("第 {} 行", line(&desk.text(FILES[1]), PRIVATE));
+    let left = ["「press」", ".claude.json", at.as_str(), "已经没有落点用它"];
+    told("left", &left);
+    desk.d.timed().unwrap();
+    told("left", &left);
+    desk.ok("local.apply", json!({ "target": home }));
+    assert!(!desk.text(FILES[1]).contains(PRIVATE));
+    let said = desk.ok("local.status", json!({}))["left"].to_string();
+    assert!(!said.contains("放行过的密钥"), "{said}");
+    let list = desk.ok("secret.list", json!({}));
+    let mut uses = list["uses"].as_array().unwrap().iter();
+    assert!(uses.all(|u| u["target"] != home), "{list:#}");
+}
+
+/// Two connections in one file have the same value, and one gets another name by hand. Taking the
+/// other one back does not lose what is under the new name: nothing is taken back while a copy
+/// stays, both say where it is, and the renamed one goes first.
+#[test]
+fn a_renamed_connection_is_told_while_another_with_its_value_is_taken_back() {
+    let desk = solo();
+    for entry in ["fold", "press"] {
+        desk.release("codex/work", entry);
+    }
+    let edited = desk
+        .text(CONFIG)
+        .replace("mcp_servers.press", "mcp_servers.mine");
+    fs::write(desk.d.home.join(CONFIG), &edited).unwrap();
+    let mine = edited
+        .lines()
+        .position(|l| l.starts_with("[mcp_servers.mine"));
+    let mut below = edited.lines().enumerate().skip(mine.unwrap());
+    let at = below.find(|(_, l)| l.contains(PRIVATE)).unwrap().0 + 1;
+    let told = || {
+        let (state, said) = row(&desk, "codex/work", "press");
+        assert_eq!(state, "unknown");
+        let at = format!("第 {at} 行");
+        says(&said, &["「press」", CONFIG, &at, "还有放行过的密钥"]);
+    };
+    told();
+    let revoke = |entry: &str| {
+        let params = json!({"target": "codex/work", "id": desk.secret(entry), "entry": entry});
+        desk.call("secret.revoke", params)
+    };
+    let e = revoke("fold").unwrap_err();
+    let details = e.details.as_ref().unwrap();
+    assert_eq!(details["reason"], "value_remains", "{e}");
+    assert_eq!(details["lines"], json!([at]), "{e}");
+    says(&e.message, &["把那一份删掉，再试一次；或者先收回「press」"]);
+    assert_eq!(desk.text(CONFIG), edited, "nothing was written");
+    told();
+    for entry in ["press", "fold"] {
+        revoke(entry).unwrap();
+        assert_eq!(row(&desk, "codex/work", entry).0, "pending");
+    }
+    assert!(!desk.text(CONFIG).contains(PRIVATE));
+}
+
 /// One that reads the file already and now takes the connection too: that is another use of the
 /// secret, so it is confirmed anew, for both.
 #[test]
@@ -451,6 +557,37 @@ fn an_undone_change_of_address_follows_again_first() {
     desk.settled(&["hermes-work"]);
 }
 
+/// The person has the value where nothing says it is a secret: it could not be told apart later,
+/// and they are told where it is.
+#[test]
+fn a_value_in_plain_sight_is_told_before_a_release() {
+    let desk = solo();
+    let path = desk.d.home.join(CONFIG);
+    let text = desk.text(CONFIG);
+    let own = format!(
+        "{text}\n[mcp_servers.own]\nurl = \"https://own.paper.invalid\"\n\n[mcp_servers.own.http_headers]\nX = \"{PRIVATE}\"\n"
+    );
+    fs::write(&path, &own).unwrap();
+    let e = desk.grant("codex/work", "press").unwrap_err();
+    assert_eq!(e.code, "blocked", "{e}");
+    let at = line(&own, PRIVATE);
+    says(&e.message, &[CONFIG, &format!("第 {at} 行"), "再试一次"]);
+    assert_eq!(e.details.unwrap()["lines"], json!([at]));
+    assert_eq!(desk.text(CONFIG), own);
+    // Where a secret is expected it is known, and stays the person's.
+    let known = own.replace("X = ", "X-Token = ");
+    fs::write(&path, &known).unwrap();
+    desk.release("codex/work", "press");
+    let mine = format!("第 {} 行", line(&desk.text(CONFIG), "X-Token"));
+    let params = json!({"target": "codex/work", "id": desk.press});
+    desk.asked();
+    let done = desk.ok("secret.revoke", params);
+    let asked = desk.asked().pop().unwrap().summary.join("\n");
+    says(&asked, &[&mine, "是你自己的，不动"]);
+    says(done["notice"].as_str().unwrap(), &[CONFIG, &mine]);
+    assert_eq!(desk.text(CONFIG), known);
+}
+
 /// How many files the write that dies still gets in place.
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 
@@ -497,15 +634,25 @@ fn a_write_that_dies_leaves_no_value_nobody_released() {
                 writer.clone().with_fault(fault).apply(&lock, &changes)
             }));
             assert!(died.is_err());
-            // The record of what is live is one of the three files.
-            match desk.call("secret.list", json!({})) {
-                Ok(_) => {
-                    let (state, said) = row(&desk, "codex", "press");
-                    assert_eq!(state, "unknown");
-                    says(&said, &["中途停了", "同步"]);
-                }
-                Err(e) => assert_eq!(e.code, "journal_pending", "{e}"),
-            }
+            // The record of what is live is one of the three files: it is told all the same.
+            let (state, said) = row(&desk, "codex", "press");
+            assert_eq!(state, "unknown");
+            says(&said, &["中途停了", "运行一次同步，它会先把那次写入处理完"]);
+            // Somebody changes the file before that: only they can say what it is to be.
+            let path = desk.d.home.join(CONFIG);
+            let there = desk.text(CONFIG);
+            fs::write(&path, format!("{there}# by hand\n")).unwrap();
+            let words = ["~/.codex/config.toml", "又被改过"];
+            let what = "改回那次写入以前的样子";
+            let (state, said) = row(&desk, "codex", "press");
+            assert_eq!(state, "unknown");
+            says(&said, &words);
+            says(&said, &[what]);
+            let e = desk.d.timed().unwrap_err();
+            assert_eq!(e.code, "journal_pending", "{e}");
+            says(&e.message, &words);
+            says(e.details.unwrap()["next"].as_str().unwrap(), &[what]);
+            fs::write(&path, there).unwrap();
             desk.d.timed().unwrap();
         };
         let is = |value: bool| {

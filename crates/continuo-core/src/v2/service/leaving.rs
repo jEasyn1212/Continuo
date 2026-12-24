@@ -22,14 +22,15 @@ use crate::{
             api::{Change, KeptPackage, PlanPreview},
             digest_json,
             paths::{link_on_the_way, physical_path},
-            view, Changeset, Code, ConfirmationBinding, EffectKind, Effects, FileChange, FileOp,
-            Fragment, Instance, InstanceScope, Ownership, PathScope, Plan, ResolvedSkill,
+            view, Changeset, Code, ConfirmationBinding, EffectKind, Effects, EntryKind, FileChange,
+            FileOp, Fragment, Instance, InstanceScope, Ownership, PathScope, Plan, ResolvedSkill,
         },
         diff::Differ,
         drift::left::{self, Found, Left},
         effective::{held::read_node, standing::Standing, Landing, Ledger},
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
+        secrets::grants,
         sync::{graded, links_into},
         takeover::store::load_state,
         writer::Writer,
@@ -110,11 +111,11 @@ pub(super) fn applying(
         if expansion.get(id).is_some() {
             // Its new place is not written yet, so its old one cannot simply be taken.
             return Err(Code::Blocked
-                .err("another target of this layout moves away from these files; both change together")
+                .err("布局里另一个落点正要从这些文件搬走，两边要一起改")
                 .details(json!({
                     "target": target,
                     "moves": id,
-                    "next": "run sync.run, then accept the change with sync.decide",
+                    "next": "先运行一次同步（sync.run），再接受那个改动（sync.decide）",
                 })));
         }
         replaced.insert(id.clone());
@@ -278,13 +279,16 @@ pub(super) fn unjudged(env: &ServiceEnv, place: &Landing) -> Option<crate::Error
     }
     let host = env.adapters();
     if let Some(o) = host.root_obstacle(&place.instance.home) {
-        return Some(host.barred(&place.target.id, &o));
+        return Some(host.barred(&place.target.id, &place.instance.agent, &o));
     }
-    let why = "the agent of this target cannot be judged on this machine now; what it left stays";
+    let why = format!(
+        "落点 {} 的 agent 现在没法判断，它留下的内容这次不动",
+        place.target.id
+    );
     Some(Code::Blocked.err(why).details(json!({
         "target": place.target.id,
         "home": place.instance.home,
-        "next": "make the agent and its directory available again, then repeat this",
+        "next": "让这个 agent 和它的目录恢复正常，再试一次",
     })))
 }
 
@@ -435,7 +439,7 @@ pub(super) fn places(env: &ServiceEnv, ledger: &Ledger) -> Result<Vec<Place>> {
         &host,
         None,
         |place| targets::judged(env, place),
-        |_| false,
+        |_, _| false,
     );
     let left = left::left(ledger, &owned, &host);
     if left.is_empty() {
@@ -463,10 +467,6 @@ pub(super) struct Holding {
     pub next: String,
 }
 
-/// What the person does when no entry waits for a decision, only links do.
-pub(super) const BY_LINKS: &str =
-    "没有要决定的条目：照 `links` 里每一条的 `next` 处理好，再同步一次";
-
 pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>> {
     let state = active(env)?.state;
     let changed = trusted_staging(env, &state).changed(&back.checkout, &back.head)?;
@@ -479,9 +479,8 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
     let (host, given_back) = (env.adapters(), load_state(env.paths())?);
     let mut live: BTreeSet<(PathBuf, PathBuf)> = BTreeSet::new();
     for (instance, target) in back.ledger.rendered(env.paths())? {
-        if !back.ledger.started(&target.id, &instance)
-            || given_back.given_back(&target.id, &instance).is_some()
-        {
+        let standing = Standing::of(&back.ledger, &given_back, &target.id, &instance);
+        if matches!(standing, Standing::GivenBack | Standing::NotStarted) {
             continue;
         }
         let away = host.left_skills(&instance)?;
@@ -496,10 +495,12 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
     let mut out = Vec::new();
     for (path, leads) in links {
         let source = leads.as_ref().map(|rel| state.repo.join(rel));
-        if source.is_some_and(|source| live.contains(&(path.clone(), source))) {
+        let link = link_on_the_way(env.home(), &path).filter(|link| *link != path);
+        // No decision writes behind a link the person made.
+        let follows = |source| link.is_none() && live.contains(&(path.clone(), source));
+        if source.is_some_and(follows) {
             continue;
         }
-        let link = link_on_the_way(env.home(), &path).filter(|link| *link != path);
         let (reason, next) = match (link, leads) {
             (Some(link), _) => (
                 format!("{} 现在是一个链接，Continuo 不顺着它改里面的东西", shown(&link)),
@@ -626,19 +627,34 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
     };
     let mut effects = Effects::none();
     let mut summary = vec![format!(
-        "以后不再管落点 {target} 离开以后留在这里的内容，文件和链接都不动"
+        "以后不再管落点 {target} 离开以后留在这里的内容，文件和链接都不动。那里可能还留着："
     )];
+    let released = grants::Released::new(&ledger, &host, env.paths(), Some(env));
+    let mut secrets = Vec::new();
     for (path, of) in picked.keys() {
         effects.push(
             EffectKind::LayoutChange,
             Some(path.display().to_string()),
             "Continuo 以后不写这一处，现有的内容不动",
         );
-        summary.push(match of {
-            Some(at) => format!("{} 里的「{at}」", path.display()),
-            None => path.display().to_string(),
-        });
+        let mut all = owned.get(path).into_iter().flatten();
+        let f = all.find(|f| &f.locator == of && f.sha256.is_some());
+        summary.push(what_was(path, f));
+        let holds = f.filter(|f| released.has(f));
+        let entry = holds.and_then(grants::connection);
+        if let (Some(f), Some(entry)) = (holds, entry) {
+            let ids: Vec<String> = released.secrets(path, f).into_iter().collect();
+            secrets.push(format!(
+                "{} 里可能还有放行给连接「{entry}」的密钥{}。去掉记录不会清掉它，看不到的时候也不再提醒；等这个文件又看得到、密钥还在里面，会再告诉你怎么收回。要彻底作废，得去服务那边换一个新密钥",
+                path.display(),
+                match ids.is_empty() {
+                    true => String::new(),
+                    false => format!("（{}）", ids.join("、")),
+                }
+            ));
+        }
     }
+    summary.extend(secrets.iter().cloned());
     let reasons: BTreeSet<&Unseen> = picked.values().collect();
     summary.extend(reasons.iter().map(|why| why.why()));
     summary.push("落点以后换回来，也不会再写这些地方".to_owned());
@@ -651,13 +667,29 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
             "local.reclaim",
             vec![target.to_owned(), "left".to_owned()],
             native_ops::before_digest(&changes, &owned)?,
-            digest_json(&asked)?,
+            digest_json(&(&asked, &secrets))?,
             changes.digest()?,
         ),
         effects: effects.dedup(),
         summary,
         changes,
     }))
+}
+
+/// What was written at `path`, in the words of the person who may still have it there.
+fn what_was(path: &Path, f: Option<&Fragment>) -> String {
+    let path = path.display();
+    let source = f.and_then(|f| f.sources.first());
+    match (f.and_then(|f| f.locator.as_deref()), source) {
+        (Some(at), _) if at.starts_with('/') => {
+            let name = f.and_then(grants::connection);
+            format!("{path} 里的连接「{}」", name.unwrap_or_default())
+        }
+        (Some(_), _) => format!("{path} 里 Continuo 写的指令"),
+        (None, Some(s)) if s.kind == EntryKind::Skill => format!("{path}（技能「{}」）", s.id),
+        (None, Some(s)) if s.kind == EntryKind::Note => format!("{path}（按需文字「{}」）", s.id),
+        _ => path.to_string(),
+    }
 }
 
 /// The landings of this machine as they use its files.
@@ -715,7 +747,7 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
         &host,
         Some(target),
         |place| targets::judged(env, place),
-        |_| false,
+        |_, _| false,
     );
     let users = users(env, ledger)?;
     let mut changes = Changeset::default();

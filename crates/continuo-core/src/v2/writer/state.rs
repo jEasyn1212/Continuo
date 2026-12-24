@@ -17,7 +17,7 @@ struct Checked<T> {
 }
 
 fn corrupt() -> crate::Error {
-    Code::Io.err("writer state is incomplete or damaged; keep the journal and backups")
+    Code::Io.err("写入的记录不完整或者坏了，请留着记录和备份")
 }
 
 /// Writer state files are private: 0600.
@@ -158,7 +158,7 @@ impl Writer {
 
     pub(super) fn check_pending(&self) -> Result<()> {
         if nodes::read(&self.dir.join("journal.json"))?.is_some() {
-            return Err(Code::JournalPending.err("recover the pending writer transaction first"));
+            return Err(Code::JournalPending.err(super::UNFINISHED));
         }
         Ok(())
     }

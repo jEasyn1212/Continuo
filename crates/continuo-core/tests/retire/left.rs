@@ -579,6 +579,10 @@ fn a_link_where_a_landing_left_something_can_be_given_up() {
         lab.fail("local.reclaim", params.clone(), "needs_local_confirmation");
         let (result, asked) = lab.confirmed("local.reclaim", params);
         let done = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+        assert!(told(
+            &json!([done["next"]]),
+            &["local.rollback", "不写 target"]
+        ));
         assert!(
             told(&json!(asked[0].summary), &["不再管", "hermes"]),
             "{asked:?}"

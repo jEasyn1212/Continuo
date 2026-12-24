@@ -3,7 +3,9 @@
 use super::{handlers::with_grant_host, ServiceEnv};
 use crate::{
     v2::{
+        contract::paths::link_on_the_way,
         effective::Ledger,
+        effects::Slot,
         secrets::grants::{self, Found},
         takeover::verify,
         writer::Writer,
@@ -21,16 +23,37 @@ pub(super) struct Releases {
     counts: Option<BTreeMap<Use, bool>>,
     /// (landing, connection) → what its file still has.
     found: BTreeMap<(String, String), There>,
-    /// A write was cut off and nobody finished it yet: nothing on record is certain.
-    unfinished: bool,
+    /// The same of a file the landing used before, while it has the connection somewhere else.
+    behind: BTreeMap<(String, String), BTreeSet<String>>,
+    /// Uses that are over, with something of them still in a file.
+    over: BTreeSet<Use>,
+    /// A write was cut off and nobody finished it yet: nothing on record is certain. What to do.
+    unfinished: Option<String>,
 }
 
-const UNFINISHED: &str = "上一次写入中途停了，还没有恢复，现在说不准文件里有没有密钥。运行一次同步，它会先把那次写入处理完";
+/// What a person does about a write that was cut off.
+fn unfinished(env: &ServiceEnv, writer: &Writer) -> Option<String> {
+    writer.settled().err()?;
+    let halfway = writer.unfinished(env.guard()).ok().flatten();
+    let stuck = halfway.map(|h| h.unknown).unwrap_or_default();
+    let why = "现在说不准文件里有没有密钥";
+    Some(match stuck.is_empty() {
+        true => {
+            format!("上一次写入中途停了，还没有恢复，{why}。运行一次同步，它会先把那次写入处理完")
+        }
+        false => format!(
+            "上一次写入中途停了，后来 {} 又被改过，所以同步也处理不了，{why}。先在这台电脑上处理那次写入（命令行是 local.recover，接管的是 local.takeover_revert），或者把这些文件改回那次写入以前的样子，再运行一次同步",
+            super::shown(env, &stuck).join("、"),
+        ),
+    })
+}
 
 /// A released value in a file, and what a person can do when its release does not count.
 #[derive(Clone)]
 enum There {
     Whole(String),
+    /// As it was written, and the connection only waits for somebody to accept that it goes.
+    Leaves(String),
     /// May be there, or is not where it was written.
     Unsure(String),
 }
@@ -38,30 +61,86 @@ enum There {
 impl Releases {
     pub fn load(env: &ServiceEnv, ledger: &Ledger) -> Result<Self> {
         let writer = Writer::new(env.paths());
-        let unfinished = writer.settled().is_err();
+        let unfinished = unfinished(env, &writer);
         let owned = writer.ownership()?;
         let counts = with_grant_host(env, "secret.grant", || grants::released(env))
             .and_then(|released| released)
             .unwrap_or(None);
         let host = env.adapters();
-        let released = grants::Released::new(ledger, &host, env.paths());
-        let mut found = BTreeMap::new();
+        let released = grants::Released::new(ledger, &host, env.paths(), Some(env));
+        let leaves = |target: &String, entry: &String| {
+            let mut held = ledger.held.iter().filter(|h| h.candidate.is_none());
+            held.any(|h| (h.key.slot, &h.key.target, &h.key.id) == (Slot::Mcp, target, entry))
+        };
+        let takes = |target: &String, entry: &String| {
+            let landing = ledger.landings.get(target);
+            let mut all = landing.iter().flat_map(|l| &l.target.mcp);
+            all.any(|m| &m.id == entry)
+        };
+        let (mut found, mut over) = (BTreeMap::new(), BTreeSet::new());
+        let mut behind: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for (path, f) in released.places(&owned) {
             let Some(entry) = grants::connection(&f) else {
                 continue;
             };
             let node = verify::read_node(env.guard(), &path);
+            // The person let go of what nobody can see: it is told again once it can be seen.
+            let link = || link_on_the_way(env.home(), &path).is_some_and(|link| link != path);
+            if f.sha256.is_none() && (matches!(node, Ok(None)) || link()) {
+                continue;
+            }
             let (targets, there) = match released.found(&path, &f, &node) {
-                Found::Nothing => continue,
-                Found::Standing(targets) => {
+                Found::Nothing(_) => continue,
+                Found::Standing(targets) if targets.iter().all(|t| leaves(t, &entry)) => {
                     let words = format!(
-                        "连接「{entry}」写在 {}，以前的放行已经不算数：换了布局，或者连接、程序、读它的 agent 有了变化。重新放行之前，原来的密钥还在里面。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
+                        "连接「{entry}」写在 {}，这里已经用不到它了，放行过的密钥还在里面。接受移除就一起拿掉（命令行是 sync.decide），也可以现在就收回放行（secret.revoke）",
+                        path.display()
+                    );
+                    (targets, There::Leaves(words))
+                }
+                Found::Standing(targets) => {
+                    // The person may have written the next value somewhere else meanwhile.
+                    let lapsed = targets.iter().any(|t| {
+                        let mut uses = counts.iter().flatten();
+                        uses.any(|((id, e, _), counts)| id == t && e == &entry && !counts)
+                    });
+                    let beside = match (&node, lapsed || counts.is_none()) {
+                        (Ok(node), true) => released.beside(&path, &f, node.as_ref()),
+                        _ => Vec::new(),
+                    };
+                    let beside: Vec<String> = beside.iter().map(usize::to_string).collect();
+                    let beside = match beside.is_empty() {
+                        true => String::new(),
+                        false => format!(
+                            "；第 {} 行另有一份，放行和收回都不动它，打开这个文件把那一份删掉",
+                            beside.join("、")
+                        ),
+                    };
+                    let words = format!(
+                        "连接「{entry}」写在 {}，以前的放行已经不算数：设备名单变了（例如加了或撤了设备）、换了布局、密钥发布了新值，或者连接、程序、读它的 agent 有了变化。重新放行之前，原来的密钥还在里面{beside}。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
                         path.display()
                     );
                     (targets, There::Whole(words))
                 }
-                Found::Unsure(unsure) => (f.readers.clone(), There::Unsure(unsure.words())),
+                Found::Unsure(unsure) => {
+                    let mut targets = f.readers.clone();
+                    if unsure.left() {
+                        targets.retain(|target| {
+                            let elsewhere = takes(target, &entry);
+                            if elsewhere {
+                                let key = (target.clone(), entry.clone());
+                                behind.entry(key).or_default().insert(unsure.words());
+                            }
+                            !elsewhere
+                        });
+                    }
+                    (targets, There::Unsure(unsure.words()))
+                }
             };
+            for target in targets.iter().filter(|target| !takes(target, &entry)) {
+                let ids = released.secrets(&path, &f).into_iter();
+                over.extend(ids.map(|id| (target.clone(), entry.clone(), id)));
+            }
             for target in targets {
                 let key = (target, entry.clone());
                 // Of two places the one nobody can be sure about says more.
@@ -73,8 +152,15 @@ impl Releases {
         Ok(Self {
             counts,
             found,
+            behind,
+            over,
             unfinished,
         })
+    }
+
+    /// What a person does about a write that was cut off, if one was.
+    pub fn unfinished(&self) -> Option<&str> {
+        self.unfinished.as_deref()
     }
 
     /// Whether the use counts as released, as far as anybody can tell now.
@@ -88,28 +174,42 @@ impl Releases {
     /// The status of one use in `secret.list`, and what to do about it. A `frozen` connection
     /// takes nothing before it is accepted.
     pub fn status(&self, key: &Use, frozen: bool) -> (&'static str, Vec<&str>) {
-        if self.unfinished {
-            return ("unknown", vec![UNFINISHED]);
+        if let Some(what) = &self.unfinished {
+            return ("unknown", vec![what.as_str()]);
         }
-        let there = self.found.get(&(key.0.clone(), key.1.clone()));
+        let at = (key.0.clone(), key.1.clone());
+        let there = self.found.get(&at);
         let counts = match frozen {
             true => Some(false),
             false => self.counts(key),
         };
-        match (counts, there) {
+        let (status, mut words): (_, Vec<&str>) = match (counts, there) {
             (Some(true), _) => ("granted", vec![]),
-            (_, Some(There::Unsure(words))) => ("unknown", vec![words]),
+            (_, Some(There::Unsure(words) | There::Leaves(words))) => ("unknown", vec![words]),
             (Some(false), Some(There::Whole(words))) => ("lapsed", vec![words]),
             (Some(false), None) => ("pending", vec![]),
             (None, _) => ("unknown", vec![]),
-        }
+        };
+        words.extend(
+            self.behind
+                .get(&at)
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        );
+        (status, words)
+    }
+
+    /// What was released for a landing that left or gave the connection up, until it is gone.
+    pub fn over(&self) -> &BTreeSet<Use> {
+        &self.over
     }
 
     /// What a person has to do about the connections of `target`: (connection, words).
     pub fn steps(&self, ledger: &Ledger, target: &str) -> BTreeSet<(&str, &str)> {
         let mine = self.found.iter().filter(|((id, _), _)| id == target);
         mine.filter_map(|((_, entry), there)| match there {
-            There::Unsure(words) => Some((entry.as_str(), words.as_str())),
+            There::Unsure(words) | There::Leaves(words) => Some((entry.as_str(), words.as_str())),
             There::Whole(words) => {
                 let landing = ledger.landings.get(target)?;
                 let m = landing.target.mcp.iter().find(|m| &m.id == entry)?;
@@ -120,5 +220,12 @@ impl Releases {
             }
         })
         .collect()
+    }
+
+    /// The same about the files `target` had them in before it went to another directory.
+    pub fn behind(&self, target: &str) -> BTreeSet<(&str, &str)> {
+        let mine = self.behind.iter().filter(|((id, _), _)| id == target);
+        mine.flat_map(|((_, entry), all)| all.iter().map(|w| (entry.as_str(), w.as_str())))
+            .collect()
     }
 }

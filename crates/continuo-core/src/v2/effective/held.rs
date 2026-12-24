@@ -133,7 +133,7 @@ pub(crate) fn read_node(path: &Path) -> Result<Option<NodeState>> {
 fn tampered(path: &Path) -> crate::Error {
     Code::ExternalChange
         .err(format!(
-            "an approved held copy changed on disk at {}; it was kept and nothing that reads it was applied",
+            "确认过的那份内容在本机的副本被改过：{}。它留着没动，用到它的都没有写",
             path.display()
         ))
         .details(json!({ "path": path }))
@@ -144,7 +144,7 @@ fn unreadable(path: &Path) -> impl FnOnce(std::io::Error) -> crate::Error + '_ {
     move |e| {
         Code::Io
             .err(format!(
-                "an approved held copy cannot be read at {}: {e}",
+                "确认过的那份内容在本机的副本读不了：{}（{e}）",
                 path.display()
             ))
             .details(json!({ "path": path }))
@@ -462,8 +462,7 @@ pub fn note(
             _ => return Err(e),
         },
         bytes => bytes?.ok_or_else(|| {
-            Code::Blocked
-                .err("this note cannot be held as plain text; the worktree stays where it is")
+            Code::Blocked.err("这篇内容是加密的，不能另存成明文，所以知识库目录先停在原来的版本")
         })?,
     };
     if sha256_hex(&bytes) != note.sha256 {

@@ -101,6 +101,11 @@ pub trait Hooks {
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
     }
+    /// Landings the layout of `commit` dropped whose agent has no version Continuo writes for
+    /// now, with why. Taking them away waits for the version like writing would.
+    fn dropped(&self, _commit: &str) -> Result<BTreeMap<String, Stopped>> {
+        Ok(BTreeMap::new())
+    }
     /// Skills left out of `landings(commit)` one by one because their `SKILL.md` cannot be read.
     /// Never taken for removed: the version this machine approved stays, everything else goes on.
     fn unreadable(&self, _commit: &str) -> Result<Unreadable> {
@@ -371,8 +376,9 @@ impl Engine<'_> {
                     continue;
                 };
                 let targets = f.readers.clone();
-                let kept = package(&view.materializer(), &owned, path, targets)?;
-                if let Some(kept) = kept {
+                // What cannot be looked at, like a place behind a link the person made, says
+                // nothing here, and stops nobody else.
+                if let Ok(Some(kept)) = package(&view.materializer(), &owned, path, targets) {
                     out.entry(h.key.clone()).or_default().push(kept);
                 }
             }
@@ -457,7 +463,7 @@ impl Engine<'_> {
                     // Something that goes there without any of them, like a secret to take out.
                     if !again {
                         let target = ids.first().map_or("", String::as_str);
-                        return Err(self.host.barred(target, &o));
+                        return Err(self.host.barred(target, "", &o));
                     }
                 }
             }
@@ -585,13 +591,13 @@ impl Engine<'_> {
         let again = self.compute(&prepared.request, true, compute::Stuck::new())?;
         if again.binding.digest()? != prepared.binding {
             return Err(Code::ConfirmationStale
-                .err("the change was confirmed against an older state; preview again")
+                .err("确认以后情况又变了，请重新看一遍再确认")
                 .details(serde_json::json!({ "binding": prepared.binding })));
         }
         let needs = prepared.confirm == Confirm::Always || !again.effects.is_empty();
         if needs && proof.map(Confirmation::binding) != Some(prepared.binding.as_str()) {
             return Err(Code::NeedsLocalConfirmation
-                .err("confirm this change in the Continuo App or an interactive CLI")
+                .err("这个改动要在 Continuo App 或者命令行里当面确认")
                 .details(serde_json::json!({
                     "method": prepared.method,
                     "binding": prepared.binding,
@@ -615,7 +621,7 @@ impl Engine<'_> {
             let held = l
                 .held(key)
                 .cloned()
-                .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                .ok_or_else(|| Code::NotFound.err("这一条没有在等决定"))?;
             // Refusing what else a connection waits for leaves its code as it was refused.
             let before = l.pin(key).and_then(|p| p.code.clone());
             l.held.retain(|h| &h.key != key);
@@ -636,7 +642,7 @@ impl Engine<'_> {
         let loaded = Ledger::load(self.lock.paths(), self.writer)?;
         let mut l = loaded.ledger.clone();
         if keys.iter().any(|key| l.pin(key).is_none()) {
-            return Err(Code::NotFound.err("this entry is not pinned"));
+            return Err(Code::NotFound.err("这一条没有停在旧版本"));
         }
         l.pins.retain(|p| !keys.contains(&p.key));
         self.write_ledger(&l, &loaded.node)

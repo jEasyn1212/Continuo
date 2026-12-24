@@ -14,6 +14,7 @@ const LANDINGS: [(&str, &str, &str); 4] = [
 ];
 const LINK: &str = "它是一个链接";
 const FILE: &str = "这里应该是一个目录，现在是一个文件";
+const AWAY: &str = "这个目录现在不在";
 const CLOSED: &str = "没有权限读这个目录";
 const READ_ONLY: &str = "这个目录现在不能写";
 const TWICE: &str = "这个文件在别处还有一个硬链接";
@@ -297,6 +298,180 @@ fn a_directory_nobody_may_read_stops_only_its_own_landing() {
     }
 }
 
+/// A disk that is away, or a directory somebody moved: nothing of it was taken out by hand.
+#[test]
+fn a_directory_that_is_not_there_stops_only_its_own_landing() {
+    let lab = furnished();
+    for (stopped, at) in [
+        ("hermes", "~/.hermes"),
+        ("hermes", "~/.hermes/skills"),
+        ("codex", "~/.agents/skills"),
+        ("codex", "~/.agents"),
+        ("codex", "~/.codex"),
+    ] {
+        let here = lab.home.join(at.trim_start_matches("~/"));
+        let away = lab.home.join("away");
+        Case {
+            stopped: &[stopped],
+            place: [at, AWAY],
+            seen: &[stopped],
+            bend: &|| fs::rename(&here, &away).unwrap(),
+            mend: &|| {
+                assert!(!here.exists(), "nobody made another one there");
+                fs::rename(&away, &here).unwrap();
+            },
+        }
+        .stops_only_them(&lab);
+    }
+}
+
+/// Links into the library that are away with their directory keep the library where it is.
+/// Wherever somebody looks, it says so and names the directory, asks for nothing that cannot be
+/// decided meanwhile, and goes on with the first sync once the directory is back.
+#[test]
+fn the_library_says_which_directory_it_waits_for() {
+    let lab = furnished();
+    for (target, at) in [
+        ("claude-code", "~/.claude/skills"),
+        ("codex", "~/.agents/skills"),
+    ] {
+        println!("{at}");
+        let here = lab.home.join(at.trim_start_matches("~/"));
+        let away = lab.home.join("away");
+        fs::rename(&here, &away).unwrap();
+        let text = format!("News without {at}");
+        news(&lab, &text);
+        waits_alone(&lab, &[target], [at, AWAY]);
+        let library = || git(&lab.library(), &["rev-parse", "HEAD"]);
+        let stays = library();
+        round(&lab);
+        assert_eq!(library(), stays, "the library waits");
+
+        let whole =
+            "指向知识库的技能链接，所以知识库也先停在这台电脑确认过的版本，放回来就一起继续";
+        names(&last_error(&lab)["message"], [at, whole]);
+        for (method, meanwhile) in [
+            ("local.status", "别的内容按现在生效的显示"),
+            ("layout.list", "布局按这台电脑确认过的版本列出"),
+        ] {
+            let back = lab.ok(method, json!({}))["held_back"].clone();
+            let next = back["next"].to_string();
+            names(&back["next"], [at, whole]);
+            names(&back["next"], [meanwhile, "再同步一次就继续"]);
+            assert!(!next.contains("sync.decide"), "{method}: {next}");
+            let places = back["unreachable"].as_array().unwrap();
+            assert_eq!(places.len(), 1, "{method}: {back:#}");
+            assert_eq!(places[0]["target"], target);
+            assert_eq!(places[0]["path"], at);
+        }
+        let switch = json!({"layout": "default"});
+        let e = lab.batch("layout.preview_switch", switch).unwrap_err();
+        assert_eq!(e.code, "blocked", "{e}");
+        names(&json!(e.message), [at, "要先处理好这些位置"]);
+        let next = &e.details.as_ref().unwrap()["next"];
+        assert!(!next.to_string().contains("sync.decide"), "{next}");
+
+        fs::rename(&away, &here).unwrap();
+        round(&lab);
+        assert_ne!(library(), stays, "it goes on");
+        for method in ["local.status", "layout.list"] {
+            let answer = lab.ok(method, json!({}));
+            assert!(answer["held_back"].is_null(), "{method}: {answer:#}");
+        }
+        all_told(&lab, &text);
+    }
+}
+
+/// Two directories are away, and the library waits for the one with links into it alone: only
+/// that one is asked for, and the library goes on once it is back.
+#[test]
+fn the_library_waits_for_no_other_directory() {
+    let lab = furnished();
+    let [links, copies] = ["~/.claude/skills", "~/.hermes/skills"];
+    let here = |at: &str| lab.home.join(at.trim_start_matches("~/"));
+    let away = |at: &str| lab.home.join(at.replace(['~', '/'], "-"));
+    for at in [links, copies] {
+        fs::rename(here(at), away(at)).unwrap();
+    }
+    news(&lab, "News without two");
+    let library = || git(&lab.library(), &["rev-parse", "HEAD"]);
+    let stays = library();
+    let take = |but: &[&str]| {
+        round(&lab);
+        for item in held(&lab) {
+            if !but.iter().any(|target| item.starts_with(target)) {
+                accept(&lab, &item);
+            }
+        }
+    };
+    take(&["claude-code:", "hermes:"]);
+    round(&lab);
+    assert_eq!(library(), stays, "the library waits");
+    // The round says both.
+    for at in [links, copies] {
+        names(&last_error(&lab)["message"], [at, AWAY]);
+    }
+    let only = |said: &Value| {
+        names(said, [links, AWAY]);
+        assert!(!said.to_string().contains(".hermes"), "{said}");
+    };
+    for method in ["local.status", "layout.list"] {
+        let back = lab.ok(method, json!({}))["held_back"].clone();
+        only(&back["next"]);
+        let places = back["unreachable"].as_array().unwrap();
+        assert_eq!(places.len(), 1, "{method}: {back:#}");
+        assert_eq!(places[0]["path"], links);
+        assert_eq!(places[0]["library"], true);
+    }
+    let switch = json!({"layout": "default"});
+    let e = lab.batch("layout.preview_switch", switch).unwrap_err();
+    only(&json!(e.message));
+    let places = &e.details.unwrap()["unreachable"];
+    assert_eq!(places.as_array().unwrap().len(), 1, "{places}");
+
+    fs::rename(away(links), here(links)).unwrap();
+    take(&["hermes:"]);
+    assert_ne!(library(), stays, "it goes on without the other one");
+    assert!(lab.ok("local.status", json!({}))["held_back"].is_null());
+    fs::rename(away(copies), here(copies)).unwrap();
+    round(&lab);
+    all_told(&lab, "News without two");
+}
+
+/// What comes back is judged like anything else then: another text was written by hand, and what
+/// is missing was taken out by hand.
+#[test]
+fn what_comes_back_different_was_changed_by_hand() {
+    let lab = furnished();
+    let here = lab.home.join(".hermes/skills");
+    let away = lab.home.join("away");
+    fs::rename(&here, &away).unwrap();
+    let text = "News while it is away";
+    news(&lab, text);
+    waits_alone(&lab, &["hermes"], ["~/.hermes/skills", AWAY]);
+
+    let skill = away.join("fold/SKILL.md");
+    let mine = fs::read_to_string(&skill).unwrap() + "Mine.\n";
+    fs::write(&skill, &mine).unwrap();
+    fs::remove_dir_all(away.join("desk")).unwrap();
+    fs::rename(&away, &here).unwrap();
+    round(&lab);
+    let held = lab.ok("sync.held", json!({}))["held"].clone();
+    for item in ["hermes:skill:fold", "hermes:on_demand:desk"] {
+        let mut all = held.as_array().unwrap().iter();
+        let row = all.find(|h| h["item"] == item).expect(item);
+        assert!(row["unreachable"].is_null(), "{row}");
+        assert!(row["reasons"].to_string().contains("hand_edit"), "{row}");
+    }
+    assert!(says(&lab, ".hermes/SOUL.md", text));
+    assert_eq!(
+        fs::read_to_string(here.join("fold/SKILL.md")).unwrap(),
+        mine
+    );
+    assert!(!here.join("desk").exists());
+    assert_eq!(last_error(&lab), json!(null));
+}
+
 /// It is still read, so it only shows when something is to be written there.
 #[test]
 fn a_directory_nobody_may_write_stops_only_its_own_landing() {
@@ -496,6 +671,78 @@ fn a_landing_leaves_a_closed_directory() {
             assert_eq!(lab.ok("local.status", json!({}))["left"], json!([]));
             lab.sentinel_intact();
         }
+    }
+}
+
+/// A landing leaves the layout while what it wrote in is not there: that is the way out for who
+/// does not have it any more. What was in it stays on record, and goes when it is there again and
+/// the person says so.
+#[test]
+fn a_landing_leaves_a_directory_that_is_not_there() {
+    leaves_what_is_away(false);
+}
+
+/// The same for one that goes to another configuration root.
+#[test]
+fn a_landing_moves_from_a_directory_that_is_not_there() {
+    leaves_what_is_away(true);
+}
+
+fn leaves_what_is_away(moves: bool) {
+    for gone in [".hermes/skills", ".hermes"] {
+        println!("{gone}");
+        let lab = furnished();
+        let mut after = target("claude-code", "claude-code", ".claude");
+        after += &target("codex", "codex", ".codex");
+        if moves {
+            fs::create_dir_all(lab.home.join(".hermes-two")).unwrap();
+            fs::write(lab.home.join(".hermes-two/config.yaml"), "model: other\n").unwrap();
+            after += &(target("hermes", "hermes", ".hermes-two") + "install = \"copy\"\n");
+        }
+        layouts(&lab, "after", &after);
+        round(&lab);
+        let (here, away) = (lab.home.join(gone), lab.home.join("away"));
+        let kept = of(&lab, &["hermes"]);
+        fs::rename(&here, &away).unwrap();
+        // Hermes installs its program in there as well; this one is somewhere else.
+        let program = lab.home.join(".local/bin/hermes");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(&program, "#!/bin/sh\necho 'Hermes Agent v0.22.5'\n").unwrap();
+        mode(&lab, ".local/bin/hermes", 0o755);
+
+        let preview = lab.ok("layout.preview_switch", json!({ "layout": "after" }));
+        let params = json!({"layout": "after", "plan": preview["digest"]});
+        let done = does(&lab, "layout.select", params);
+        assert!(done["apply"]["error"].is_null(), "{done}");
+        let text = "Meanwhile";
+        news(&lab, text);
+        round(&lab);
+        accept_all(&lab);
+        round(&lab);
+        for (target, file, dir) in &LANDINGS[..1] {
+            assert!(says(&lab, file, text), "{target}");
+            assert!(says(&lab, &format!("{dir}/fold/SKILL.md"), text));
+        }
+        assert_eq!(says(&lab, ".hermes-two/SOUL.md", text), moves);
+        assert!(!here.exists());
+        let status = lab.ok("local.status", json!({}));
+        let left = status["left"].as_array().unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        names(&left[0], [here.to_str().unwrap(), "这个目录不在"]);
+        assert_eq!(last_error(&lab), json!(null));
+
+        fs::rename(&away, &here).unwrap();
+        if gone == ".hermes" {
+            same(&of(&lab, &["hermes"]), &kept);
+        }
+        round(&lab);
+        assert_eq!(held(&lab), Vec::<String>::new());
+        does(&lab, "local.apply", json!({ "target": "hermes" }));
+        assert!(!exists(&lab, ".hermes/skills/fold"));
+        assert!(!says(&lab, ".hermes/SOUL.md", "continuo:start"));
+        assert_eq!(exists(&lab, ".hermes-two/skills/fold"), moves);
+        assert_eq!(lab.ok("local.status", json!({}))["left"], json!([]));
+        lab.sentinel_intact();
     }
 }
 

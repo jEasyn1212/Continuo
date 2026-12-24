@@ -99,18 +99,9 @@ pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
     )?;
     let mut out = json!({"layouts": layouts});
     if let Some(back) = held_back {
-        let items = back.ledger.waiting(None);
         let links = leaving::holding(ctx.env, &back)?;
-        out["held_back"] = json!({
-            "items": items,
-            "next": format!("layouts are listed as this machine approved them; before switching, {}", back.ledger.settle(None)),
-        });
-        if !links.is_empty() {
-            out["held_back"]["links"] = json!(links);
-            if items.is_empty() {
-                out["held_back"]["next"] = json!(leaving::BY_LINKS);
-            }
-        }
+        let meanwhile = "在那以前，布局按这台电脑确认过的版本列出，暂时不能换";
+        out["held_back"] = back.told(ctx.env, &links, meanwhile);
     }
     Ok(out)
 }
@@ -356,16 +347,13 @@ pub(super) fn encrypt_commit(
     let failed = |e: &crate::Error| json!({ "error": e });
     let round = round.and_then(|round| round);
     out["apply"] = round.map_or_else(|e| failed(&e), |mut round| round["apply"].take());
-    let why = match out["apply"]["error"]["message"].as_str() {
-        None => {
-            let ledger = effective_ops::ledger(ctx.env)?;
-            let moved = ledger.checkout.as_ref() == Some(&commit);
-            (!moved).then(|| "还有改动在等你决定".to_owned())
-        }
-        Some(why) => Some(why.to_owned()),
+    let error = out["apply"]["error"]["message"].as_str();
+    let moved = match error {
+        None => effective_ops::ledger(ctx.env)?.checkout.as_ref() == Some(&commit),
+        Some(_) => false,
     };
-    if let Some(why) = why.filter(|_| out["notice"] == encrypt::preview(false)) {
-        out["notice"] = json!(encrypt::left_behind(&why));
+    if !moved && out["notice"] == encrypt::preview(false) {
+        out["notice"] = json!(encrypt::left_behind(error));
     }
     Ok(out)
 }

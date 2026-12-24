@@ -93,7 +93,14 @@ struct Checked<T> {
 }
 
 fn damaged() -> crate::Error {
-    Code::Io.err("the switch journal is incomplete or damaged; keep it and resolve by hand")
+    Code::Io.err("上一次写入的记录不完整或者坏了，请留着它，手工处理")
+}
+
+/// A receipt that cannot be read, by name: it is put right, or put back, by hand.
+fn unreadable(name: &str) -> crate::Error {
+    Code::Io.err(format!(
+        "切换回执「{name}」不完整或已损坏。先别删，把完好的那一份放回去就能继续"
+    ))
 }
 
 fn temp_name() -> String {
@@ -147,7 +154,7 @@ impl Writer {
             return Err(Code::Internal.err("invalid switch journal ID"));
         }
         if self.switch_pending()?.is_some() {
-            return Err(Code::JournalPending.err("an earlier apply round is still pending"));
+            return Err(Code::JournalPending.err(super::UNFINISHED));
         }
         self.checkpoint("switch", "begin")?;
         nodes::private_dir(&self.dir)?;
@@ -175,7 +182,7 @@ impl Writer {
             return Err(Code::PlanChanged.err("the pending switch journal changed"));
         }
         let name = format!("{RECEIPT_PREFIX}{}.json", switch.id);
-        let receipt = match self.read_checked::<SwitchReceipt>(&name)? {
+        let receipt = match self.switch_receipt(&switch.id)? {
             Some(existing) if existing.switch == *switch && existing.outcome == outcome => existing,
             Some(_) => return Err(damaged()),
             None => {
@@ -208,6 +215,20 @@ impl Writer {
         Ok(receipt)
     }
 
+    /// The receipt of the round `id`, whatever became of the receipts of others.
+    pub fn switch_receipt(&self, id: &str) -> Result<Option<SwitchReceipt>> {
+        let name = format!("{RECEIPT_PREFIX}{id}.json");
+        if !valid_id(id) {
+            return Err(unreadable(&name));
+        }
+        let receipt: Option<SwitchReceipt> =
+            self.read_checked(&name).map_err(|_| unreadable(&name))?;
+        match receipt {
+            Some(receipt) if receipt.switch.id != id => Err(unreadable(&name)),
+            receipt => Ok(receipt),
+        }
+    }
+
     /// Completed and rolled-back rounds, oldest first.
     pub fn switch_receipts(&self) -> Result<Vec<SwitchReceipt>> {
         let mut out = Vec::new();
@@ -217,14 +238,7 @@ impl Writer {
                 .strip_prefix(RECEIPT_PREFIX)
                 .and_then(|n| n.strip_suffix(".json"))
             {
-                if !valid_id(id) {
-                    return Err(damaged());
-                }
-                let receipt: SwitchReceipt = self.read_checked(name)?.ok_or_else(damaged)?;
-                if receipt.switch.id != id {
-                    return Err(damaged());
-                }
-                out.push(receipt);
+                out.push(self.switch_receipt(id)?.ok_or_else(|| unreadable(name))?);
             }
         }
         out.sort_by(|a, b| (a.at, &a.switch.id).cmp(&(b.at, &b.switch.id)));

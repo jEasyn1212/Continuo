@@ -101,8 +101,7 @@ pub(super) fn check(
             conflicts.push(PlanConflict::InstallMode {
                 path: op.path().to_path_buf(),
                 targets: against.into_iter().collect(),
-                detail: "targets disagree on symlink vs copy install mode for this shared resource"
-                    .into(),
+                detail: "几个落点共用这个位置，一个要软链，一个要副本，要先选同一种装法".into(),
             });
         }
     }
@@ -110,9 +109,9 @@ pub(super) fn check(
         return Ok(());
     }
     Err(Code::Blocked
-        .err("another target installs this in another way; nothing will be written")
+        .err("另一个落点用别的装法装了它，什么都没写")
         .details(json!({
             "conflicts": conflicts,
-            "next": "choose one way to install skills for all of these targets, then try again",
+            "next": "给这几个落点选同一种技能装法，再试一次",
         })))
 }

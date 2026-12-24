@@ -7,12 +7,16 @@
 //! 4. `Confirm::Always` operations from callers that cannot confirm → `needs_local_confirmation`;
 //! 5. no registered handler → `not_implemented`;
 //! 6. read handlers run. Mutating handlers `prepare` (no side effects) and `authorize` decides
-//!    from the real plan; then the service takes the one `TxLock`, recovers any unfinished
-//!    writer or Git transaction, asks the agents once more whether they still have the versions
-//!    the plan was made for (each was asked only once until then, see `adapter::host::probes`),
-//!    runs `prepare` again under the lock and requires the same binding and effects
+//!    from the real plan; then the service asks the agents once more whether they still have the
+//!    versions the plan was made for (each was asked only once until then, see
+//!    `adapter::host::probes`), takes the one `TxLock`, makes sure that the programs that
+//!    answered are still there, recovers any unfinished writer or Git transaction, runs
+//!    `prepare` again under the lock and requires the same binding and effects
 //!    (`confirmation_stale` when a confirmation was given, `plan_changed` otherwise), and only
 //!    then calls `commit` with the lock and the confirmation proof.
+//!
+//! No agent is ever waited for while the `TxLock` is held: what needs a version nobody asked
+//! for yet gives the lock back, asks and starts over (`asked_first`).
 //!
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
 mod adapter_ops;
@@ -60,8 +64,9 @@ use crate::{Error, Result};
 use serde_json::{json, Value};
 use std::{
     any::Any,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -209,8 +214,10 @@ impl ServiceEnv {
             Some(HandlerKind::Read) => Want::Known { recent: self.page },
             _ => Want::Fresh,
         };
+        // A plain read holds no lock and may wait where it is.
+        let ahead = !matches!(handlers::handler(method), Some(Handler::Read(_)));
         Self {
-            probes: self.probes.next_operation(want),
+            probes: self.probes.next_operation(want, ahead),
             ..self.clone()
         }
     }
@@ -452,14 +459,16 @@ impl Service {
                     return read(&ctx, &params);
                 }
                 // Everything is read under the lock, never a part of it before waiting.
-                let lock = env.lock()?;
-                read(
-                    &Ctx {
-                        lock: Some(&lock),
-                        ..ctx
-                    },
-                    &params,
-                )
+                asked_first(env, || {
+                    let lock = env.lock()?;
+                    read(
+                        &Ctx {
+                            lock: Some(&lock),
+                            ..ctx
+                        },
+                        &params,
+                    )
+                })
             }
             Handler::Join if op.method == "repo.join" && op.confirm == Confirm::Always => {
                 sync_ops::join(&ctx, &params)
@@ -503,6 +512,91 @@ fn excludes_rounds(op: &Operation) -> bool {
         || op.method == "device.confirm_recipient"
 }
 
+/// Operations that end in a round over every landing of this machine, also those their own plan
+/// says nothing about.
+fn ends_in_round(op: &Operation, params: &Value) -> bool {
+    match op.method {
+        "local.reclaim" => params["action"] == "reclaim",
+        "import.batch_commit"
+        | "import.commit"
+        | "layout.select"
+        | "layout.set_vars"
+        | "library.delete"
+        | "library.encrypt"
+        | "library.rename_id"
+        | "library.write"
+        | "local.takeover_revert"
+        | "sync.resolve"
+        | "sync.unpin"
+        | "vendor.update" => true,
+        _ => false,
+    }
+}
+
+/// What `look` finds under the lock, once it needs no version of an agent that was not asked
+/// yet: until then the lock is given back, the agents are asked and it looks again. It must be
+/// free of side effects besides recovery.
+fn asked_first<T>(env: &ServiceEnv, mut look: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        let seen = look();
+        let needed = env.probes().needed();
+        if needed.is_empty() {
+            return seen;
+        }
+        // Whatever it holds, the lock included.
+        drop(seen);
+        env.probes().ask_anew(&needed, env.guard())?;
+        super::secrets::grants::refresh();
+    }
+}
+
+/// The lock to write under. The agents are asked again before it (`Probes::settle`), and under
+/// it nothing is started any more: only the programs that answered are compared with what is
+/// there now. One that was replaced in between is asked once more, without the lock; when that
+/// happens again, nothing is written for it. The result says whether an agent the plan was made
+/// for does not answer any more.
+fn lock_to_write(
+    ctx: &Ctx,
+    params: &Value,
+    confirmed: bool,
+    changed: Code,
+) -> Result<(TxLock, bool)> {
+    let (env, probes) = (ctx.env, ctx.env.probes());
+    let also = match ends_in_round(ctx.op, params) {
+        true => effective_ops::agents(env),
+        false => BTreeSet::new(),
+    };
+    let round = match excludes_rounds(ctx.op) {
+        true => Some(Arc::new(env.round()?)),
+        false => None,
+    };
+    let lock = || -> Result<TxLock> {
+        let lock = env.lock()?;
+        Ok(match &round {
+            Some(round) => lock.with_round(round.clone()),
+            None => lock,
+        })
+    };
+    let settle = || probes.settle(env.guard(), confirmed, changed, &also);
+    let mut silenced = settle()?;
+    let held = lock()?;
+    if probes.replaced(env.guard()).is_empty() {
+        return Ok((held, silenced));
+    }
+    drop(held);
+    silenced |= settle()?;
+    let held = lock()?;
+    let replaced = probes.replaced(env.guard());
+    if !replaced.is_empty() {
+        probes.give_up(replaced);
+        if confirmed {
+            return Err(probes.no_answer());
+        }
+        silenced = true;
+    }
+    Ok((held, silenced))
+}
+
 /// Prepare, confirm, ask for what has to be typed, then prepare again under the lock and commit.
 fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     let Change {
@@ -516,25 +610,28 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // An interrupted transaction is finished (or reported) before anything is
     // planned, so no plan is ever judged against half-written bytes. Nothing is
     // created on a machine without local state.
-    let early = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
-        let lock = env.lock_for(op)?;
-        let report = interrupted::settle(ctx, params, &lock)?;
-        Some((lock, report))
-    } else {
-        None
-    };
-    let prepared = prepare(
-        &Ctx {
-            lock: early.as_ref().map(|(lock, _)| lock),
-            ..*ctx
-        },
-        params,
-    )?;
-    // Never held while a person reads and answers the confirmation.
-    let early = early.map(|(lock, report)| {
-        drop(lock);
-        report
-    });
+    // The lock is never held while a person reads and answers the confirmation, or while an
+    // agent is asked for its version.
+    let mut early: Option<RecoveryReport> = None;
+    let prepared = asked_first(env, || {
+        let lock = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
+            let lock = env.lock_for(op)?;
+            let report = interrupted::settle(ctx, params, &lock)?;
+            if report.action != Recovery::None {
+                early = Some(report);
+            }
+            Some(lock)
+        } else {
+            None
+        };
+        prepare(
+            &Ctx {
+                lock: lock.as_ref(),
+                ..*ctx
+            },
+            params,
+        )
+    })?;
     let (effects, summary) = readable(env.home(), &prepared.effects, &prepared.summary);
     let confirmation: Option<Confirmation> = authorize_with(
         op.confirm,
@@ -552,13 +649,6 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // waits for a person. Checked again below like the confirmation itself.
     let typed = ask.map(|ask| ask(ctx, &prepared)).transpose()?;
     caller.cancel().check()?;
-    let lock = env.lock_for(op)?;
-    let mut writer = interrupted::settle(ctx, params, &lock)?;
-    if writer.action == Recovery::None {
-        if let Some(early) = early.filter(|r| r.action != Recovery::None) {
-            writer = early;
-        }
-    }
     // What refuses the plan after this point also throws away what was typed for it.
     let discarded = |e: Error| match (&typed, e.details.clone()) {
         (None, _) => e,
@@ -574,10 +664,17 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         true => Code::ConfirmationStale,
         false => Code::PlanChanged,
     };
-    let silenced = env
-        .probes()
-        .settle(env.guard(), confirmation.is_some(), changed)
-        .map_err(discarded)?;
+    let (lock, silenced) =
+        lock_to_write(ctx, params, confirmation.is_some(), changed).map_err(|e| {
+            match changed.is(&e) || Code::ProbeFailed.is(&e) {
+                true => discarded(e),
+                false => e,
+            }
+        })?;
+    let mut writer = interrupted::settle(ctx, params, &lock)?;
+    if let (Recovery::None, Some(early)) = (&writer.action, early) {
+        writer = early;
+    }
     let again = prepare(
         &Ctx {
             lock: Some(&lock),
@@ -587,17 +684,19 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         params,
     )
     // A release that could be confirmed and cannot be made now is a changed one too.
-    .map_err(|e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
-        true => changed.err("what this release depends on changed after it was confirmed; nothing was written, preview it again"),
-        false => e,
-    })?;
+    .map_err(
+        |e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
+            true => changed.err("确认以后，这次放行依据的内容又变了，什么都没写，请重新预览"),
+            false => e,
+        },
+    )?;
     if again.binding != prepared.binding || again.effects != prepared.effects {
         let message = if typed.is_some() {
-            "the plan changed while something was being typed; what was typed is discarded"
+            "输入的时候情况变了，刚才输入的内容没有保存，请重新来一次"
         } else if confirmation.is_some() {
-            "the plan changed after it was confirmed; preview again"
+            "确认以后情况又变了，请重新看一遍再确认"
         } else {
-            "the plan changed while waiting; preview again"
+            "等待的时候情况变了，请重新来一次"
         };
         return Err(discarded(match silenced {
             true => env.probes().no_answer(),
@@ -718,7 +817,6 @@ fn end_each(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
         }
     };
     if let Recovery::Blocked { paths: blocked } = &writer.action {
-        let shown = |paths: &[PathBuf]| shortened(env.home(), json!(paths));
         let before: Vec<Value> = (Writer::new(paths).earlier(blocked)?.into_iter())
             .map(|e| {
                 let mut row = json!({"path": below_home(env.home(), &e.path), "was": e.was});
@@ -733,26 +831,23 @@ fn end_each(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
             .collect();
         let way = interrupted::way_out(env, lock)?;
         let mut next = format!(
-            "each listed file was changed after the interrupted write, or it is not known that it \
-             was not. {way} on this machine leaves them as they are and takes the rest of that \
-             write back. Or keep a copy of what you want of each, then make it what it was before \
-             that write, with the same permissions; no other content will do. `before` says what \
-             that was: `nothing` means move away what is there now; of a `file` the `backup` holds \
-             the bytes as base64 in `data.content`, of a `link` where it led in `data.target`. \
-             Then run the command again; nothing else is changed until then"
+            "两种办法。一是在这台电脑上处理这次中断的写入（命令行是 {way}）：这些文件留着现在的样子，那次写入的其余部分退回去。二是先另存你要的内容，再把它们改回那次写入以前的样子，权限也要一样，别的内容不行，然后再试一次。`before` 里写着以前是什么：`nothing` 是原来没有，把现在的挪走；`file` 的内容在 `backup` 的 `data.content` 里（base64），`link` 原来指到哪里在 `data.target` 里。在那以前什么都不会再写"
         );
         let mut details = json!({
             "journal": writer.journal,
-            "paths": shown(blocked),
+            "paths": shown(env, blocked),
             "moved": [],
             "before": before,
         });
         if let Some(how) = not_in_place(env, &mut details)? {
-            next = format!("{how}. For the rest, {next}");
+            next = format!("{how}。别的文件：{next}");
         }
         details["next"] = json!(next);
         return Err(Code::JournalPending
-            .err("an interrupted write left files in an unknown state; resolve them first")
+            .err(format!(
+                "上一次写入中途停了，后来 {} 又被改过，分不清该写完还是退回",
+                shown(env, blocked).join("、")
+            ))
             .details(details));
     }
     if paths.git_state().exists() {
@@ -778,21 +873,25 @@ fn not_in_place(env: &ServiceEnv, details: &mut Value) -> Result<Option<String>>
     if moved.is_empty() {
         return Ok(None);
     }
-    details["moved"] = shortened(env.home(), json!(moved));
-    let mut how = "the directories in `moved` are not the ones the interrupted write was made in: \
-                   they were moved, replaced or removed meanwhile, and what is in them cannot be \
-                   confirmed. Move the original ones back to their place, then run sync.run. When \
-                   one is gone for good, local.recover (for a takeover local.takeover_revert) on \
-                   this machine leaves it alone and takes the rest back"
-        .to_owned();
+    let moved = shown(env, &moved);
+    details["moved"] = json!(moved);
+    let mut how = format!(
+        "{} 不是写入时的那个目录：它被挪走、换掉或者删掉了，里面有什么没法确认。先把原来的目录放回原处，再同步一次（sync.run）。再也找不回来的，在这台电脑上处理这次中断的写入（命令行是 local.recover，接管的是 local.takeover_revert），那个目录不动，其余的退回去",
+        moved.join("、")
+    );
     if let Some(file) = writer.places_file()? {
         details["aside"] = json!(below_home(env.home(), &file));
         how.push_str(
-            "; or move the file `aside` out of its directory and run sync.run: it then goes by \
-             what is at each path now, and names what else has to be put back",
+            "；也可以把 `aside` 这个文件挪到别的目录，再同步一次：那样只看每个位置现在的内容，再告诉你还有哪些要放回去",
         );
     }
     Ok(Some(how))
+}
+
+/// Paths as a person reads them.
+fn shown(env: &ServiceEnv, paths: &[PathBuf]) -> Vec<String> {
+    let show = |path: &PathBuf| below_home(env.home(), path);
+    paths.iter().map(show).collect()
 }
 
 fn below_home(home: &Path, path: &Path) -> String {
@@ -837,10 +936,7 @@ fn left_open(env: &ServiceEnv, error: Error) -> Error {
         Some(how) => json!(how),
         None if details["next"].is_string() => details["next"].clone(),
         None => json!(
-            "run sync.run: it finishes the interrupted write or takes it back before anything \
-             else. When it cannot, first undo what keeps the files in `paths` from going back: \
-             missing permissions or a locked file. Files changed since stay as they are with \
-             local.recover, or local.takeover_revert when it was a takeover"
+            "再同步一次（sync.run）：先把中断的写入做完或者退回。还是不行，就先解决 `paths` 里的文件为什么退不回去：没有权限，或者被锁定了。后来改过的文件可以留着现在的样子（命令行是 local.recover，接管的是 local.takeover_revert）"
         ),
     };
     Code::JournalPending
@@ -875,9 +971,8 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Err
         let report = end_writes(env, lock)?;
         let finished = match switch {
             Some(switch) => writer
-                .switch_receipts()?
-                .iter()
-                .any(|r| r.switch.id == switch.id && r.outcome == SwitchOutcome::Completed),
+                .switch_receipt(&switch.id)?
+                .is_some_and(|r| r.outcome == SwitchOutcome::Completed),
             None => matches!(report.action, Recovery::Completed { .. }),
         };
         Ok((finished, report.kept))
@@ -890,15 +985,15 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Err
         Ok((false, kept)) => {
             details["rolled_back"] = json!(true);
             if kept.is_empty() {
-                "writing stopped halfway and everything is back as it was"
+                "写到一半停了，所有文件都退回了原样"
             } else {
                 details["kept"] = shortened(env.home(), json!(kept));
-                "writing stopped halfway; what was written is back as it was, and what somebody else changed meanwhile was kept"
+                "写到一半停了，写了的都退回了原样，别处后来改过的留着没动"
             }
         }
         Ok((true, _)) => {
             details["finished"] = json!(true);
-            "writing was interrupted and has been finished; read the state again before trying once more"
+            "写到一半停了，后来已经写完；先重新看一下状态，再决定要不要重试"
         }
         Err(stuck) => {
             let mut details = stuck.details.unwrap_or_else(|| json!({}));
@@ -909,7 +1004,7 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Err
             return open;
         }
     };
-    Error::new(&cause.code, format!("{said}: {}", cause.message)).details(details)
+    Error::new(&cause.code, format!("{said}：{}", cause.message)).details(details)
 }
 
 fn permitted(op: &Operation, caller: &Caller) -> bool {

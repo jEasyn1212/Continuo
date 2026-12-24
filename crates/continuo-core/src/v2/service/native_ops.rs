@@ -27,7 +27,7 @@ use crate::{
             onlookers::{alters, effect, Ahead, Onlooker, Told},
             planner::{
                 self,
-                retire::{retire, Retired},
+                retire::{retire, Retired, Users},
             },
             transforms::{self, swap},
         },
@@ -142,12 +142,15 @@ fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<Source> {
     let expansion = approved.expansion(ctx.env, &view)?;
     if let Some(id) = text(params, "target").filter(|id| expansion.get(id).is_none()) {
         let ledger = effective_ops::ledger(ctx.env)?;
-        if ledger.landings.contains_key(id) {
+        if let Some(landing) = ledger.landings.get(id) {
+            if let Some(stopped) = targets::stopped(ctx.env, &landing.instance) {
+                return Err(ctx.env.adapters().refusal(&stopped));
+            }
             return Err(Code::Blocked
-                .err("the layout no longer has this target; that it leaves waits for a decision on this machine")
+                .err("布局里已经没有这个落点，把它移出去还在等你决定")
                 .details(json!({
                     "items": ledger.waiting(Some(id)),
-                    "next": "run sync.run, then accept the change with sync.decide",
+                    "next": "先运行一次同步（sync.run），再接受那个改动（sync.decide）",
                 })));
         }
     }
@@ -185,7 +188,7 @@ fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Re
                 [only] => (*only).clone(),
                 _ => {
                     return Err(Code::InvalidParams
-                        .err("this machine has several targets; pass target")
+                        .err("这台电脑上有好几个落点，请指明是哪一个（target）")
                         .details(json!({"targets": ids})))
                 }
             }
@@ -239,13 +242,11 @@ fn refuse_waiting(ctx: &Ctx, ledger: &Ledger, target: &str) -> Result<()> {
     let next = match changes.is_empty() {
         true => ledger.settle(Some(target)),
         false => {
-            "one change of library code stopped what `code_changes` lists, here and in other \
-             targets: accept or revoke all of it at once with sync.decide and those `items`. \
-             Decide the rest one by one (sync.held, sync.decide)"
+            "`code_changes` 里是同一处代码改动停下的，别的落点也有：带上那些 `items` 一次接受或拒绝（sync.decide）；其余的先看等着决定的改动（sync.held），逐条决定"
         }
     };
     Err(Code::Blocked
-        .err("changes for this target wait for a decision on this machine; nothing is written")
+        .err("这个落点还有改动在等你决定，什么都没写")
         .details(json!({ "items": waiting, "code_changes": changes, "next": next })))
 }
 
@@ -289,7 +290,7 @@ fn recorded(
     // A connection that leaves takes the record of its installed credential with it, unless the
     // credential stays behind in what a person edited.
     let host = ctx.env.adapters();
-    let released = grants::Released::new(&loaded.ledger, &host, paths);
+    let released = grants::Released::new(&loaded.ledger, &host, paths, Some(ctx.env));
     let read = |path: &Path| verify::read_node(ctx.env.guard(), path);
     let stays = effective::items(&resolved.target);
     for id in replaced.iter().chain([&resolved.target.id]) {
@@ -409,7 +410,7 @@ fn bind_skill_dirs(
                         .details(json!({"mcp": m.id, "skill": id}));
                 }
                 Code::Blocked
-                    .err("a connection names a skill this target does not install; nothing is written")
+                    .err("有个连接要用的技能没有装给这个落点，什么都没写")
                     .details(json!({"mcp": m.id, "skill": id}))
             })?;
             list.push(effective::Bound {
@@ -475,7 +476,7 @@ fn check_readable(changes: &Changeset) -> Result<()> {
         if let Some(NodeState::File { content, .. }) = &c.after {
             if content.len() as u64 > ScopedView::DEFAULT_LIMIT {
                 return Err(Code::TooLarge
-                    .err("the rendered file would be larger than this machine reads back; nothing was written")
+                    .err("写出来的文件太大，写完就读不回来核对，所以什么都没写")
                     .details(json!({"limit": ScopedView::DEFAULT_LIMIT, "size": content.len()})));
             }
         }
@@ -625,7 +626,7 @@ fn materialize(
             .map(|d| serde_json::json!({"item": d.item, "reason": d.reason}))
             .collect();
         return Err(Code::Blocked
-            .err("the plan contains a blocked item; nothing will be written")
+            .err("有内容这个 agent 用不了，什么都没写")
             .details(serde_json::json!({"blocked": items})));
     }
     let scope = rendered.scope;
@@ -644,13 +645,15 @@ fn materialize(
     // What this landing left before and is gone since is no edit of anything, and what is there
     // as it left it is its own.
     let host = env.adapters();
+    let mut mine = Users::default();
+    mine.add(&target.id, Some(&rendered_plan), &shown.skills);
     let forgotten = left::forget(
         ledger,
         &mut owned,
         &host,
         Some(&target.id),
         |place| targets::judged(env, place),
-        |_| true,
+        |id, (path, locator)| mine.renders(id, path, locator),
     );
     let Applying { users, replaced } = leaving::applying(
         ctx,
@@ -674,7 +677,7 @@ fn materialize(
     let blocking = swap::complete(&mut changes, &view.materializer(), &owned)?;
     if !blocking.is_empty() {
         return Err(Code::ExternalChange
-            .err("a directory a link would replace holds files Continuo did not write or that changed since; nothing was written")
+            .err("要换成链接的目录里，有不是 Continuo 写的文件，或者写完又被改过，所以什么都没写")
             .details(json!({ "paths": blocking })));
     }
     check_nodes(ctx, &changes)?;
@@ -683,8 +686,10 @@ fn materialize(
     // machine is never overwritten.
     let guard = env.guard();
     let read = |path: &Path| verify::read_node(guard, path);
-    transforms::check_owned(&plan, &changes, &owned)
-        .map_err(|e| grants::Released::new(ledger, &host, env.paths()).edited(&owned, &read, e))?;
+    transforms::check_owned(&plan, &changes, &owned).map_err(|e| {
+        let e = ledger.renamed(&host, [(&target.id, &resolved.instance)], e);
+        grants::Released::new(ledger, &host, env.paths(), Some(env)).edited(&owned, &read, e)
+    })?;
     let installs = installs::shared(&target.id, &plan, &changes, &users);
     keep_readers(&mut changes, &owned, &replaced);
     let keep = keeping(env, ledger, &owned, &host, &read, |there| {
@@ -764,7 +769,7 @@ fn keeping<'a>(
         .collect();
     then(&mut there);
     grants::Keep {
-        released: grants::Released::new(live, host, env.paths()),
+        released: grants::Released::new(live, host, env.paths(), Some(env)),
         owned,
         readers: grants::Readers::new(host, there),
         pins: live.pins.iter().map(|p| p.key.clone()).collect(),
@@ -973,7 +978,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     resolved.keep(&ledger, given_back);
     if held_back && standing != Standing::Open {
         let waiting = targets::Live::load(env)?.map(|live| live.back.refusal(env));
-        return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("preview again")));
+        return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("情况变了，请重新预览")));
     }
     // Before anything about entries that wait: they wait for the agent then, not for a decision.
     // A held-back landing has the version on record, not the one the agent has now.
@@ -1038,7 +1043,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let host = env.adapters();
     let its = |(c, _): &(&FileChange, _)| !read_by(c, &owned).is_empty();
     if let Some((_, o)) = host.unwritable(&changes).into_iter().find(its) {
-        return Err(host.barred(&target.id, &o));
+        return Err(host.barred(&target.id, &target.agent, &o));
     }
     installs::check(
         ctx,
@@ -1148,11 +1153,13 @@ pub(super) fn plan(ctx: &Ctx, params: &Value) -> Result<Value> {
     let ledger = effective_ops::ledger(ctx.env)?;
     if !ledger.released.is_empty() {
         let releases = Releases::load(ctx.env, &ledger)?;
-        for (entry, words) in releases.steps(&ledger, &planned.resolved.target.id) {
+        let target = &planned.resolved.target.id;
+        let steps = releases.steps(&ledger, target);
+        for (entry, words) in steps.union(&releases.behind(target)) {
             // What this takes back itself says what comes after it.
             let said = format!("连接「{entry}」");
             if !planned.withdrawn.iter().any(|step| step.contains(&said)) {
-                preview.manual_steps.push(words.to_owned());
+                preview.manual_steps.push((*words).to_owned());
             }
         }
     }
@@ -1197,7 +1204,7 @@ fn summary_lines(first: &str, files: &[FileSummary]) -> Vec<String> {
 /// The plan is the one the caller was shown, if it says which.
 fn check_shown(params: &Value, preview: &PlanPreview) -> Result<()> {
     if text(params, "plan").is_some_and(|p| p != preview.binding) {
-        return Err(Code::PlanChanged.err("the plan changed since it was previewed; preview again"));
+        return Err(Code::PlanChanged.err("预览以后情况又变了，请重新预览"));
     }
     Ok(())
 }
@@ -1234,7 +1241,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         // A skills directory that became another one since the person confirmed.
         match targets::unplaced(&e).filter(|_| ctx.confirmed.is_some()) {
             Some(_) => Code::PlanChanged
-                .err("a skills directory changed since this was confirmed; nothing was written")
+                .err("确认以后技能目录又变了，什么都没写")
                 .details(e.details.unwrap_or_default()),
             None => e,
         }
@@ -1369,9 +1376,7 @@ fn rebased_ledger(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Option<Option<
     }
     let wrote = ledger_after(writer, &receipts, at, &path, &loaded.node)?;
     if wrote.as_ref().map(NodeState::sha256) != entry.after {
-        return Err(Code::ExternalChange.err(
-            "the effective ledger history does not match this apply; nothing was rolled back",
-        ));
+        return Err(Code::ExternalChange.err("这台电脑的生效记录和那次应用对不上，什么都没退回"));
     }
     let before = Ledger::parse(&writer.backed_up(id, &path)?)?;
     let after = Ledger::parse(&wrote)?;
@@ -1460,15 +1465,14 @@ fn latest_rollbackable(
     candidates(receipts, repo, config)
         .find(|r| target.is_none_or(|t| reads(r, t)))
         .map(|r| r.id.clone())
-        .ok_or_else(|| Code::NotFound.err("nothing to roll back"))
+        .ok_or_else(|| Code::NotFound.err("没有可以退回的写入"))
 }
 
 /// A C4 round's receipt is undone as its apply record (`sync.undo_apply`): restoring its bytes
 /// here would bypass the record and the pins, and move the ledger back with them.
 fn undo_round(ctx: &Ctx, record: &str) -> Result<Prepared> {
     if record.is_empty() {
-        return Err(Code::NotFound
-            .err("that receipt is a sync round that applied no entries; nothing to undo"));
+        return Err(Code::NotFound.err("那次同步没有应用任何内容，没有可以撤销的"));
     }
     effective_ops::undo_record(ctx, record)
 }
@@ -1525,18 +1529,16 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
                 }
             }
         }
-        return Err(Code::NotFound.err("nothing to roll back"));
+        return Err(Code::NotFound.err("没有可以退回的写入"));
     };
     // A named receipt must belong wholly to the named target.
     let named = receipts.iter().find(|r| r.id == id);
     if let Some(r) = named {
         if touches_library(r, &repo) {
-            return Err(Code::NotFound
-                .err("that receipt belongs to the library, not to an agent's native files"));
+            return Err(Code::NotFound.err("那次写的是知识库，不是 agent 的文件"));
         }
         if internal(r, &config) {
-            return Err(Code::NotFound
-                .err("that receipt is Continuo's own bookkeeping, not an agent's files"));
+            return Err(Code::NotFound.err("那次写的是 Continuo 自己的记录，不是 agent 的文件"));
         }
         if r.tightens {
             return Err(
@@ -1551,9 +1553,7 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
                 })
             }
             Some(SwitchOwner::Takeover) => {
-                return Err(Code::NotFound.err(
-                    "that receipt is a takeover; revert the whole batch with local.takeover_revert",
-                ))
+                return Err(Code::NotFound.err("那次是接管，要整批退回（local.takeover_revert）"))
             }
             None => {}
         }
@@ -1569,7 +1569,7 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
             readers.peek().is_some() && readers.all(|reader| reader == t)
         });
         if !owned {
-            return Err(Code::NotFound.err("that receipt does not belong to that target"));
+            return Err(Code::NotFound.err("那次写入不全是这个落点的"));
         }
     }
     Ok(Chosen::Receipt(id.to_owned()))
@@ -1660,7 +1660,7 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     let at = receipts
         .iter()
         .position(|r| r.id == id)
-        .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
+        .ok_or_else(|| Code::NotFound.err("找不到那次写入的记录"))?;
     let path = effective::ledger_path(ctx.env.paths());
     let now = Ledger::load(ctx.env.paths(), writer)?;
     let after = match changes.changes.iter().find(|c| c.path == path) {
@@ -1687,6 +1687,7 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     keep.strangers(&mut settled.changes, &mut kept)?;
     keep.restored(&after, &mut settled.changes, &mut kept)?;
     kept.all_written()?;
+    keep.tell(&settled.changes, &mut kept);
     settled.stays.extend(kept.steps());
     // Something of a landing that leaves with this may stay.
     let leaves = |id: &String, l: &effective::Landing| {
@@ -1749,7 +1750,7 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
         && next.landings == now.ledger.landings
         && (&next.started, &next.resumed) == (&now.ledger.started, &now.ledger.resumed)
     {
-        return Err(Code::NotFound.err("nothing to roll back"));
+        return Err(Code::NotFound.err("没有可以退回的写入"));
     }
     code_is_there(ctx, &owned, &now.ledger, &next)?;
     let readers = || {
@@ -1967,9 +1968,7 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     };
     let binding = prepared.binding.digest()?;
     if text(params, "plan").is_some_and(|p| p != binding) {
-        return Err(
-            Code::PlanChanged.err("the rollback changed since it was previewed; preview again")
-        );
+        return Err(Code::PlanChanged.err("预览以后情况又变了，请重新预览"));
     }
     Ok(prepared)
 }
@@ -2165,7 +2164,7 @@ pub(super) fn rollback_commit(
     }
     let plan: WritePlan = downcast(prepared)?;
     let receipt = write(ctx, &tx.lock, &plan.changes)?
-        .ok_or_else(|| Code::Internal.err("the rollback wrote nothing"))?;
+        .ok_or_else(|| Code::Internal.err("这次退回没有写任何内容"))?;
     let config = ctx.env.paths().config_dir();
     Ok(serde_json::to_value(Rollback {
         writes: receipt
