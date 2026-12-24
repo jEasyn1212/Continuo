@@ -451,6 +451,37 @@ fn an_undone_change_of_address_follows_again_first() {
     desk.settled(&["hermes-work"]);
 }
 
+/// The person has the value where nothing says it is a secret: it could not be told apart later,
+/// and they are told where it is.
+#[test]
+fn a_value_in_plain_sight_is_told_before_a_release() {
+    let desk = solo();
+    let path = desk.d.home.join(CONFIG);
+    let text = desk.text(CONFIG);
+    let own = format!(
+        "{text}\n[mcp_servers.own]\nurl = \"https://own.paper.invalid\"\n\n[mcp_servers.own.http_headers]\nX = \"{PRIVATE}\"\n"
+    );
+    fs::write(&path, &own).unwrap();
+    let e = desk.grant("codex/work", "press").unwrap_err();
+    assert_eq!(e.code, "blocked", "{e}");
+    let at = line(&own, PRIVATE);
+    says(&e.message, &[CONFIG, &format!("第 {at} 行"), "再试一次"]);
+    assert_eq!(e.details.unwrap()["lines"], json!([at]));
+    assert_eq!(desk.text(CONFIG), own);
+    // Where a secret is expected it is known, and stays the person's.
+    let known = own.replace("X = ", "X-Token = ");
+    fs::write(&path, &known).unwrap();
+    desk.release("codex/work", "press");
+    let mine = format!("第 {} 行", line(&desk.text(CONFIG), "X-Token"));
+    let params = json!({"target": "codex/work", "id": desk.press});
+    desk.asked();
+    let done = desk.ok("secret.revoke", params);
+    let asked = desk.asked().pop().unwrap().summary.join("\n");
+    says(&asked, &[&mine, "是你自己的，不动"]);
+    says(done["notice"].as_str().unwrap(), &[CONFIG, &mine]);
+    assert_eq!(desk.text(CONFIG), known);
+}
+
 /// How many files the write that dies still gets in place.
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 
