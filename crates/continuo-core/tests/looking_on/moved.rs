@@ -78,6 +78,16 @@ impl House {
         links.into_iter().map(shown).collect()
     }
 
+    /// Claude Code and Codex have the skill from now on.
+    pub(super) fn shared_by_both(&self) {
+        let mut set: Set = toml::from_str(&self.at_main("sets/common.toml").unwrap()).unwrap();
+        let both = ["claude-code", "codex"].map(str::to_owned).to_vec();
+        set.only.skills.insert("fold".into(), both);
+        let set = toml_edit::ser::to_string(&set).unwrap();
+        self.pushed_by_another("sets/common.toml", &set);
+        self.round();
+    }
+
     /// What there is to do before that folder goes on: decide on what waits, see to the links.
     fn goes_on_after(&self, decided: bool, links: bool) {
         let status = self.ok("local.status", json!({}));
@@ -292,12 +302,7 @@ fn theirs_came_back(moved: bool) {
     house.put("paper/hm/SOUL.md", "Soul.\n");
     house.becomes(OURS, CLAUDE);
     house.import_all();
-    let mut set: Set = toml::from_str(&house.at_main("sets/common.toml").unwrap()).unwrap();
-    let both = ["claude-code", "codex"].map(str::to_owned).to_vec();
-    set.only.skills.insert("fold".into(), both);
-    let set = toml_edit::ser::to_string(&set).unwrap();
-    house.pushed_by_another("sets/common.toml", &set);
-    house.round();
+    house.shared_by_both();
     let batch = house.take_over();
     assert_eq!(house.leads(OURS), house.home.join("library/skills/fold"));
     house.give_back(&batch);
@@ -330,6 +335,38 @@ fn a_link_that_was_given_back_to_the_person_is_theirs() {
 #[test]
 fn nor_is_it_ours_when_its_folder_moved_since() {
     theirs_came_back(true);
+}
+
+/// Continuo gave everything back, and the person makes the very link it once had there.
+#[test]
+fn nor_is_one_the_person_makes_after_everything_was_given_back() {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cc/skills/fold/SKILL.md", FOLD);
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.becomes(OURS, CLAUDE);
+    house.import_all();
+    house.shared_by_both();
+    let batch = house.take_over();
+    let library = house.home.join("library/skills/fold");
+    assert_eq!(house.leads(OURS), library);
+    house.give_back(&batch);
+    house.becomes(OURS, "library/skills/fold");
+    fs::remove_dir_all(house.home.join(CLAUDE)).unwrap();
+    house.ok("local.apply", json!({"target": "claude-code"}));
+    for text in ["Twice.", "Three times."] {
+        house.arrives(text);
+        assert_eq!(house.leads(OURS), library);
+        assert_eq!(house.holding(), [OURS]);
+        assert_eq!(house.waiting(), Vec::<Value>::new());
+        assert!(house.reads(CLAUDE, text) && house.reads(OURS, "Once."));
+    }
+    // A script says it, too.
+    house.pushed_by_another("skills/fold/run.sh", "#!/bin/sh\necho fold\n");
+    house.round();
+    house.waits_and_names_codex(OF_CLAUDE.0);
+    assert!(!house.home.join(OURS).join("run.sh").exists());
 }
 
 /// Continuo pointed its link at a copy, and the person points it at the library again, where

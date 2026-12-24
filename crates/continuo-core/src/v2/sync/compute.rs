@@ -2120,6 +2120,8 @@ impl Engine<'_> {
             let known = now.or_else(|| Some(&l.landings.get(id)?.instance));
             known.map(|i| i.agent.clone())
         };
+        // What a try with the new worktree found is no matter when it stays where it is.
+        let before = (tiers.clone(), content.clone());
         let (served, rendered, moving, derived, beside, copies, w) = loop {
             let w = if advance {
                 commit.clone()
@@ -2357,6 +2359,7 @@ impl Engine<'_> {
                 break Some((served, rendered, moving, derived, beside, copies));
             };
             let Some((served, mut rendered, moving, derived, beside, copies)) = result else {
+                (tiers, content) = before.clone();
                 advance = false;
                 continue;
             };
@@ -2382,6 +2385,7 @@ impl Engine<'_> {
                         &staying,
                         &owned,
                     )? {
+                        (tiers, content) = before.clone();
                         advance = false;
                         continue;
                     }
