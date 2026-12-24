@@ -1,6 +1,9 @@
 //! Cross-file checks for skill packages, snapshots, secrets and MCP.
 use super::{id, invalid, Error, Map, Names, Result, SkillMetadata, Tree};
-use super::{SnapshotFile, SnapshotVerifier};
+use super::{
+    slips::{Fault, Slips},
+    SnapshotFile, SnapshotVerifier,
+};
 use crate::v2::contract::redact;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -249,7 +252,7 @@ fn secrets(tree: &Tree) -> Result<Names> {
     Ok(names)
 }
 
-fn sensitive(key: &str) -> bool {
+pub(super) fn sensitive(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     ["TOKEN", "KEY", "SECRET", "PASSWORD", "AUTH"]
         .iter()
@@ -505,6 +508,7 @@ pub(super) fn check(
     skills: &mut Names,
     connections: &Names,
     verifier: &dyn SnapshotVerifier,
+    slips: &mut Slips,
 ) -> Result<(Map<SnapshotFile>, Names)> {
     let needs_attrs = tree.paths.contains(".gitattributes")
         || tree
@@ -576,10 +580,8 @@ pub(super) fn check(
                 .iter()
                 .any(|r| !skills.contains(r) || r == name)
         {
-            return Err(invalid(
-                path,
-                format!("missing skill or invalid requires for {name}"),
-            ));
+            let reason = format!("missing skill or invalid requires for {name}");
+            slips.past::<()>(tree, path, Fault::Skill, Err(invalid(path, reason)))?;
         }
         meta.check_fields(path)?;
         for variant in meta.variants.values() {
@@ -602,7 +604,9 @@ pub(super) fn check(
     let names = secrets(tree)?;
     for name in connections {
         let path = format!("mcp/{name}.toml");
-        check_mcp(&path, tree.toml(&path)?, &names)?;
+        let read = tree.toml(&path);
+        let read = read.and_then(|table| check_mcp(&path, table, &names));
+        slips.past(tree, &path, Fault::Connection, read)?;
     }
     Ok((vendor, names))
 }

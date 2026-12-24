@@ -18,7 +18,8 @@ use crate::{
         git::{
             control::safe_relative,
             publish::{
-                local_remote_path, Drafts, PathRepair, RemotePlan, Repair, RepairPlan, Staging,
+                local_remote_path, Drafts, PathRepair, RemotePlan, Repair, RepairPlan, Row,
+                SkipPlan, Staging,
             },
         },
         secrets::publish::{enrollment_steps, review_join, GiveUp, NewRecord, Vault, ENROLL},
@@ -158,10 +159,17 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
         "不会批准设备，也不会放行密钥".to_owned(),
     ];
     let (effects, mut summary) = super::readable(ctx.env.home(), &effects, &summary);
-    let details = vec![
+    let mut details = vec![
         format!("知识库编号 {}", record.repo_id),
         format!("仓库现在的提交 {}", incoming.remote()),
     ];
+    if !incoming.slips().is_empty() {
+        summary.push(format!(
+            "这个仓库的历史里有 {} 处写坏过，最新的一版已经是对的，会跳过它们：",
+            incoming.slips().len()
+        ));
+        slipped(incoming.slips(), &mut summary, &mut details);
+    }
     let enrollment = files.contains_key("secrets/recipients.toml");
     if enrollment {
         summary.push(ENROLL.into());
@@ -189,6 +197,7 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
     };
     let lock = join_lock(ctx)?;
     crate::v2::contract::cancel::uncancellable(|| {
+        s.join_past(&lock, &record.repo, &incoming, &proof)?;
         let commit = s.integrate(&lock, &incoming, &drafts, &BTreeMap::new(), None, &check)?;
         s.finish_join(&lock, &record.repo, &incoming, &proof)?;
         save_remote(ctx, &record.repo_id, url)?;
@@ -310,6 +319,22 @@ fn repair_publication(ctx: &Ctx, action: Option<&str>) -> Result<Option<Prepared
     }))
 }
 
+/// How many old mistakes the dialog spells out. It says how many there are, and every commit is
+/// in the details.
+const SPELLED_OUT: usize = 12;
+
+fn slipped(rows: &[Row], summary: &mut Vec<String>, details: &mut Vec<String>) {
+    summary.extend(rows.iter().take(SPELLED_OUT).map(|row| row.words.clone()));
+    if rows.len() > SPELLED_OUT {
+        summary.push(format!("另外 {} 处在详细里", rows.len() - SPELLED_OUT));
+        details.extend(rows[SPELLED_OUT..].iter().map(|row| row.words.clone()));
+    }
+    details.extend(rows.iter().map(|row| {
+        let path = row.path.as_deref().unwrap_or("（名字不便显示）");
+        format!("{path}　提交 {}", row.made.commit)
+    }));
+}
+
 pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let record = state(ctx)?;
     if let Some(prepared) = repair_publication(ctx, text(params, "action"))? {
@@ -344,6 +369,26 @@ pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             summary,
             details,
             effects: Effects::none(),
+            state: Box::new(plan),
+        });
+    }
+    if text(params, "action") == Some("skip_history") {
+        let plan = locked(ctx, |lock| s.skip_plan(lock, &record.repo_id))?;
+        let rows = &plan.slips.rows;
+        let mut summary = vec![format!(
+            "私有仓的历史里有 {} 处写坏过，最新的一版已经是对的。同步时跳过下面这些，别的照样检查：",
+            rows.len()
+        )];
+        let mut details = vec![format!("私有仓现在的提交 {}", plan.tip)];
+        slipped(rows, &mut summary, &mut details);
+        summary.push(
+            "只对这台电脑、这几处有效；以后有人改写仓库的历史，就作废重问。不改写历史，agent 正在用的内容不变".into(),
+        );
+        return Ok(Prepared {
+            binding: plan.binding.clone(),
+            effects: Effects::none(),
+            summary,
+            details,
             state: Box::new(plan),
         });
     }
@@ -389,6 +434,14 @@ pub(super) fn repair_commit(
         let commit = s.normalize_paths(&tx.lock, &plan, &proof.ok_or_else(missing)?)?;
         return Ok(
             json!({"commit":commit,"active_changed":plan.current,"backup":plan.current.then_some(plan.backup),"normalized":plan.names.len(),"next":"sync.run"}),
+        );
+    }
+    if p.state.is::<SkipPlan>() {
+        let record = state(ctx)?;
+        let s = trusted_staging(ctx.env, &record);
+        let plan = s.skip_history(&tx.lock, &record.repo_id, &proof.ok_or_else(missing)?)?;
+        return Ok(
+            json!({"commit":plan.tip,"skipped":plan.slips.rows.len(),"active_changed":false,"next":"sync.run"}),
         );
     }
     if p.state.is::<NewRecord>() {

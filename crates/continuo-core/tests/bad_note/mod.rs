@@ -12,16 +12,26 @@ const FIXED: &str = "---\ntitle: \"Habits: paper\"\n---\nFold thrice.\n";
 const ITEM: &str = "claude-code:always:habits";
 
 /// One commit on the private repository, made the way a web page makes one.
-fn web(a: &Device, files: &[(&str, Option<&str>)]) -> String {
+pub(crate) fn web(a: &Device, files: &[(&str, Option<&str>)]) -> String {
+    let files: Vec<_> = (files.iter())
+        .map(|(path, text)| (*path, text.map(|t| ("100644", t.as_bytes()))))
+        .collect();
+    web_files(a, &files, "Update a note")
+}
+
+/// (path, (mode, content)), without the latter to take the file away.
+pub(crate) type File<'a> = (&'a str, Option<(&'a str, &'a [u8])>);
+
+pub(crate) fn web_files(a: &Device, files: &[File], message: &str) -> String {
     let dir = a.remote();
     let parent = git(&dir, &["rev-parse", "main"], None);
     git(&dir, &["read-tree", &parent], None);
-    for (path, text) in files {
-        let row = match text {
-            Some(text) => {
+    for (path, file) in files {
+        let row = match file {
+            Some((mode, bytes)) => {
                 let write = ["hash-object", "-w", "--stdin", "--no-filters"];
-                let oid = git(&dir, &write, Some(text.as_bytes()));
-                format!("100644 {oid}\t{path}\n")
+                let oid = git(&dir, &write, Some(bytes));
+                format!("{mode} {oid}\t{path}\n")
             }
             None => format!("0 {}\t{path}\n", "0".repeat(parent.len())),
         };
@@ -31,7 +41,7 @@ fn web(a: &Device, files: &[(&str, Option<&str>)]) -> String {
     let tree = git(&dir, &["write-tree"], None);
     let out = std::process::Command::new("git")
         .current_dir(&dir)
-        .args(["commit-tree", &tree, "-p", &parent, "-m", "Update a note"])
+        .args(["commit-tree", &tree, "-p", &parent, "-m", message])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_NAME"), "web")))
@@ -61,13 +71,13 @@ fn pair() -> (Device, Device) {
 }
 
 impl Device {
-    fn ok(&self, m: &str, p: Value) -> Value {
+    pub(crate) fn ok(&self, m: &str, p: Value) -> Value {
         self.call(m, p)
             .unwrap_or_else(|e| panic!("{m}: {e} {:?}", e.details))
     }
 
     /// The words that tell the versions apart, in the order Continuo wrote them.
-    fn says(&self) -> Vec<&'static str> {
+    pub(crate) fn says(&self) -> Vec<&'static str> {
         let text = self.instructions();
         let text = text.split_once("continuo:start").unwrap().1;
         let words = ["twice", "thrice", "pencil", "ink", "Quietly"];
@@ -79,7 +89,7 @@ impl Device {
         found.into_iter().map(|(_, w)| w).collect()
     }
 
-    fn waits(&self) -> Vec<String> {
+    pub(crate) fn waits(&self) -> Vec<String> {
         let name = |h: &Value| h["item"].as_str().unwrap().to_owned();
         self.held().iter().map(name).collect()
     }
@@ -113,7 +123,7 @@ impl Device {
         self.call("library.write", edit)
     }
 
-    fn published(&self) -> String {
+    pub(crate) fn published(&self) -> String {
         git(&self.remote(), &["rev-parse", "main"], None)
     }
 }

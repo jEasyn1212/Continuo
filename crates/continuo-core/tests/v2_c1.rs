@@ -1366,7 +1366,9 @@ fn invalid_tombstones_do_not_advance_the_trusted_baseline() {
         ],
         None,
     );
-    assert_eq!(a.fetch().unwrap_err().code, "invalid_format_v1");
+    let e = a.fetch().unwrap_err();
+    assert_eq!(e.code, "scan_rejected");
+    assert_eq!(e.details.unwrap()["slips"][0]["kind"], "removed");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(
             &fs::read(a.paths.git_state().join("remote.json")).unwrap()

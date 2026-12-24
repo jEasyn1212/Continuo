@@ -2,6 +2,7 @@
 //! adapter execution, decryption or writes. This isn't the sync admission check.
 mod assets;
 mod lists;
+mod slips;
 
 use crate::{Error, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -14,6 +15,8 @@ use std::{
 pub use assets::UnchunkedSnapshots;
 pub(crate) use assets::{git_branch, git_remote};
 pub use lists::merge_list;
+use slips::Slips;
+pub(crate) use slips::{told, Fault, Slip};
 
 /// A verified, logical vendor file, after reassembling any chunks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -662,6 +665,14 @@ pub fn validate(root: &Path, local: Option<&str>) -> Result<BTreeMap<String, BTr
     validate_with(root, local, SNAPSHOTS)
 }
 
+/// [`validate_found`] for a commit that others built on since: what [`Fault`] lists is returned
+/// too instead of refused, and the rest of the tree is checked all the same.
+pub(crate) fn validate_past(root: &Path) -> Result<Vec<Slip>> {
+    let mut found = Vec::new();
+    inspect_with(root, None, SNAPSHOTS, &mut Slips(Some(&mut found)))?;
+    Ok(found)
+}
+
 pub fn validate_with(
     root: &Path,
     local: Option<&str>,
@@ -700,6 +711,15 @@ pub(crate) fn inspect(
     root: &Path,
     local: Option<&str>,
     verifier: &dyn SnapshotVerifier,
+) -> Result<Verified> {
+    inspect_with(root, local, verifier, &mut Slips(None))
+}
+
+fn inspect_with(
+    root: &Path,
+    local: Option<&str>,
+    verifier: &dyn SnapshotVerifier,
+    slips: &mut Slips,
 ) -> Result<Verified> {
     let tree = Tree::open(root)?;
     let mut deleted = Vec::new();
@@ -782,18 +802,24 @@ pub(crate) fn inspect(
                     id: String,
                     previous: String,
                 }
-                let marker: Deletion = tree.toml(path)?;
-                if leaf != format!("{}.toml", marker.id) || !assets::hex_digest(&marker.previous) {
-                    return Err(invalid(path, "expected matching id and previous SHA-256"));
+                let marker = tree.toml::<Deletion>(path).and_then(|marker| {
+                    match leaf == format!("{}.toml", marker.id)
+                        && assets::hex_digest(&marker.previous)
+                    {
+                        true => Ok(marker.id),
+                        false => Err(invalid(path, "expected matching id and previous SHA-256")),
+                    }
+                });
+                if let Some(id) = slips.past(&tree, path, Fault::Marker, marker)? {
+                    deleted.push((path, kind, id));
                 }
-                deleted.push((path, kind, marker.id));
             }
             "skills.d" if file.strip_suffix(".toml").is_some_and(id) => (),
             "secrets" | "vendor" => (),
             _ => return Err(invalid(path, "unexpected repository path")),
         }
     }
-    let (vendor, secrets) = assets::check(&tree, &mut skills, &connections, verifier)?;
+    let (vendor, secrets) = assets::check(&tree, &mut skills, &connections, verifier, slips)?;
     for (path, kind, name) in deleted {
         let live = match kind {
             "skills" => skills.contains(&name),
@@ -802,24 +828,32 @@ pub(crate) fn inspect(
             _ => tree.paths.contains(&format!("{kind}/{name}.toml")),
         };
         if live {
-            return Err(invalid(path, "deletion marker conflicts with live entry"));
+            let e = invalid(path, "deletion marker conflicts with live entry");
+            slips.past::<()>(&tree, path, Fault::Marker, Err(e))?;
         }
     }
     for name in &sets {
         let path = format!("sets/{name}.toml");
-        tree.toml::<Set>(&path)?
-            .check(&path, &notes, &skills, &connections)?;
+        let read = tree.toml::<Set>(&path);
+        let read = read.and_then(|set| set.check(&path, &notes, &skills, &connections));
+        slips.past(&tree, &path, Fault::Set, read)?;
     }
     if !sets.remove(&header.common) {
-        return Err(invalid(
+        let e = invalid(
             "continuo.toml",
             format!("missing common set {}", header.common),
-        ));
+        );
+        let path = format!("sets/{}.toml", header.common);
+        slips.past::<()>(&tree, &path, Fault::Set, Err(e))?;
     }
     let mut targets = Map::new();
     for name in layouts {
         let path = format!("layouts/{name}.toml");
-        targets.insert(name, tree.toml::<Layout>(&path)?.expand(&path, &sets)?);
+        let read = tree.toml::<Layout>(&path);
+        let read = read.and_then(|layout| layout.expand(&path, &sets));
+        if let Some(expanded) = slips.past(&tree, &path, Fault::Layout, read)? {
+            targets.insert(name, expanded);
+        }
     }
     if let Some(text) = local {
         parse::<Local>("local.toml", text)?.check(&targets, &sets)?;

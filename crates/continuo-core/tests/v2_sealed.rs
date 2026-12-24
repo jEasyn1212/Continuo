@@ -1757,9 +1757,15 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "sync.resolve" => ["local", "remote", "merged"]
             .map(|c| json!({"entry":"notes/claude-code.md.age","choice":c}))
             .to_vec(),
-        "sync.repair" => ["review_main", "resume_import", "abandon", "normalize_paths"]
-            .map(|action| json!({ "action": action }))
-            .to_vec(),
+        "sync.repair" => [
+            "review_main",
+            "resume_import",
+            "abandon",
+            "normalize_paths",
+            "skip_history",
+        ]
+        .map(|action| json!({ "action": action }))
+        .to_vec(),
         "sync.rebuild" => vec![none, json!({"paths":["notes/claude-code.md.age"]})],
         "sync.remove_path_backup" => vec![json!({"commit":d.head()})],
         "repo.init" => vec![json!({"repo":"~/library","device":"alpha"})],

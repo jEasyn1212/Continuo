@@ -12,10 +12,10 @@
 //! packages), `invalid_ciphertext` (`.age` without an age header) and `gitattributes` (anything
 //! but `format_v1::GITATTRIBUTES`). Commit messages are checked for secrets and local paths too.
 mod rules;
-pub(crate) use rules::mask_local_paths;
+pub(crate) use rules::{known, mask_local_paths};
 
 use crate::{
-    format_v1::{self, SkillMetadata},
+    format_v1::{self, SkillMetadata, Slip},
     v2::{
         contract::{digest_json, sha256_hex, Code, RepoChangeset},
         git::control::{export_entries, ls_tree, project_paths, read, read_blobs, Entry, Git},
@@ -368,6 +368,32 @@ pub fn outgoing_with(
     head: &str,
     host: &Host,
 ) -> Result<()> {
+    examine(git, repo, remote, head, host, None)
+}
+
+/// [`outgoing_with`] for commits that came from the remote. Whatever [`format_v1::Fault`] lists
+/// comes back with the commit it is in, `head` included, instead of being refused; anything else
+/// that is wrong in any of the commits is refused all the same, whatever it is next to.
+pub(crate) fn past(
+    git: &Git,
+    repo: &Path,
+    remote: Option<&str>,
+    head: &str,
+    host: &Host,
+) -> Result<Vec<(String, Slip)>> {
+    let mut found = Vec::new();
+    examine(git, repo, remote, head, host, Some(&mut found))?;
+    Ok(found)
+}
+
+fn examine(
+    git: &Git,
+    repo: &Path,
+    remote: Option<&str>,
+    head: &str,
+    host: &Host,
+    mut slips: Option<&mut Vec<(String, Slip)>>,
+) -> Result<()> {
     let head = revision(head)?;
     let remote = remote.map(revision).transpose()?;
     // Commit IDs and `host` decide everything below, so within one call the same question has
@@ -469,7 +495,7 @@ pub fn outgoing_with(
     }
     // Whole-tree rules for every outgoing commit, the head last. Trees already seen are not
     // exported twice.
-    let mut trees = BTreeSet::new();
+    let mut trees: BTreeMap<_, Vec<Slip>> = BTreeMap::new();
     let mut order: Vec<&str> = commits.iter().map(String::as_str).collect();
     if !order.contains(&head) {
         order.push(head);
@@ -477,10 +503,23 @@ pub fn outgoing_with(
     for commit in order {
         let tree = read(git, repo, |r| r.tree_id(commit))?;
         let repair = commit != head && corrected.contains(commit);
-        if !trees.insert((tree, repair)) {
-            continue;
+        let wrong = match trees.entry((tree, repair)) {
+            std::collections::btree_map::Entry::Occupied(seen) => seen.into_mut(),
+            std::collections::btree_map::Entry::Vacant(new) => new.insert(whole_tree(
+                git,
+                repo,
+                commit,
+                host,
+                repair,
+                slips.is_some(),
+            )?),
+        };
+        if let Some(slips) = &mut slips {
+            slips.extend(wrong.iter().map(|slip| (commit.to_owned(), slip.clone())));
         }
-        whole_tree(git, repo, commit, host, repair)?;
+    }
+    if slips.is_some_and(|slips| !slips.is_empty()) {
+        return Ok(());
     }
     read(git, repo, |r| {
         r.pass(question);
@@ -495,8 +534,15 @@ thread_local! {
 }
 
 /// Export one commit's tree and run the whole-tree rules on it: no special entries,
-/// `format_v1::validate_found`, and the trusted `repo_id`.
-fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -> Result<()> {
+/// `format_v1::validate_found`, and the trusted `repo_id`. `past`: return what may be passed over.
+fn whole_tree(
+    git: &Git,
+    repo: &Path,
+    commit: &str,
+    host: &Host,
+    repair: bool,
+    past: bool,
+) -> Result<Vec<Slip>> {
     // Nothing but the tree and the expected library decides it (the commit only names it).
     let (question, passed) = read(git, repo, |r| {
         let question = digest_json(&("tree", r.tree_id(commit)?, repair, &host.repo_id))?;
@@ -504,7 +550,7 @@ fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -
         Ok((question, passed))
     })?;
     if passed {
-        return Ok(());
+        return Ok(Vec::new());
     }
     #[cfg(test)]
     TREES.set(TREES.get() + 1);
@@ -524,7 +570,11 @@ fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -
         findings.add(&entry.path, rule, Some(commit));
     }
     findings.check("push")?;
-    if let Err(e) = format_v1::validate_found(scratch.path(), None) {
+    let checked = match past {
+        true => format_v1::validate_past(scratch.path()),
+        false => format_v1::validate_found(scratch.path(), None).map(|_| Vec::new()),
+    };
+    let slips = checked.map_err(|e| {
         // Name the commit and the repository path only; the reason is a fixed string.
         let path = e
             .message
@@ -533,15 +583,18 @@ fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -
             .to_owned();
         let mut findings = Findings::default();
         findings.add(&path, FORMAT, Some(commit));
-        return findings.check("push");
-    }
+        findings.check("push").expect_err("there is one")
+    })?;
     if let Some(expected) = &host.repo_id {
         repo_id_of(scratch.path(), expected, Some(commit))?;
     }
-    read(git, repo, |r| {
-        r.pass(question);
-        Ok(())
-    })
+    if slips.is_empty() {
+        read(git, repo, |r| {
+            r.pass(question);
+            Ok(())
+        })?;
+    }
+    Ok(slips)
 }
 
 /// `commit` puts a note there whose head cannot be read. An ID that looks like a credential is
@@ -564,7 +617,7 @@ fn refused_note(note: &str, e: crate::Error, commit: &str) -> crate::Error {
 
 /// `details.reason` of a note that was encrypted and came back as plain text with a head nobody
 /// can read.
-const UNSEALED: &str = "note_unsealed";
+pub(crate) const UNSEALED: &str = "note_unsealed";
 
 fn unsealed(note: &str, bad: &format_v1::BadNote) -> crate::Error {
     Code::ScanRejected
@@ -582,4 +635,4 @@ pub(crate) fn bad_note(e: &crate::Error) -> bool {
 }
 
 /// Rule name of a commit whose whole tree fails format-1 validation.
-const FORMAT: &str = "invalid_format_v1";
+pub(crate) const FORMAT: &str = "invalid_format_v1";

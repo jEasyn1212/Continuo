@@ -101,6 +101,8 @@ export type RepairAction =
   | "resume_import"
   | "abandon"
   | "normalize_paths"
+  /** Old mistakes in the history of the private repository. */
+  | "skip_history"
   /** The three for an operation whose push was interrupted, and for the record of it. */
   | "give_up"
   | "publish_again"

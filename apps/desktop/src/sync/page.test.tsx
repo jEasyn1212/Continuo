@@ -599,13 +599,79 @@ test("A note whose head cannot be read is named, wherever it comes from", async 
   await click("立即同步");
   expect(panel()).toContain(said);
   expect(panel()).toContain("已经拦下，没有推送");
-  answers["sync.run"] = bad({ from: "remote", reason: "note_unsealed" });
+  const commit = "e".repeat(40);
+  const rule = "note_unsealed";
+  answers["sync.run"] = bad({
+    ...{ reason: rule, findings: undefined, back: null },
+    refused: [{ path: "notes/desk.md", rule, commit, at: 1_700_000_000 }],
+  });
   await click("立即同步");
   expect(panel()).toContain(said);
   expect(panel()).toContain("整份加密的笔记被换成了明文，没有合进来");
-  expect(panel()).toContain("先去把那些密钥作废");
-  expect(panel()).toContain("在那边改回来，这里还是会停下");
   expect(panel()).not.toContain("已经拦下，没有推送");
+  expect(panel()).not.toContain("可以退回到");
+});
+
+const SLIP = {
+  ...{ path: "sets/common.toml", kind: "set", why: "第 1 行写错了" },
+  ...{ commit: "e".repeat(40), at: 1_700_000_000, outside: true },
+};
+const GONE = {
+  ...{ path: "notes/desk", kind: "removed", why: "被直接删掉了" },
+  ...{ commit: "f".repeat(40), at: 1_700_100_000, outside: true },
+};
+const slipped = (more: object) =>
+  new No("scan_rejected", { reason: "history_slip", slips: [SLIP], ...more });
+
+test("Old mistakes are listed, and passed over after a local confirmation", async () => {
+  answers["sync.run"] = slipped({
+    ...{ now: false, slips: [SLIP, GONE] },
+    ...{ next: "sync.repair", action: "skip_history" },
+  });
+  answers["sync.repair"] = new Ask({ skipped: 2, next: "sync.run" });
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("最新的一版已经改好了");
+  expect(panel()).toContain("第 1 行写错了");
+  expect(panel()).toContain("被直接删掉了");
+  expect(panel()).toContain("没有经过 Continuo");
+  expect(made("sync.check")).toHaveLength(0);
+  expect(panel()).not.toContain("放弃这些内容");
+  await click("跳过这几处");
+  await click("去确认");
+  expect(confirmed("sync.repair")[0].params).toEqual({
+    action: "skip_history",
+  });
+  expect(panel()).toContain("记下了。再点一次「立即同步」。");
+  expect(panel()).not.toContain("跳过这几处");
+});
+
+test("As long as the newest version is wrong there is nothing to confirm", async () => {
+  answers["sync.run"] = slipped({ now: true });
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("最新的一版有写错的地方");
+  expect(panel()).toContain("退回那一次改动");
+  expect(panel()).not.toContain("跳过这几处");
+  answers["sync.run"] = slipped({ now: true, slips: [GONE] });
+  await click("立即同步");
+  expect(panel()).toContain("把那一次删除退回去");
+});
+
+test("What is never passed over says where to go back to", async () => {
+  const at = 1_700_000_000;
+  const { code, details } = new No("scan_rejected", {
+    reason: "history_refused",
+    back: { commit: "a".repeat(40), at, outside: false },
+    refused: [{ path: null, rule: "secret_value", commit: "e".repeat(40), at }],
+  });
+  answers["sync.run"] = new No(code, details, "先作废，再退回到那天");
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("私有仓的历史里有不能放过的内容");
+  expect(panel()).toContain("先作废，再退回到那天。");
+  expect(panel()).toContain("a".repeat(40));
+  expect(panel()).not.toContain("跳过这几处");
 });
 
 test("A held change shows the difference with hidden characters spelled out", async () => {

@@ -22,7 +22,7 @@
 //! and no byte was converted, then `write-tree`, `commit-tree` and `update-ref` with the old
 //! value. The last commit known to be on the remote is `state/git/remote.json`.
 use crate::{
-    format_v1::Set,
+    format_v1::{self, Fault, Set, Slip},
     v2::{
         contract::{
             cancel, digest_json, sha256_hex, Code, Confirmation, ConfirmationBinding, EntryKind,
@@ -128,6 +128,7 @@ include!("../history/normalize.rs");
 include!("../conflict/entries.rs");
 include!("../conflict/kept.rs");
 include!("../incoming/receive.rs");
+include!("../incoming/slips.rs");
 
 fn trim(bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes)
