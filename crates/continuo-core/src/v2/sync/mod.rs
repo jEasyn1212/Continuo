@@ -29,7 +29,7 @@ mod native;
 pub mod readers;
 mod together;
 
-pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
+pub(crate) use compute::{between, fresh_effects, item_effects, links_into, Back};
 pub(crate) use native::{graded, joined};
 
 use crate::{

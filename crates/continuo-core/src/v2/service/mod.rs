@@ -28,6 +28,7 @@ mod installs;
 mod leaving;
 mod library_ops;
 mod native_ops;
+mod receipts;
 mod repo_ops;
 mod round_ops;
 mod shared;
@@ -91,6 +92,7 @@ pub struct ServiceEnv {
     mirrors: BTreeMap<String, String>,
     lock_wait: Duration,
     round_wait: Duration,
+    record_wait: Duration,
     network: Option<Duration>,
     probes: Probes,
     page: bool,
@@ -131,6 +133,7 @@ impl ServiceEnv {
             mirrors: BTreeMap::new(),
             lock_wait: LOCK_WAIT,
             round_wait: ROUND_WAIT,
+            record_wait: round_ops::RECORD,
             network: None,
             probes: Probes::default(),
             page: false,
@@ -177,6 +180,12 @@ impl ServiceEnv {
     pub fn with_lock_wait(mut self, wait: Duration) -> Self {
         self.lock_wait = wait;
         self.round_wait = wait;
+        self
+    }
+
+    /// The same machine with another limit on waiting to record a push that arrived. For tests.
+    pub fn with_record_wait(mut self, wait: Duration) -> Self {
+        self.record_wait = wait;
         self
     }
 

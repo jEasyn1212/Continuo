@@ -149,7 +149,8 @@ fn a_newer_text_another_landing_approved_is_not_taken_back() {
     let work = apply(&lab, "codex/work");
     let new = text(&lab, AGENTS);
     let receipt = newer["receipt"].as_str().unwrap().to_owned();
-    assert!(!listed(&lab).contains(&receipt));
+    // Listed all the same: only working it out shows what stands in the way, and says so.
+    assert!(listed(&lab).contains(&receipt));
     for method in ["local.rollback_preview", "local.rollback"] {
         let e = lab.fail(method, json!({ "receipt": receipt }), "blocked");
         let details = e.details.unwrap();

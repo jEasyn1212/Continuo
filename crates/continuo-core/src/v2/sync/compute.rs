@@ -44,6 +44,7 @@ use crate::{
     Result,
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -429,6 +430,67 @@ pub(crate) fn fresh_effects(
 }
 
 /// What the landings of `l` hold, entry by entry.
+/// What undoing `ch` leaves of its entry, which is `current` (version `now`) by now.
+fn reverted(
+    current: Option<&Versioned>,
+    now: &Option<String>,
+    ch: &Change,
+) -> Result<Option<Versioned>> {
+    let to = ch.to.as_ref().map(|item| Versioned {
+        item: item.clone(),
+        commit: ch.to_commit.clone().unwrap_or_default(),
+        bound: ch.to_bound.clone(),
+    });
+    let from = ch.from.as_ref().map(|item| Versioned {
+        item: item.clone(),
+        commit: ch.from_commit.clone().unwrap_or_default(),
+        bound: ch.from_bound.clone(),
+    });
+    if *now == to.as_ref().map(Versioned::version).transpose()? {
+        return Ok(from);
+    }
+    super::merge::revert_note(current, to.as_ref(), from.as_ref()).map(Some)
+}
+
+/// Whether the entries of apply records can go back from what is approved now: the same
+/// judgement an undo makes, without planning any file.
+pub(crate) struct Back {
+    now: BTreeMap<EntryKey, (Versioned, String)>,
+    /// Several landings have the same change of an entry.
+    known: RefCell<BTreeMap<String, bool>>,
+}
+
+impl Back {
+    pub(crate) fn new(l: &Ledger) -> Result<Self> {
+        let now = approved(l).into_iter().map(|(key, v)| {
+            let version = v.version()?;
+            Ok((key, (v, version)))
+        });
+        Ok(Self {
+            now: now.collect::<Result<_>>()?,
+            known: RefCell::default(),
+        })
+    }
+
+    pub(crate) fn allows(&self, record: &Record) -> Result<bool> {
+        for ch in &record.changes {
+            let (current, now) = self
+                .now
+                .get(&ch.key)
+                .map(|(v, now)| (v, now.clone()))
+                .unzip();
+            let change = digest_json(&(&now, &ch.from, &ch.to, &ch.to_commit, &ch.to_bound))?;
+            let known = self.known.borrow().get(&change).copied();
+            let allowed = known.unwrap_or_else(|| reverted(current, &now, ch).is_ok());
+            self.known.borrow_mut().insert(change, allowed);
+            if !allowed {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 fn approved(l: &Ledger) -> Entries {
     let mut out = Entries::new();
     for (tid, landing) in &l.landings {
@@ -1891,26 +1953,8 @@ impl Engine<'_> {
                 returning = r.left.clone();
                 for ch in &r.changes {
                     let current = approved.get(&ch.key);
-                    let to = ch.to.as_ref().map(|item| Versioned {
-                        item: item.clone(),
-                        commit: ch.to_commit.clone().unwrap_or_default(),
-                        bound: ch.to_bound.clone(),
-                    });
-                    let from = ch.from.as_ref().map(|item| Versioned {
-                        item: item.clone(),
-                        commit: ch.from_commit.clone().unwrap_or_default(),
-                        bound: ch.from_bound.clone(),
-                    });
                     let vc = current.map(Versioned::version).transpose()?;
-                    let reverted = if vc == to.as_ref().map(Versioned::version).transpose()? {
-                        from
-                    } else {
-                        Some(super::merge::revert_note(
-                            current,
-                            to.as_ref(),
-                            from.as_ref(),
-                        )?)
-                    };
+                    let reverted = reverted(current, &vc, ch)?;
                     let vr = reverted.as_ref().map(Versioned::version).transpose()?;
                     let ce = self.content_effects(&ch.key, current, reverted.as_ref())?;
                     content.insert(ch.key.clone(), ce);

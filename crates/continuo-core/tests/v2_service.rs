@@ -1057,6 +1057,24 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
             )
             .unwrap_err();
     }
+    // Left behind: a list of the writes says so at once. While somebody has the lock it could be
+    // a write that goes on, so the list waits for its end.
+    lab.fail("local.receipts", json!({}), "journal_pending");
+    {
+        let home = lab.home.canonicalize().unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let _lock = env.lock().unwrap();
+        let service = Service::new(
+            env.clone()
+                .with_lock_wait(std::time::Duration::from_millis(200)),
+        );
+        let e = service.call(
+            &Caller::cli_batch(Policy::FULL),
+            "local.receipts",
+            json!({}),
+        );
+        assert_eq!(e.unwrap_err().code, "busy");
+    }
     // The file now holds neither the state before nor the state after.
     fs::write(lab.claude_md(), b"edited by hand\n").unwrap();
     for method in ["local.apply", "local.rollback"] {

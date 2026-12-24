@@ -26,7 +26,8 @@ use crate::{
     v2::{
         contract::{
             digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
-            NodeState, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
+            NodeState, Receipt, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill,
+            ResolvedTarget,
         },
         effects::{Class, EntryKey, Reason, Slot},
         writer::Writer,
@@ -440,13 +441,17 @@ impl Ledger {
 
     /// Read and verify against the newest writer receipt for the ledger path.
     pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
+        Self::load_among(paths, &writer.receipts()?)
+    }
+
+    /// [`Self::load`] with all receipts (oldest first) read already.
+    pub fn load_among(paths: &LocalPaths, receipts: &[Receipt]) -> Result<Loaded> {
         let path = ledger_path(paths);
         let node = read_private(&path)?;
-        let latest = writer
-            .receipts()?
-            .into_iter()
+        let latest = receipts
+            .iter()
             .rev()
-            .find_map(|r| r.entries.into_iter().find(|e| e.path == path));
+            .find_map(|r| r.entries.iter().find(|e| e.path == path));
         let actual = node.as_ref().map(NodeState::sha256);
         match &latest {
             Some(entry) if entry.after == actual => {}

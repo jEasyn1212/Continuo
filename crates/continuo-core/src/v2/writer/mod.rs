@@ -326,18 +326,24 @@ impl Writer {
         Ok(())
     }
 
-    /// When receipt `id` was stored, in seconds since the epoch, for display only.
-    pub fn stored_at(&self, id: &str) -> Result<Option<u64>> {
+    /// When each receipt was stored, by its ID, in seconds since the epoch; for display only.
+    pub fn stored_at(&self) -> Result<BTreeMap<String, u64>> {
+        let mut out = BTreeMap::new();
         for (_, name) in self.receipt_files()? {
-            if name.ends_with(&format!("-{id}.json")) {
-                let written = std::fs::symlink_metadata(self.dir.join(&name))?.modified();
-                return Ok(written
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()));
+            let written = std::fs::symlink_metadata(self.dir.join(&name))?.modified();
+            let at = written
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            // `receipt-<20 digits>-<id>.json`, checked by `receipt_files`.
+            let id = name
+                .splitn(3, '-')
+                .nth(2)
+                .and_then(|n| n.strip_suffix(".json"));
+            if let (Some(id), Some(at)) = (id, at) {
+                out.insert(id.to_owned(), at.as_secs());
             }
         }
-        Ok(None)
+        Ok(out)
     }
 
     /// The node receipt `id` left at `path`, as stored when it was written: what a later hand

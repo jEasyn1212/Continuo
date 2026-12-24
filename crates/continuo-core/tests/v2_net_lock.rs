@@ -910,7 +910,34 @@ fn a_background_round_never_queues_for_the_transaction_lock() {
     );
 }
 
-/// The lock did not come free in time: the push is still reported, and recorded next time.
+/// Somebody has the lock for longer than a call waits for it, right when the push arrives: the
+/// round waits on, for without the record every secret would show as `unknown`.
+#[test]
+fn a_push_is_recorded_however_long_the_lock_was_taken() {
+    let lab = Lab::live();
+    lab.note("mine", "Mine.\n");
+    let gate = lab.remote.stop("before", "receive", 1);
+    // Long enough for the steps before the push, on a machine nobody else uses.
+    let wait = Duration::from_secs(2);
+    let done = thread::scope(|s| {
+        let round = s.spawn(|| lab.with(wait, "sync.run", json!({})));
+        gate.reached();
+        let held = lab.lock();
+        drop(gate);
+        until("the push", || lab.remote.main() == lab.head());
+        thread::sleep(wait * 3);
+        assert!(!round.is_finished());
+        drop(held);
+        round.join().unwrap().unwrap()
+    });
+    assert_eq!(
+        (&done["pushed"], &done["recorded"], &done["unpushed"]),
+        (&json!(true), &json!(true), &json!(0))
+    );
+    assert_eq!(lab.baseline(), lab.head());
+}
+
+/// The lock did not come free at all: the push is still reported, and recorded next time.
 #[test]
 fn a_push_that_could_not_be_recorded_is_found_by_the_next_round() {
     let lab = Lab::live();
@@ -918,7 +945,13 @@ fn a_push_that_could_not_be_recorded_is_found_by_the_next_round() {
     let gate = lab.remote.stop("before", "receive", 1);
     let done = thread::scope(|s| {
         // Long enough for the steps before the push, on a machine nobody else uses.
-        let round = s.spawn(|| lab.with(Duration::from_secs(2), "sync.run", json!({})));
+        let wait = Duration::from_secs(2);
+        let env = ServiceEnv::new(lab.home.clone(), LegacyDirs::new(&lab.home, None)).unwrap();
+        let service = Service::new(env.with_lock_wait(wait).with_record_wait(wait));
+        let round = s.spawn(move || {
+            let person = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+            service.call(&person, "sync.run", json!({}))
+        });
         gate.reached();
         let held = lab.lock();
         drop(gate);

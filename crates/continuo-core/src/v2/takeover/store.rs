@@ -37,7 +37,7 @@ pub fn root(paths: &LocalPaths) -> PathBuf {
     paths.takeover_state()
 }
 
-fn state_file(paths: &LocalPaths) -> PathBuf {
+pub(crate) fn state_file(paths: &LocalPaths) -> PathBuf {
     root(paths).join(STATE_FILE)
 }
 
