@@ -583,7 +583,9 @@ fn batch_one_closed_loop_through_the_cli() {
     assert_eq!(second["files"][0]["change"], "unchanged");
     assert_eq!(fs::read_to_string(lab.claude_md()).unwrap(), written);
     assert_eq!(lab.staging_head(), import_commit);
-    let rolled = lab.ok(&["rollback"]);
+    // As if never applied: a person confirms that too.
+    lab.fail(&["rollback"], "needs_local_confirmation");
+    let rolled = lab.run_tty(&["rollback"], "y\n").1["data"].clone();
     assert_eq!(rolled["reverted"], receipt.as_str());
     assert_eq!(rolled["writes"], 1);
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
@@ -800,8 +802,9 @@ fn effects_need_local_confirmation_and_apply_once_confirmed() {
             .is_some_and(|c| !c.is_empty()),
         "{ledger}"
     );
-    let rolled = lab.ok(&["rollback"]);
-    assert_eq!(rolled["writes"], 1);
+    lab.fail(&["rollback"], "needs_local_confirmation");
+    let rolled = lab.run_tty(&["rollback"], "y\n").1["data"].clone();
+    assert_eq!(rolled["writes"], 1, "{rolled}");
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
     lab.assert_clean(&legacy);
 }

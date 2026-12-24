@@ -221,7 +221,8 @@ fn failed_release_reverts_both_ledgers_and_native_file_before_returning() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
-    let lock = env.lock().unwrap();
+    // Made up: no landing is on record of it, as a write of the service would have to have.
+    let lock = TxLock::acquire(env.guard(), env.paths()).unwrap();
     let changes = Changeset {
         changes: [
             path(&env),
