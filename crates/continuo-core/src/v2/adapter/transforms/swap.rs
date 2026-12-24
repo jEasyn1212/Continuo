@@ -12,7 +12,7 @@ use crate::{
         contract::{
             api::{KeptFile, KeptReason},
             plan::dir_mode_changed,
-            Changeset, EntryKind, FileChange, Fragment, NodeState, Ownership,
+            Changeset, EntryKind, FileChange, Fragment, NodeState, Ownership, Receipt,
         },
         secrets::sealed,
     },
@@ -33,6 +33,27 @@ pub fn owns(owned: &Ownership, path: &Path, node: &NodeState) -> bool {
         fragments
             .iter()
             .any(|f| f.locator.is_none() && f.sha256.as_ref() == Some(&node.sha256()))
+    })
+}
+
+/// The whole `node` at `path` is as Continuo made it: what is on record or, where the person no
+/// longer has it managed, what a receipt says was written there.
+pub fn made(owned: &Ownership, path: &Path, node: &NodeState, receipts: &[Receipt]) -> bool {
+    let Some(recorded) = owned.get(path) else {
+        return false;
+    };
+    let sha256 = node.sha256();
+    let mut live = recorded.iter().filter(|f| f.locator.is_none());
+    if let Some(live) = live.find_map(|f| f.sha256.as_ref()) {
+        return *live == sha256;
+    }
+    // Nothing may be left of the record but that there was one. A write that gave the agent's own
+    // back did not record it as Continuo's.
+    let whole = |f: &Fragment| f.locator.is_none() && f.sha256.as_ref() == Some(&sha256);
+    let mut written = receipts.iter().flat_map(|r| &r.entries);
+    written.any(|e| {
+        let same = e.path == path && e.after.as_ref() == Some(&sha256);
+        e.written && same && e.fragments.iter().any(whole)
     })
 }
 

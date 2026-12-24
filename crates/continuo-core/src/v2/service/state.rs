@@ -168,6 +168,35 @@ impl HeldBack {
         Code::Blocked.err(message).details(details)
     }
 
+    /// What lets the active worktree go on, for the person.
+    pub fn until(&self, env: &ServiceEnv, links: bool) -> String {
+        let (held, kept) = (!self.ledger.held.is_empty(), !self.ledger.pins.is_empty());
+        let steps = [
+            (held, "`items` 里等你决定的更新，在同步页逐条接受或者不要"),
+            (
+                kept,
+                "`items` 里你选过保持不变的，在同步页的「记录」里点「恢复跟随」",
+            ),
+            (
+                links,
+                "`links` 里的链接还指着这个文件夹，照每一条写的办法处理好，再同步一次",
+            ),
+        ];
+        let steps: Vec<_> = steps
+            .iter()
+            .filter(|(is, _)| *is)
+            .map(|(_, s)| *s)
+            .collect();
+        let then = match steps.len() {
+            0 if self.declined(env) => "它停着，是因为你不要或者撤回过一些代码：sync.held 的 `declined` 里列着，用 sync.unpin 恢复跟随，就会再来问你",
+            0 => "同步一次就会跟上",
+            1 => "做完就会跟上",
+            _ => "都做完就会跟上",
+        };
+        let steps: String = steps.iter().map(|s| format!("{s}。")).collect();
+        format!("知识库文件夹先停在这台电脑同意过的版本。{steps}{then}，别的照常")
+    }
+
     /// Code was refused or taken back that connections load from the active worktree.
     fn declined(&self, env: &ServiceEnv) -> bool {
         let whole = active(env).and_then(|a| {

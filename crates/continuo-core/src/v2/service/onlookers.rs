@@ -7,14 +7,19 @@ use crate::{
         adapter::{
             self,
             onlookers::{Onlooker, Reads},
+            transforms::swap,
         },
-        contract::{paths::physical_path, Instance, Ownership},
+        contract::{paths::physical_path, Instance, NodeState, Ownership},
         effective::Ledger,
         layout::single::Expansion,
+        writer::Writer,
     },
     Result,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// A landing of this machine; `written`: Continuo writes it now, so it is no onlooker.
 #[derive(Clone)]
@@ -87,13 +92,10 @@ pub(super) fn onlookers(
         }
     }
     let enter = env.guard().outside_legacy();
-    let ours = |path: &std::path::Path| {
-        let whole = |fragments: &Vec<_>| {
-            fragments
-                .iter()
-                .any(|f: &crate::v2::contract::Fragment| f.locator.is_none())
-        };
-        owned.get(path).is_some_and(whole)
+    let receipts = Writer::new(env.paths()).receipts()?;
+    let ours = |path: &Path, to: &Path| {
+        let target = to.to_path_buf();
+        swap::made(owned, path, &NodeState::Symlink { target }, &receipts)
     };
     let mut out = Vec::new();
     for Place { instance, .. } in &places {
