@@ -112,6 +112,121 @@ impl Staging {
         Ok(clean)
     }
 
+    /// What the approved remote has as `main` right now, with its history here, however that
+    /// fits what this device trusts. It decides nothing and moves no baseline. `None`: the
+    /// remote answered that there is none.
+    pub(crate) fn remote_tip(&self, lock: &TxLock) -> Result<Option<String>> {
+        self.check_lock(lock)?;
+        let url = self
+            .remote_url()?
+            .ok_or_else(|| Code::NotFound.err("configure a remote first"))?;
+        self.approved(lock, &url)?;
+        let tip = self.advertised(lock.round(), &url)?;
+        if let Some(tip) = tip.as_ref().filter(|t| self.resolve(t).ok().as_ref() != Some(t)) {
+            self.fetch_into(lock.round(), &url, FETCHED, tip)?;
+        }
+        Ok(tip)
+    }
+
+    /// The person accepts that the remote went back to `to`, from commits this device saw there.
+    pub(crate) fn accept_rewind(&self, lock: &TxLock, to: &str) -> Result<()> {
+        self.check_lock(lock)?;
+        let mut state = self.remote_record()?.ok_or_else(unapproved)?;
+        if state.commit == to {
+            return Ok(());
+        }
+        if state.commit.is_empty() || !self.ancestor(to, &state.commit)? {
+            return Err(Code::PlanChanged.err("the remote record changed; look again"));
+        }
+        state.commit = to.into();
+        self.save_remote(lock, &state)
+    }
+
+    /// What was saved after `base` up to `tip`, as one change of `base`: without what belongs
+    /// to `out`, and without every commit that touches ciphertext or recipients, which is made
+    /// for a list and a history that no longer hold. `plain`: the ordinary files `out` brought
+    /// stay, because later commits may use them. Second: the paths of other commits that are
+    /// left out.
+    pub(crate) fn saved_since(
+        &self,
+        base: &str,
+        tip: &str,
+        out: Option<&str>,
+        plain: bool,
+    ) -> Result<(RepoChangeset, BTreeSet<String>)> {
+        let private = |path: &str| {
+            path.starts_with("secrets/")
+                || path.starts_with("deleted/secrets/")
+                || path.ends_with(".age")
+        };
+        let range = format!("{base}..{tip}");
+        let chain = trim(self.run(&["rev-list", "--first-parent", "--reverse", &range], None)?)?;
+        let mut after: BTreeMap<String, String> = BTreeMap::new();
+        let mut left = BTreeSet::new();
+        let mut previous = base.to_owned();
+        for commit in chain.lines() {
+            let paths = self.changed(&previous, commit)?;
+            previous = commit.to_owned();
+            let given_up = out == Some(commit);
+            if given_up || paths.iter().any(|p| private(p)) {
+                if given_up && plain {
+                    let files = self.files(commit)?;
+                    let brought = paths.iter().filter(|p| !private(p) && files.contains_key(*p));
+                    after.extend(brought.map(|p| (p.clone(), commit.to_owned())));
+                } else if !given_up {
+                    left.extend(paths);
+                }
+                continue;
+            }
+            after.extend(paths.into_iter().map(|p| (p, commit.to_owned())));
+        }
+        let before = self.approved_entries(base)?;
+        let mut changes = Vec::new();
+        for (path, commit) in after {
+            let entry = self.entries(&commit)?.remove(&path);
+            let blob = entry.map(|e| self.blob(&e)).transpose()?;
+            let change = RepoFileChange {
+                before: before.get(&path).cloned(),
+                after: blob,
+                path,
+            };
+            if change.before != change.after.as_ref().map(RepoBlob::entry) {
+                changes.push(change);
+            }
+        }
+        let changes = RepoChangeset {
+            parent: Some(base.to_owned()),
+            message: "sync: keep what was saved after an unfinished operation".into(),
+            changes,
+        };
+        Ok((changes, left))
+    }
+
+    /// The commit of [`saved_since`](Self::saved_since), checked like every candidate. `main`
+    /// does not move.
+    pub(crate) fn save_on_base(&self, lock: &TxLock, changes: &RepoChangeset) -> Result<String> {
+        self.check_lock(lock)?;
+        let base = changes.parent.as_deref().unwrap_or_default();
+        let id = self.library_id(base)?;
+        let host = self.scan_host(lock, &id);
+        let commit = self
+            .clone()
+            .with_host(host)
+            .build_commit(lock, changes, None, None)?;
+        self.validate_history(lock, &id, Some(base), &commit)?;
+        Ok(commit)
+    }
+
+    /// `main` from `old` to `new`; what is only in `old` stays on this machine.
+    pub(crate) fn step_back(&self, lock: &TxLock, old: &str, new: &str) -> Result<()> {
+        self.check_lock(lock)?;
+        if old == new {
+            return Ok(());
+        }
+        self.quarantine(old)?;
+        self.reviewed_update(old, new)
+    }
+
     /// Read the identity for the service's interrupted-init preview. A header
     /// by itself is not proof that the initialization may be resumed.
     pub fn staged_repo_id(&self) -> Result<Option<String>> {

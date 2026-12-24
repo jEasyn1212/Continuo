@@ -267,6 +267,7 @@ test.each([
   ["git_failed", "remote_unverified", "看不懂 GitHub 的回答"],
   ["git_failed", "local_git", "保存的知识库历史读不出来"],
   ["blocked", "github_login", "gh auth login"],
+  ["blocked", "remote_empty", "换回原来那个"],
   ["blocked", "github_cli_missing", "brew install gh"],
   ["blocked", "repository_not_visible", "账号看不到它"],
 ])(
@@ -430,6 +431,96 @@ test("A repair the service reports by itself keeps its result on screen", async 
   await click("去确认");
   expect(panel()).toContain("文件名改好了");
   expect(panel()).not.toContain("需要修复");
+});
+
+test("An operation that is still open can be given up, and nothing else is offered", async () => {
+  answers["sync.status"] = status({
+    publication: { title: "整份加密", stop: null },
+  });
+  answers["sync.repair"] = (_: Params, command: string) => {
+    if (command === "api_confirm")
+      answers["sync.status"] = status({ publication: null });
+    return new Ask({ kept: 0, certain: false });
+  };
+  await open();
+  expect(panel()).toContain("上次的「整份加密」还不知道有没有推上去");
+  for (const name of ["放弃这些内容", "再推一次"])
+    expect(screen.queryByRole("button", { name })).toBeNull();
+  await click("放弃这次操作");
+  await click("去确认");
+  expect(confirmed("sync.repair")[0].params).toEqual({ action: "give_up" });
+  expect(panel()).toContain("已经回到「整份加密」之前");
+  expect(panel()).toContain("下次同步会告诉你");
+  expect(panel()).not.toContain("需要修复");
+});
+
+test("What was saved on top of it stays when it is given up", async () => {
+  answers["sync.status"] = status({
+    publication: { title: "整份加密", stop: "built_on" },
+    repair: { action: "give_up" },
+  });
+  answers["sync.repair"] = new Ask({ kept: 2, certain: true });
+  await open();
+  expect(panel()).toContain("后来保存的内容会留下");
+  expect(screen.queryByRole("button", { name: "放弃这些内容" })).toBeNull();
+  await click("放弃这次操作");
+  await click("去确认");
+  expect(panel()).toContain("后来保存的 2 个文件都留下了");
+  expect(panel()).not.toContain("下次同步会告诉你");
+});
+
+test("An operation somebody took back is pushed again only when the person says so", async () => {
+  const title = "发布密钥";
+  answers["sync.status"] = status({
+    publication: { title, stop: "taken_back" },
+    repair: { action: "give_up" },
+  });
+  answers["sync.repair"] = new Ask({
+    settled: { title, publication: "published" },
+  });
+  await open();
+  expect(panel()).toContain("推上去过，后来被退回了");
+  screen.getByRole("button", { name: "放弃这次操作" });
+  await click("再推一次");
+  await click("去确认");
+  expect(confirmed("sync.repair")[0].params).toEqual({
+    action: "publish_again",
+  });
+  expect(panel()).toContain(`上次中断的「${title}」已经推到私有仓`);
+});
+
+test("What the remote no longer has is not offered to be pushed again", async () => {
+  answers["sync.status"] = status({
+    publication: { title: "整份加密", stop: "replaced" },
+    repair: { action: "give_up" },
+  });
+  await open();
+  expect(panel()).toContain("现在私有仓里没有它");
+  expect(panel()).toContain("原文和草稿都还在");
+  screen.getByRole("button", { name: "放弃这次操作" });
+  expect(screen.queryByRole("button", { name: "再推一次" })).toBeNull();
+});
+
+test("A damaged record can be made anew, also when only the last sync says so", async () => {
+  await open();
+  answers["sync.run"] = new No("blocked", {
+    reason: "record_damaged",
+    file: "~/.config/continuo/state/secrets/device.json",
+    next: "sync.repair",
+    action: "rebuild_record",
+  });
+  answers["sync.repair"] = new Ask({ damaged_copy: "device.json.damaged-1" });
+  await click("立即同步");
+  expect(panel()).toContain("~/.config/continuo/state/secrets/device.json");
+  expect(screen.queryByRole("button", { name: "放弃这些内容" })).toBeNull();
+  await click("重建这份记录");
+  await click("去确认");
+  expect(confirmed("sync.repair")[0].params).toEqual({
+    action: "rebuild_record",
+  });
+  expect(panel()).toContain("device.json.damaged-1");
+  expect(panel()).toContain("按提示核对设备");
+  expect(panel()).toContain("把原文挪到别处");
 });
 
 test("Rebuilding says what comes back", async () => {
@@ -608,6 +699,7 @@ test("What cannot be accepted offers no accept button", async () => {
   await screen.findByRole("heading", { level: 1, name: "本机应用" });
 });
 
+const SCRIPT = { reason: "effect", kind: "executable_content" };
 const STOPPED = {
   agent: "claude-code",
   reason: "version_unknown",
@@ -625,21 +717,34 @@ test("An entry that waits for its agent says which one and what to do, and offer
     effects: [],
   });
   answers["sync.held"] = lists({
-    held: [waiting("one"), waiting("two"), HELD],
+    held: [
+      waiting("one"),
+      { ...waiting("two"), reasons: [...waiting("two").reasons, SCRIPT] },
+      HELD,
+    ],
     stopped: [{ ...STOPPED, target: "claude-code" }],
   });
   await open();
+  // Only what somebody can decide is counted as waiting for them.
+  await screen.findByText("1 项改动等你确认，本机还在用原来的版本");
+  await screen.findByText("2 项改动因为 agent 的版本先不写，不用你确认");
+  expect(screen.getByRole("tab", { name: "等你处理 (1)" })).toBeTruthy();
   await tab(/^等你处理/);
   expect(screen.getAllByText(/^认不出 Claude Code 的版本/)).toHaveLength(1);
   expect(panel()).toContain("只找 ~/.local/bin");
   expect(panel()).toContain("内容没有问题");
-  const [one, two, other] = screen.getAllByRole("article");
+  expect(panel()).toContain("2 项，不用你确认");
+  const [other, one, two] = screen.getAllByRole("article");
   for (const card of [one, two]) {
     expect(within(card).queryAllByRole("button")).toHaveLength(0);
     expect(card.textContent).toContain("现在不用你决定");
     expect(card.textContent).toContain("认不出这个 agent 的版本");
     expect(card.textContent).not.toContain("判断不了安不安全");
   }
+  // What runs something is never promised to be written by itself.
+  expect(one.textContent).toContain("就会自动写入");
+  expect(two.textContent).toContain("之后会先问你");
+  expect(two.textContent).not.toContain("自动写入");
   expect(within(other).getByRole("button", { name: "接受" })).toBeTruthy();
   expect(
     within(other).getByRole("button", { name: "不要这个候选" }),

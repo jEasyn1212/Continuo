@@ -25,6 +25,8 @@ export interface Instance {
   read_only: boolean;
   /** The agent did not say its version this time. Looking again is all it takes. */
   no_answer?: boolean;
+  /** Its version is still being asked for; the next reading may have it. */
+  asking?: boolean;
   /** Why it may not be one in use, told by names alone: a copy (`backup`, `dated`), the folder of
    * another program, or nothing in it that says the agent ran with it. Not ticked by itself. */
   aside?: "backup" | "dated" | "other_tool" | "unclear";
