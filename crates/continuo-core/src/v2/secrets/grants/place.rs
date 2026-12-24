@@ -62,6 +62,8 @@ pub(super) struct Route {
     pub by_hand: Vec<usize>,
     /// One of them is not published yet, so a release writes another one.
     pub draft: bool,
+    /// The lines outside the connection that have a value of the secret, too.
+    pub beside: Vec<usize>,
     pub owners: Vec<Fragment>,
     pub current: String,
 }

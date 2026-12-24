@@ -86,6 +86,10 @@ pub(crate) struct Unsure {
     ahead: BTreeSet<usize>,
     /// Those that have a new value this device did not publish yet.
     draft: BTreeSet<usize>,
+    /// Those outside the connection: a release does not write there.
+    beside: BTreeSet<usize>,
+    /// The connection itself is not in the file any more.
+    gone: bool,
     /// As [`Rest::longer`].
     longer: BTreeMap<String, BTreeSet<usize>>,
     /// Nothing on this machine says what the value was.
@@ -123,6 +127,12 @@ impl Unsure {
         &self.lines
     }
 
+    /// The lines a release of the connection writes over, and those it leaves as they are.
+    pub fn split(&self) -> (Vec<usize>, Vec<usize>) {
+        let all = self.lines.iter().copied();
+        all.partition(|line| !self.beside.contains(line))
+    }
+
     pub fn apart(&self) -> &Apart {
         &self.apart
     }
@@ -153,9 +163,9 @@ impl Unsure {
         self.again
     }
 
-    /// One of the lines has a value that is not published yet: a release writes another one.
+    /// What a release writes over is not published yet: it writes another value there.
     pub fn draft(&self) -> bool {
-        !self.draft.is_empty()
+        !self.draft.is_subset(&self.beside)
     }
 
     /// Why nobody can look for the value.
@@ -181,7 +191,11 @@ impl Unsure {
 
     /// Where it is, what is known about it and what to do.
     pub fn words(&self) -> String {
-        let place = format!("连接「{}」写在 {}", self.server, self.path.display());
+        let was = match self.gone {
+            true => "原来",
+            false => "",
+        };
+        let place = format!("连接「{}」{was}写在 {}", self.server, self.path.display());
         let theirs: BTreeSet<usize> = self.longer.values().flatten().copied().collect();
         let mine = self.lines.iter().filter(|line| !theirs.contains(line));
         let (draft, mine): (BTreeSet<usize>, BTreeSet<usize>) =
@@ -214,6 +228,7 @@ impl Unsure {
         let how = match self.how {
             How::Edited => "被手工改过",
             How::Unmanaged => "已经不归 Continuo 管",
+            How::Left if self.gone => "已经没有落点用它，这一条也拿掉了，但文件里另有一份",
             How::Left => "已经没有落点用它，但还留在文件里",
             How::Unread => {
                 return format!("{place}，现在读不到这个文件，里面{there}。等能读到了再试一次");
@@ -256,7 +271,7 @@ impl Unsure {
                 format!("把这一条里别的改动改回去，就可以{publish}重新放行，密钥不用改；或者删掉这几行里的密钥")
             }
             (true, true) => {
-                format!("只留这一条自己用的那一份，别处的都删掉，就可以{publish}重新放行")
+                format!("只留这一条自己用的那一份，别处的都删掉，就可以{publish}重新放行，或者收回放行（secret.revoke）")
             }
             (true, false) => "把这一条改回原样，或者删掉这几行里的密钥".to_owned(),
             _ => "删掉这几行里的密钥".to_owned(),
@@ -407,6 +422,8 @@ impl Released<'_> {
             lines: Vec::new(),
             ahead: BTreeSet::new(),
             draft: BTreeSet::new(),
+            beside: BTreeSet::new(),
+            gone: false,
             longer: BTreeMap::new(),
             unknown: false,
             closed: false,
@@ -518,8 +535,13 @@ impl Released<'_> {
         };
         unsure.ahead = of(|token| token.ahead);
         unsure.draft = of(|token| token.draft);
+        let inside = seen.rest.iter().filter(|(_, spot)| spot.within(&at));
+        let inside: BTreeSet<usize> = inside.map(|(_, spot)| spot.line).collect();
+        let outside = unsure.lines.iter().filter(|line| !inside.contains(line));
+        unsure.beside = outside.copied().collect();
         unsure.longer = seen.longer;
         let now = member(format, &at, Some(node));
+        unsure.gone = unsure.error.is_none() && now.is_none();
         unsure.whole = f.sha256.is_some() && now.map(|(_, sha256)| sha256) == f.sha256;
         let known_ones = known.sure && !unsure.guessed && unsure.longer.is_empty();
         if unsure.error.is_none() && known_ones {

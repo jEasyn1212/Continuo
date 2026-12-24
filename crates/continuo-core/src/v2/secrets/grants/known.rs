@@ -269,8 +269,16 @@ impl Released<'_> {
             }
             let places = |value: &Value| value.to_string().matches(&handle(id)).count();
             let times = symbolic.map_or(1, places).max(1);
-            let values = values.unwrap_or_default().into_iter().enumerate();
-            let values = values.map(|(n, value)| (value, changed && (n == 0 || !lost), false));
+            let values = values.unwrap_or_default();
+            // Without the copies nobody knows which was released: the newest is called new only
+            // where there is another value.
+            let differ = values.iter().any(|value| *value != values[0]);
+            let ahead = |n: usize| match lost {
+                true => differ && n == 0,
+                false => changed,
+            };
+            let values = values.into_iter().enumerate();
+            let values = values.map(|(n, value)| (value, ahead(n), false));
             let draft = draft.unwrap_or_default().map(|value| (value, false, true));
             for (value, ahead, draft) in values.chain(draft) {
                 if out.tokens.iter().any(|t| t.text == value) {

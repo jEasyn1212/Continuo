@@ -7,7 +7,7 @@ use crate::v2::{
     contract::{EntryKind, FieldRule, LocalPaths, Ownership, Plan, Receipt},
 };
 use found::{longer, numbers, Apart, Rest};
-use known::{Known, Library};
+use known::{member, Known, Library};
 use std::cell::OnceCell;
 
 /// The files with settings each landing on this machine reads.
@@ -794,8 +794,35 @@ impl Keep<'_> {
         Ok(())
     }
 
+    /// A connection goes with the change, and what was copied out of it stays.
+    fn copies(&self, changes: &Changeset, kept: &mut Kept) {
+        for (path, f) in self.released.places(self.owned) {
+            let change = changes.changes.iter().find(|c| c.path == path);
+            let (Some(c), Some(server)) = (change, connection(&f)) else {
+                continue;
+            };
+            let Some((format, at)) = self.released.shape(&path, &f) else {
+                continue;
+            };
+            let there = |node: &Option<NodeState>| member(format, &at, node.as_ref()).is_some();
+            if !there(&c.before) || there(&c.after) {
+                continue;
+            }
+            let (now, after) = (c.before.as_ref(), c.after.as_ref());
+            let rest = self.released.rest(&path, &f, now, after, &[]);
+            if !rest.lines.is_empty() {
+                kept.steps.insert(format!(
+                    "连接「{server}」从 {} 拿掉以后，它的密钥还在里面：{}",
+                    path.display(),
+                    copies(&rest)
+                ));
+            }
+        }
+    }
+
     /// Whoever comes to read a file reads what the person has there themselves, too.
     pub fn tell(&self, changes: &Changeset, kept: &mut Kept) {
+        self.copies(changes, kept);
         let mut all: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
         for ((path, _), (f, ids)) in &kept.watch {
             if kept.left.iter().any(|l| &l.path == path) {
@@ -867,6 +894,18 @@ pub(super) fn remains(path: &Path, server: &str, rest: &Rest) -> crate::Error {
             ))
             .details(details);
     }
+    let first = rest.first.as_ref();
+    let first = first.map_or(String::new(), |other| format!("；或者先收回「{other}」"));
+    Code::Blocked
+        .err(format!(
+            "连接「{server}」的密钥收不回来，所以没有写 {file}：{}，再试一次{first}",
+            copies(rest)
+        ))
+        .details(details)
+}
+
+/// Where else the value stands, and what to do about it.
+fn copies(rest: &Rest) -> String {
     let theirs: BTreeSet<usize> = rest.longer.values().flatten().copied().collect();
     let extra = rest.lines.iter().copied().filter(|l| !theirs.contains(l));
     let extra: BTreeSet<usize> = extra.collect();
@@ -877,14 +916,7 @@ pub(super) fn remains(path: &Path, server: &str, rest: &Rest) -> crate::Error {
             numbers(&extra)
         ));
     }
-    let first = rest.first.as_ref();
-    let first = first.map_or(String::new(), |other| format!("；或者先收回「{other}」"));
-    Code::Blocked
-        .err(format!(
-            "连接「{server}」的密钥收不回来，所以没有写 {file}：{}，再试一次{first}",
-            said.join("；")
-        ))
-        .details(details)
+    said.join("；")
 }
 
 /// What is said where there is another value that this device cannot open.

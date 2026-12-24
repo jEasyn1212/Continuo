@@ -4,7 +4,7 @@
 //! for a new value this device keeps and nobody published yet.
 use super::{
     by_hand::lose_copies,
-    known::{draft, publish, renew},
+    known::{at, draft, publish, renew},
     taken_back::*,
     *,
 };
@@ -121,16 +121,22 @@ impl Kind {
                 assert!(text.contains(old), "{text}");
                 text.replace(PRIVATE, NEW).replace(old, new)
             }
-            Place::Beside if self.all == JSON.all => text.replacen(
-                '{',
-                &format!("{{\n  \"desk0\": {{\"keep\": \"{NEW}\"}},"),
-                1,
-            ),
-            Place::Beside if self.file == CONFIG => format!("{text}\n[desk0]\nkeep = \"{NEW}\"\n"),
-            Place::Beside => format!("{text}\ndesk0:\n  keep: {NEW}\n"),
+            Place::Beside => self.beside(text, NEW),
         };
         assert_eq!(new.matches(NEW).count(), 1, "{new}");
         new
+    }
+
+    /// `value` in another setting as well, on a line that says `keep`.
+    fn beside(self, text: &str, value: &str) -> String {
+        if self.all == JSON.all {
+            let more = format!("{{\n  \"desk0\": {{\"keep\": \"{value}\"}},");
+            return text.replacen('{', &more, 1);
+        }
+        match self.file == CONFIG {
+            true => format!("{text}\n[desk0]\nkeep = \"{value}\"\n"),
+            false => format!("{text}\ndesk0:\n  keep: {value}\n"),
+        }
     }
 
     /// `press` is for the one landing alone: who comes to read its file has nothing of its own
@@ -186,6 +192,13 @@ impl Kind {
 fn line(text: &str) -> String {
     let at = text.lines().position(|l| l.contains(NEW)).unwrap() + 1;
     format!("第 {at} 行")
+}
+
+/// The line of the released value in another setting ([`Kind::beside`]).
+fn copy(text: &str) -> String {
+    let mut lines = text.lines();
+    let at = lines.position(|l| l.contains("keep") && l.contains(PRIVATE));
+    format!("第 {} 行", at.unwrap() + 1)
 }
 
 /// `copies`: this machine still has what it kept of the release. `published`: the library has
@@ -390,6 +403,121 @@ fn a_copy_of_a_connection_that_goes_keeps_the_next_landing_out() {
     kind.write(&desk, &text);
     desk.ok("local.apply", json!({ "target": kind.new }));
     assert!(!desk.text(kind.file).contains(PRIVATE));
+}
+
+/// Only the connection is taken from the landing, and nobody comes in its place. What was copied
+/// out of it stays: that is said where the removal is accepted, and as long as it is there.
+fn goes_without_its_copy(kind: Kind) {
+    let desk = kind.desk();
+    desk.release(kind.old, "press");
+    let edited = kind.beside(&desk.text(kind.file), PRIVATE);
+    kind.write(&desk, &edited);
+    desk.d.reviewed("sets/solo.toml", "title = \"Solo\"\n");
+    desk.d.timed().unwrap();
+    desk.asked();
+    desk.accept_all();
+    let asked = desk.asked().into_iter().flat_map(|a| a.summary);
+    let asked = asked.collect::<Vec<_>>().join("\n");
+    let line = copy(&edited);
+    says(&asked, &["「press」", kind.file, &line, "把那一份删掉"]);
+
+    let text = desk.text(kind.file);
+    assert!(!text.contains("press.paper.invalid"), "{text}");
+    assert_eq!(text.matches(PRIVATE).count(), 1, "{text}");
+    let line = copy(&text);
+    let words = [
+        "「press」",
+        kind.file,
+        &line,
+        "这一条也拿掉了",
+        "还有放行过的密钥",
+        "secret.revoke",
+    ];
+    let (state, said) = row(&desk, kind.old, "press");
+    assert_eq!(state, "unknown");
+    for said in [said, steps(&desk, kind.old)] {
+        says(&said, &words);
+        assert!(!said.contains("还留在文件里"), "{said}");
+    }
+    let there = Kept::of(&desk);
+    kind.newcomer(&desk);
+    kind.waits(&desk, &line, kind.file);
+    // What is said can be done.
+    there.back(&desk);
+    let (done, asked) = kind.revoke(&desk);
+    done.unwrap();
+    says(&asked, &[&line, "换回它的名字"]);
+    assert!(!desk.text(kind.file).contains(PRIVATE));
+    kind.newcomer(&desk);
+    desk.ok("local.apply", json!({ "target": kind.new }));
+}
+
+#[test]
+fn a_connection_goes_without_its_copy_in_toml() {
+    goes_without_its_copy(TOML);
+}
+
+#[test]
+fn a_connection_goes_without_its_copy_in_json() {
+    goes_without_its_copy(JSON);
+}
+
+#[test]
+fn a_connection_goes_without_its_copy_in_yaml() {
+    goes_without_its_copy(YAML);
+}
+
+/// What is said about a value fits what became of it, and leads somewhere.
+#[test]
+fn what_is_said_about_a_value_is_so() {
+    let desk = solo();
+    desk.release("codex/work", "press");
+    let whole = desk.text(CONFIG);
+    let start = Kept::of(&desk);
+
+    // The connection has the name again, and the value is in another setting: a release writes
+    // the one and leaves the other.
+    let handle = format!("${{secret:{}}}", desk.press);
+    let edited = TOML.beside(&whole.replace(PRIVATE, &handle), PRIVATE);
+    TOML.write(&desk, &edited);
+    desk.asked();
+    desk.release("codex/work", "press");
+    let asked = desk.asked()[0].summary.join("\n");
+    says(&asked, &[&copy(&edited), "放行不动它"]);
+    assert!(!asked.contains("现在是手写的密钥"), "{asked}");
+    assert_eq!(desk.text(CONFIG), TOML.beside(&whole, PRIVATE));
+
+    // Encrypted again it is the value it was: nobody replaced it.
+    start.back(&desk);
+    renew(&desk, "press", PRIVATE);
+    let (state, said) = row(&desk, "codex/work", "press");
+    assert_eq!(state, "lapsed");
+    says(&said, &["加了或撤了设备"]);
+    assert!(lose_copies(&desk.d.home) > 0);
+    let edited = whole.replace("press.paper.invalid/mcp", "press.paper.invalid/mine");
+    assert_ne!(edited, whole);
+    TOML.write(&desk, &edited);
+    let (state, said) = row(&desk, "codex/work", "press");
+    assert_eq!(state, "unknown");
+    says(&said, &[&at(&edited, PRIVATE), "还有放行过的密钥"]);
+    assert!(!said.contains("换过的值"), "{said}");
+
+    // With the new value in a comment as well: once that is deleted the release can be taken
+    // back, too.
+    start.back(&desk);
+    renew(&desk, "press", NEW);
+    let new = whole.replace(PRIVATE, NEW);
+    let edited = format!("{new}\n# it is {NEW}\n");
+    TOML.write(&desk, &edited);
+    let (_, said) = row(&desk, "codex/work", "press");
+    let way = ["别处的都删掉", "重新放行", "收回放行（secret.revoke）"];
+    says(&said, &way);
+    let (done, _) = TOML.revoke(&desk);
+    says(&done.unwrap_err().to_string(), &way);
+    TOML.write(&desk, &new);
+    let (done, _) = TOML.revoke(&desk);
+    done.unwrap();
+    assert_eq!(desk.text(CONFIG), new.replace(NEW, &handle));
 }
 
 /// What the person had before the first release is theirs, whatever the library says later; and

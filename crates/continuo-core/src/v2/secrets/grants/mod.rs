@@ -378,6 +378,12 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             "{config} 第 {lines} 行现在是手写的密钥，这一条的其他内容没有变；放行以后密钥用知识库里现在的值{draft}"
         ));
     }
+    if !route.beside.is_empty() {
+        let lines = found::numbers(&route.beside.iter().copied().collect());
+        summary.push(format!(
+            "{config} 第 {lines} 行另有一份这个密钥，不在这个连接里，放行不动它；不需要就打开这个文件，把那一份删掉"
+        ));
+    }
     let users = route.recorded();
     if users.len() > 1 {
         summary.push(format!(

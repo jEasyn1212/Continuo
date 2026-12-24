@@ -7,7 +7,7 @@ const SPARE: &str = "codex/spare";
 const NEW: &str = "another-made-up-value";
 
 /// `edited.rs` has the same for a file.
-fn at(text: &str, part: &str) -> String {
+pub(super) fn at(text: &str, part: &str) -> String {
     let line = text.lines().position(|l| l.contains(part)).unwrap() + 1;
     format!("第 {line} 行")
 }
