@@ -106,6 +106,8 @@ enum Spelling {
     Plain,
     /// `\u0061`, a line that goes on after `\`, or a string over several lines.
     Escaped,
+    /// The same in a comment: every line has the mark of one in front.
+    Comment,
     /// The same in an address: `%61`.
     Address,
     /// `''` in a YAML string.
@@ -118,14 +120,16 @@ fn read(text: &str, how: Spelling) -> Read {
         pieces: Vec::new(),
     };
     let mut at = 0;
+    let comment = how == Spelling::Comment;
     while let Some(c) = text[at..].chars().next() {
         let rest = &text[at..];
         let piece = match how {
             Spelling::Plain => None,
             Spelling::Quoted => rest.starts_with("''").then(|| (b"'".to_vec(), 2)),
-            Spelling::Escaped | Spelling::Address if c == '\\' => escape(rest),
+            _ if c == '\\' => escape(rest, comment),
             Spelling::Address if c == '%' => percent(rest),
-            Spelling::Escaped | Spelling::Address => folded(rest),
+            // A string that goes on in the next line has a space there.
+            _ => turn(rest, comment).map(|len| (b" ".to_vec(), len)),
         };
         let Some((bytes, len)) = piece else {
             out.bytes.extend(&rest.as_bytes()[..c.len_utf8()]);
@@ -140,8 +144,19 @@ fn read(text: &str, how: Spelling) -> Read {
     out
 }
 
+/// How far it is to where the text goes on, when that is in another line; the marks of a
+/// `comment` in front of it are no part of it.
+fn turn(text: &str, comment: bool) -> Option<usize> {
+    let rest = text.trim_start();
+    if !text[..text.len() - rest.len()].contains('\n') {
+        return None;
+    }
+    let mark = |c: char| comment && (c == '#' || c.is_whitespace());
+    Some(text.len() - rest.trim_start_matches(mark).len())
+}
+
 /// What an escape at the start of `text` stands for, and how long it is.
-fn escape(text: &str) -> Option<(Vec<u8>, usize)> {
+fn escape(text: &str, comment: bool) -> Option<(Vec<u8>, usize)> {
     let mark = text[1..].chars().next()?;
     let hex = |at: usize, len: usize| {
         let digits = text.get(at..at + len)?;
@@ -159,11 +174,9 @@ fn escape(text: &str) -> Option<(Vec<u8>, usize)> {
             code => (code, 6),
         },
         c if c.is_whitespace() => {
-            let body = &text[1..];
-            let blank = body.len() - body.trim_start().len();
             // The line goes on where the next word starts.
-            if body[..blank].contains('\n') {
-                return Some((Vec::new(), 1 + blank));
+            if let Some(len) = turn(&text[1..], comment) {
+                return Some((Vec::new(), 1 + len));
             }
             (c.into(), 1 + c.len_utf8())
         }
@@ -190,12 +203,6 @@ fn percent(text: &str) -> Option<(Vec<u8>, usize)> {
     Some((vec![byte], 3))
 }
 
-/// A string that goes on in the next line has a space there.
-fn folded(text: &str) -> Option<(Vec<u8>, usize)> {
-    let blank = text.len() - text.trim_start().len();
-    text[..blank].contains('\n').then(|| (b" ".to_vec(), blank))
-}
-
 /// The spellings `value` itself may have: as it is, and what it is in an address or out of one.
 fn forms(value: &str) -> BTreeSet<Vec<u8>> {
     let plain = |plus: bool| {
@@ -218,6 +225,9 @@ fn ranges(format: StructFormat, text: &str, value: &str) -> Vec<Range<usize>> {
     let mut ways = vec![Spelling::Plain, Spelling::Escaped, Spelling::Address];
     if format == StructFormat::Yaml {
         ways.push(Spelling::Quoted);
+    }
+    if format != StructFormat::Json {
+        ways.push(Spelling::Comment);
     }
     let forms = Zeroizing::new(forms(value).into_iter().collect::<Vec<_>>());
     let mut found: Vec<Range<usize>> = Vec::new();
@@ -390,6 +400,11 @@ mod tests {
         one(yaml, "a: 'it''s'", "it's", "/a");
         one(yaml, "a: \"b\n  c\"", "b c", "/a");
         one(yaml, "a: \"t\\x6fk\"", "tok", "/a");
+        // A line that goes on, and all of it in a comment later.
+        one(toml, "# a = \"\"\"to\\\n#    k\"\"\"", "tok", "");
+        one(yaml, "b: 1 # a: \"to\\\n    #  k\"", "tok", "");
+        one(yaml, "# a: \"b\n#   c\"", "b c", "");
+        assert!(at(json, "\"to\\\n#k\"", "tok").is_empty());
         // Escapes that are none, at the end and in the middle of a character.
         for text in ["a = '\\", "a = '\\u00é", "a = '%", "a = '%é", "\\ud83d"] {
             assert!(at(toml, text, "tok").is_empty());
