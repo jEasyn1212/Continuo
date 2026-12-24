@@ -971,8 +971,9 @@ fn real_process_exit_at_each_write_step_recovers_without_a_manual_step() {
     }
 }
 
-/// A temporary file with bytes that are not a prefix of the journaled content is unknown and
-/// still blocks recovery (the partial-temp rule only accepts what this transaction wrote).
+/// A temporary file with other bytes than this transaction was putting there is unknown and still
+/// blocks recovery. A process that is killed while it writes may leave the size of the file and
+/// zeros where the rest was to come, which is known.
 #[test]
 fn a_foreign_temporary_file_still_blocks_recovery() {
     const CHILD: &str = "CONTINUO_A3_FOREIGN_CHILD";
@@ -991,31 +992,46 @@ fn a_foreign_temporary_file_still_blocks_recovery() {
         panic!("expected process interruption");
     }
     unsafe { libc::umask(0o022) };
-    let home = tempfile::tempdir().unwrap();
-    fs::write(home.path().join("sample"), b"old").unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("a_foreign_temporary_file_still_blocks_recovery")
-        .env("HOME", home.path())
-        .env(CHILD, home.path())
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(42));
-    let temp = fs::read_dir(home.path())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.file_name().unwrap().to_string_lossy().ends_with(".tmp"))
-        .expect("the temporary file the child created");
-    fs::write(&temp, b"someone else").unwrap();
-    let paths = LocalPaths::for_home(home.path());
-    let lock = TxLock::acquire(&guard(home.path()), &paths).unwrap();
-    let writer = Writer::new(&paths);
-    assert!(matches!(
-        writer.recover(&lock).unwrap().action,
-        Recovery::Blocked { .. }
-    ));
-    assert_eq!(fs::read(&temp).unwrap(), b"someone else");
-    assert_eq!(fs::read(home.path().join("sample")).unwrap(), b"old");
+    let left: [(&[u8], bool); 8] = [
+        (b"ne", true),
+        (b"\0\0\0", true),
+        (b"n\0\0", true),
+        (b"n\0", true),
+        (b"\0\0\0\0", false),
+        (b"n\0w", false),
+        (b"x\0\0", false),
+        (b"someone else", false),
+    ];
+    for (bytes, known) in left {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("sample"), b"old").unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("a_foreign_temporary_file_still_blocks_recovery")
+            .env("HOME", home.path())
+            .env(CHILD, home.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
+        let temp = fs::read_dir(home.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().ends_with(".tmp"))
+            .expect("the temporary file the child created");
+        fs::write(&temp, bytes).unwrap();
+        let paths = LocalPaths::for_home(home.path());
+        let lock = TxLock::acquire(&guard(home.path()), &paths).unwrap();
+        let writer = Writer::new(&paths);
+        let action = writer.recover(&lock).unwrap().action;
+        if known {
+            assert_eq!(action, Recovery::RolledBack, "{bytes:?}");
+            assert!(!temp.exists(), "{bytes:?}");
+        } else {
+            assert!(matches!(action, Recovery::Blocked { .. }), "{bytes:?}");
+            assert_eq!(fs::read(&temp).unwrap(), bytes);
+        }
+        assert_eq!(fs::read(home.path().join("sample")).unwrap(), b"old");
+    }
 }
 
 /// Two of five files cannot go back: the others do, the error names those two and why, and the

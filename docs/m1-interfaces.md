@@ -196,7 +196,7 @@ Codex 对 `m1-batch1`（5223f3d）的交叉审查共 20 项，全部在本版处
 | 15 | 见 0.12 `local.toml` 一行 | S `paused_unknown_and_unsupported_local_choices_stop_the_plan` |
 | 16 | `rollback --receipt X --target T`：回执的所有片段读者都必须是 T，否则 `not_found`，原生和回执都不动 | S `a_named_receipt_must_belong_to_the_named_target` |
 | 17 | A4 审核视图对每个读到的源记录节点类型和权限位，一并进摘要；执行位非零 → 该项加 `ExecutableBit` 效果，进「需处理」列，提交被拒 | I `an_executable_source_is_an_effect_and_a_chmod_invalidates_the_review` |
-| 18 | 写入器恢复把「本事务只建了或只写了一部分」的临时文件（内容是日志里前态或后态的前缀，权限是 0600 以内或目标权限）视为已知，清掉后继续回退；其他未知字节仍 `Blocked`。服务层对 Mutate 操作在首次 `prepare` 前就先恢复（本机还没有状态时什么也不建）；`Blocked` 和退不回去映射成 `journal_pending`，`details` 带 `journal`、`paths`（home 写成 `~`）、`moved`（写到一半时被挪走或换掉的目录，§12.17）和 `next`，CLI 打印到 stderr | W `real_process_exit_at_each_write_step_recovers_without_a_manual_step`（真实子进程在 `node.temp`、`node.write`、`node.fsync`、`node.rename`、`apply.readback` 退出）、`a_foreign_temporary_file_still_blocks_recovery`；S `an_unresolvable_interrupted_write_says_where_and_what_next` |
+| 18 | 写入器恢复把「本事务只建了或只写了一部分」的临时文件（内容是日志里前态或后态的前缀，后面可以跟着空字节，总长不超过原文；权限是 0600 以内或目标权限）视为已知，清掉后继续回退（空字节的来历：进程写到一半被杀，系统可能已经把文件拉到完整长度，内容还没写进去）；其他未知字节仍 `Blocked`。服务层对 Mutate 操作在首次 `prepare` 前就先恢复（本机还没有状态时什么也不建）；`Blocked` 和退不回去映射成 `journal_pending`，`details` 带 `journal`、`paths`（home 写成 `~`）、`moved`（写到一半时被挪走或换掉的目录，§12.17）和 `next`，CLI 打印到 stderr | W `real_process_exit_at_each_write_step_recovers_without_a_manual_step`（真实子进程在 `node.temp`、`node.write`、`node.fsync`、`node.rename`、`apply.readback` 退出）、`a_foreign_temporary_file_still_blocks_recovery`；S `an_unresolvable_interrupted_write_says_where_and_what_next` |
 | 19 | `ScopedView` 的字段规则同时按请求路径和每一步解析后的真实路径匹配（规则路径也换算到根的真实路径），链接和目录链接到达同一结构化文件时规则相同（B3 之前一律 `not_implemented`） | C `field_rules_follow_links_to_their_target` |
 | 20 | 无参数和其他用法错误一样输出一行 JSON（`usage`，退出 2），`--help` 仍是文字 | K `managed_blocks_errors_and_usage_through_the_cli` |
 
@@ -639,10 +639,12 @@ sequenceDiagram
 | 一起决定（§12.17） | 对一处代码变化选了「不要」以后，知识库目录一直停在旧代码。直到人重新决定，第一次应用新落点、导入、换布局都会被拒绝。人只是不想换这一处代码，却连导入都做不了。要改成只挡用到那处代码的部分 | 以后；M1 靠报错里的 `declined` 和 `sync.unpin` 找到重新决定的入口 |
 | 带通配的参数（§12.9） | 环境值里的通配（`ALLOW=*`）不放宽，每改一篇笔记仍然会问。真实配置里要是常见、问得太频繁，再定怎么放宽 | 以后，看真实使用 |
 | 装法互换复核（§12.17） | 跳着退会剩下退不掉的。装法换过去又换回来以后，那个位置和最早那次写完时一样，所以最早那次可以直接退；中间两次从此退不掉，报错也不再点名先退哪次（§12.16）。这时文件都已经是最初的样子，不影响使用 | 以后 |
-| 撤除复核（§12.21） | 条目的移除还在等决定时，人直接删掉了整个技能目录：`sync.decide` 返回 `external_change`，要用 `local.reclaim` 把目录和文件逐个恢复再接受。走得完，但步骤多，应当按「已经不在」直接接受 | 以后；不挡 M1 |
+| 撤除复核（§12.21） | 条目的移除还在等决定时，人直接删掉了整个技能目录：`sync.decide` 返回 `external_change`，要用 `local.reclaim` 把目录和文件逐个恢复再接受。走得完，但步骤多，应当按「已经不在」直接接受 | 已落实（§12.21）：要移除的内容已经不在的，直接接受 |
 | `m1-fast-lock` 测量 | 保存一条内容仍然慢：300 条笔记的库要 1 到 1.8 秒 CPU，磁盘忙时要等 7 到 13 秒。git 只占约 6%，其余是每次保存都把整个库写成几份临时文件再删掉（导出、提交前检查、应用时各一份），库越大越慢 | M1 不做。以后减少这几份副本，要动保存流程 |
 | `m1-probe-limit` 复核 | 用 nvm、fnm 装的 agent 找不到程序，要人自己在 `~/.local/bin` 放一个指向它的链接，每换一次 Node 版本就要重放。以后直接去认它们的目录（`~/.nvm/versions/node/*/bin`、fnm 的 `node-versions/*/installation/bin`），同时装着几个版本时怎么选要先定好 | 以后；M1 靠提示里的链接 |
 | `m1-settle-publish` 复核 | **断线期间挡得偏宽**：操作推到一半断了网，联网核对之前，保存、导入、应用都停着，和那次操作无关的也不行。要只挡相关的，得像「申请加入」那样把那个提交放在 `main` 旁边，`main` 不动。这一版不做：正在加密的条目以前同步过的，期间的修改会带着明文推出去，这一条必须单独挡住；普通推送先走一步，原来的提交就再也推不上去，所以要先了结再推；了结后还要多合一次，多一处冲突。现在等不及的可以放弃那次操作（§12.36），不联网也行 | 以后单独做 |
+| `c045c67` 复核（§12.16、§12.37） | 要写的文件里有一个带 setuid、setgid 或 sticky 位时，整轮应用都停下（`apply.error`，`special_permissions`），别的落点也不更新。这不符合「一处不行只停那一处」，应当像写不了的目录一样，只停用到它的落点 | 和 `m1-hardlink-preview` 合并以后改 |
+| `c045c67` 复核（§12.9 的 M5） | 连接启动的是自己写的包装脚本（`~/bin/start.sh`），脚本里再去读知识库，参数和环境里一个字没提：代码变了不会问。这一版维持文档写的边界。以后可以看一眼脚本的文字里有没有写到知识库的路径 | 以后 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
@@ -677,6 +679,8 @@ sequenceDiagram
 - **契约仍可能要改**（例如 `ResolvedMcp` 字段、结构化键的 Set/Remove），按规矩走集成人。
 - **未持锁的外部写入者**：换掉或删除一个**已有**的节点时，写入器在锁内复核 `before` 到动手之间，没拿锁的外部程序（agent 自己、编辑器）仍可能插进来写，只能事后由回读和漂移检测发现（A3）。往空位上放新节点没有这个空档（§12.17）。
 - **写到一半时目录被挪走**：能发现，并停在 `journal_pending`（§12.17），之后的写入都停着。把原来的目录放回去就能继续；已经删掉的，要按报错里写的手工挪开一个文件，再把点名的文件从备份放回去。没有一键「放弃这次恢复」的操作（§6）。
+- **删 Git 锁有很小的空档**（§12.16）：确认没有 Git 在检出目录里工作，到真的删掉锁文件之间，如果正好有新的 Git 起来，会删到它刚建的锁。名字里没有 `git`、自己写索引的程序，和在别处用 `--git-dir` 指过来的 Git，也看不见。只涉及 Continuo 自己的检出目录；换完以后逐个核对内容，写乱了会报错，不会当成已经换好。
+- **解释器只按程序名字认**（§12.9 的 M5）：`python3`、`node` 这些靠名字。给解释器起了别的名字的软链，`-m` 又和模块名粘着写时（`~/bin/snake -mtool`），看不出它可能读知识库里的代码，变了不会问。用原来的名字就能认出来。以后可以多看一眼软链最后指向的程序名。
 - **目录和非目录互换**：第一批全部阻断。现在登记过的技能目录和软链可以互换（§12.17），接管时和库里一致的现有技能也可以（§12.18）；其余（目录和普通文件、来历不明的目录或链接）照旧是 `Unknown` 效果、`blocked`。
 - **断线那次操作的本地提交对象丢了**（例如手工清理过隔离区的 Git 对象）：隔离区的 `main` 指着一个读不出来的提交，同步、保存和 `sync.repair` 都做不了，§12.36 的几条出路也用不上。已经推送的内容不受影响，只能换个目录重新加入。旧版也是这样。
 - **收尾那一瞬间远端又被改，堵不住**（§12.36）：加密和发布在删明文原件、清草稿之前，都再问一次远端有没有那个提交。问完到动手之间，如果有人正好强推，把那个提交从远端去掉，原件照样会删，远端也没有密文了。再多问一次只能把这段时间缩短。内容不会丢：密文提交还在本机知识库的 `main` 里，这台电脑能解开。碰上以后是这样的：
@@ -1759,7 +1763,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - `kind`：`apply` 是一次 `local.apply` 或处理手改时的写入；`round` 是一次同步应用，`record` 是它的应用记录，回滚它等于 `sync.undo_apply`；`takeover` 是接管批次，另有 `batch`，**不能**用 `local.rollback` 退，要用 `local.takeover_revert {batch}`。
 - `latest: true` 的那条就是不传 `receipt` 时 `local.rollback` 会选的。最多一条，接管批次永远不是。
 - `at` 是 1970 年起的秒数，只用来显示。`apply` 取回执文件的写入时间，拷贝过状态目录就不准。
-- 预览返回 `external_change`：文件在那之后被改过，不会覆盖。`not_found`：没有可退的，或者那次写入的备份已经到期清掉（§12.40）。
+- 预览返回 `external_change`：文件在那之后被改过，不会覆盖。`not_found`：没有可退的，或者那次写入的备份已经到期清掉（§12.40）。`local.rollback` 也一样，`details.path` 是那个文件（`~/…`），`message` 里也写着，例如后来又写过同一个文件，再指名退旧的那一次。
 - **先退哪一次**：因为后来的写入才退不回去时，`local.rollback_preview`、`local.rollback` 和 `sync.undo_apply` 的报错多一项 `details.first`，按要撤回的顺序排，最近的在前：`[{kind, receipt?, record?, batch?, at?, items}]`。`kind`、`at` 和 `local.receipts` 的一样；`items` 是其中挡住这次的条目，`落点:位置:条目` 的写法。`apply` 用 `receipt` 调 `local.rollback`，`round` 用 `record` 调 `sync.undo_apply`，`takeover` 用 `batch` 调 `local.takeover_revert`。照着退完，再退这一次。
   - 只多了提示，能不能退的规则、错误码和其他字段都不变。
   - 只有说得准、而且列出的每一次都没退过、备份和记录也都在时才给：文件是人手改的，挡住的不是后来的写入（例如目录里有没提交的改动），或者其中一次已经退不了（备份到期、应用记录已经清掉、那一轮没有记录、它写过的条目或文件后来又变成了别的样子），都不给 `first`，照旧看 `targets`、`holding`、`next`。
@@ -1780,13 +1784,14 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `local.reclaim_preview` | `target`、`path`、`locator?`、`action?` | `{binding, effects, other_targets, native: [FileSummary], source: [{path, diff, truncated?}], edit: {diff, truncated?}}` |
 | `local.reclaim` | 另加 `plan?` | 不变 |
 
+- `restore` 的返回里有 `backup`：恢复之前那个文件的备份（`~/…`，写入器的 JSON，文件内容是 `data.content` 的 base64），手改的内容还能从那里找回来。
 - `edit` 是这一处从 Continuo 上次写入到现在的变化，只含受管部分，块外的文字不出现。没有留存上次内容时（链接、目录）`diff` 是 `null`。
 - `native` 是原生文件会怎么变：`restore` 有 diff；`reclaim` 和 `unmanage` 不改文件，`change` 是 `unchanged`。
 - `source` 是知识库文件会怎么变，`path` 是仓内路径；只有 `reclaim` 有。`other_targets` 是用到同一份来源的其他落点，收回后它们按同步规则更新。
 - 不同 `action` 的 `binding` 不同，不能混用。这个动作现在做不了时返回 `blocked`，和 `local.reclaim` 一样。
 - **不传 `action`** 时只返回 `{edit}`，没有 `binding`，也就没有可执行的东西。`actions` 是空的那些行也能用它看差异。`local.reclaim` 仍然必须传 `action`。
 - **认不出属于哪条来源**：一处由多条常驻文字拼成，库里和本机都改了，或者分界标记被改掉了，就不知道手改属于哪一条。这时 `candidates` 列出全部来源，`actions` 是 `["restore", "unmanage"]`，不给 `reclaim`，不猜。`restore` 把整段换成库里现在的版本，手改的和库里新改的都在 `native` 的 diff 里。
-- **条目在等本机决定**（`sync.held` 里有它，或本机撤销过它）：`actions` 只有 `["restore"]`。它恢复的是**本机批准过的版本**，不是库里的新版本；`reclaim` 和 `unmanage` 返回 `blocked`，`details.items` 是等着的条目。同步过一次之后，库里和本机都改过的条目就是这种状态：先恢复，再同步，库里的新版本按平常的规则走，普通文字自动应用，高风险的留着用 `sync.decide` 决定。以前这里是死结：`local.reclaim` 要求先决定，`sync.decide` 要求先解决手改。
+- **条目在等本机决定**（`sync.held` 里有它，或本机撤销过它）：`actions` 只有 `["restore"]`。它恢复的是**本机批准过的版本**，不是库里的新版本；`reclaim` 和 `unmanage` 返回 `blocked`，`details.items` 是等着的条目。同步过一次之后，库里和本机都改过的条目就是这种状态：先恢复，再同步，库里的新版本按平常的规则走，普通文字自动应用，高风险的留着用 `sync.decide` 决定。`message` 分两种：还在等你决定的（`sync.held`、`sync.decide`），和你选过不要的（在 `declined` 里，用 `sync.unpin` 重新决定）；`details.next` 先提醒恢复会换掉手改的内容、要留就先另存。以前这里是死结：`local.reclaim` 要求先决定，`sync.decide` 要求先解决手改。
 
 **接管和整批退回**
 
@@ -1988,9 +1993,22 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - 接受：「知识库目录从版本 X 换到 Y，从那里加载代码的连接都跑那一版的代码」。撤回时是「从版本 X 退回到 Y」。
   - 接受的只是连接的定义，那里的新代码以前选过不要：「从知识库目录加载代码的连接跑那里现在的代码（版本 X），不是知识库里更新的那一版」。
   - 只接受了技能：「从知识库目录加载代码的连接还没决定，继续跑那里现在的代码（版本 X）」。
-  - 不要、先不决定：「知识库目录不动，从那里加载代码的连接继续跑现在的代码（版本 X）」。
-- **接受就要真的换到新代码**。写入、批准记录和知识库目录在一个事务里，有一样到不了就都不算：返回 `blocked`，什么都不改，`details.holding` 是 `[{item 或 path, reason}]`，写明谁挡着。会挡住的有：整体里有一条被手改过、停用了或者现在算不出来；知识库目录里有没提交的改动。因为手改挡住时错误码是 `external_change`，另带 `details.item`。这时仍然可以选不要。
+  - 不要、先不决定：「知识库目录不动，从那里加载代码的连接继续跑现在的代码（版本 X）」。配置文件现在不在的另有一行，不写成它正在跑哪一版。
+- **接受就要真的换到新代码**。写入、批准记录和知识库目录在一个事务里，有一样到不了就都不算：返回 `blocked`，什么都不改，`details.holding` 是 `[{item 或 path, reason}]`，写明谁挡着。会挡住的有：整体里有一条被手改过、停用了、现在算不出来，或者它的配置文件现在不在（见下面「配置文件暂时不在」）；知识库目录里有没提交的改动。`reason` 都是中文，可以直接显示。因为手改挡住时错误码是 `external_change`，另带 `details.item`。这时仍然可以选不要。
+  - 手改挡住的，出路只有一条：先用 `local.reclaim` 的 `restore` 恢复成上次批准的样子，再来接受。这样会换掉手改的内容，所以 `reason` 先提醒自己另存一份，也写着恢复时的备份放在哪个目录。
 - 看确认框期间，其中任何一项变了，整次作废，什么都不写：版本变了是 `confirmation_stale` 或 `plan_changed`，多了别的改动是 `invalid_params`，已经被决定掉是 `not_found`。写到一半失败，全部退回，都继续等。
+
+**配置文件暂时不在**：agent 正在重装、外接盘没插上、有人把文件挪走了，账上这条连接还在。文件一放回来，它跑的就是那时知识库目录里的代码，所以不管文件现在在不在、读不读得到，它一直算在整体里。
+
+- **后台同步**：知识库目录停在原处。普通文字、技能，和读固定副本的连接照常送到别的落点。
+- **接受、撤回**：整组退回，不弹确认，返回 `blocked`。`details.holding` 一个文件一行，写着是哪个 agent、哪个文件，例如「Codex 的 ~/.codex/config.toml：这个文件现在不在，…」。整个目录不在时写的是那个目录，说法和 §12.37 相同。
+- **两条出路**：
+  - 把文件放回来，再接受。内容和挪走以前不一样的，照手改处理。
+  - 真的不用了，把落点移出布局，同步一次，再接受移除，其余的就能继续。移除的确认框写明「Codex 的文件 ~/.codex/config.toml 现在不在，里面的连接 crane、kite 拿不掉。哪天放回来，它们跑的是那时知识库目录里的代码，不会再问你」。整个目录不在的，记录留在 `local.status.left`，放回来以后还能用 `local.apply` 拿掉（§12.21）；只是文件不在的不留记录，放回来就归你自己管。
+  - agent 已经卸载、但它的目录还在时，照旧不动它的东西（§12.27），移除不能接受。`details.holding` 会写明下一步：把那个目录也挪走或者删掉，同步一次，就能接受。
+- **不要、先不决定**：照旧可以。确认框里给每个不在的文件加一行「Codex 的连接 crane、kite 现在没在跑：它的文件现在不在（~/.codex/config.toml）。放回来以后，跑的也是这一版」。文件全都不在时，前面那句只写「知识库目录不动，还是现在的代码（版本 X）」。
+- 是不是不在，和 §12.37 用同一处判断（`reach.rs` 的 `not_there`）。
+- 用例 `codex_landings::away`：一个文件不在、整个目录不在各走一遍接受、放回、移出布局、不要；三家的文件同时不在时跑一轮后台；撤回；agent 卸载了；落点改了名字；移除之前人已经自己删掉的。`codex_landings::one_code` 的随机操作里有「文件不在、再放回来」。
 
 **没决定之前，知识库目录不换**。只要有一条连接会读到的代码变了，不管那个技能装没装到落点上，目录都停在旧提交，等决定了再动。改动来自页面保存、别的设备推送、`import.commit`、`import.batch_commit` 都一样；批次导入以前提交完就直接换目录，等于没批准的代码已经能跑。人自己在知识库目录里改文件是例外：连接马上就会读到，Continuo 不还原，下一次决定时会点名。
 
@@ -2247,7 +2265,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 - 新布局里占着同一个目录的落点还没准备好时，`sync.decide` 返回 `blocked`，`details` 有 `target`、`waits_for`、`next`，文件不动。
 - 整批退回时，如果文件里有现在已经加密的条目，确认框多一行，列出每个文件会恢复成接管前的明文和当时的权限，例如 `~/.claude/CLAUDE.md（0644）`。
 - 接管过的落点可以离开布局，接管的备份和批次不受影响。之后 `local.takeover_revert` 仍然恢复成接管前的字节，不用先撤销。
-- 离开之前手改过的，`sync.decide` 返回 `external_change`，`details.next` 指向 `local.reclaim`。落点虽然不在布局里，`restore` 仍然可用：恢复成批准过的样子，再接受移除。
+- 离开之前手改过的，`sync.decide` 返回 `external_change`，`details.next` 指向 `local.reclaim`。落点虽然不在布局里，`restore` 仍然可用：恢复成批准过的样子，再接受移除。要移除的内容人已经自己删掉了的，不算手改，直接接受。
 
 **离开以后留下的内容**（`drift::left`、`service::leaving`）
 
@@ -2271,7 +2289,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 | 情况 | 能做什么 |
 |---|---|
 | 它自己，或路径上任何一级，被换成了软链 | 不顺着链接看，那边有没有同名文件都一样。把链接移走、原来的放回来；或者 `unmanage` |
-| `skills` 或 agent 的整个目录不在 | 放回来以后照常判断；或者 `unmanage` |
+| `skills` 或 agent 的整个目录不在 | 放回来以后照常判断；或者 `unmanage`。落点还在布局里时，它整个停着（§12.37） |
 | 配置文件是空的，或 `mcp_servers` 是空值（写成 `{}` 的不算，那是删干净了） | 内容回来以后照常判断；或者 `unmanage` |
 | 没有权限读，或内容读不懂 | 先让它能读。这时没有可用的动作 |
 
@@ -3141,7 +3159,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 
 ### 12.37 一处读不了或写不了，只停那一个落点（`m1-one-landing`）
 
-agent 的目录随时可能换成软链、换成文件、没有权限，或者不能写。以前这种情况会让整台电脑的同步写入都失败。现在只停用到那个位置的落点，别的照常更新；修好以后，下一轮自动跟上。没有新操作、新参数，确认规则没变。
+agent 的目录随时可能换成软链、换成文件、没有权限、不能写，或者整个不在了（外接盘没插上）。以前这种情况会让整台电脑的同步写入都失败。现在只停用到那个位置的落点，别的照常更新；修好以后，下一轮自动跟上。没有新操作、新参数，确认规则没变。
 
 **停哪些**
 
@@ -3156,18 +3174,27 @@ agent 的目录随时可能换成软链、换成文件、没有权限，或者�
 | 配置根、技能目录或上层换成了软链 | 它是一个链接，不顺着它读写；换回原来的目录就能继续 |
 | 目录的位置上是一个文件 | 这里应该是一个目录，现在是一个文件；换回原来的目录就能继续 |
 | 目录没有读权限（配置根、`skills`、或里面装过内容的目录） | 没有权限读这个目录；改回权限就能继续 |
+| 配置根、`skills`、或装着已写内容的目录整个不在 | 这个目录现在不在，里面的内容看不到（可能是外接盘没插上，或者被挪走了），记录都留着；把它放回来就自动继续，真的不用这个 agent 了，就把这个落点移出布局，再接受移除 |
 | 要写的目录不能写 | 这个目录现在不能写；改成可以写就能继续 |
 | 文件或目录上了锁（访达的「已锁定」） | 它被锁定了，改不了；解除锁定就能继续 |
 | 要写的文件在别处还有一个硬链接 | 这个文件在别处还有一个硬链接，只改这里，那边会停在旧内容，所以 Continuo 不改；把它另存一份，再放回原处，就能继续 |
 | 事先看不出来，写的时候系统才拒绝 | 写到这里时失败了（系统给的原因）；处理好就能继续 |
 
-前六种在写之前查出来，这个落点什么都不写。最后一种是写到一半：这一次写过的全部退回，再不带这个落点重新写一遍，所以别的落点最后还是新内容。带共用技能目录链接的落点仍按 §12.34，`reason` 是那边的。
+除了最后一种，都在写之前查出来，这个落点什么都不写。最后一种是写到一半：这一次写过的全部退回，再不带这个落点重新写一遍，所以别的落点最后还是新内容。带共用技能目录链接的落点仍按 §12.34，`reason` 是那边的。
 
 「不能写」「上了锁」「有硬链接」只在这个落点有内容要更新时才算，没有新内容就不提。
 
+**目录整个不在**：看不到不等于被删了，所以不问撤除，也不在原处重建。
+
+- 要 Continuo 在里面写过内容才算。目录还在、里面的某一项没了，是人删的，照手改处理（§12.21）；Continuo 自己建的技能目录没了也是。
+- 目录放回来，下一次同步就继续。放回来的内容和挪走以前不一样，照平时的手改处理。
+- 真的不用了：把这个落点移出布局，再接受移除。目录不在时也能接受，别的落点照常更新；里面的内容留着记录，进 `local.status.left`，哪天放回来了，用 `local.apply` 拿掉，不要了就 `unmanage`。换配置根时旧的那个不在，也是这样。
+- `~/.hermes` 整个不在时，装在里面的 Hermes 程序也没了。这时换到另一个配置根，要先让 Continuo 找得到程序（`~/.local/bin/hermes`），不然新的那边认不出版本，也停着。
+- 不在的目录里有指向知识库目录的技能链接时，知识库目录先不前进：不然它放回来的那一刻，会读到这台电脑还没确认过的版本。别的落点不受影响，它们读的是另存的那份新内容。
+
 **接管**（`m1-hardlink-preview`）整批一起写，有一处写不了就整批停在预览，不用先确认再失败：
 
-- `local.takeover_preview` 是 `ready: false`，没有 `plan`，所以也没有东西可以确认。每一处一条 `blockers`：`kind` 是 `hand_edit`，`path` 是那个文件或目录，`detail` 是「位置：原因」，原因是上表第四到第六行里的话。只有一个落点读它时带 `target`。
+- `local.takeover_preview` 是 `ready: false`，没有 `plan`，所以也没有东西可以确认。每一处一条 `blockers`：`kind` 是 `hand_edit`，`path` 是那个文件或目录，`detail` 是「位置：原因」，原因是上表「不能写」「上了锁」「有硬链接」那三行里的话。只有一个落点读它时带 `target`。
 - 这次内容没有变化的文件有硬链接，也停下：写入器对一批里的每个文件都要核对，不读有硬链接的。和接管无关的文件不查。
 - 有技能对不上、同时又有硬链接的，同一个文件只有一条。
 - 带着这样的预览去接管，返回 `blocked`，`message` 是中文，写着每一处是哪里、为什么，`details.blockers` 照旧。
@@ -3191,18 +3218,19 @@ agent 的目录随时可能换成软链、换成文件、没有权限，或者�
 - `local.plan`、`local.apply`：对停着的落点返回 `blocked`，`details` 是 `{target, path, reason}`，什么都不写；对别的落点照常。事先看不出来、写到一半才失败的，错误码还是 `io_error`，写过的已经退回（`rolled_back: true`），`details` 同样带这三项。
 - `local.scan` 的 `unreachable`：`[{agent, path, reason}]`，这次看不了的位置，别的 agent 照常列出。用 `roots` 指定的位置没有 `agent`。没有就不出现。不认的软链仍在实例的 `refused` 里（§12.34）。
 
-**落点已经移出，或换了配置根**，原来的位置又读不了：别的落点不受影响。接受移出时，读得到的照常拿掉，读不到的留着记录，进 `local.status.left`，能读以后再清理。整个配置根都读不了时不能接受，`blocked` 的 `details` 写着是哪个目录、怎么处理。
+**落点已经移出，或换了配置根**，原来的位置又读不了：别的落点不受影响。接受移出时，读得到的照常拿掉，读不到的留着记录，进 `local.status.left`，能读以后再清理。整个配置根都读不了时不能接受，`blocked` 的 `details` 写着是哪个目录、怎么处理；整个不在的可以接受。
 
 **人点了确认的写入**（`local.apply`、`sync.decide`、`sync.undo_apply`、`local.rollback`）不会自己减掉一部分再写：要么全写，要么全退回。
 
 **改接口的地方**
 
-- `adapter/host/reach.rs` 是唯一判断「哪里不行、为什么」的地方：`root_obstacle`（配置根）、`obstacles`（读）、`unwritable`（写之前）、`placed`（把写入器的错误换成是哪个落点、哪个位置）。
+- `adapter/host/reach.rs` 是唯一判断「哪里不行、为什么」的地方：`root_obstacle`（配置根）、`root_away`（配置根不在）、`not_there`（一个文件或它的目录不在，§12.17 用）、`obstacles`（读）、`unwritable`（写之前）、`placed`（把写入器的错误换成是哪个落点、哪个位置）。
 - 写入器在一个节点上失败时，`details.node` 是那个节点（`writer::refused_node`）。
 - `HostView::open_each`：几个落点一起读时，打不开的根只影响它自己下面的路径。
 - `sync::Hooks::unreachable`、`Report.unreachable`、`effective::status::{Unreachable, LastError}`。`last_error` 只描述上一轮，不算资料库有变化，不会让下一轮多查一遍。
 
-**用例**：`v2_c4_wiring` 的 `retire::alone`（每种情况各走一遍：来了新内容，别的落点更新，它不动；共用的一起停；修好后下一轮跟上；库里删掉的内容修好后也清掉；移出和换根时原来的位置读不了；扫描）、`v2_library_ops` 的 `codex_landings::halfway`（写到一半失败）、`v2_c5` 的 `c5_skills::a_file_with_another_name_stops_the_preview`（指令、连接、换掉的和移走的技能各一次，内容没有变化的一次；另存一份再放回去就能接管）和 `another_name_that_comes_later_stops_the_takeover_and_is_named`（复核时、写入时）、`v2_sealed` 的 `encrypting_an_entry_closes_the_files_that_hold_it::except_one_with_another_name_elsewhere`、`adapter::host::reach` 的单测。
+**用例**：`v2_c4_wiring` 的 `retire::alone`（每种情况各走一遍：来了新内容，别的落点更新，它不动；共用的一起停；修好后下一轮跟上；库里删掉的内容修好后也清掉；移出和换根时原来的位置读不了或者不在；放回来的内容不一样；扫描）、`v2_library_ops` 的 `codex_landings::halfway`（写到一半失败）、`v2_c5` 的 `c5_skills::a_file_with_another_name_stops_the_preview`（指令、连接、换掉的和移走的技能各一次，内容没有变化的一次；另存一份再放回去就能接管）和 `another_name_that_comes_later_stops_the_takeover_and_is_named`（复核时、写入时）、`v2_sealed` 的 `encrypting_an_entry_closes_the_files_that_hold_it::except_one_with_another_name_elsewhere`、`adapter::host::reach` 的单测。
+
 ### 12.40 写入前备份的清理（`m1-backup-retention`）
 
 写入器每次写入都在 `state/writer/` 留两种副本：`backup-*` 是写之前的内容，回滚用；`baseline-*` 是写之后的内容，和手改比对用。以前从来不删。没有新操作，也没有新参数。

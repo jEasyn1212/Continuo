@@ -94,16 +94,20 @@ impl<'a> Writes<'a> {
                 matches!(self.owner(r), Some(SwitchOwner::Round(record)) if record == *id)
             }
         });
-        let (Some(at), Some(details)) = (at, &e.details) else {
-            // A changed file is refused without a word about it.
-            return match (at, back) {
-                (Some(at), Back::Receipt(_)) if Code::ExternalChange.is(e) => self.over(at),
-                _ => Ok(None),
-            };
+        let Some(at) = at else {
+            return Ok(None);
         };
         if Code::ExternalChange.is(e) {
-            return Ok(None);
+            // A changed file is refused with its name and no more.
+            let more = |d: &Value| d.as_object().is_none_or(|d| d.keys().any(|k| k != "path"));
+            return match back {
+                Back::Receipt(_) if !e.details.as_ref().is_some_and(more) => self.over(at),
+                _ => Ok(None),
+            };
         }
+        let Some(details) = &e.details else {
+            return Ok(None);
+        };
         let Some(mut left) = self.blocking(at, details)? else {
             return Ok(None);
         };

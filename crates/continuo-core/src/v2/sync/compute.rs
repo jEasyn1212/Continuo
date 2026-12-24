@@ -17,7 +17,7 @@ use crate::{
             host::{self, read_by, HostView, Obstacle, Stopped, TWICE},
             planner::{
                 self,
-                retire::{retire, Users},
+                retire::{away, retire, Users},
                 PhysicalPaths, PlanConflict, TargetPlan,
             },
             transforms,
@@ -27,7 +27,7 @@ use crate::{
             digest_json,
             display::{bounded, DETAIL_LIMIT},
             paths::{link_on_the_way, physical_path},
-            sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
+            sha256_hex, view, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
             EntryKind, FieldRule, FileChange, FileOp, Fragment, Instance, LocalPaths, NodeState,
             Ownership, PathScope, PlanOp, ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView,
             SkillInstall,
@@ -190,6 +190,9 @@ struct Rendered {
     /// Landings with such a directory, and what is in the way.
     barred: BTreeMap<String, Obstacle>,
 }
+
+/// Why nobody can say what a connection is in the file of its agent now.
+const UNREAD: &str = "现在读不出它在 agent 的文件里是什么样：文件打不开、内容坏了，或者认不出这个 agent 的版本；修好以后再来决定";
 
 /// Only the person writes to a landing they gave back.
 fn waits_for_person(target: &str) -> crate::Error {
@@ -794,6 +797,9 @@ impl Engine<'_> {
     /// returned too: the person wrote them, so the round's apply record leaves them out and
     /// undoing the round never takes their text back (review B N3).
     ///
+    /// What is gone from the file of an entry that `leaves` converged as well. That entry stays in
+    /// the record: nobody wrote it by hand.
+    ///
     /// What a landing left `behind` where it was before says nothing about where it is now, nor
     /// does a place that cannot be read.
     fn hand_edits(
@@ -803,8 +809,10 @@ impl Engine<'_> {
         behind: &[left::Left],
         owned: &Ownership,
         known: &dyn Fn(&EntryKey) -> bool,
+        leaves: &dyn Fn(&EntryKey) -> bool,
     ) -> Result<HandEdits> {
         let mut out = HandEdits::default();
+        let goes = |keys: &BTreeSet<EntryKey>| !keys.is_empty() && keys.iter().all(leaves);
         let drift = Drift {
             host: self.host,
             writer: self.writer,
@@ -832,6 +840,10 @@ impl Engine<'_> {
                 {
                     continue;
                 }
+                let sources = review.candidates.iter();
+                let keys: BTreeSet<EntryKey> = sources
+                    .flat_map(|s| keys_for(&review.region.target, s.kind, &s.id, known))
+                    .collect();
                 let reason = match review.status {
                     DriftStatus::Clean
                     | DriftStatus::Update
@@ -844,16 +856,16 @@ impl Engine<'_> {
                             None => converged.insert(self.converged(&next, t, known)?),
                         };
                         if converged.regions.contains(&region) {
-                            let mut keys = BTreeSet::new();
-                            for source in &review.candidates {
-                                let target = &review.region.target;
-                                keys.extend(keys_for(target, source.kind, &source.id, known));
-                            }
                             out.reclaimed.extend(keys.iter().cloned());
                             out.converged.entry(region).or_default().extend(keys);
                             continue;
                         }
                         Reason::HandEdit
+                    }
+                    // Gone already, and it is to go: taking it away writes nothing over an edit.
+                    DriftStatus::Deleted if goes(&keys) && self.unused(candidate, &region)? => {
+                        out.converged.entry(region).or_default().extend(keys);
+                        continue;
                     }
                     DriftStatus::Deleted | DriftStatus::PendingReview => Reason::HandEdit,
                     DriftStatus::Blocked => Reason::Effect {
@@ -862,12 +874,10 @@ impl Engine<'_> {
                 };
                 out.regions.insert(region);
                 let obstacle = drift.obstacle(&review)?;
-                for source in &review.candidates {
-                    for key in keys_for(&review.region.target, source.kind, &source.id, known) {
-                        out.obstacles
-                            .extend(obstacle.clone().map(|e| (key.clone(), e)));
-                        out.keys.insert(key, reason.clone());
-                    }
+                for key in keys {
+                    out.obstacles
+                        .extend(obstacle.clone().map(|e| (key.clone(), e)));
+                    out.keys.insert(key, reason.clone());
                 }
             }
             if let Some(c) = converged {
@@ -876,6 +886,27 @@ impl Engine<'_> {
         }
         out.reclaimed.retain(|k| !out.keys.contains_key(k));
         Ok(out)
+    }
+
+    /// Whether no landing of `candidate` is about to write this region. One that takes over from
+    /// another writes in the same place.
+    fn unused(
+        &self,
+        candidate: &[(Instance, ResolvedTarget)],
+        (path, locator): &Region,
+    ) -> Result<bool> {
+        for (instance, t) in candidate {
+            if !view::allowed(&self.host.scope(instance)?.write, path) {
+                continue;
+            }
+            let plan = self.host.render(instance, t).ok().map(|r| r.plan);
+            let mut users = Users::default();
+            users.add(&t.id, plan.as_ref(), &t.skills);
+            if !users.dropped(&t.id, path, locator) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Regions of `approved`'s target `t` whose native bytes equal what the same target
@@ -1082,9 +1113,10 @@ impl Engine<'_> {
     ) -> Result<()> {
         // A landing of this layout that is not rendered here keeps its place.
         for id in group {
-            let Some(old) = l.landings.get(*id).map(|l| &l.instance.home) else {
+            let Some(landing) = l.landings.get(*id).map(|l| &l.instance) else {
                 continue;
             };
+            let old = &landing.home;
             if pairs.iter().any(|(i, t)| t.id == *id && &i.home == old) {
                 continue;
             }
@@ -1094,22 +1126,28 @@ impl Engine<'_> {
                 .find(|(by, home)| by == id || home.as_ref().filter(same).is_some())
             {
                 if let Some(o) = self.host.root_obstacle(old) {
-                    return Err(self.host.barred(id, &o));
+                    return Err(self.host.barred(id, &landing.agent, &o));
                 }
-                let (message, next) = if by == id {
+                let (message, reason, next) = if by == id {
                     (
                         "this landing cannot be judged on this machine now; its files stay as they are",
-                        "bring its agent back or enable the landing (adapter.list and layout.list say what is missing), run sync.run, then decide again",
+                        format!(
+                            "这个落点停用了，或者找不到它的 agent。恢复以后同步一次，再来决定；真的不用了，把它移出布局，再把它的目录 {} 挪走或者删掉，同步一次，就能接受移除",
+                            self.host.shown(old)
+                        ),
+                        "bring its agent back or enable the landing (adapter.list and layout.list say what is missing), run sync.run, then decide again; for one that is gone for good, take the landing out of the layout and move its directory away first",
                     )
                 } else {
                     (
                         "a landing of this layout uses the same directory and is not ready on this machine; the files stay as they are",
+                        format!("落点 {by} 和它用同一个目录，现在停着；{by} 恢复以后，再来决定"),
                         "enable that landing, or fix what stops it (layout.list says what), then decide again",
                     )
                 };
                 return Err(Code::Blocked.err(message).details(serde_json::json!({
                     "target": id,
                     "waits_for": by,
+                    "reason": reason,
                     "next": next,
                 })));
             }
@@ -1523,6 +1561,7 @@ impl Engine<'_> {
         r: &Rendered,
         served: &[Served],
         approved: &[(Instance, ResolvedTarget)],
+        by_hand: &BTreeSet<String>,
         owned: &Ownership,
     ) -> Result<Vec<Holding>> {
         let changed = self.staging.changed(h, c)?;
@@ -1586,6 +1625,24 @@ impl Engine<'_> {
                 None => hold(path, "读不了，它可能是链到知识库目录的链接"),
             }
         }
+        // One in a directory that is away comes back with it, and leads there then. What a
+        // landing nobody writes any more reads is the person's own affair.
+        let live = approved.iter().filter(|(_, t)| !by_hand.contains(&t.id));
+        for (instance, t) in live {
+            let scope = self.host.scope(instance)?;
+            let mut links = owned.iter().filter(|(path, all)| {
+                all.iter().any(|f| f.readers.contains(&t.id))
+                    && view::allowed(&scope.write, path)
+                    && transforms::swap::linked(owned, path)
+                    && matches!(held::read_node(path), Ok(None))
+            });
+            if let Some(why) = links.find_map(|(path, _)| away(owned, path)) {
+                hold(
+                    why.path(),
+                    "这里现在看不到，里面有链到知识库目录的链接，它回来时会读到那里的内容",
+                );
+            }
+        }
         for driver in self.hooks.drivers()? {
             for arg in &driver.command {
                 if let Some(rel) = under(Path::new(arg), self.worktree) {
@@ -1614,7 +1671,7 @@ impl Engine<'_> {
         let head = self.staging.worktree_head(self.worktree)?;
         let mut owned = self.writer.ownership()?;
         if let (Request::Round { .. }, Some(head)) = (request, &head) {
-            self.as_it_runs(&mut l, &owned, head)?;
+            self.as_it_runs(&mut l, head)?;
         }
         let approved = approved(&l);
         let mut approved_rendered = self.approved_rendered(&l)?;
@@ -1726,7 +1783,7 @@ impl Engine<'_> {
         // An undo is about what the last round found.
         let library = commit.as_deref().or(l.applied.as_deref());
         let stand = match library {
-            Some(to) => self.stand(&l, &owned, &desired, head.as_deref(), to)?,
+            Some(to) => self.stand(&l, &desired, head.as_deref(), to)?,
             None => Stand::default(),
         };
         // The code was refused: whatever else they wait for comes with the code that stays.
@@ -1758,7 +1815,11 @@ impl Engine<'_> {
             detail: "这个落点换了目录：写到新的目录，这里的移除".into(),
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
-        let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &owned, &known)?;
+        // The library has it no more, or the layout the landing: not one that is only missing now.
+        let leaves = |k: &EntryKey| {
+            commit.is_some() && !desired.contains_key(k) && !missing.contains(&k.target)
+        };
+        let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &owned, &known, &leaves)?;
 
         // Classify.
         let mut tiers = Tiers::default();
@@ -1906,13 +1967,12 @@ impl Engine<'_> {
                     let mut details = e.details.clone().unwrap_or_else(|| serde_json::json!({}));
                     details["item"] = serde_json::json!(k.to_string());
                     if stand.asks(k) {
-                        let reason = details["reason"].as_str().map(str::to_owned);
-                        let why = match hand.keys.get(k) {
-                            Some(Reason::Effect { .. }) => {
-                                "现在判断不了它在这台电脑上的样子（agent 不在，或者版本认不出）"
-                            }
-                            Some(_) => "它在 agent 的文件里被手改过，要先决定留哪一份",
-                            None => reason.as_deref().unwrap_or(&e.message),
+                        let said = |name: &str| details[name].as_str().map(str::to_owned);
+                        // Some reasons are words for programs.
+                        let reason = said("reason").filter(|reason| !reason.is_ascii());
+                        let why = match (said("what"), said("next")) {
+                            (Some(what), Some(next)) => format!("{what}。{next}"),
+                            _ => reason.unwrap_or_else(|| e.message.clone()),
                         };
                         details["holding"] = serde_json::json!([Holding::item(k, why)]);
                     }
@@ -1926,6 +1986,16 @@ impl Engine<'_> {
                         let first = its.clone().find(|k| stand.asks(k)).or_else(|| its.next());
                         first.map_or(e.clone(), |k| named(k, e))
                     })?;
+                }
+                // Nobody can say what an agent has of the ones whose file is not there.
+                let away = self.away(
+                    &l,
+                    &owned,
+                    (all.iter())
+                        .filter(|k| stand.asks(k) && (!leaves(k) || hand.keys.contains_key(k))),
+                )?;
+                if !away.is_empty() {
+                    return Err(self.without(&away, false));
                 }
                 // A released value may still be in what the person edited where `k` is written.
                 let now = pairs.iter().chain(&approved_rendered);
@@ -1977,18 +2047,17 @@ impl Engine<'_> {
                     }
                     if h.class == Class::Pause {
                         let unknown = |e: &&Effect| e.kind == EffectKind::Unknown;
-                        let why = redacted(&h.effects)
-                            .0
-                            .iter()
-                            .find(unknown)
-                            .map(|e| serde_json::json!({ "reason": e.detail }));
-                        let e = Code::Blocked.err(
-                            "the effect of this change could not be determined; it stays paused",
-                        );
-                        return Err(match why {
-                            Some(details) => e.details(details),
-                            None => e,
-                        });
+                        let effects = redacted(&h.effects);
+                        let why = effects.0.iter().find(unknown).map(|e| e.detail.as_str());
+                        let unread = matches!(hand.keys.get(k), Some(Reason::Effect { .. }));
+                        let why = why.or(unread.then_some(UNREAD));
+                        return Err(Code::Blocked
+                            .err(
+                                "the effect of this change could not be determined; it stays paused",
+                            )
+                            .details(serde_json::json!({
+                                "reason": why.unwrap_or("现在判断不了这次改动会带来什么，先停着"),
+                            })));
                     }
                     if let Some(why) = unopened.get(&k.target) {
                         return Err(Code::Blocked.err(why.clone()));
@@ -1997,13 +2066,17 @@ impl Engine<'_> {
                         Some(Reason::Effect { .. }) => {
                             return Err(Code::Blocked.err(
                                 "what this machine has for this entry cannot be judged now (agent missing or its version unknown); it stays as it is",
-                            ))
+                            )
+                            .details(serde_json::json!({ "reason": UNREAD })))
                         }
                         Some(_) => {
                             return Err(Code::ExternalChange.err(
                                 "the native file was edited by hand; resolve that edit before accepting",
                             )
-                            .details(serde_json::json!({ "next": transforms::BY_RECLAIM })))
+                            .details(serde_json::json!({
+                                "reason": self.edited(),
+                                "next": "local.reclaim with action restore, then accept again; the edit is lost with it, so keep a copy first",
+                            })))
                         }
                         None => {}
                     }
@@ -2168,7 +2241,7 @@ impl Engine<'_> {
         let mut ways = {
             let after = changed.iter().map(|(k, (_, _, v))| (k, v.as_ref()));
             let undo = matches!(request, Request::Undo { .. });
-            self.ways(&commit, &head, &owned, &approved, after, undo, &mut holding)?
+            self.ways(&commit, &head, &approved, after, undo, &mut holding)?
         };
         // The orders a decision accepts, with the ones they replace. Any other stays out of it.
         let mut turned: BTreeMap<String, Turned> = BTreeMap::new();
@@ -2281,6 +2354,10 @@ impl Engine<'_> {
                 forgotten.record(&mut rendered.native, &owned);
                 // A landing with a place that cannot be read or written now waits as a whole.
                 // Whoever has the same place does too, and nobody else.
+                let agent = |id: &str| {
+                    let its = served.iter().find(|s| s.id == id);
+                    its.map_or("", |s| s.instance.agent.as_str())
+                };
                 let mut barred = rendered.barred.clone();
                 let mut unwritable = None;
                 let mut again = false;
@@ -2300,7 +2377,7 @@ impl Engine<'_> {
                         continue;
                     };
                     let Request::Round { .. } = request else {
-                        return Err(self.host.barred(&k.target, o));
+                        return Err(self.host.barred(&k.target, agent(&k.target), o));
                     };
                     let kind = EffectKind::Unknown;
                     if tiers.add(k, Reason::Effect { kind }) {
@@ -2314,7 +2391,7 @@ impl Engine<'_> {
                 }
                 // Not something a landing can go without, like a secret to take out of a file.
                 if let Some((id, o)) = unwritable {
-                    return Err(self.host.barred(&id, &o));
+                    return Err(self.host.barred(&id, agent(&id), &o));
                 }
                 let derived = Self::derived(
                     &rendered.native,
@@ -2445,6 +2522,15 @@ impl Engine<'_> {
                         !keys_for(t, *kind, id, |k| moving_keys.contains(k)).is_empty()
                     })
                 {
+                    let dropped = |k: &&EntryKey| {
+                        let mut all = rendered.dropped.iter();
+                        all.any(|(t, kind, id)| !keys_for(t, *kind, id, |of| of == *k).is_empty())
+                    };
+                    let away = self.away(&l, &owned, moving_keys.iter().filter(dropped))?;
+                    if !away.is_empty() {
+                        let undo = matches!(request, Request::Undo { .. });
+                        return Err(self.without(&away, undo));
+                    }
                     let details = serde_json::json!({ "next": transforms::BY_RECLAIM });
                     // A released value may still be in what the person edited.
                     let moves = |_: &Path, f: &Fragment| {
@@ -2484,7 +2570,7 @@ impl Engine<'_> {
             }
             // Those that would run other code there than they are approved with.
             let odd = match &w {
-                Some(w) => self.unlike(&owned, &then, w)?,
+                Some(w) => self.unlike(&then, w)?,
                 None => BTreeSet::new(),
             };
             let (own, others): (BTreeSet<_>, BTreeSet<_>) =
@@ -2499,8 +2585,15 @@ impl Engine<'_> {
                     if write && !copies.is_empty() {
                         self.write_copies(copies)?;
                     }
-                    let kept =
-                        self.isolated(h, c, &rendered, &served, &approved_rendered, &owned)?;
+                    let kept = self.isolated(
+                        h,
+                        c,
+                        &rendered,
+                        &served,
+                        &approved_rendered,
+                        &by_hand,
+                        &owned,
+                    )?;
                     if !kept.is_empty() {
                         holding.extend(kept);
                         continue;
@@ -2739,7 +2832,8 @@ impl Engine<'_> {
                         since: previous.map_or(self.now, |h| h.since),
                         effects,
                         loads: stand.asks(k),
-                        unloads: stand.asks(k) && desired.get(k).is_none_or(|v| reads(v).is_none()),
+                        unloads: stand.asks(k)
+                            && (desired.get(k)).map_or(leaves(k), |v| reads(v).is_none()),
                         unreachable: paused.then(place).flatten().cloned(),
                     });
                 }
@@ -2862,7 +2956,19 @@ impl Engine<'_> {
         }
         if !matches!(request, Request::Round { .. }) {
             let undo = matches!(request, Request::Undo { .. });
-            summary.extend(self.runs_then(&owned, &then, &moving, &stand, [&head, &w], undo)?);
+            summary.extend(self.runs_then(&then, &moving, &stand, [&head, &w], undo)?);
+            // It is taken off the record while the agent may still have it.
+            let gone = |k: &&EntryKey| moving[*k].is_none();
+            let loads = |k: &&EntryKey| approved.get(*k).and_then(reads).is_some();
+            let leaving = moving.keys().filter(gone).filter(loads);
+            for a in self.away(&l, &owned, leaving)? {
+                summary.push(format!(
+                    "{} 的文件 {} 现在不在，里面的连接 {} 拿不掉。哪天放回来，它们跑的是那时知识库目录里的代码，不会再问你",
+                    a.agent,
+                    a.file,
+                    a.ids()
+                ));
+            }
         }
         for t in turned.keys() {
             let landing = next.landings.get(t);
