@@ -441,8 +441,9 @@ impl<F: Fn() + Send + Sync> LocalConfirmer for Meanwhile<F> {
 fn the_round_of_a_revert_that_was_cut_off_asks_whom_it_needs() {
     let lab = Lab::new();
     three_agents(&lab);
-    lab.take_over();
-    lab.note("Run !`make check` first.\n");
+    let codex = json!({"target": "codex"});
+    let (done, _) = lab.confirmed("local.apply", codex.clone());
+    assert_eq!(done.unwrap()["writes"], 1);
     hangs(&lab, "hermes");
     let script = format!(
         "echo $$ >> '{}'\nsleep 1\necho 'Hermes Agent v0.22.5'",
@@ -457,9 +458,10 @@ fn the_round_of_a_revert_that_was_cut_off_asks_whom_it_needs() {
         save_state(&env.lock().unwrap(), &state).unwrap();
     };
     let caller = Caller::cli_interactive(Policy::FULL, Box::new(Meanwhile(cut_off)));
-    let codex = json!({"target": "codex"});
-    let (done, _) = locked(&lab, || lab.service.call(&caller, "local.apply", codex));
-    assert_eq!(done.unwrap()["writes"], 1);
+    // Taking a write back waits for no version. The landing is as if never applied after it,
+    // so the person is asked.
+    let (done, _) = locked(&lab, || lab.service.call(&caller, "local.rollback", codex));
+    done.unwrap();
     let state = load_state(lab.service.env().paths()).unwrap();
     assert!(!state.catch_up, "the round is still to come");
     assert!(pids(&lab, "hermes").exists());
