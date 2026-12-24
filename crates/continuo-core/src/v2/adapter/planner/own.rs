@@ -383,6 +383,23 @@ fn over<'r>(receipts: &'r [Receipt], (path, at): &Place) -> Option<&'r Receipt> 
     found
 }
 
+/// What was at `path` before `from`, which recorded it: what the first write there since backed up
+/// or, where nothing was written, what is there now.
+fn before(
+    receipts: &[Receipt],
+    from: &Receipt,
+    path: &Path,
+    now: Option<NodeState>,
+    writer: &Writer,
+) -> Result<Option<NodeState>> {
+    let since = receipts.iter().skip_while(|r| r.id != from.id);
+    let wrote = |r: &&Receipt| r.entries.iter().any(|e| e.written && e.path == path);
+    match since.into_iter().find(wrote) {
+        Some(r) => writer.backed_up(&r.id, path),
+        None => Ok(now),
+    }
+}
+
 /// Give `places` back to the agent: what stood there before the person had the library's version
 /// written over it, from the backup of that write. What was edited since is not touched, so
 /// nothing is given back then.
@@ -426,7 +443,7 @@ pub fn put_back(
             all
         };
         if at.is_some() {
-            let old = writer.backed_up(&from.id, path)?;
+            let old = before(&receipts, from, path, view.current(op)?, writer)?;
             let op = region(op, old.as_ref())?;
             let at_place = |c: &&mut FileChange| &c.path == path;
             let index = match changes.changes.iter_mut().position(|c| at_place(&c)) {
@@ -478,7 +495,9 @@ pub fn put_back(
         let mut then = BTreeMap::new();
         for entry in &from.entries {
             if entry.path.starts_with(path) && entry.before.is_some() {
-                then.insert(entry.path.clone(), writer.backed_up(&from.id, &entry.path)?);
+                let there = now.get(&entry.path).cloned();
+                let old = before(&receipts, from, &entry.path, there, writer)?;
+                then.insert(entry.path.clone(), old);
             }
         }
         changes.changes.retain(|c| !c.path.starts_with(path));

@@ -3,6 +3,8 @@
 use super::{given_back::furnished, *};
 use continuo_core::format_v1::Set;
 
+mod back;
+
 const AT: &str = "paper/cc/skills/crane/SKILL.md";
 const NOTES: &str = "paper/cc/skills/crane/notes.md";
 const ITEM: &str = "claude-code:skill:crane";
