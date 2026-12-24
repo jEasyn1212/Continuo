@@ -2453,10 +2453,13 @@ impl Engine<'_> {
                             let kept = others.iter().filter(|o| o["state"] == "kept");
                             let kept: Vec<_> = kept.filter_map(|o| o["item"].as_str()).collect();
                             if !kept.is_empty() {
+                                let back = kept.iter();
+                                let back = back.map(|item| format!("continuo unpin --item {item}"));
+                                let back = back.collect::<Vec<_>>().join("；");
                                 let kept = kept.join("、");
                                 said = format!("你在这台电脑上选过不要 {kept} 的改动，它和这一项用同一个位置，只能一起换。什么都没写");
                                 next = format!(
-                                    "先对 {kept} 恢复跟随（sync.unpin），同步一次，再一起接受"
+                                    "先对 {kept} 恢复跟随，同步一次，再接受这一项。在 App 里是同步页的「记录」；在终端里依次运行：{back}；continuo sync"
                                 );
                             }
                             details["others"] = serde_json::json!(others);

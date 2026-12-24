@@ -23,7 +23,7 @@ use crate::{
                 PhysicalPaths,
             },
         },
-        contract::{EntryKind, Instance, Ownership, Plan, PlanOp, ResolvedTarget},
+        contract::{EntryKind, Instance, Ownership, Plan, ResolvedTarget},
         effective::{Held, Ledger},
         effects::{EntryKey, Reason, Slot},
     },
@@ -35,13 +35,17 @@ pub(super) fn layout(h: &Held) -> bool {
     h.reasons.contains(&Reason::Layout)
 }
 
-/// The parts of files `plan` writes notes to.
-fn places_of_texts(plan: &Plan) -> Result<BTreeSet<Region>> {
+/// The parts of files `plan` writes each note to, by its ID.
+fn places_of_texts(plan: &Plan) -> Result<BTreeSet<(String, Region)>> {
     let paths = PhysicalPaths::from_fs();
-    let notes = |op: &&PlanOp| op.sources.iter().any(|s| s.kind == EntryKind::Note);
-    let ops = plan.ops.iter().filter(notes);
-    ops.map(|op| Ok((paths.resolve(op.op.path())?, op.op.locator())))
-        .collect()
+    let mut out = BTreeSet::new();
+    for op in &plan.ops {
+        for note in op.sources.iter().filter(|s| s.kind == EntryKind::Note) {
+            let at = (paths.resolve(op.op.path())?, op.op.locator());
+            out.insert((note.id.clone(), at));
+        }
+    }
+    Ok(out)
 }
 
 pub(super) struct Together<'a> {
@@ -107,7 +111,7 @@ impl<'a> Together<'a> {
             .collect();
         let mut users = Users::default();
         // Where the texts of those that get a new one go, also in a file that has none yet.
-        let mut texts: BTreeMap<&str, BTreeSet<Region>> = BTreeMap::new();
+        let mut texts: BTreeMap<&str, BTreeSet<(String, Region)>> = BTreeMap::new();
         for (i, t) in pairs {
             let id = t.id.as_str();
             if changing.contains(id) || arriving.contains(id) {
@@ -135,7 +139,7 @@ impl<'a> Together<'a> {
             };
             let meets = |k: &&&EntryKey| {
                 let there = texts.get(k.target.as_str());
-                there.is_some_and(|there| !there.is_disjoint(at))
+                there.is_some_and(|there| at.intersection(there).any(|(id, _)| *id == h.key.id))
             };
             let there = others.iter().filter(meets);
             shared.entry(&h.key).or_default().extend(there);
