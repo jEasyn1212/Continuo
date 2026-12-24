@@ -4,6 +4,8 @@
 //! rendered effects back to entries until nothing new is frozen, and decide whether the active
 //! worktree may advance.
 use super::{
+    checkout::{Holding, Stand},
+    order::{self, Orders},
     readers::{self, Reads},
     redacted,
     together::{layout, Together},
@@ -27,20 +29,22 @@ use crate::{
             paths::{link_on_the_way, physical_path},
             sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
             EntryKind, FieldRule, FileChange, FileOp, Fragment, Instance, LocalPaths, NodeState,
-            Ownership, PathScope, PlanOp, ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
+            Ownership, PathScope, PlanOp, ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView,
+            SkillInstall,
         },
         drift::{left, Drift, Status as DriftStatus},
         effective::{
             self, exec, held, status::Status, status::Summary, status::Unreachable, Bound, Change,
-            Held, Item, Landing, Ledger, Loaded, Pin, Record, RecordKind,
+            Held, Item, Landing, Ledger, Loaded, Pin, Record, RecordKind, Turned,
         },
-        effects::{self as fx, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
+        effects::{self as fx, same_lines, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
         git::publish::Staging,
         secrets::{
             grants,
             sealed::{self, Confidential, Reach},
         },
         takeover::verify,
+        writer::check_permissions,
     },
     Result,
 };
@@ -71,15 +75,15 @@ impl Versioned {
         digest_json(&(self.item.version()?, bound))
     }
 
-    fn reads(&self, worktree: &Path) -> Option<Reads> {
+    pub fn reads(&self, worktree: &Path, home: &Path) -> Option<Reads> {
         match &self.item {
-            Item::Mcp(m) => readers::reads(m, worktree),
+            Item::Mcp(m) => readers::reads(m, worktree, home),
             _ => None,
         }
     }
 }
 
-type Entries = BTreeMap<EntryKey, Versioned>;
+pub(super) type Entries = BTreeMap<EntryKey, Versioned>;
 
 /// What landings could not write, found while this call planned or wrote.
 pub(super) type Stuck = BTreeMap<String, Vec<Obstacle>>;
@@ -195,6 +199,31 @@ fn waits_for_person(target: &str) -> crate::Error {
             "target": target,
             "next": "local.apply for this target, or local.takeover",
         }))
+}
+
+/// The checkout cannot go where the connections of a decision or an undo need it.
+fn cannot_move(holding: &[Holding], item: &EntryKey, undo: bool) -> crate::Error {
+    let mut seen = Vec::new();
+    for h in holding {
+        if !seen.contains(&h) {
+            seen.push(h);
+        }
+    }
+    let (what, next) = match undo {
+        false => (
+            "知识库目录现在换不到这份代码，所以这次没有接受，什么都没改",
+            "deal with what `holding` names, then decide again",
+        ),
+        true => (
+            "代码现在退不回去，所以这次没有撤回，什么都没改",
+            "undo later what `holding` names first (sync.undo_apply, newest first), then try again",
+        ),
+    };
+    Code::Blocked.err(what).details(serde_json::json!({
+        "item": item.to_string(),
+        "holding": seen,
+        "next": next,
+    }))
 }
 
 fn waits_for_first_apply(target: &str) -> crate::Error {
@@ -439,7 +468,7 @@ pub(crate) fn fresh_effects(
 }
 
 /// What the landings of `l` hold, entry by entry.
-fn approved(l: &Ledger) -> Entries {
+pub(super) fn approved(l: &Ledger) -> Entries {
     let mut out = Entries::new();
     for (tid, landing) in &l.landings {
         for ((slot, id), item) in effective::items(&landing.target) {
@@ -470,6 +499,7 @@ fn approved(l: &Ledger) -> Entries {
 fn content_effects(
     staging: &Staging,
     worktree: &Path,
+    home: &Path,
     paths: &LocalPaths,
     key: &EntryKey,
     a: Option<&Versioned>,
@@ -530,21 +560,26 @@ fn content_effects(
                 detail: "这个连接要运行的技能副本变了".into(),
             });
         }
-        let code = loaded_code(staging, worktree, a, Some(d))?;
+        let code = loaded_code(staging, worktree, home, a, Some(d))?;
         if !code.is_empty() {
             let short = |v: &Versioned| v.commit.chars().take(12).collect::<String>();
+            let named = match &d.item {
+                Item::Mcp(m) => readers::named_first([m], code),
+                _ => code,
+            };
             let detail = format!(
-                "连接「{}」会从知识库目录加载代码，从版本 {} 到 {}，这些文件变了：{}",
+                "连接「{}」会从知识库目录加载代码，从版本 {} 到 {} 有 {} 个文件变了：{}",
                 key.id,
                 short(a),
                 short(d),
-                code.join("、")
+                named.len(),
+                named.join("、")
             );
             effects.0.push(Effect {
                 kind: EffectKind::ExecutableContent,
                 path: None,
                 entry: Some(key.id.clone()),
-                detail: bounded(&detail, DETAIL_LIMIT),
+                detail,
             });
             let secret = |v: &Versioned| match &v.item {
                 Item::Mcp(m) => !fx::secret_ids(&m.fields).is_empty(),
@@ -574,17 +609,43 @@ fn code_between(staging: &Staging, reads: &Reads, from: &str, to: &str) -> Resul
 }
 
 /// Library code the connection `a` may load that is another at `d`. Its definition stays the
-/// same then, so this is part of what is approved with it.
+/// same then, so this is part of what is approved with it. Nothing for one that loads none there.
 fn loaded_code(
     staging: &Staging,
     worktree: &Path,
+    home: &Path,
     a: &Versioned,
     d: Option<&Versioned>,
 ) -> Result<Vec<String>> {
-    match (a.reads(worktree), d) {
-        (Some(reads), Some(d)) => code_between(staging, &reads, &a.commit, &d.commit),
+    match (a.reads(worktree, home), d) {
+        (Some(reads), Some(d)) if d.reads(worktree, home).is_some() => {
+            code_between(staging, &reads, &a.commit, &d.commit)
+        }
         _ => Ok(Vec::new()),
     }
+}
+
+/// Whether `d` is `a` but for the code in it: a connection as it was, whatever it runs, or a
+/// skill whose other files are the same. So are those of the skills a connection starts in.
+fn only_code(a: Option<&Versioned>, d: Option<&Versioned>) -> bool {
+    let words = |s: &ResolvedSkill| {
+        let mut s = s.clone();
+        s.source = PathBuf::new();
+        s.sha256.clear();
+        s.files
+            .retain(|f| !readers::code_path(&format!("{}/{}", s.root, f.path)));
+        s
+    };
+    let (Some(a), Some(d)) = (a, d) else {
+        return false;
+    };
+    let bound = |v: &Versioned| -> Vec<_> { v.bound.iter().map(|b| words(&b.skill)).collect() };
+    bound(a) == bound(d)
+        && match (&a.item, &d.item) {
+            (Item::Mcp(a), Item::Mcp(d)) => a == d,
+            (Item::Skill(a), Item::Skill(d)) => words(a) == words(d),
+            _ => false,
+        }
 }
 
 /// Effects of the landings going from those of `now` to those of `then` outside a round
@@ -593,6 +654,7 @@ fn loaded_code(
 pub(crate) fn between(
     staging: &Staging,
     worktree: &Path,
+    home: &Path,
     paths: &LocalPaths,
     now: &Ledger,
     then: &Ledger,
@@ -604,7 +666,7 @@ pub(crate) fn between(
         let other = match current {
             Some(now) => {
                 now.version()? != next.version()?
-                    || !loaded_code(staging, worktree, now, Some(next))?.is_empty()
+                    || !loaded_code(staging, worktree, home, now, Some(next))?.is_empty()
             }
             None => true,
         };
@@ -612,6 +674,7 @@ pub(crate) fn between(
             effects.extend(content_effects(
                 staging,
                 worktree,
+                home,
                 paths,
                 key,
                 current,
@@ -670,13 +733,47 @@ impl Engine<'_> {
         Ok(!code_between(self.staging, reads, from, to)?.is_empty())
     }
 
+    /// The version `d` is offered as to a landing that has `a`: with the library code it would
+    /// load, when that is another. The commit is not part of it, so that the same change is
+    /// not a new question whenever something else changes.
+    pub(super) fn offered(
+        &self,
+        a: Option<&Versioned>,
+        d: Option<&Versioned>,
+    ) -> Result<Option<String>> {
+        let (Some(a), Some(to)) = (a, d) else {
+            return d.map(Versioned::version).transpose();
+        };
+        let version = to.version()?;
+        if loaded_code(self.staging, self.worktree, self.home(), a, d)?.is_empty() {
+            return Ok(Some(version));
+        }
+        let code = match to.reads(self.worktree, self.home()) {
+            Some(reads) => self.staging.picked(&to.commit, |path| reads.code(path))?,
+            None => Vec::new(),
+        };
+        digest_json(&(version, code)).map(Some)
+    }
+
+    pub(super) fn home(&self) -> &Path {
+        self.lock.guard().home()
+    }
+
     fn content_effects(
         &self,
         key: &EntryKey,
         a: Option<&Versioned>,
         d: Option<&Versioned>,
     ) -> Result<Effects> {
-        content_effects(self.staging, self.worktree, self.lock.paths(), key, a, d)
+        content_effects(
+            self.staging,
+            self.worktree,
+            self.home(),
+            self.lock.paths(),
+            key,
+            a,
+            d,
+        )
     }
 
     /// Approved landings as last rendered: sources served, `${skill_dir:}` expanded to
@@ -1417,7 +1514,8 @@ impl Engine<'_> {
         Ok(copies.into_values().collect())
     }
 
-    /// Readers of paths the switch from `h` to `c` changes stay on the approved version.
+    /// What keeps the checkout from going from `h` to `c`: files in its way, and readers of what
+    /// the switch changes that this plan does not serve something else.
     fn isolated(
         &self,
         h: &str,
@@ -1425,21 +1523,29 @@ impl Engine<'_> {
         r: &Rendered,
         served: &[Served],
         approved: &[(Instance, ResolvedTarget)],
-        staying: &[Reads],
         owned: &Ownership,
-    ) -> Result<bool> {
+    ) -> Result<Vec<Holding>> {
         let changed = self.staging.changed(h, c)?;
         if changed.is_empty() {
-            return Ok(true);
-        }
-        if changed.iter().any(|p| staying.iter().any(|r| r.code(p))) {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let list: Vec<String> = changed.iter().cloned().collect();
-        if !self.staging.conflicts(self.worktree, &list)?.is_empty()
-            || !self.staging.unreviewed(self.worktree, h, &list)?.is_empty()
-        {
-            return Ok(false);
+        let mut out = Vec::new();
+        let mut hold = |path: &Path, why| out.push(Holding::file(path, self.home(), why));
+        let edited = self.staging.unreviewed(self.worktree, h, &list)?;
+        for path in self.staging.conflicts(self.worktree, &list)? {
+            if !edited.contains(&path) {
+                hold(
+                    &self.worktree.join(path),
+                    "知识库目录里有别的文件占着它的位置",
+                );
+            }
+        }
+        for path in edited {
+            hold(
+                &self.worktree.join(path),
+                "知识库目录里的这个文件有没提交的改动",
+            );
         }
         let worktree_sources: BTreeSet<PathBuf> = served
             .iter()
@@ -1456,7 +1562,7 @@ impl Engine<'_> {
             for p in paths {
                 if let Some(rel) = under(&p, self.worktree) {
                     if touches(&changed, &rel) {
-                        return Ok(false);
+                        hold(&p, "一个现在写不了的落点还在读它");
                     }
                 }
             }
@@ -1469,23 +1575,27 @@ impl Engine<'_> {
                 None => links.remove(&c.path),
             };
         }
-        let served = |path: &Path, rel: &str| {
-            worktree_sources.contains(&self.worktree.join(rel)) && !r.out_of_reach.contains(path)
-        };
-        let mut links = links.iter();
-        if !links.all(|(path, rel)| rel.as_ref().is_some_and(|rel| served(path, rel))) {
-            return Ok(false);
+        for (path, rel) in &links {
+            let served = |rel: &String| {
+                worktree_sources.contains(&self.worktree.join(rel))
+                    && !r.out_of_reach.contains(path)
+            };
+            match rel {
+                Some(rel) if served(rel) => {}
+                Some(_) => hold(path, "这个链接还指着知识库目录里现在的版本"),
+                None => hold(path, "读不了，它可能是链到知识库目录的链接"),
+            }
         }
         for driver in self.hooks.drivers()? {
             for arg in &driver.command {
                 if let Some(rel) = under(Path::new(arg), self.worktree) {
                     if touches(&changed, &rel) {
-                        return Ok(false);
+                        hold(Path::new(arg), "一个合并程序在知识库目录里，它会变");
                     }
                 }
             }
         }
-        Ok(true)
+        Ok(out)
     }
 
     /// `write: false` is for reads: held copies a plan needs and this machine does not have are
@@ -1496,12 +1606,18 @@ impl Engine<'_> {
         // Entries that wait with another landing they share a place with.
         let mut waits_with: BTreeMap<EntryKey, String> = BTreeMap::new();
         let paths = self.lock.paths();
-        let Loaded { ledger: l, node } = Ledger::load(paths, self.writer)?;
+        let Loaded {
+            ledger: mut l,
+            node,
+        } = Ledger::load(paths, self.writer)?;
         let status = Status::load(paths)?;
         let head = self.staging.worktree_head(self.worktree)?;
+        let mut owned = self.writer.ownership()?;
+        if let (Request::Round { .. }, Some(head)) = (request, &head) {
+            self.as_it_runs(&mut l, &owned, head)?;
+        }
         let approved = approved(&l);
         let mut approved_rendered = self.approved_rendered(&l)?;
-        let mut owned = self.writer.ownership()?;
         let (commit, pairs) = match request {
             Request::Round { commit, .. } => (Some(commit.clone()), self.hooks.landings(commit)?),
             Request::Decide { .. } => {
@@ -1602,10 +1718,22 @@ impl Engine<'_> {
             }
         }
         let mut unbound = BTreeSet::new();
-        let desired = match &commit {
+        let mut desired = match &commit {
             Some(c) => self.desired(&pairs, c, &mut unbound)?,
             None => Entries::new(),
         };
+        let reads = |v: &Versioned| v.reads(self.worktree, self.home());
+        // An undo is about what the last round found.
+        let library = commit.as_deref().or(l.applied.as_deref());
+        let stand = match library {
+            Some(to) => self.stand(&l, &owned, &desired, head.as_deref(), to)?,
+            None => Stand::default(),
+        };
+        // The code was refused: whatever else they wait for comes with the code that stays.
+        if let Some(stays) = &stand.stays {
+            let loading = desired.values_mut().filter(|v| reads(v).is_some());
+            loading.for_each(|v| v.commit.clone_from(stays));
+        }
         let identity = |tid: &str| -> Result<Option<bool>> {
             let a = l.landings.get(tid);
             let d = pairs.iter().find(|(_, t)| t.id == tid);
@@ -1645,6 +1773,9 @@ impl Engine<'_> {
         let mut inverse = None;
         let mut undo_of: Option<String> = None;
         let mut returning: Vec<Landing> = Vec::new();
+        // Landings whose notes get the order an undone record found.
+        let mut earlier: BTreeMap<String, Turned> = BTreeMap::new();
+        let mut orders = Orders::default();
         let method;
         match request {
             Request::Round {
@@ -1660,22 +1791,17 @@ impl Engine<'_> {
                     let d = desired.get(k);
                     // The one thing of a landing left to the person that a round may not pass over: a
                     // connection the agent still runs that would load other code.
-                    if by_hand.contains(&k.target) {
-                        let runs = a.and_then(|a| Some((a.reads(self.worktree)?, &a.commit)));
-                        let other = match runs {
-                            Some((reads, at)) => self.code_changed(&reads, at, c)?,
-                            None => false,
-                        };
-                        if !other {
-                            continue;
-                        }
+                    let refused = stand.refused.contains(k) && !moved(&k.target);
+                    if !stand.asks(k) && (refused || by_hand.contains(&k.target)) {
+                        continue;
                     }
                     let va = a.map(Versioned::version).transpose()?;
                     if let Some(why) = unopened.get(&k.target) {
                         // What arrived for this landing cannot be read here, so its effect is
                         // unknown: the approved version stays and nothing can accept it. A
                         // key that is only locked for now, with nothing new, freezes nothing.
-                        if l.applied.as_deref() == Some(c.as_str()) && l.held(k).is_none() {
+                        let known = l.applied.as_deref() == Some(c.as_str()) && l.held(k).is_none();
+                        if known && !stand.asks(k) {
                             continue;
                         }
                         let mut ce = Effects::none();
@@ -1691,24 +1817,18 @@ impl Engine<'_> {
                         changed.insert(k.clone(), (va, Some(candidate), None));
                         continue;
                     }
-                    let mut vd = d.map(Versioned::version).transpose()?;
-                    let code = match a {
-                        Some(a) => loaded_code(self.staging, self.worktree, a, d)?,
-                        None => Vec::new(),
-                    };
-                    if !code.is_empty() {
-                        vd = Some(digest_json(&(vd, c))?);
-                    }
+                    let vd = self.offered(a, d)?;
                     // The same version at another directory still has files to write and remove.
                     let moves = moved(&k.target);
                     if va == vd && !moves {
                         continue;
                     }
                     if let Some(pin) = l.pin(k) {
-                        if pin.undone == vd
+                        let same = pin.undone == vd
                             || (pin.undone.is_some()
-                                && d.map(Versioned::version).transpose()? == pin.undone)
-                        {
+                                && d.map(Versioned::version).transpose()? == pin.undone);
+                        // With the others when somebody of them has to be asked.
+                        if same && !stand.asks(k) {
                             continue;
                         }
                         tiers.add(k, Reason::Pinned);
@@ -1753,14 +1873,7 @@ impl Engine<'_> {
                         }
                     }
                     content.insert(k.clone(), ce);
-                    let mut target = d.cloned();
-                    if !code.is_empty() {
-                        // Connection approved to read the code of this commit.
-                        if let Some(t) = &mut target {
-                            t.commit = c.clone();
-                        }
-                    }
-                    changed.insert(k.clone(), (va, vd, target));
+                    changed.insert(k.clone(), (va, vd, d.cloned()));
                 }
                 let logical: BTreeSet<String> = changed.keys().map(EntryKey::logical).collect();
                 offline = match (&status.summary, fetched_at) {
@@ -1788,7 +1901,32 @@ impl Engine<'_> {
             Request::Decide { keys } => {
                 method = "sync.decide";
                 let (all, whole) = Together::new(self.host, &l, &pairs, &owned)?.of(keys);
-                self.ready(&whole, &l, &pairs, &absent)?;
+                // The others go no further without one that loads the same code: it is said which.
+                let named = |k: &EntryKey, e: crate::Error| {
+                    let mut details = e.details.clone().unwrap_or_else(|| serde_json::json!({}));
+                    details["item"] = serde_json::json!(k.to_string());
+                    if stand.asks(k) {
+                        let reason = details["reason"].as_str().map(str::to_owned);
+                        let why = match hand.keys.get(k) {
+                            Some(Reason::Effect { .. }) => {
+                                "现在判断不了它在这台电脑上的样子（agent 不在，或者版本认不出）"
+                            }
+                            Some(_) => "它在 agent 的文件里被手改过，要先决定留哪一份",
+                            None => reason.as_deref().unwrap_or(&e.message),
+                        };
+                        details["holding"] = serde_json::json!([Holding::item(k, why)]);
+                    }
+                    e.details(details)
+                };
+                for id in &whole {
+                    let group = BTreeSet::from([*id]);
+                    self.ready(&group, &l, &pairs, &absent).map_err(|e| {
+                        let its = |k: &&EntryKey| &k.target == id;
+                        let mut its = all.iter().filter(its);
+                        let first = its.clone().find(|k| stand.asks(k)).or_else(|| its.next());
+                        first.map_or(e.clone(), |k| named(k, e))
+                    })?;
+                }
                 // A released value may still be in what the person edited where `k` is written.
                 let now = pairs.iter().chain(&approved_rendered);
                 let readers = grants::Readers::new(self.host, now.map(|(i, t)| (&t.id, i)));
@@ -1806,11 +1944,12 @@ impl Engine<'_> {
                     let item = serde_json::json!({ "item": k.to_string() });
                     unsure.map(|unsure| unsure.refuses(item))
                 };
-                for k in &all {
+                let mut accept = |k: &EntryKey| -> Result<()> {
                     let h = l
                         .held(k)
                         .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
-                    let runs = (approved.get(k)).is_some_and(|a| a.reads(self.worktree).is_some());
+                    let runs = (approved.get(k))
+                        .is_some_and(|a| a.reads(self.worktree, self.home()).is_some());
                     if given_back.contains(&k.target) && !runs {
                         return Err(waits_for_person(&k.target));
                     }
@@ -1828,14 +1967,8 @@ impl Engine<'_> {
                                 "next": "再同步一次（sync.run）：不用问你的会自动写入，要问你的再来决定。",
                             })));
                     }
-                    // Which one it is: not always the entry that was chosen.
-                    let which = || serde_json::json!({ "item": k.to_string() });
                     if let Some(e) = hand.obstacles.get(k) {
-                        let mut e = e.clone();
-                        if let Some(details) = e.details.as_mut() {
-                            details["item"] = serde_json::json!(k.to_string());
-                        }
-                        return Err(e);
+                        return Err(e.clone());
                     }
                     if h.class == Class::Pause || hand.keys.contains_key(k) {
                         if let Some(e) = unsure(k) {
@@ -1843,34 +1976,34 @@ impl Engine<'_> {
                         }
                     }
                     if h.class == Class::Pause {
-                        let mut details = which();
                         let unknown = |e: &&Effect| e.kind == EffectKind::Unknown;
-                        if let Some(e) = redacted(&h.effects).0.iter().find(unknown) {
-                            details["reason"] = serde_json::json!(e.detail);
-                        }
-                        return Err(Code::Blocked
-                            .err(
-                                "the effect of this change could not be determined; it stays paused",
-                            )
-                            .details(details));
+                        let why = redacted(&h.effects)
+                            .0
+                            .iter()
+                            .find(unknown)
+                            .map(|e| serde_json::json!({ "reason": e.detail }));
+                        let e = Code::Blocked.err(
+                            "the effect of this change could not be determined; it stays paused",
+                        );
+                        return Err(match why {
+                            Some(details) => e.details(details),
+                            None => e,
+                        });
                     }
                     if let Some(why) = unopened.get(&k.target) {
-                        return Err(Code::Blocked.err(why.clone()).details(which()));
+                        return Err(Code::Blocked.err(why.clone()));
                     }
                     match hand.keys.get(k) {
                         Some(Reason::Effect { .. }) => {
                             return Err(Code::Blocked.err(
                                 "what this machine has for this entry cannot be judged now (agent missing or its version unknown); it stays as it is",
-                            )
-                            .details(which()))
+                            ))
                         }
                         Some(_) => {
-                            let mut details = which();
-                            details["next"] = serde_json::json!(transforms::BY_RECLAIM);
                             return Err(Code::ExternalChange.err(
                                 "the native file was edited by hand; resolve that edit before accepting",
                             )
-                            .details(details))
+                            .details(serde_json::json!({ "next": transforms::BY_RECLAIM })))
                         }
                         None => {}
                     }
@@ -1878,20 +2011,15 @@ impl Engine<'_> {
                     let d = desired.get(k);
                     let target = d.cloned();
                     let va = a.map(Versioned::version).transpose()?;
-                    let mut vd = d.map(Versioned::version).transpose()?;
+                    let vd = self.offered(a, d)?;
                     let mut ce = self.content_effects(k, a, d)?;
                     if moved(&k.target) {
                         ce.0.push(elsewhere(k));
                     }
-                    if let (Some(a), Some(c)) = (a, &commit) {
-                        if !loaded_code(self.staging, self.worktree, a, d)?.is_empty() {
-                            vd = Some(digest_json(&(vd, c))?);
-                        }
-                    }
                     if unbound.contains(k) {
-                        return Err(Code::Blocked
-                            .err("a ${skill_dir:} names no skill; it stays paused")
-                            .details(which()));
+                        return Err(
+                            Code::Blocked.err("a ${skill_dir:} names no skill; it stays paused")
+                        );
                     }
                     if let Some(Item::Mcp(m)) = d.map(|v| &v.item) {
                         for secret in fx::secret_ids(&m.fields) {
@@ -1912,6 +2040,11 @@ impl Engine<'_> {
                     content.insert(k.clone(), ce);
                     pins_removed.insert(k.clone());
                     changed.insert(k.clone(), (va, vd, target));
+                    Ok(())
+                };
+                // Which one it is: not always the entry that was chosen.
+                for k in &all {
+                    accept(k).map_err(|e| named(k, e))?;
                 }
             }
             Request::Undo { record, repository } => {
@@ -1932,10 +2065,13 @@ impl Engine<'_> {
                 {
                     return Err(waits_for_person(&change.key.target));
                 }
-                // The version on record is the last one Continuo wrote for.
+                // Taking back is the person's way out, so it does not wait for a version: it is
+                // written for the one on record, the last one Continuo wrote for.
                 let landings = r.changes.iter().map(|c| l.landings.get(&c.key.target));
-                let mut landings = landings.flatten();
-                if let Some(s) = landings.find_map(|a| self.hooks.stopped(&a.instance)) {
+                let mut unwritable = landings
+                    .flatten()
+                    .filter(|a| self.host.stopped(&a.instance).is_some());
+                if let Some(s) = unwritable.find_map(|a| self.hooks.stopped(&a.instance)) {
                     return Err(self.host.refusal(&s));
                 }
                 if *repository {
@@ -1949,6 +2085,7 @@ impl Engine<'_> {
                 }
                 undo_of = Some(r.id.clone());
                 returning = r.left.clone();
+                earlier = r.order.clone();
                 for ch in &r.changes {
                     let current = approved.get(&ch.key);
                     let to = ch.to.as_ref().map(|item| Versioned {
@@ -1961,6 +2098,15 @@ impl Engine<'_> {
                         commit: ch.from_commit.clone().unwrap_or_default(),
                         bound: ch.from_bound.clone(),
                     });
+                    // The code of a connection is no part of its version.
+                    if let (Some(current), Some(to)) = (current, &to) {
+                        let other = |reads| self.code_changed(&reads, &to.commit, &current.commit);
+                        if reads(current).is_some_and(|reads| other(reads).unwrap_or(true)) {
+                            let why = "它后来又接受了新的代码，先撤回那一次";
+                            let holding = [Holding::item(&ch.key, why)];
+                            return Err(cannot_move(&holding, &ch.key, true));
+                        }
+                    }
                     let vc = current.map(Versioned::version).transpose()?;
                     let reverted = if vc == to.as_ref().map(Versioned::version).transpose()? {
                         from
@@ -1974,9 +2120,20 @@ impl Engine<'_> {
                     let vr = reverted.as_ref().map(Versioned::version).transpose()?;
                     let ce = self.content_effects(&ch.key, current, reverted.as_ref())?;
                     content.insert(ch.key.clone(), ce);
+                    // With the text as it was, the order is what is undone.
+                    let turned = earlier.get(&ch.key.target).filter(|_| vc == vr);
+                    let undone = match turned {
+                        Some(turned) => turned.candidate.clone(),
+                        None => self.offered(reverted.as_ref(), current)?,
+                    };
+                    let code = match &reverted {
+                        Some(v) => self.refused_with(&stand, v, current, library)?,
+                        None => None,
+                    };
                     undo_pins.push(Pin {
                         key: ch.key.clone(),
-                        undone: vc.clone(),
+                        undone,
+                        code,
                         record: String::new(),
                         at: self.now,
                     });
@@ -2007,21 +2164,37 @@ impl Engine<'_> {
             .collect();
 
         // Render the mixed state until no new entry is frozen, then check the worktree.
-        let want = match (&commit, &head) {
-            (Some(c), Some(h)) => c != h,
-            (Some(_), None) => true,
-            (None, _) => false,
+        let mut holding = Vec::new();
+        let mut ways = {
+            let after = changed.iter().map(|(k, (_, _, v))| (k, v.as_ref()));
+            let undo = matches!(request, Request::Undo { .. });
+            self.ways(&commit, &head, &owned, &approved, after, undo, &mut holding)?
         };
-        let mut advance = want && !matches!(request, Request::Undo { .. });
+        // The orders a decision accepts, with the ones they replace. Any other stays out of it.
+        let mut turned: BTreeMap<String, Turned> = BTreeMap::new();
+        let mut stay = BTreeSet::new();
+        if let Request::Decide { .. } = request {
+            for (tid, landing) in &l.landings {
+                let chosen = |h: &&Held| &h.key.target == tid && changed.contains_key(&h.key);
+                let mut chosen = l.held.iter().filter(chosen);
+                let order = |h: &&Held| h.reasons.contains(&Reason::Order);
+                if let Some(h) = chosen.clone().find(order) {
+                    let of = Turned {
+                        before: order::notes(&landing.target),
+                        candidate: h.candidate.clone(),
+                    };
+                    turned.insert(tid.clone(), of);
+                } else if !chosen.any(layout) {
+                    stay.insert(tid.clone());
+                }
+            }
+        }
         let held_by_tiers = |tiers: &Tiers, k: &EntryKey| -> bool {
             matches!(request, Request::Round { .. }) && tiers.held(k)
         };
-        let (served, rendered, moving, derived, copies, w) = loop {
-            let w = if advance {
-                commit.clone()
-            } else {
-                head.clone()
-            };
+        let (served, rendered, moving, derived, copies, w, then) = loop {
+            let w = ways.pop_front().unwrap_or_else(|| head.clone());
+            let advance = !ways.is_empty();
             let at_w = match (&w, &commit) {
                 (Some(w), Some(c)) if w == c => {
                     let mut at_w = desired.clone();
@@ -2045,7 +2218,11 @@ impl Engine<'_> {
                     .filter(|(k, _)| !held_by_tiers(&tiers, k))
                     .map(|(k, (_, _, t))| (k.clone(), t.clone()))
                     .collect();
-                let next = self.next_targets(&l, &pairs, &returning, &approved, &moving, &by_hand);
+                let stays =
+                    |t: &str| stay.contains(t) || orders.0.contains_key(t) || by_hand.contains(t);
+                let next = self.next_targets(
+                    &l, &pairs, &returning, &approved, &moving, &by_hand, stays, &earlier,
+                );
                 let mut copies = BTreeMap::new();
                 let mut unservable = BTreeSet::new();
                 let served = self.serve(next, &at_w, &by_hand, &mut copies, &mut unservable)?;
@@ -2056,7 +2233,10 @@ impl Engine<'_> {
                 for k in &unservable {
                     match (moving.contains_key(k), request) {
                         (true, Request::Round { .. }) => added |= tiers.add(k, Reason::Unisolated),
-                        (false, _) if advance => stay = true,
+                        (false, _) if advance => {
+                            stay = true;
+                            holding.push(Holding::item(k, "它批准过的那份副本现在拿不到"));
+                        }
                         _ => {
                             return Err(Code::Blocked
                                 .err("an approved copy cannot be served; nothing was applied"))
@@ -2216,6 +2396,19 @@ impl Engine<'_> {
                             added |= tiers.add(k, Reason::Effect { kind: e.kind });
                         }
                     }
+                    if !added {
+                        let next: Vec<_> =
+                            served.iter().map(|s| (s.id.as_str(), &s.logical)).collect();
+                        added = orders.hold(
+                            &super::standing(&rendered.native, &owned),
+                            &l,
+                            &next,
+                            &moving_keys,
+                            &confidential,
+                            &mut tiers,
+                            &mut content,
+                        );
+                    }
                     if added && rounds < 16 {
                         continue;
                     }
@@ -2280,45 +2473,84 @@ impl Engine<'_> {
                 break Some((served, rendered, moving, derived, copies));
             };
             let Some((served, mut rendered, moving, derived, copies)) = result else {
-                advance = false;
                 continue;
             };
+            let mut then = approved.clone();
+            for (k, v) in &moving {
+                match v {
+                    Some(v) => then.insert(k.clone(), v.clone()),
+                    None => then.remove(k),
+                };
+            }
+            // Those that would run other code there than they are approved with.
+            let odd = match &w {
+                Some(w) => self.unlike(&owned, &then, w)?,
+                None => BTreeSet::new(),
+            };
+            let (own, others): (BTreeSet<_>, BTreeSet<_>) =
+                odd.into_iter().partition(|k| moving.contains_key(k));
             if advance {
-                if let (Some(h), Some(c)) = (&head, &commit) {
+                holding.extend(Self::kept_by(&l, &others));
+                if !own.is_empty() || !others.is_empty() {
+                    continue;
+                }
+                if let (Some(h), Some(c)) = (&head, &w) {
                     let copies = self.detach(h, c, &mut rendered, &owned, &idle)?;
                     if write && !copies.is_empty() {
                         self.write_copies(copies)?;
                     }
-                    let staying: Vec<Reads> = approved
-                        .iter()
-                        .filter(|(k, _)| !moving.contains_key(k))
-                        .filter_map(|(_, v)| Some((v, v.reads(self.worktree)?)))
-                        .filter(|(v, reads)| self.code_changed(reads, &v.commit, c).unwrap_or(true))
-                        .map(|(_, reads)| reads)
-                        .collect();
-                    if !self.isolated(
-                        h,
-                        c,
-                        &rendered,
-                        &served,
-                        &approved_rendered,
-                        &staying,
-                        &owned,
-                    )? {
-                        advance = false;
+                    let kept =
+                        self.isolated(h, c, &rendered, &served, &approved_rendered, &owned)?;
+                    if !kept.is_empty() {
+                        holding.extend(kept);
                         continue;
                     }
                 }
+            } else if let Some(first) = own.first() {
+                let undo = matches!(request, Request::Undo { .. });
+                return Err(cannot_move(&holding, first, undo));
             }
-            break (served, rendered, moving, derived, copies, w);
+            break (served, rendered, moving, derived, copies, w, then);
         };
         let _ = copies;
+        for wait in std::mem::take(&mut orders.0).into_values() {
+            let d = desired.get(&wait.key);
+            let version = d.map(Versioned::version).transpose()?;
+            let candidate = Some(wait.candidate(version.as_deref())?);
+            let k = wait.key;
+            match l.pin(&k) {
+                Some(pin) if pin.undone == candidate => continue,
+                Some(_) => {
+                    tiers.add(&k, Reason::Pinned);
+                }
+                None => {}
+            }
+            tiers.add(&k, Reason::Order);
+            for e in &wait.effects.0 {
+                tiers.add(&k, Reason::Effect { kind: e.kind });
+            }
+            let said = content.entry(k.clone()).or_default();
+            said.extend(wait.effects);
+            let base = approved.get(&k).map(Versioned::version).transpose()?;
+            changed.insert(k, (base, candidate, d.cloned()));
+        }
 
         // Effects of what moves (shown for a decide or an undo).
         let (mut said, mut rest) = (Effects::none(), Effects::none());
         for k in moving.keys() {
             said.extend(content.get(k).cloned().unwrap_or_default());
             rest.extend(derived.get(k).cloned().unwrap_or_default());
+        }
+        for s in super::standing(&rendered.native, &owned) {
+            let mut more = s.shown(&confidential);
+            let new = |e: &Effect| {
+                !said
+                    .0
+                    .iter()
+                    .any(|k| k.entry == e.entry && same_lines(k, e))
+            };
+            more.0.retain(new);
+            said.extend(more);
         }
         let mut effects = super::joined(said, rest);
         for (path, _) in rendered.taken_back.keys() {
@@ -2395,7 +2627,7 @@ impl Engine<'_> {
                 for m in landing.target.mcp.clone() {
                     let key = effective::slot_key(Slot::Mcp, &m.id);
                     let approved_at = landing.commits.get(&key).cloned().unwrap_or_default();
-                    if let Some(reads) = readers::reads(&m, self.worktree) {
+                    if let Some(reads) = readers::reads(&m, self.worktree, self.home()) {
                         if !self.code_changed(&reads, &approved_at, w)? {
                             landing.commits.insert(key, w.clone());
                         }
@@ -2481,18 +2713,33 @@ impl Engine<'_> {
                     // The ledger keeps them, and `sync.held` shows them.
                     let mut effects = content.get(k).cloned().unwrap_or_default();
                     confidential.screen(&mut effects);
+                    for e in &mut effects.0 {
+                        e.detail = bounded(&e.detail, DETAIL_LIMIT);
+                    }
+                    let reasons = tiers.reasons(k);
+                    let judged = |r: &Reason| {
+                        matches!(
+                            r,
+                            Reason::Effect { .. } | Reason::Off | Reason::Summary | Reason::Pinned
+                        )
+                    };
                     let paused = tiers.class(k) == Class::Pause;
                     let of = |id: &String| places.iter().find(|u| &u.target == id);
                     let place = || of(&k.target).or_else(|| of(waits_with.get(k)?));
                     held_list.push(Held {
                         key: k.clone(),
                         class: tiers.class(k),
-                        reasons: tiers.reasons(k),
+                        only_code: matches!(tiers.class(k), Class::Confirm | Class::Ask)
+                            && reasons.iter().all(judged)
+                            && only_code(approved.get(k), desired.get(k)),
+                        reasons,
                         base: previous.map_or_else(|| va.clone(), |h| h.base.clone()),
                         candidate: vd.clone(),
                         commits,
                         since: previous.map_or(self.now, |h| h.since),
                         effects,
+                        loads: stand.asks(k),
+                        unloads: stand.asks(k) && desired.get(k).is_none_or(|v| reads(v).is_none()),
                         unreachable: paused.then(place).flatten().cloned(),
                     });
                 }
@@ -2502,6 +2749,11 @@ impl Engine<'_> {
             Request::Decide { .. } => {
                 next.held.retain(|h| !moving.contains_key(&h.key));
                 next.pins.retain(|p| !pins_removed.contains(&p.key));
+                for (k, v) in &moving {
+                    if let (Some(v), Some(c)) = (v, &commit) {
+                        next.pins.extend(self.refused_too(&l, &stand, k, v, c)?);
+                    }
+                }
                 held_list = next.held.clone();
             }
             Request::Undo { .. } => {
@@ -2546,6 +2798,7 @@ impl Engine<'_> {
                     .collect(),
                 undo: undo_of.clone(),
                 left,
+                order: turned.clone(),
             });
         }
         next.prune(self.now);
@@ -2596,6 +2849,7 @@ impl Engine<'_> {
                 changes.parent.as_deref().unwrap_or_default()
             ));
         }
+        (rendered.native.changes.iter()).try_for_each(check_permissions)?;
         if let Request::Decide { keys } = request {
             let landings: BTreeSet<&str> = moved.iter().map(|c| c.key.target.as_str()).collect();
             if landings.iter().any(|t| keys.iter().all(|k| k.target != *t)) {
@@ -2606,25 +2860,60 @@ impl Engine<'_> {
                 ));
             }
         }
+        if !matches!(request, Request::Round { .. }) {
+            let undo = matches!(request, Request::Undo { .. });
+            summary.extend(self.runs_then(&owned, &then, &moving, &stand, [&head, &w], undo)?);
+        }
+        for t in turned.keys() {
+            let landing = next.landings.get(t);
+            let ids = landing.map_or_else(Vec::new, |l| order::notes(&l.target));
+            let ids: Vec<&str> = ids.iter().map(|(_, id)| id.as_str()).collect();
+            summary.push(format!("落点 {t} 里文字的先后改成：{}", ids.join("、")));
+        }
+        // Several that were chosen: one line for an entry, however many landings have it.
+        let several = matches!(request, Request::Decide { keys } if keys.len() > 1);
+        let mut said: Vec<(&str, &EntryKey, Vec<&str>, [Vec<String>; 2])> = Vec::new();
         for c in &moved {
             let state = match (&c.from, &c.to) {
                 (None, Some(_)) => "新装",
                 (Some(_), None) => "移除",
+                (Some(from), Some(to))
+                    if turned.contains_key(&c.key.target) && from.version()? == to.version()? =>
+                {
+                    "换个位置，内容不变："
+                }
                 _ => "更新",
             };
-            summary.push(format!("{state}{}", c.key.words()));
             fn mcp(item: Option<&Item>) -> Option<&crate::v2::contract::ResolvedMcp> {
                 match item {
                     Some(Item::Mcp(m)) => Some(m),
                     _ => None,
                 }
             }
+            let [mut lines, mut more] = [Vec::new(), Vec::new()];
             crate::v2::secrets::grants::describe(
-                &mut summary,
-                &mut details,
+                &mut lines,
+                &mut more,
                 mcp(c.from.as_ref()),
                 mcp(c.to.as_ref()),
             );
+            let about = [lines, more];
+            let same = said.iter_mut().find(|(how, key, _, what)| {
+                let entry = (*how, key.slot, &key.id, what);
+                several && entry == (state, c.key.slot, &c.key.id, &about)
+            });
+            match same {
+                Some((_, _, targets, _)) => targets.push(&c.key.target),
+                None => said.push((state, &c.key, vec![&c.key.target], about)),
+            }
+        }
+        for (state, key, targets, [lines, more]) in said {
+            summary.push(match several {
+                true => format!("{state}{}", key.words_at(&targets)),
+                false => format!("{state}{}", key.words()),
+            });
+            summary.extend(lines);
+            details.extend(more);
         }
         for path in &next
             .records
@@ -2692,6 +2981,8 @@ impl Engine<'_> {
         approved: &Entries,
         moving: &BTreeMap<EntryKey, Option<Versioned>>,
         by_hand: &BTreeSet<String>,
+        stays: impl Fn(&str) -> bool,
+        earlier: &BTreeMap<String, Turned>,
     ) -> Vec<(String, Next)> {
         let mut ids: BTreeSet<String> = l.landings.keys().cloned().collect();
         ids.extend(moving.keys().map(|k| k.target.clone()));
@@ -2749,10 +3040,16 @@ impl Engine<'_> {
             }
             let mut order = Vec::new();
             if let Some((_, t)) = desired {
-                order.push(t.clone());
+                order.push(match landing.filter(|_| stays(&tid)) {
+                    Some(a) => order::kept(&a.target, t),
+                    None => t.clone(),
+                });
             }
             if let Some(a) = landing {
-                order.push(a.target.clone());
+                order.push(match earlier.get(&tid) {
+                    Some(turned) => order::arranged(&a.target, &turned.before),
+                    None => a.target.clone(),
+                });
             }
             out.push((
                 tid,

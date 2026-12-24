@@ -324,6 +324,17 @@ pub struct Held {
     /// Effects that hold it (details redacted when shown).
     #[serde(default)]
     pub effects: Effects,
+    /// Nothing but library code is another one: what one change of it stopped can be decided
+    /// at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_code: bool,
+    /// A connection that loads code from the library checkout, for which the library has other
+    /// code. There is one checkout, so all of these are decided together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loads: bool,
+    /// One of these that loads nothing from there any more once it is accepted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unloads: bool,
     /// It only waits for this place to be mended: nobody has to decide. `target` is another
     /// landing when that one has the place and this entry is shared with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -339,6 +350,10 @@ pub struct Pin {
     pub undone: Option<String>,
     pub record: String,
     pub at: u64,
+    /// For a connection that loads code from the library checkout, the code that was refused or
+    /// taken back. It goes on being refused when the connection changes in another way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// One entry moved by a record.
@@ -386,6 +401,18 @@ pub struct Record {
     /// entries: an undo finds here where their entries go back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Landing>,
+    /// Landings that got their notes in another order: an undo puts the old one back.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub order: BTreeMap<String, Turned>,
+}
+
+/// A new order of the notes of a landing that was accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Turned {
+    /// Its notes in the order before.
+    pub before: Vec<(Slot, String)>,
+    /// What was accepted, as [`Held::candidate`].
+    pub candidate: Option<String>,
 }
 
 /// Records and backups are kept for at least the 50 newest and at least 30 days.

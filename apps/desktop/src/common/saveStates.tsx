@@ -1,4 +1,9 @@
-import { landingsOf, type Unreached } from "./held";
+import {
+  standStill,
+  type DeclinedHere,
+  type HeldEntry,
+  type Unreached,
+} from "./held";
 import type { Stopped } from "./stopped";
 
 /** `sync.status`. Times are seconds since 1970. */
@@ -13,6 +18,8 @@ export interface SyncStatus {
   external_changes: number;
   held: string[];
   pins: string[];
+  /** Changes of code this machine goes without; nobody is asked about them. */
+  declined?: DeclinedHere[];
   conflicts: string[];
   notices: { record: string; at: number; entries: string[] }[];
   summary: { offline: number; entries: string[]; at: number } | null;
@@ -137,13 +144,14 @@ export interface SaveStateSet {
 /**
  * The four states, each from its own source and never one from another. Without `local`
  * (`local.status` needs more permission) the native files are judged by what the last sync
- * round applied.
+ * round applied. `held`: what waits, for the landings that share a place nobody can read.
  */
 export function saveStates(
   sync: SyncStatus,
   local?: LocalStatus,
+  held?: HeldEntry[],
 ): SaveStateSet {
-  const written = native(sync, local);
+  const written = native(sync, local, held);
   return {
     saved: sync.external_changes
       ? {
@@ -170,7 +178,11 @@ export function saveStates(
   };
 }
 
-function native(sync: SyncStatus, local?: LocalStatus): SaveState {
+function native(
+  sync: SyncStatus,
+  local?: LocalStatus,
+  held?: HeldEntry[],
+): SaveState {
   if (!local) {
     if (!sync.applied) return { tone: "unknown", text: "还没有写入记录" };
     return sync.applied === sync.head && !sync.held.length
@@ -186,9 +198,9 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
         ? "你退回了接管，先不自动写"
         : "还没有写进 agent，应用或接管以后才会自动更新",
     };
-  const barred = landingsOf(sync.last_error?.landings);
-  if (barred && !local.unavailable.length)
-    return { tone: "warn", text: `有 ${barred} 个落点停着，没有写` };
+  const barred = standStill(sync.last_error?.landings, held);
+  if (barred.size && local.unavailable.every((u) => barred.has(u.target)))
+    return { tone: "warn", text: `有 ${barred.size} 个落点停着，没有写` };
   const stopped = targets.filter((t) => t.stopped);
   const regions = targets
     .filter((t) => !t.stopped)
@@ -199,11 +211,14 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
     count("edited", "conflict", "deleted", "blocked") +
     local.unavailable.length;
   if (trouble) return { tone: "warn", text: `有 ${trouble} 处要先处理` };
-  if (stopped.length)
+  const asking = stopped.filter((t) => t.stopped!.reason === "asking").length;
+  if (stopped.length > asking)
     return {
       tone: "warn",
-      text: `有 ${stopped.length} 个 agent 因为版本的原因先不写`,
+      text: `有 ${stopped.length - asking} 个 agent 因为版本的原因先不写`,
     };
+  if (asking)
+    return { tone: "unknown", text: `正在问 ${asking} 个 agent 的版本` };
   const known = count(
     "clean",
     "converged",

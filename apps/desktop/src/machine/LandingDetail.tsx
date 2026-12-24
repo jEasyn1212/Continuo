@@ -1,8 +1,11 @@
 import {
   AgentLogo,
   AgentStops,
-  byPlace,
+  agentText,
+  byWaiting,
   call,
+  changesOf,
+  type CodeChange,
   Degradations,
   Effects,
   ErrorNotice,
@@ -19,6 +22,9 @@ import {
   patient,
   Said,
   ServiceError,
+  SyncAgain,
+  StillOld,
+  ToDecide,
   useConnection,
   useItemName,
   useLoad,
@@ -34,6 +40,7 @@ import {
   editsOf,
   stoppedOf,
   givenBack,
+  declinedAt,
   heldOf,
   notStarted,
   regionsOf,
@@ -47,7 +54,8 @@ export function LandingDetail({
   landing,
   state,
   status,
-  barred = false,
+  waits,
+  unread,
   round,
   reread,
   takeOver,
@@ -55,8 +63,9 @@ export function LandingDetail({
   landing: Landing;
   state: State;
   status: MachineStatus | undefined;
-  /** One place keeps it from being written. */
-  barred?: boolean;
+  waits?: Waiting;
+  /** `waits` is still to come. */
+  unread: boolean;
   /** Counts the page's reloads: previews are asked for again with each. */
   round: number;
   reread: () => void;
@@ -73,6 +82,15 @@ export function LandingDetail({
   const fresh = notStarted(status, id);
   const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
+  const { decide, version } = byWaiting(
+    waits?.held.filter((h) => held.includes(h.item)),
+  );
+  const barred = sync?.last_error?.landings.some((l) => l.target === id);
+  // Where the reasons cannot be read, the sync page says why.
+  const asked =
+    waits || unread || barred
+      ? decide.map((h) => h.item)
+      : held.filter((item) => sync?.held.includes(item));
   const stopped = stoppedOf(status, id);
   // Nothing can be told or done about its files before that.
   const edits = stopped ? [] : editsOf(regions, held);
@@ -103,7 +121,12 @@ export function LandingDetail({
       <Panel title={title(id)} aside={<AgentLogo agent={landing.agent} />}>
         <Outcome change={change} />
         {state.about && <p>{state.about}</p>}
-        {stopped && <AgentStops items={[stopped]} />}
+        {stopped && (
+          <AgentStops
+            items={[stopped]}
+            byHand={fresh || givenBack(status, id)}
+          />
+        )}
         {landing.status.state === "blocked" && (
           <p className="muted">
             <Said text={landing.status.reason} />
@@ -119,9 +142,18 @@ export function LandingDetail({
             }
           />
         )}
-        {held.length > 0 && !writable && !stopped && (
-          <Waits items={held} barred={barred} round={round} />
+        {asked.length > 0 && !writable && !stopped && (
+          <Waits items={asked} data={waits} />
         )}
+        {version.length > 0 && !stopped && (
+          <div className="notice">
+            {[...new Set(version.map(agentText))].map((said) => (
+              <p key={said}>{said}</p>
+            ))}
+            <SyncAgain />
+          </div>
+        )}
+        <StillOld changes={declinedAt(sync?.declined, id)} />
         <KeptPackages items={kept} />
         <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (
@@ -199,37 +231,40 @@ export function LandingDetail({
   );
 }
 
+/** What this page reads of `sync.held`. */
+export interface Waiting {
+  held: HeldEntry[];
+  code_changes?: CodeChange[];
+}
 /** What waits on the sync page. A landing that only got another folder says so. */
-function Waits({
-  items: all,
-  barred,
-  round,
-}: {
-  items: string[];
-  barred: boolean;
-  round: number;
-}) {
-  const { can } = useConnection();
-  const { openPage } = useShell();
-  const { data } = useLoad(
-    can("sync.held") === "ready" ? `${all.join()}#${round}` : null,
-    () => patient(() => call<{ held: HeldEntry[] }>("sync.held")),
-  );
+function Waits({ items, data }: { items: string[]; data?: Waiting }) {
   const itemName = useItemName();
-  // What stands still because of a place is nobody's to decide; the state says where.
-  const parked = byPlace(data?.held).parked.map((h) => h.item);
-  const items = all.filter((item) => !parked.includes(item));
-  if (!items.length || (barred && !data)) return null;
   const moves = data?.held.filter((h) => items.includes(h.item) && isMove(h));
+  const groups = changesOf(data?.code_changes, items);
+  const single = items.filter(
+    (item) => !groups.some((g) => g.items.some((i) => i.item === item)),
+  );
+  const names = (item: string) => itemName(item).name;
   return (
     <div className="notice">
       <strong>
         {moves?.length
           ? "这个落点换了目录，等你决定"
-          : `${items.length} 处改动在等你决定`}
+          : `${groups.length + single.length} 处改动在等你决定`}
       </strong>
       <ul className="bullets">
-        {items.map((item) => {
+        {groups.map((group) => {
+          const here = group.items
+            .map((i) => i.item)
+            .filter((item) => items.includes(item));
+          return (
+            <li key={here[0]}>
+              知识库里的一处代码变了，这里有 {here.length} 项用到它：
+              {here.map(names).join("、")}
+            </li>
+          );
+        })}
+        {single.map((item) => {
           const { name, slot } = itemName(item);
           const move = moves?.find((h) => h.item === item);
           return (
@@ -248,9 +283,7 @@ function Waits({
           接受其中任何一项，就是接受整个落点：写到新的目录，原来那里的会移除。决定之前，原来的目录照旧在用。
         </p>
       )}
-      <button type="button" onClick={() => openPage("sync", "waiting")}>
-        去同步页
-      </button>
+      <ToDecide items={items} changes={data?.code_changes} />
     </div>
   );
 }
@@ -278,7 +311,6 @@ export function WritePlan({
   change: Change;
 }) {
   const { can } = useConnection();
-  const { openPage } = useShell();
   const { data, error, loading, reload } = useLoad(
     can("local.plan") === "ready" ? `${target}#${round}` : null,
     () => patient(() => call<Plan>("local.plan", { target })),
@@ -298,9 +330,10 @@ export function WritePlan({
           </p>
         )}
         {waits && (
-          <button type="button" onClick={() => openPage("sync", "waiting")}>
-            去同步页决定
-          </button>
+          <ToDecide
+            items={error.details.items as string[]}
+            changes={error.details.code_changes as CodeChange[] | undefined}
+          />
         )}
       </>
     );
@@ -400,6 +433,18 @@ function AppliedReceipt({
       </strong>
       {done.recovery != null && (
         <p>{removing ? "移除" : "写入"}前，先处理好了上次中断的写入。</p>
+      )}
+      {!!done.kept?.length && (
+        <p>
+          这些文件那时被其他程序改过，留着没动：
+          {done.kept.map((path, i) => (
+            <span key={path}>
+              {i > 0 && "、"}
+              <PathText path={path} />
+            </span>
+          ))}
+          。
+        </p>
       )}
       {done.writes > 0 && (
         <>

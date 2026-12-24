@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import {
-  byPlace,
   call,
+  countsOf,
   describeError,
   ErrorNotice,
   mergedText,
@@ -12,6 +12,7 @@ import {
   PathText,
   patient,
   SaveStates,
+  StillOld,
   saveStates,
   ServiceError,
   SYNCS_ITSELF,
@@ -27,17 +28,20 @@ import {
   duration,
   useEntryName,
   findingsOf,
+  leftOf,
   ruleText,
   time,
-  waitingCounts,
   type DeviceList,
   type Finding,
   type HeldList,
   type RepairAction,
   type RunReport,
+  type Settled,
   type Status,
+  type Unfinished,
+  waitingCounts,
 } from "./model";
-import { runText } from "./runText";
+import { runText, settledText } from "./runText";
 
 export type TabId = "overview" | "waiting" | "records" | "devices";
 
@@ -45,6 +49,7 @@ export function Overview({
   status,
   local,
   held,
+  loading,
   devices,
   last,
   openTab,
@@ -53,6 +58,8 @@ export function Overview({
   status: Status;
   local?: LocalStatus;
   held?: HeldList;
+  /** `held` is still being read. */
+  loading: boolean;
   devices?: DeviceList;
   /** The last look the App took by itself. */
   last: LastCheck | null;
@@ -94,14 +101,16 @@ export function Overview({
 
   return (
     <>
-      <SaveStates states={saveStates(status, local)} />
+      <SaveStates states={saveStates(status, local, held?.held)} />
       <Todos
         status={status}
         held={held}
+        loading={loading}
         devices={devices}
         openTab={openTab}
         failure={failure}
       />
+      <StillOld changes={status.declined} />
       <UnreachedLandings
         items={status.last_error?.landings}
         held={held?.held}
@@ -142,7 +151,7 @@ export function Overview({
           of={sync}
           explain={(error) => <Stopped error={error} openTab={openTab} />}
         />
-        {report && <After report={report} held={held} openTab={openTab} />}
+        {report && <After report={report} openTab={openTab} />}
         <Remote status={status} noRemote={noRemote} reread={reread} />
       </Panel>
       <Disclosure
@@ -193,21 +202,13 @@ async function located(error: unknown): Promise<unknown> {
 /** What a finished round left to do: pushing and applying succeed or fail separately. */
 function After({
   report: { apply, takeover },
-  held,
   openTab,
 }: {
   report: RunReport;
-  held?: HeldList;
   openTab: (tab: TabId) => void;
 }) {
   const { openPage } = useShell();
-  // What stands still because of a place is named above, and is nobody's to confirm.
-  const parked = new Set(byPlace(held?.held).parked.map((h) => h.item));
-  const waiting = apply.held?.filter(
-    ({ item = "" }) =>
-      !parked.has(item) &&
-      !apply.unreachable?.some((l) => item.startsWith(`${l.target}:`)),
-  );
+  const { times, decide } = countsOf(leftOf(apply), apply.code_changes);
   return (
     <>
       {apply.error && (
@@ -226,9 +227,13 @@ function After({
           />
         </>
       )}
-      {!!waiting?.length && (
+      {decide > 0 && (
         <Todo
-          text={`${waiting.length} 项改动没有自动应用，等你确认`}
+          text={
+            times < decide
+              ? `有 ${times} 处改动没有自动应用（共 ${decide} 项），等你决定`
+              : `${decide} 项改动没有自动应用，等你确认`
+          }
           action="去看看"
           onClick={() => openTab("waiting")}
         />
@@ -278,18 +283,21 @@ function Todo({
 function Todos({
   status,
   held,
+  loading,
   devices,
   openTab,
   failure,
 }: {
   status: Status;
   held?: HeldList;
+  loading: boolean;
   devices?: DeviceList;
   openTab: (tab: TabId) => void;
   failure: unknown;
 }) {
   const { openPage } = useShell();
-  const waiting = waitingCounts(status, held).decide;
+  const counts = waitingCounts(status, held);
+  const { times = 0, decide = 0, version = 0 } = counts ?? {};
   const rows: [text: string, action: string, go: () => void][] = [];
   if (status.conflicts.length)
     rows.push([
@@ -303,10 +311,24 @@ function Todos({
       "去看汇总",
       () => openTab("waiting"),
     ]);
-  if (waiting)
+  if (decide)
     rows.push([
-      `${waiting} 项改动等你确认，本机还在用原来的版本`,
+      times < decide
+        ? `有 ${times} 处改动等你决定（共 ${decide} 项），本机还在用原来的版本`
+        : `${decide} 项改动等你确认，本机还在用原来的版本`,
       "去确认",
+      () => openTab("waiting"),
+    ]);
+  if (!counts && !loading)
+    rows.push([
+      "有改动还没有写进 agent，是什么原因现在读不到",
+      "去看看",
+      () => openTab("waiting"),
+    ]);
+  if (version)
+    rows.push([
+      `${version} 项改动因为 agent 的版本先不写，不用你确认`,
+      "看怎么处理",
       () => openTab("waiting"),
     ]);
   if (devices?.review)
@@ -559,14 +581,23 @@ function WholeRound({ error }: { error: NonNullable<Status["last_error"]> }) {
   );
 }
 
-/** Why a check or a sync stopped: which entry, and what to do about it. */
-function Stopped({
-  error,
-  openTab,
-}: {
+interface Stop {
   error: unknown;
   openTab: (tab: TabId) => void;
-}) {
+}
+function Stopped(stop: Stop) {
+  const settled =
+    stop.error instanceof ServiceError && stop.error.details.settled;
+  return (
+    <>
+      {settled && <p>{settledText(settled as Settled)}</p>}
+      <Reason {...stop} />
+    </>
+  );
+}
+
+/** Why a check or a sync stopped: which entry, and what to do about it. */
+function Reason({ error, openTab }: Stop) {
   const details = error instanceof ServiceError ? error.details : {};
   const code = error instanceof ServiceError ? error.code : "";
   const findings = findingsOf(error);
@@ -728,7 +759,7 @@ function Findings({ findings }: { findings: Finding[] }) {
 }
 
 const REPAIRS: Record<
-  RepairAction,
+  "review_main" | "resume_import" | "normalize_paths",
   { title: string; what: string; button: string; done: string }
 > = {
   review_main: {
@@ -749,7 +780,29 @@ const REPAIRS: Record<
     button: "统一文件名",
     done: "文件名改好了。再点一次「立即同步」。",
   },
-  abandon: { title: "", what: "", button: "", done: "" },
+};
+
+/** What a person can do about an operation whose push was interrupted, by why it waits. */
+const UNFINISHED: Record<
+  "built_on" | "taken_back" | "replaced" | "open",
+  { title: (title: string) => string; what: string }
+> = {
+  open: {
+    title: (title) => `上次的「${title}」还不知道有没有推上去`,
+    what: "联网后点「立即同步」，会先核对它，没推上去的接着推。不想做了，可以放弃，回到做它之前。",
+  },
+  built_on: {
+    title: (title) => `上次的「${title}」没有推上去`,
+    what: "私有仓已经有别的改动，它推不上去了，本机后来又在它上面保存过内容。放弃这次操作才能继续：后来保存的内容会留下，这次操作需要的话再做一次。",
+  },
+  taken_back: {
+    title: (title) => `上次的「${title}」推上去过，后来被退回了`,
+    what: "有人把私有仓退回到这次操作之前。先弄清是不是你或你信任的人退回的，再选：放弃这次操作，还是把同样的内容再推一次。",
+  },
+  replaced: {
+    title: (title) => `上次的「${title}」推上去过，现在私有仓里没有它`,
+    what: "私有仓后来被人换成了别的内容。这台电脑没有收尾，原文和草稿都还在。先弄清是谁改的：放错了就放回去，再同步一次；没放错就放弃这次操作，同步以后需要的话再做一次。",
+  },
 };
 
 /** Which repair the service asks for; from its status, or from why the last sync stopped. */
@@ -758,13 +811,96 @@ function repairOf(status: Status, failure: unknown): RepairAction | null {
   if (!(failure instanceof ServiceError)) return null;
   const { code, details } = failure;
   if (details.next === "sync.repair")
-    return details.action === "normalize_paths"
-      ? "normalize_paths"
-      : "review_main";
+    return (details.action as RepairAction | undefined) ?? "review_main";
   // An import that was committed and not finished names its commit and nothing else.
   return code === "blocked" && Object.keys(details).join() === "commit"
     ? "resume_import"
     : null;
+}
+
+/** An operation whose push was interrupted: a sync settles it, or the person decides. */
+function GiveUp({
+  of: { title, stop },
+  change,
+}: {
+  of: Unfinished;
+  change: Change;
+}) {
+  type Done = { kept: number; certain: boolean };
+  const text = UNFINISHED[stop ?? "open"];
+  return (
+    <Can method="sync.repair">
+      <div className="inset">
+        <h3>{text.title(title)}</h3>
+        <p>{text.what}</p>
+        <div className="actions">
+          <button
+            type="button"
+            className="danger"
+            disabled={change.busy}
+            onClick={() =>
+              void change.change(
+                () => change.run<Done>("sync.repair", { action: "give_up" }),
+                ({ kept, certain }) =>
+                  `放弃了，已经回到「${title}」之前。${kept ? `后来保存的 ${kept} 个文件都留下了。` : ""}${certain ? "" : "还不能确定它有没有推上去，万一已经到了，下次同步会告诉你。"}`,
+              )
+            }
+          >
+            放弃这次操作
+          </button>
+          {stop === "taken_back" && (
+            <button
+              type="button"
+              disabled={change.busy}
+              onClick={() =>
+                void change.change(
+                  () =>
+                    change.run<{ settled: Settled }>("sync.repair", {
+                      action: "publish_again",
+                    }),
+                  ({ settled }) => settledText(settled),
+                )
+              }
+            >
+              再推一次
+            </button>
+          )}
+        </div>
+      </div>
+    </Can>
+  );
+}
+
+/** The file with what this machine approved and left unfinished cannot be read. */
+function Record({ change }: { change: Change }) {
+  type Done = { damaged_copy: string };
+  return (
+    <Can method="sync.repair">
+      <div className="inset">
+        <h3>本机的加密和设备记录坏了</h3>
+        <p>
+          同步、密钥和设备都要用它，所以先停着。重建以后，坏的那份会改名留在原处；没发布的密钥要重新填，能解开密钥的设备要重新核对一次。知识库里的内容不受影响。
+        </p>
+        <div className="actions">
+          <button
+            type="button"
+            className="primary"
+            disabled={change.busy}
+            onClick={() =>
+              void change.change(
+                () =>
+                  change.run<Done>("sync.repair", { action: "rebuild_record" }),
+                ({ damaged_copy }) =>
+                  `重建好了，坏的那份留着，叫 ${damaged_copy}。再点一次「立即同步」，按提示核对设备。要是停在一份没加密的原文上，说明那次加密其实已经推上去了：核对后把原文挪到别处，再同步一次。`,
+              )
+            }
+          >
+            重建这份记录
+          </button>
+        </div>
+      </div>
+    </Can>
+  );
 }
 
 /** Shown only while the service reports something to repair. */
@@ -782,13 +918,19 @@ function Repair({
   const action = repairOf(status, failure);
   const stuck = findingsOf(failure).filter((finding) => finding.commit);
   const backups = status.path_backups ?? [];
-  if (!action && !stuck.length && !backups.length)
+  const unfinished = status.publication;
+  if (!action && !unfinished && !stuck.length && !backups.length)
     return change.result ? <Outcome of={change} /> : null;
-  const repair = action && action !== "abandon" ? REPAIRS[action] : null;
+  const repair =
+    action && action in REPAIRS
+      ? REPAIRS[action as keyof typeof REPAIRS]
+      : null;
   return (
     <Panel title="需要修复">
       <Outcome of={change} />
-      {action && (
+      {unfinished && <GiveUp of={unfinished} change={change} />}
+      {action === "rebuild_record" && <Record change={change} />}
+      {(repair || action === "abandon") && (
         <Can method="sync.repair">
           <div className="inset">
             {repair && (

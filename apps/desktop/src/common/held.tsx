@@ -1,5 +1,7 @@
 import { PathText } from "./PathText";
 import { useNames, useTitle } from "./agents";
+import { changesOf, type CodeChange, type Declined } from "./decisions";
+import { useShell } from "./shell";
 import { visible } from "./visible";
 
 /** What both pages that name waiting entries read of `sync.held`. */
@@ -84,27 +86,18 @@ export interface Unreached {
   path: string;
   reason: string;
 }
-/** One landing may be listed for several places. */
-export const landingsOf = (items: { target: string }[] = []) =>
-  new Set(items.map((i) => i.target)).size;
-
-/** Entries somebody can decide now, and those that stand still because of a place. */
-export function byPlace<T extends { unreachable?: Unreached }>(
-  entries: T[] = [],
-) {
-  return {
-    decide: entries.filter((e) => !e.unreachable),
-    parked: entries.filter((e) => e.unreachable),
-  };
-}
 /** Landings that stand still only because they share the place of another one. */
-export const sharersOf = (entries: HeldEntry[] = []): Unreached[] =>
+type Standing = Pick<HeldEntry, "item" | "unreachable">;
+export const sharersOf = (entries: Standing[] = []): Unreached[] =>
   entries.flatMap(({ item, unreachable }) => {
     const target = item.split(":")[0];
     return unreachable && unreachable.target !== target
       ? [{ ...unreachable, target }]
       : [];
   });
+/** Every landing that stands still, once, however many of its places are the reason. */
+export const standStill = (items: Unreached[] = [], entries?: Standing[]) =>
+  new Set([...items, ...sharersOf(entries)].map((i) => i.target));
 
 /**
  * Only these stand still. Nothing has to be clicked once the place is right again. `held`: what
@@ -119,13 +112,11 @@ export function UnreachedLandings({
 }) {
   const title = useTitle();
   if (!items?.length) return null;
-  const sharers = new Set(sharersOf(held).map((s) => s.target));
-  for (const { target } of items) sharers.delete(target);
+  const all = standStill(items, held);
+  const own = standStill(items);
   return (
     <div className="notice warn">
-      <strong>
-        {landingsOf(items) + sharers.size} 个落点这次没有更新，别的都正常
-      </strong>
+      <strong>{all.size} 个落点这次没有更新，别的都正常</strong>
       <ul className="bullets">
         {items.map(({ target, path, reason }) => (
           <li key={`${target} ${path}`}>
@@ -133,11 +124,76 @@ export function UnreachedLandings({
             <PathText path={path} /> {visible(reason)}。
           </li>
         ))}
-        {[...sharers].map((target) => (
-          <li key={target}>{title(target)}：用的是同一个位置，一起停着。</li>
-        ))}
+        {[...all]
+          .filter((target) => !own.has(target))
+          .map((target) => (
+            <li key={target}>{title(target)}：用的是同一个位置，一起停着。</li>
+          ))}
       </ul>
       <p>处理好以后不用点什么，下一次同步会接着写。</p>
     </div>
   );
+}
+
+/**
+ * Where what stops a landing is decided: each change of library code has a button that leads
+ * right to it, the rest one to the list.
+ */
+export function ToDecide({
+  items,
+  changes,
+}: {
+  /** `target:slot:id`, as `details.items` of a refusal names them. */
+  items: string[];
+  changes?: CodeChange[] | null;
+}) {
+  const { openPage } = useShell();
+  const groups = changesOf(changes, items);
+  const rest = items.filter(
+    (item) => !groups.some((g) => g.items.some((i) => i.item === item)),
+  );
+  const go = (item: string, text: string) => (
+    <button
+      key={item}
+      type="button"
+      onClick={() => openPage("sync", "waiting", item)}
+    >
+      {text}
+    </button>
+  );
+  return (
+    <>
+      {groups.map((g) => go(g.items[0].item, "去处理这一处代码变化"))}
+      {rest.length > 0 && go(rest[0], "去同步页决定")}
+    </>
+  );
+}
+
+/** As `sync.status` has it. */
+export type DeclinedHere = Omit<Declined, "files">;
+export const declinedText = ({ by }: Pick<Declined, "by">) =>
+  by === "undo"
+    ? "这处代码你撤回了，还在用旧的"
+    : "这处代码你选了不要，还在用旧的";
+/** Stays for as long as the old code is in use. Nobody has to do anything about it. */
+export function StillOld({ changes }: { changes?: DeclinedHere[] }) {
+  const { openPage } = useShell();
+  const nameOf = useNames();
+  return changes?.map((change) => {
+    const names = [
+      ...change.connections.map((id) => nameOf("mcp", id)),
+      ...change.skills.map((id) => nameOf("skill", id)),
+    ];
+    const { item } = change.items[0];
+    return (
+      <div key={item} className="notice" role="note">
+        <p>
+          {declinedText(change)}：{names.join("、")}。
+        </p>
+        <button type="button" onClick={() => openPage("sync", "waiting", item)}>
+          重新决定
+        </button>
+      </div>
+    );
+  });
 }

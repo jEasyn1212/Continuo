@@ -141,6 +141,8 @@ export interface Written {
     held?: {
       key: { target: string; slot: string; id: string };
       new?: boolean;
+      reasons?: { reason: string }[];
+      unreachable?: object;
     }[];
     /** Landings nobody applied or took over on this computer yet: left alone. */
     not_started?: string[];

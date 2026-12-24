@@ -1499,7 +1499,20 @@ fn edited_in_the_library(way: &str) {
         let mut items = held(&lab);
         items.sort_by_key(|i| i.ends_with("-two"));
         for item in items {
-            accept(&lab, &item);
+            // The connections that load the skill's script from the library go together.
+            let list = lab.ok("sync.held", json!({}));
+            let all = list["code_changes"][0]["together"][0].as_array().cloned();
+            match all.filter(|all| all.contains(&json!(item))) {
+                Some(all) => {
+                    let all: Vec<_> = all.iter().map(|i| json!({ "item": i })).collect();
+                    let whole = json!({"items": all, "decision": "accept"});
+                    does(&lab, "sync.decide", whole);
+                }
+                None if held(&lab).contains(&item) => {
+                    accept(&lab, &item);
+                }
+                None => {}
+            }
         }
         assert_eq!(broken(&lab), Vec::<PathBuf>::new(), "{way} {id}");
         assert_eq!(connections(&lab), [way == "rename_id"; 3], "{way} {id}");

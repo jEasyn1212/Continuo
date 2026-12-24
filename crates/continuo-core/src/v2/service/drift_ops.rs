@@ -152,6 +152,10 @@ impl Inputs {
 /// Per-target state of the selected layout: each managed fragment's status, candidates and the
 /// actions that would resolve it. Reads the receipts under the service's lock.
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
+    // A takeover that is not taken back completely is in the answer itself.
+    if load_state(ctx.env.paths())?.revert_incomplete.is_none() {
+        super::settled(ctx.env)?;
+    }
     let inputs = Inputs::load(ctx)?;
     let lock = ctx
         .lock
@@ -487,7 +491,9 @@ fn requested<T>(
     let action = action(params)?;
     let ledger = effective_ops::ledger(ctx.env)?;
     if matches!(action, Some(Action::Reclaim)) {
-        crate::v2::secrets::publish::Vault::open(ctx.env)?.require_member()?;
+        let vault = crate::v2::secrets::publish::Vault::open(ctx.env)?;
+        vault.require_member()?;
+        vault.idle()?;
     }
     let mut basis = basis(ctx, &inputs, &ledger, params)?;
     basis.choose(ctx, &mut inputs, &ledger)?;
@@ -523,7 +529,7 @@ fn requested<T>(
                 },
             )
         })
-        .map_err(|e| ctx.env.probes().or_silent(e))
+        .map_err(|e| super::at_home(ctx.env.home(), ctx.env.probes().or_silent(e)))
 }
 
 fn required(action: Option<Action>) -> Result<Action> {

@@ -129,7 +129,7 @@ beforeEach(() => {
       const answer =
         command === "api_confirm"
           ? confirmed(method, params)
-          : (answers[method]?.(params) ?? no("not_found"));
+          : ((await answers[method]?.(params)) ?? no("not_found"));
       return { api_version: "2", ...answer };
     },
   );
@@ -201,7 +201,10 @@ const pick = (role: "radio" | "checkbox", name: RegExp) =>
 const text = () => document.body.textContent!;
 
 test("Trouble comes first, and frozen entries lead to the sync page", async () => {
-  landings = ["fine", "new", "edited", "frozen", "broken"]
+  sync = { held: ["frozen:note:rules"] };
+  answers["sync.held"] = () =>
+    ok({ held: [{ item: sync.held![0], reasons: [{ reason: "off" }] }] });
+  landings = ["fine", "new", "edited", "frozen", "undone", "broken"]
     .map((id) => landing(id))
     .concat(
       landing("linked"),
@@ -223,6 +226,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       { target: "new", agent: "new", regions: [], not_started: true },
       one("edited", "edited"),
       one("frozen", "clean"),
+      one("undone", "clean"),
       one("old-tool", "clean"),
       one("leaving", "remove"),
       one("newer", "something_new"),
@@ -244,7 +248,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
         },
       },
     ],
-    held_back: { items: ["frozen:note:rules"] },
+    held_back: { items: ["frozen:note:rules", "undone:note:rules"] },
     takeover: {
       alerts: [],
       paused_targets: ["old-tool"],
@@ -252,8 +256,13 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     },
   };
   await open();
-  const rows = document.querySelectorAll(".machine-list li");
-  expect([...rows].map((r) => r.querySelector(".tag")!.textContent)).toEqual([
+  const tags = () =>
+    [...document.querySelectorAll(".machine-list li")].map(
+      (r) => r.querySelector(".tag")!.textContent,
+    );
+  // Only the list of what waits says that somebody is asked.
+  await waitFor(() => expect(tags()).toContain("●等你决定"));
+  expect(tags()).toEqual([
     "⚠旧工具写回，已暂停",
     "⚠读不出来",
     "⚠停着，没有写",
@@ -261,10 +270,11 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "–已退回接管",
     "?状态看不懂",
     "✎本机改过",
-    "❄冻结中",
+    "●等你决定",
     "−会移除",
     "○还没写入",
     "○还没写入",
+    "–停在你选的版本",
     "✔一致",
   ]);
   await click(/Linked/);
@@ -274,8 +284,8 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   await click(/Frozen/);
   expect((await region_("Frozen")).textContent).toContain("rules");
   expect(calls("local.plan")).toHaveLength(0);
-  await click("去同步页");
-  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
+  await click("去同步页决定");
+  expect(openPage).toHaveBeenCalledWith("sync", "waiting", "frozen:note:rules");
 });
 
 test("A landing whose agent has its own copy already is led to the takeover", async () => {
@@ -431,10 +441,64 @@ test("An agent whose version is not known is named with what to do, and nothing 
   await screen.findByText(/认不出 Claude Code 的版本，所以先不写它/);
   expect(text()).toContain("只找 ~/.local/bin");
   expect(text()).toContain("因为版本，先不写");
+  expect(text()).toContain("能自动写入的就会接着写");
   expect(text()).not.toContain("认不出这处内容");
   expect(text()).not.toContain("在等你决定");
   expect(screen.queryByRole("region", { name: /^处理/ })).toBeNull();
   expect(calls("local.plan")).toHaveLength(0);
+});
+
+test("While an agent is asked for its version the page says so, and goes on by itself", async () => {
+  const landing = (more: object) => ({
+    target: "claude-code",
+    agent: "claude-code",
+    regions: [region("a.md", "clean")],
+    ...more,
+  });
+  status.targets = [
+    landing({
+      stopped: {
+        agent: "claude-code",
+        reason: "asking",
+        what: "正在问 Claude Code 的版本",
+        next: "问到以后这里会自己更新。",
+      },
+    }),
+  ];
+  Object.assign(status, { asking: ["claude-code"] });
+  await open();
+  await screen.findByText(/正在问 Claude Code 的版本…问到以后/);
+  expect(text()).not.toContain("先不写");
+  Object.assign(status, { asking: undefined });
+  status.targets = [landing({})];
+  await waitFor(() => expect(text()).not.toContain("正在问"), {
+    timeout: 5000,
+  });
+  expect(text()).toContain("一致");
+});
+
+test("A landing no round writes is not promised to go on once its version is known", async () => {
+  const stopped = {
+    agent: "claude-code",
+    reason: "version_unknown",
+    what: "认不出 Claude Code 的版本",
+    next: "放一个链接。",
+  };
+  for (const [more, title] of [
+    [{ not_started: true }, "还没写入"],
+    [{ given_back: { batch_id: "b", at: 1 } }, "已退回接管"],
+  ] as const) {
+    status.targets = [
+      { target: "claude-code", agent: "x", regions: [], stopped, ...more },
+    ];
+    await open();
+    await screen.findByText(/认不出 Claude Code 的版本，所以先不写它/);
+    expect(text()).toContain("改好以后也不会自动写，要你自己应用或者接管");
+    expect(text()).not.toContain("就会接着写");
+    expect(text()).toContain(title);
+    expect(text()).not.toContain("因为版本，先不写");
+    cleanup();
+  }
 });
 
 test("A landing that got another folder waits for a decision, not for a hand edit", async () => {
@@ -463,11 +527,153 @@ test("A landing that got another folder waits for a decision, not for a hand edi
   await screen.findByText("这个落点换了目录，等你决定");
   expect(text()).toContain("rules 常驻内容 换了位置，内容没变");
   expect(text()).toContain("接受其中任何一项，就是接受整个落点");
-  expect(text()).toContain("冻结中");
+  expect(text()).toContain("●等你决定");
   expect(screen.queryByRole("region", { name: /^处理/ })).toBeNull();
   expect(calls("local.plan")).toHaveLength(0);
-  await click("去同步页");
-  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
+  await click("去同步页决定");
+  expect(openPage).toHaveBeenCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:always:rules",
+  );
+});
+
+const CODE = {
+  items: [
+    { item: "claude-code:mcp:crane", version: "v1" },
+    { item: "claude-code:skill:fold", version: "v2" },
+    { item: "codex:mcp:crane", version: "v3" },
+  ],
+  together: [["claude-code:mcp:crane", "codex:mcp:crane"]],
+  connections: ["crane"],
+  skills: ["fold"],
+  targets: ["claude-code", "codex"],
+  files: { total: 1, paths: ["library/skills/fold/scripts/run.sh"] },
+};
+
+test("One change of code is one thing to decide, with a button right to it", async () => {
+  const held = [
+    "claude-code:mcp:crane",
+    "claude-code:skill:fold",
+    "claude-code:always:rules",
+  ];
+  sync = { held: [...held, "codex:mcp:crane"] };
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region("a.md", "blocked")],
+    },
+  ];
+  answers["sync.held"] = () =>
+    ok({
+      held: sync.held!.map((item) => ({ item, reasons: [], base: "a" })),
+      code_changes: [CODE],
+    });
+  await open();
+  await screen.findByText("2 处改动在等你决定");
+  expect(text()).toContain(
+    "知识库里的一处代码变了，这里有 2 项用到它：crane、fold",
+  );
+  await click("去处理这一处代码变化");
+  expect(openPage).toHaveBeenLastCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:mcp:crane",
+  );
+  await click("去同步页决定");
+  expect(openPage).toHaveBeenLastCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:always:rules",
+  );
+});
+
+test.each([
+  ["revoke", "这处代码你选了不要，还在用旧的"],
+  ["undo", "这处代码你撤回了，还在用旧的"],
+] as const)(
+  "Code that was turned down (%s) stays in sight at its landings, and waits for nobody",
+  async (by, said) => {
+    const { files: _, ...here } = CODE;
+    sync = { held: [], declined: [{ ...here, by, at: 1, record: null }] };
+    status.targets = ["claude-code", "codex"].map((target) => ({
+      target,
+      agent: target,
+      regions: [region("a.md", "clean")],
+    }));
+    await open();
+    await screen.findByText(`${said}：crane、fold。`);
+    expect(text()).toContain("–用旧代码");
+    expect(text()).not.toMatch(/等你决定|本机文件和知识库一样/);
+    await click("重新决定");
+    expect(openPage).toHaveBeenLastCalledWith(
+      "sync",
+      "waiting",
+      "claude-code:mcp:crane",
+    );
+  },
+);
+
+test("What waits for the version of its agent alone is not said to wait for a person", async () => {
+  sync = { held: ["claude-code:mcp:crane"] };
+  status.targets = [
+    { target: "claude-code", agent: "claude-code", regions: [] },
+  ];
+  answers["sync.held"] = () =>
+    ok({
+      held: [{ item: sync.held![0], reasons: [{ reason: "version_unknown" }] }],
+      code_changes: [],
+    });
+  await open();
+  // The same words as on the sync page, and the way to ask again.
+  await screen.findByText(
+    "先停着，现在不用你决定。版本对了再同步一次，就会自动写入。",
+  );
+  expect(text()).toContain("上次同步时没有对上 agent 的版本");
+  expect(text()).toContain("❄冻结中");
+  expect(text()).not.toMatch(/等你决定|去同步页决定/);
+  await click("去再同步一次");
+  expect(openPage).toHaveBeenLastCalledWith("sync", "overview");
+});
+
+test("Why something waits is not guessed while it is read", async () => {
+  sync = { held: ["claude-code:mcp:crane"] };
+  status.targets = [
+    { target: "claude-code", agent: "claude-code", regions: [] },
+  ];
+  let read = (_: unknown) => {};
+  answers["sync.held"] = () => new Promise((done) => (read = done)) as never;
+  await open();
+  await screen.findByText(/^有改动还没有写进来/);
+  expect(text()).not.toMatch(/等你决定|去同步页|不用你决定/);
+  await act(async () =>
+    read(ok({ held: [{ item: sync.held![0], reasons: [{ reason: "off" }] }] })),
+  );
+  await screen.findByText("1 处改动在等你决定");
+});
+
+test("A preview refused for a change of code leads to that change", async () => {
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region("a.md", "pending")],
+    },
+  ];
+  answers["local.plan"] = () =>
+    no("blocked", {
+      items: ["claude-code:mcp:crane", "claude-code:skill:fold"],
+      code_changes: [CODE],
+    });
+  await open();
+  await click("去处理这一处代码变化");
+  expect(openPage).toHaveBeenLastCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:mcp:crane",
+  );
+  expect(screen.queryByRole("button", { name: "去同步页决定" })).toBeNull();
 });
 
 test("A landing never written is written with one confirmation, whatever waits for it", async () => {

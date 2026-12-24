@@ -9,7 +9,6 @@ import {
   call,
   Empty,
   ErrorNotice,
-  type HeldEntry,
   LandingLabel,
   Page,
   Panel,
@@ -21,7 +20,7 @@ import {
   useLoad,
   useShell,
 } from "../common";
-import { LandingDetail } from "./LandingDetail";
+import { LandingDetail, type Waiting } from "./LandingDetail";
 import { Layouts } from "./Layouts";
 import { Left } from "./Left";
 import "./machine.css";
@@ -55,19 +54,25 @@ export function MachinePage() {
     refresh();
     again();
   };
-  // Another landing may share the place that keeps one from being written: only the list says so.
-  const places = sync?.last_error?.landings;
-  const held = useLoad(
-    places?.length && can("sync.held") === "ready" ? `held#${round}` : null,
-    () => patient(() => call<{ held: HeldEntry[] }>("sync.held")),
-  );
-  const unreached = places && [...places, ...sharersOf(held.data?.held)];
   // A sync in the background moved the library: every preview here is out of date.
   const head = useRef(sync?.head);
   useEffect(() => {
     if (sync && head.current !== sync.head) again();
     head.current = sync?.head ?? head.current;
   }, [sync, again]);
+  const ids = [...(sync?.held ?? []), ...(status.data?.held_back?.items ?? [])];
+  // Why they wait, and which of them are one change.
+  const waits = useLoad(
+    ids.length && can("sync.held") === "ready"
+      ? `${ids.join()}#${round}`
+      : null,
+    () => patient(() => call<Waiting>("sync.held")),
+  );
+  // Another landing may share the place that keeps one from being written: only the list says so.
+  const unreached = [
+    ...(sync?.last_error?.landings ?? []),
+    ...sharersOf(waits.data?.held),
+  ];
   const rows = (layout?.targets ?? [])
     .map((landing) => ({
       landing,
@@ -76,6 +81,8 @@ export function MachinePage() {
         status.data,
         status.loading ? READING : UNREAD,
         sync?.held,
+        waits.data?.held,
+        sync?.declined,
         unreached,
       ),
     }))
@@ -159,9 +166,8 @@ export function MachinePage() {
                     landing={shown.landing}
                     state={shown.state}
                     status={status.data}
-                    barred={unreached?.some(
-                      (l) => l.target === shown.landing.id,
-                    )}
+                    waits={waits.data}
+                    unread={waits.loading}
                     round={round}
                     reread={reread}
                     takeOver={() => setWanted((n) => n + 1)}

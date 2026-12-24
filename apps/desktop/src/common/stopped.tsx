@@ -1,3 +1,5 @@
+import { decisions, type CodeChange } from "./decisions";
+import { useShell } from "./shell";
 import { visible } from "./visible";
 
 /**
@@ -7,7 +9,8 @@ import { visible } from "./visible";
  */
 export interface Stopped {
   agent: string;
-  reason: "no_answer" | "version_unknown" | "version_unsupported";
+  /** `asking`: nothing is wrong, the answer is still to come. */
+  reason: "asking" | "no_answer" | "version_unknown" | "version_unsupported";
   /** What is wrong, without a full stop. */
   what: string;
   /** What to do, in whole sentences. */
@@ -15,20 +18,93 @@ export interface Stopped {
 }
 const REASONS = ["no_answer", "version_unknown", "version_unsupported"];
 
+export interface Waits {
+  reasons?: { reason: string }[];
+  /** It stands still because of a place on this machine. */
+  unreachable?: object;
+}
 /** Whether an entry waits for its agent, not for a decision. */
-export const waitsForAgent = (reasons: { reason: string }[]) =>
-  reasons.some((r) => REASONS.includes(r.reason));
+export const waitsForAgent = ({ reasons }: Waits) =>
+  !!reasons?.some((r) => REASONS.includes(r.reason));
+/** It does, and once the version is known somebody is asked all the same. */
+export const asksAfterwards = (entry: Waits) =>
+  waitsForAgent(entry) &&
+  entry.reasons!.some((r) => !REASONS.includes(r.reason));
 
-/** The one way to show it. Several landings of an agent are one thing to do. */
-export function AgentStops({ items }: { items?: Stopped[] }) {
+/**
+ * Entries somebody can decide now, those that wait for the version of their agent, and those
+ * that stand still because of a place on this machine.
+ */
+export function byWaiting<T extends Waits>(entries: T[] = []) {
+  const parked = entries.filter((e) => e.unreachable);
+  const rest = entries.filter((e) => !e.unreachable);
+  return {
+    decide: rest.filter((e) => !waitsForAgent(e)),
+    version: rest.filter(waitsForAgent),
+    parked,
+  };
+}
+export interface Counts {
+  /** How many times somebody has to decide, and about how many entries. */
+  times: number;
+  decide: number;
+  version: number;
+  parked: number;
+}
+/** The one way to count them, wherever a number is said. */
+export function countsOf(
+  entries: (Waits & { item: string })[],
+  changes?: CodeChange[] | null,
+): Counts {
+  const { decide, version, parked } = byWaiting(entries);
+  return {
+    times: decisions(decide, changes),
+    decide: decide.length,
+    version: version.length,
+    parked: parked.length,
+  };
+}
+
+/** What becomes of an entry that waits for its agent: the same words on every page. */
+export const agentText = (entry: Waits) =>
+  `先停着，现在不用你决定。版本对了再同步一次，${asksAfterwards(entry) ? "之后会先问你" : "就会自动写入"}。`;
+export function SyncAgain() {
+  const { openPage } = useShell();
+  return (
+    <button type="button" onClick={() => openPage("sync", "overview")}>
+      去再同步一次
+    </button>
+  );
+}
+
+/**
+ * The one way to show it. Several landings of an agent are one thing to do. `byHand`: no round
+ * writes this landing, with or without a version.
+ */
+export function AgentStops({
+  items,
+  byHand,
+}: {
+  items?: Stopped[];
+  byHand?: boolean;
+}) {
   const each = new Map(items?.map((s) => [`${s.what}\0${s.next}`, s]));
-  return [...each].map(([key, { what, next }]) => (
-    <div key={key} className="notice warn">
-      <strong>{visible(what)}，所以先不写它</strong>
-      <p>
-        {visible(next)}
-        内容没有问题，不用在这里决定什么。改好以后再同步一次，就会接着写。
+  return [...each].map(([key, { reason, what, next }]) =>
+    reason === "asking" ? (
+      <p key={key} role="status" className="muted">
+        {visible(what)}…{visible(next)}
       </p>
-    </div>
-  ));
+    ) : (
+      <div key={key} className="notice warn">
+        <strong>{visible(what)}，所以先不写它</strong>
+        <p>
+          {visible(next)}
+          内容没有问题，不用在这里决定什么。
+          {byHand
+            ? "改好以后也不会自动写，要你自己应用或者接管。"
+            : "改好以后再同步一次，能自动写入的就会接着写，带命令或引用这类的会先问你。"}
+        </p>
+      </div>
+    ),
+  );
 }

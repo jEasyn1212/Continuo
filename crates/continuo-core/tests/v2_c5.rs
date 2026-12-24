@@ -72,6 +72,9 @@ const VENDOR_SKILL_MD: &str =
     "---\nname: swatches\ndescription: Match archival swatches\n---\nCompare under daylight.\n";
 const VENDOR_REF_MD: &str = "# Swatch Pairs\nIvory pairs with umber.\n";
 
+/// The merge driver of the task repository of this machine.
+const TASK_DRIVER: &[u8] = b"#!/bin/sh\nexit 0\n";
+
 const FAKE_SECRET_SK: &str = "sk-test-secret-value-99887766554433221100";
 const FAKE_SECRET_GHP: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -251,7 +254,8 @@ impl LegacyController for MockLegacy {
 /// Complete three-agent isolated test fixture (temporary HOME, fake roots, fake bare remote,
 /// fake task repo driver, fake 0.7 sentinel, locked Hermes `memories/USER.md`).
 struct ThreeAgentEnv {
-    _temp: TempDir,
+    /// `None` when another process made it.
+    _temp: Option<TempDir>,
     home: PathBuf,
     paths: LocalPaths,
     guard: PathGuard,
@@ -298,24 +302,80 @@ impl ThreeAgentEnv {
         ]
     }
 
-    fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().canonicalize().unwrap().join("home");
-        fs::create_dir_all(&home).unwrap();
-
+    /// Where everything is in the temporary directory `root`.
+    fn at(root: &Path) -> Self {
+        let home = root.join("home");
         let paths = LocalPaths::for_home(&home);
         let guard = PathGuard::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
-        let worktree = home.join("continuo-home");
-        let remote = temp.path().canonicalize().unwrap().join("remote.git");
+        let shared_skills = home.join(".agents/skills");
+        let hermes_home = home.join(".hermes");
+        Self {
+            _temp: None,
+            worktree: home.join("continuo-home"),
+            remote: root.join("remote.git"),
+            staging: Staging::new(&paths, Git::default()).with_guard(guard.clone()),
+            // Codex is a built-in first-party adapter since D1.
+            host: AdapterHost::new(&home),
+            repo_id: String::new(),
+            commit: String::new(),
+            claude_work: home.join(".claude"),
+            claude_personal: home.join(".claude-personal"),
+            codex_home: home.join(".codex"),
+            legacy_my_core: home.join("fake-my-core"),
+            legacy_my_skills: home.join("fake-my-skills"),
+            legacy_07_sentinel: home.join(".continuo").join("sentinel.txt"),
+            hermes_memory_file: hermes_home.join("memories/USER.md"),
+            fake_task_driver_cfg: home.join("fake-task/.git/config"),
+            fake_task_driver_script: home.join("bin/fake-task-merge.sh"),
+            fake_task_driver_sha: sha256_hex(TASK_DRIVER),
+            orca_skill_file: shared_skills.join("orca-helper/SKILL.md"),
+            shared_skills,
+            hermes_home,
+            paths,
+            guard,
+            home,
+        }
+    }
+
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        let mut env = Self::at(&root);
+        env._temp = Some(temp);
+        (env.repo_id, env.commit) = env.furnish();
+        env
+    }
+
+    /// Creates all of it; returns the ID of the library and its commit.
+    fn furnish(&self) -> (String, String) {
+        let Self {
+            home,
+            paths,
+            guard,
+            worktree,
+            remote,
+            staging,
+            claude_work,
+            claude_personal,
+            codex_home,
+            shared_skills,
+            hermes_home,
+            legacy_my_core,
+            legacy_my_skills,
+            legacy_07_sentinel,
+            hermes_memory_file,
+            fake_task_driver_cfg,
+            fake_task_driver_script,
+            orca_skill_file,
+            ..
+        } = self;
 
         // 0.7 sentinel in temp HOME (must NEVER be touched!).
-        let legacy_07_sentinel = home.join(".continuo").join("sentinel.txt");
         fs::create_dir_all(legacy_07_sentinel.parent().unwrap()).unwrap();
-        fs::write(&legacy_07_sentinel, b"DO-NOT-TOUCH-0.7").unwrap();
+        fs::write(legacy_07_sentinel, b"DO-NOT-TOUCH-0.7").unwrap();
 
         // Fake legacy dirs in temp HOME (old repos must NEVER be modified!).
-        let legacy_my_core = home.join("fake-my-core");
-        let legacy_my_skills = home.join("fake-my-skills");
         fs::create_dir_all(legacy_my_core.join("refs")).unwrap();
         fs::create_dir_all(legacy_my_skills.join(".skills/folio")).unwrap();
         fs::create_dir_all(legacy_my_skills.join(".skills/swatches")).unwrap();
@@ -343,41 +403,30 @@ impl ThreeAgentEnv {
         .unwrap();
 
         // Fake task repo merge driver in temp HOME (must stay unchanged across rollback/revert!).
-        let fake_task_dir = home.join("fake-task");
-        fs::create_dir_all(fake_task_dir.join(".git")).unwrap();
-        let fake_task_driver_cfg = fake_task_dir.join(".git/config");
+        fs::create_dir_all(fake_task_driver_cfg.parent().unwrap()).unwrap();
         fs::write(
-            &fake_task_driver_cfg,
+            fake_task_driver_cfg,
             b"[merge \"taskmd\"]\n\tdriver = fake-task-merge %O %A %B %L %P\n",
         )
         .unwrap();
-        let fake_task_driver_script = home.join("bin/fake-task-merge.sh");
         fs::create_dir_all(fake_task_driver_script.parent().unwrap()).unwrap();
-        let script_bytes = b"#!/bin/sh\nexit 0\n";
-        fs::write(&fake_task_driver_script, script_bytes).unwrap();
-        fs::set_permissions(&fake_task_driver_script, fs::Permissions::from_mode(0o755)).unwrap();
-        let fake_task_driver_sha = sha256_hex(script_bytes);
+        fs::write(fake_task_driver_script, TASK_DRIVER).unwrap();
+        fs::set_permissions(fake_task_driver_script, fs::Permissions::from_mode(0o755)).unwrap();
 
         // Fake native roots for all three agents.
-        let claude_work = home.join(".claude");
-        let claude_personal = home.join(".claude-personal");
-        let codex_home = home.join(".codex");
-        let shared_skills = home.join(".agents/skills");
-        let hermes_home = home.join(".hermes");
         let hermes_personal_dir = hermes_home.join("profiles/mambo");
 
         fs::create_dir_all(claude_work.join("skills/palette")).unwrap();
         fs::create_dir_all(claude_personal.join("skills")).unwrap();
-        fs::create_dir_all(&codex_home).unwrap();
+        fs::create_dir_all(codex_home).unwrap();
         fs::create_dir_all(shared_skills.join("orca-helper")).unwrap();
         fs::create_dir_all(hermes_home.join("skills")).unwrap();
         fs::create_dir_all(hermes_home.join("memories")).unwrap();
         fs::create_dir_all(hermes_personal_dir.join("skills")).unwrap();
 
         // Unmanaged Orca skill in shared `~/.agents/skills`: MUST NEVER be backed up or touched!
-        let orca_skill_file = shared_skills.join("orca-helper/SKILL.md");
         fs::write(
-            &orca_skill_file,
+            orca_skill_file,
             b"---\nname: orca-helper\ndescription: keep\n---\nOrca\n",
         )
         .unwrap();
@@ -468,18 +517,16 @@ impl ThreeAgentEnv {
             "model: claude-haiku\n",
         )
         .unwrap();
-        let hermes_memory_file = hermes_home.join("memories/USER.md");
         fs::write(
-            &hermes_memory_file,
+            hermes_memory_file,
             format!("{MY_SKILLS_START}\nNever read or write this memory\n{MY_SKILLS_END}\n"),
         )
         .unwrap();
-        fs::set_permissions(&hermes_memory_file, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(hermes_memory_file, fs::Permissions::from_mode(0o000)).unwrap();
 
         // Initialize staging repo, commit format-v1 library (with verified third-party snapshot),
         // push to temporary bare remote, and checkout detached active worktree.
-        let staging = Staging::new(&paths, Git::default()).with_guard(guard.clone());
-        let lock = TxLock::acquire(&guard, &paths).unwrap();
+        let lock = TxLock::acquire(guard, paths).unwrap();
         staging.init(&lock).unwrap();
 
         let repo_id = uuid::Uuid::new_v4().to_string();
@@ -599,9 +646,9 @@ impl ThreeAgentEnv {
             )
             .unwrap();
 
-        fs::create_dir_all(&remote).unwrap();
+        fs::create_dir_all(remote).unwrap();
         git(
-            &remote,
+            remote,
             &["init", "--bare", "--template=", "--initial-branch=main"],
         );
         staging.set_remote(&lock, remote.to_str().unwrap()).unwrap();
@@ -609,37 +656,8 @@ impl ThreeAgentEnv {
             .push_checked(&lock, &commit, None, &|_| Ok(()))
             .unwrap();
         assert!(pushed.updated);
-        staging.checkout(&lock, &worktree, &commit).unwrap();
-        drop(lock);
-
-        // Codex is a built-in first-party adapter since D1.
-        let host = AdapterHost::new(&home);
-
-        Self {
-            _temp: temp,
-            home,
-            paths,
-            guard,
-            worktree,
-            remote,
-            staging,
-            host,
-            repo_id,
-            commit,
-            claude_work,
-            claude_personal,
-            codex_home,
-            shared_skills,
-            hermes_home,
-            legacy_my_core,
-            legacy_my_skills,
-            legacy_07_sentinel,
-            hermes_memory_file,
-            fake_task_driver_cfg,
-            fake_task_driver_script,
-            fake_task_driver_sha,
-            orca_skill_file,
-        }
+        staging.checkout(&lock, worktree, &commit).unwrap();
+        (repo_id, commit)
     }
 
     fn lock(&self) -> TxLock {

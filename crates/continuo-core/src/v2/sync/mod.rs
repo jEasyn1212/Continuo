@@ -21,16 +21,20 @@
 //! decision or an undo with effects needs `authorize` with a local confirmer.
 mod apply;
 pub mod cadence;
+mod checkout;
 mod compute;
 pub mod grants;
 pub mod launchd;
 mod merge;
 mod native;
+mod order;
 pub mod readers;
 mod together;
+pub use together::{OneChange, With};
 
+pub(crate) use checkout::{declined, not_as_approved, Holding};
 pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
-pub(crate) use native::{graded, joined};
+pub(crate) use native::{graded, joined, standing};
 
 use crate::{
     v2::{
@@ -569,34 +573,40 @@ impl Engine<'_> {
         self.execute(again).map_err(placed)
     }
 
-    /// Keep the approved version and do not offer this candidate again (`sync.decide`
+    /// Keep the approved versions and do not offer these candidates again (`sync.decide`
     /// revoke). A later, different candidate asks first.
-    pub fn revoke(&self, key: &EntryKey) -> Result<()> {
+    pub fn revoke(&self, keys: &BTreeSet<EntryKey>) -> Result<()> {
         let loaded = Ledger::load(self.lock.paths(), self.writer)?;
         let mut l = loaded.ledger.clone();
-        let held = l
-            .held(key)
-            .cloned()
-            .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
-        l.held.retain(|h| &h.key != key);
-        l.pins.retain(|p| &p.key != key);
-        l.pins.push(Pin {
-            key: key.clone(),
-            undone: held.candidate,
-            record: String::new(),
-            at: self.now,
-        });
+        let codes = self.codes(&l)?;
+        for key in keys {
+            let held = l
+                .held(key)
+                .cloned()
+                .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+            // Refusing what else a connection waits for leaves its code as it was refused.
+            let before = l.pin(key).and_then(|p| p.code.clone());
+            l.held.retain(|h| &h.key != key);
+            l.pins.retain(|p| &p.key != key);
+            l.pins.push(Pin {
+                key: key.clone(),
+                undone: held.candidate,
+                record: String::new(),
+                at: self.now,
+                code: codes.get(key).cloned().or(before),
+            });
+        }
         self.write_ledger(&l, &loaded.node)
     }
 
-    /// Release a pin; the next round classifies the entry again.
-    pub fn unpin(&self, key: &EntryKey) -> Result<()> {
+    /// Release pins; the next round classifies the entries again.
+    pub fn unpin(&self, keys: &BTreeSet<EntryKey>) -> Result<()> {
         let loaded = Ledger::load(self.lock.paths(), self.writer)?;
         let mut l = loaded.ledger.clone();
-        if !l.pins.iter().any(|p| &p.key == key) {
+        if keys.iter().any(|key| l.pin(key).is_none()) {
             return Err(Code::NotFound.err("this entry is not pinned"));
         }
-        l.pins.retain(|p| &p.key != key);
+        l.pins.retain(|p| !keys.contains(&p.key));
         self.write_ledger(&l, &loaded.node)
     }
 

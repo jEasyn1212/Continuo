@@ -47,12 +47,12 @@ use crate::{
             grants,
             sealed::{Confidential, Reach},
         },
-        sync::{between, fresh_effects, graded, Engine},
+        sync::{between, fresh_effects, graded, not_as_approved, standing, Engine, Holding},
         takeover::{
             store::{load_state, resume},
             verify,
         },
-        writer::Writer,
+        writer::{check_permissions, Writer},
     },
     Result,
 };
@@ -116,6 +116,7 @@ pub(super) fn check_nodes(ctx: &Ctx, changes: &Changeset) -> Result<()> {
         if !changes.below_link(&c.path) {
             ctx.env.guard().verify_node(&c.path)?;
         }
+        check_permissions(c).map_err(|e| super::at_home(ctx.env.home(), e))?;
     }
     Ok(())
 }
@@ -222,17 +223,24 @@ fn never_written(ledger: &Ledger, receipts: &[Receipt], target: &str) -> bool {
 /// C4 keeps every entry of this target that waits for a decision, or that this machine undid;
 /// writing the target here would overwrite them. The first write of a target is let through:
 /// `local.apply` confirms the whole target as a layout change, with every effect it has.
-fn refuse_waiting(ledger: &Ledger, writer: &Writer, target: &str) -> Result<()> {
+fn refuse_waiting(ctx: &Ctx, ledger: &Ledger, target: &str) -> Result<()> {
     let waiting = ledger.waiting(Some(target));
-    if waiting.is_empty() || never_written(ledger, &writer.receipts()?, target) {
+    if waiting.is_empty() || never_written(ledger, &writer(ctx).receipts()?, target) {
         return Ok(());
     }
+    // Only a hint: when it cannot be worked out now, deciding one by one works as well.
+    let changes = effective_ops::code_changes_of(ctx, ledger, target).unwrap_or_default();
+    let next = match changes.is_empty() {
+        true => "list them with sync.held and accept or revoke each with sync.decide",
+        false => {
+            "one change of library code stopped what `code_changes` lists, here and in other \
+             targets: accept or revoke all of it at once with sync.decide and those `items`. \
+             Decide the rest one by one (sync.held, sync.decide)"
+        }
+    };
     Err(Code::Blocked
         .err("changes for this target wait for a decision on this machine; nothing is written")
-        .details(json!({
-            "items": waiting,
-            "next": "list them with sync.held and accept or revoke each with sync.decide",
-        })))
+        .details(json!({ "items": waiting, "code_changes": changes, "next": next })))
 }
 
 /// The same for a place other landings read too: while one of them still waits for a decision
@@ -822,6 +830,12 @@ pub(super) fn impact(
     let adapter = BTreeMap::from([(shown.id.clone(), fresh_effects(&m.reported, before))]);
     let served = shown.skills.iter().map(|s| s.source.clone()).collect();
     let mut effects = Engine::derived(&m.changes, &m.owned, &adapter, &served, moving);
+    for s in standing(&m.changes, &m.owned) {
+        for key in moving.iter().filter(|k| s.has(k)) {
+            let effects = effects.entry(key.clone()).or_default();
+            effects.extend(s.shown(&m.confidential));
+        }
+    }
     for e in effects.values_mut() {
         m.confidential.screen(e);
     }
@@ -866,7 +880,14 @@ fn entries(ctx: &Ctx, now: &Ledger, then: &Ledger) -> Result<Effects> {
     }
     let state = active(ctx.env)?.state;
     let staging = trusted_staging(ctx.env, &state);
-    between(&staging, &state.repo, ctx.env.paths(), now, then)
+    between(
+        &staging,
+        &state.repo,
+        ctx.env.home(),
+        ctx.env.paths(),
+        now,
+        then,
+    )
 }
 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
@@ -893,7 +914,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
     // render from `main` would overwrite them.
     if !held_back {
-        refuse_waiting(&ledger, &writer(ctx), &resolved.target.id)?;
+        refuse_waiting(ctx, &ledger, &resolved.target.id)?;
     }
     let (shown, bound, copies) = match source.live {
         Some((shown, bound)) => (shown, bound, Vec::new()),
@@ -1218,6 +1239,12 @@ pub(super) fn apply_commit(
         receipt: receipt.map(|r| r.id),
         files: plan.files,
         recovery: recovery(&tx),
+        kept: tx
+            .writer
+            .kept
+            .iter()
+            .map(|path| super::below_home(ctx.env.home(), path))
+            .collect(),
     })?)
 }
 
@@ -1555,6 +1582,7 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
         .map(|(_, l)| l.place())
         .collect();
     let mut next = after.clone();
+    code_as_it_is(&mut next, &now.ledger);
     let recorded = left::after(&owned, &settled.changes);
     left::keep(&mut next, gone, &recorded, &ctx.env.adapters());
     if next != after {
@@ -1588,12 +1616,68 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     {
         return Err(Code::NotFound.err("nothing to roll back"));
     }
+    code_is_there(ctx, &owned, &now.ledger, &next)?;
     Ok(Inverse {
         settled,
         owned,
         now: now.ledger,
-        after,
+        after: next,
     })
+}
+
+/// A connection that is the same before and after keeps the library code it is approved with now:
+/// that code was no part of what is rolled back, and it is what the library checkout has.
+fn code_as_it_is(then: &mut Ledger, now: &Ledger) {
+    for (id, landing) in &mut then.landings {
+        let Some(now) = now.landings.get(id) else {
+            continue;
+        };
+        for m in landing
+            .target
+            .mcp
+            .iter()
+            .filter(|m| now.target.mcp.contains(m))
+        {
+            let key = effective::slot_key(fx::Slot::Mcp, &m.id);
+            if let Some(commit) = now.commits.get(&key) {
+                landing.commits.insert(key, commit.clone());
+            }
+        }
+    }
+}
+
+/// A rollback leaves the library checkout where it is. A connection that goes back to an
+/// approval of other code would run what is there now all the same, so it does not go back.
+fn code_is_there(ctx: &Ctx, owned: &Ownership, now: &Ledger, then: &Ledger) -> Result<()> {
+    let state = active(ctx.env)?.state;
+    let staging = trusted_staging(ctx.env, &state);
+    let Some(head) = staging.worktree_head(&state.repo)? else {
+        return Ok(());
+    };
+    let odd =
+        |l: &Ledger, at: &str| not_as_approved(&staging, &state.repo, ctx.env.home(), owned, l, at);
+    let back = &odd(then, &head)? - &odd(now, &head)?;
+    let Some(first) = back.first() else {
+        return Ok(());
+    };
+    let mut holding: Vec<_> = back
+        .iter()
+        .map(|k| Holding::item(k, "它退回以后批准的是以前的代码，知识库目录里已经是后来的"))
+        .collect();
+    let commit =
+        (then.landings.get(&first.target)).and_then(|l| l.commit_of(first.slot, &first.id));
+    if let Some(commit) = commit {
+        let others = &odd(now, commit)? - &back;
+        let why = "它在用知识库目录里现在的代码";
+        holding.extend(others.iter().map(|k| Holding::item(k, why)));
+    }
+    Err(Code::Blocked
+        .err("代码现在退不回去，所以这次没有撤回，什么都没改")
+        .details(json!({
+            "item": first.to_string(),
+            "holding": holding,
+            "next": "undo the later decision that accepted the new code first (sync.undo_apply), then roll this back",
+        })))
 }
 
 /// Files of the agents only: the ledger node an apply recorded is reverted with it, but it is

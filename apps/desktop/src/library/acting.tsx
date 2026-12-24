@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  byWaiting,
   ErrorNotice,
   outcomeUnknown,
   ServiceError,
@@ -154,7 +155,7 @@ export function Receipt({
   const landings = (list: string[]) =>
     [...new Set(list)].map((t) => names.get(t) ?? title(t)).join("、");
   // What waited before is not of this encryption.
-  const sealed = encrypted?.apply?.held?.filter((h) => h.new) ?? [];
+  const sealed = byWaiting(encrypted?.apply?.held?.filter((h) => h.new)).decide;
   if (!written)
     return (
       <div className="notice" role="status">
@@ -208,9 +209,13 @@ export function Receipt({
   const mine = (key: { target: string; slot: string; id: string }) =>
     !items || items.has(`${key.target}:${key.slot}:${key.id}`);
   const wrote = written.apply?.applied ?? [];
-  const waiting = written.apply?.held ?? [];
+  const { decide: waiting, version, parked } = byWaiting(written.apply?.held);
   const applied = wrote.filter(mine);
   const held = waiting.filter((h) => h.new ?? mine(h.key)).map((h) => h.key);
+  const landingsOfMine = (rows: typeof waiting) =>
+    rows.filter((h) => h.new ?? mine(h.key)).map((h) => h.key.target);
+  const stopped = landingsOfMine(version);
+  const barred = landingsOfMine(parked);
   const earlier = waiting.length - held.length;
   const caughtUp = wrote.length - applied.length;
   if (!written.written)
@@ -246,9 +251,36 @@ export function Receipt({
               还没写进 {landings(held.map((h) => h.target))}
               ，在那之前 agent 读到的是旧内容。
             </span>
-            <button type="button" onClick={() => openPage("sync")}>
+            <button
+              type="button"
+              onClick={() =>
+                openPage(
+                  "sync",
+                  "waiting",
+                  `${held[0].target}:${held[0].slot}:${held[0].id}`,
+                )
+              }
+            >
               去同步页确认
             </button>
+          </li>
+        )}
+        {stopped.length > 0 && (
+          <li>
+            <span className="tag">先不写</span>
+            <span>
+              因为 agent 的版本，还没写进 {landings(stopped)}
+              ，不用你确认。怎么处理见「本机应用」。
+            </span>
+          </li>
+        )}
+        {barred.length > 0 && (
+          <li>
+            <span className="tag">先不写</span>
+            <span>
+              有个位置现在读写不了，还没写进 {landings(barred)}
+              ，不用你确认。是哪个位置、怎么处理见「本机应用」。
+            </span>
           </li>
         )}
         {caughtUp > 0 && (
@@ -262,7 +294,7 @@ export function Receipt({
             <span className="tag warn">之前的改动</span>
             <span>还有 {earlier} 项在等你确认，和这次保存无关。</span>
             {!held.length && (
-              <button type="button" onClick={() => openPage("sync")}>
+              <button type="button" onClick={() => openPage("sync", "waiting")}>
                 去同步页确认
               </button>
             )}
@@ -285,18 +317,22 @@ export function Receipt({
             </button>
           </li>
         )}
-        {!applied.length && !held.length && !written.apply?.error && (
-          <li>
-            <span className="tag">没有写进 agent</span>
-            <span>
-              {preview?.unresolved?.length
-                ? `有 ${preview.unresolved.length} 个落点暂时算不出影响，其他落点不用更新。`
-                : written.apply?.not_started?.length
-                  ? "还没有写进过的 agent，应用或接管以后才会自动更新。"
-                  : "这台电脑上没有落点因为这次改动要更新。"}
-            </span>
-          </li>
-        )}
+        {!applied.length &&
+          !held.length &&
+          !stopped.length &&
+          !barred.length &&
+          !written.apply?.error && (
+            <li>
+              <span className="tag">没有写进 agent</span>
+              <span>
+                {preview?.unresolved?.length
+                  ? `有 ${preview.unresolved.length} 个落点暂时算不出影响，其他落点不用更新。`
+                  : written.apply?.not_started?.length
+                    ? "还没有写进过的 agent，应用或接管以后才会自动更新。"
+                    : "这台电脑上没有落点因为这次改动要更新。"}
+              </span>
+            </li>
+          )}
         {sync?.unpushed !== 0 && (
           <li>
             <span className="tag warn">还没推送</span>

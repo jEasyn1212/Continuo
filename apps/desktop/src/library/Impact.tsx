@@ -15,7 +15,7 @@ import {
 import { refused } from "./connection";
 import type { Impact } from "./reading";
 import type { Budget, FileChange, Preview, Reached } from "./types";
-import { CLASSES, item, reasonText, USES } from "./words";
+import { CLASSES, item, reasonTexts, USES } from "./words";
 
 export const landingName = (row: { title: string | null; target: string }) =>
   oneLine(row.title ?? row.target);
@@ -117,7 +117,7 @@ function Landing({ row }: { row: Reached }) {
   const uses = [...new Set(row.items.map((i) => item(i).use))]
     .filter((use) => use !== "always")
     .map((use) => `${USES[use] ?? use} · `);
-  const why = [...new Set(row.reasons.map(reasonText))];
+  const why = reasonTexts(row.reasons);
   return (
     <li>
       <span className="agent-label">

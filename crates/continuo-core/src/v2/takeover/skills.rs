@@ -718,12 +718,21 @@ impl Shelf<'_> {
         self.walk(dir, None)
     }
 
-    /// [`Self::tree`] without what is below `except`.
+    /// [`Self::tree`] without what is below `except`. What Continuo may not read is named, and
+    /// neither read nor entered.
     fn walk(&self, dir: &Path, except: Option<&Path>) -> Result<Vec<Seen>> {
         let mut out = Vec::new();
         let mut open = vec![dir.to_path_buf()];
         while let Some(path) = open.pop() {
             if except == Some(path.as_path()) {
+                continue;
+            }
+            if !view::allowed(&self.reach, &path) {
+                out.push(Seen {
+                    path,
+                    node: None,
+                    entry: None,
+                });
                 continue;
             }
             let node = self.node(&path)?;

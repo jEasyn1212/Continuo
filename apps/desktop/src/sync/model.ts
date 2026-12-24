@@ -1,14 +1,18 @@
 import {
-  byPlace,
+  countsOf,
   call,
   patient,
   ServiceError,
   useNames,
   visible,
+  type CodeChange,
   type ConfirmationRequest,
+  type Declined,
   type HeldEntry,
   type Stopped,
   type SyncStatus,
+  type Counts,
+  type Waits,
   type Unreached,
 } from "../common";
 
@@ -24,6 +28,8 @@ export interface FileChange {
   diff?: string;
   unavailable?: Unavailable;
 }
+/** `defer`: it goes on waiting; `revoke`: this version is not wanted. */
+export type Decision = "accept" | "defer" | "revoke";
 export type Unavailable = "encrypted" | "binary" | "too_large";
 export interface Held extends HeldEntry {
   key: { target: string; slot: Slot; id: string };
@@ -88,15 +94,46 @@ export interface HeldList {
   pins: Pin[];
   records: ApplyRecord[];
   conflicts?: Conflict[];
+  /** What one change of library code stopped, to be decided at once. */
+  code_changes?: CodeChange[];
+  /** What was turned down or undone of that, until it changes again. */
+  declined?: Declined[];
 }
 export type RepairAction =
-  "review_main" | "resume_import" | "abandon" | "normalize_paths";
+  | "review_main"
+  | "resume_import"
+  | "abandon"
+  | "normalize_paths"
+  /** The three for an operation whose push was interrupted, and for the record of it. */
+  | "give_up"
+  | "publish_again"
+  | "rebuild_record";
+/** An operation nobody knows yet whether it was pushed. */
+export interface Unfinished {
+  title: string;
+  /** Why no sync settles it: only the person can decide. */
+  stop: "built_on" | "taken_back" | "replaced" | null;
+}
 export type Status = SyncStatus & {
   path_backups?: { commit: string; name: string; remove: string }[];
   source?: { stamp?: unknown; drafts?: string[] } | null;
   repair?: { action: RepairAction } | null;
+  publication?: Unfinished | null;
   external_paths?: string[];
 };
+/** What became of an operation whose push had been interrupted. */
+export interface Settled {
+  title: string;
+  publication: "published" | "not_published";
+  /** The person had given it up, and it had arrived nevertheless; `undo` says how to undo it. */
+  given_up?: boolean;
+  undo?: string;
+  /** Published, but what goes with it could not be done here; or why it was not taken. */
+  error?: { message: string };
+  /** Of an encryption: files of agents only this account reads now, and those left as they were. */
+  tightened?: string[];
+  not_tightened?: { path: string }[];
+}
 export interface RunReport {
   /** `null`: no remote is configured. */
   remote: string | null;
@@ -106,10 +143,13 @@ export interface RunReport {
   unpushed?: number | null;
   /** `false`: pushed, but this machine could not write that down; the next round does. */
   recorded?: boolean;
+  settled?: Settled;
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];
-    held?: { item?: string }[];
+    held?: (Pick<Held, "key" | "unreachable"> & Waits)[];
+    /** `null`: could not be worked out this time. */
+    code_changes?: CodeChange[] | null;
     /** Agents that were not written although there is something new for them. */
     stopped?: (Stopped & { target: string })[];
     /** Landings left out because of one place; also `last_error.landings` of `sync.status`. */
@@ -242,13 +282,12 @@ const REASONS: Record<string, string> = {
   layout: "这个落点是新的、被去掉了，或者它的位置和设置变了。",
   not_granted: "它要用的密钥还没有在这台电脑上放行。",
   no_answer:
-    "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问。",
-  version_unknown:
-    "同步时认不出这个 agent 的版本，所以先不写它。认得出以后，再同步一次就会接着写。",
-  version_unsupported:
-    "Continuo 不支持这个 agent 同步时的版本，所以先不写它。版本对得上以后，再同步一次就会接着写。",
+    "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问版本。",
+  version_unknown: "同步时认不出这个 agent 的版本，所以先不写它。",
+  version_unsupported: "Continuo 不支持这个 agent 同步时的版本，所以先不写它。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
+  order: "几篇文字换了先后，这样排会让其中某一行开始起作用。",
   summary: "它是离线期间积下的改动，要先看过汇总。",
 };
 
@@ -288,23 +327,20 @@ export function findingsOf(error: unknown): Finding[] {
   return Array.isArray(found) ? (found as Finding[]) : [];
 }
 
-/**
- * How many entries wait for a decision, and how many stand still because of a place. Until the
- * list is read, the latter are those of the landings the status names.
- */
-export function waitingCounts(
+/** What a round left waiting, named the way the list names it. */
+export const leftOf = ({ held = [] }: RunReport["apply"]) =>
+  held.map((h) => ({
+    ...h,
+    item: `${h.key.target}:${h.key.slot}:${h.key.id}`,
+  }));
+
+/** Only the list says what each entry waits for, so nothing is known before it is read. */
+export const waitingCounts = (
   status: Status,
-  held?: HeldList,
-): { decide: number; parked: number } {
-  if (held) {
-    const { decide, parked } = byPlace(held.held);
-    return { decide: decide.length, parked: parked.length };
-  }
-  const places = status.last_error?.landings ?? [];
-  const parked = status.held.filter((item) =>
-    places.some((l) => item.startsWith(`${l.target}:`)),
-  ).length;
-  return { decide: status.held.length - parked, parked };
-}
+  held: HeldList | undefined,
+): Counts | undefined =>
+  held || !status.held.length
+    ? countsOf(held?.held ?? [], held?.code_changes)
+    : undefined;
 
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));

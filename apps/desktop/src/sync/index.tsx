@@ -69,11 +69,15 @@ export function SyncPage() {
     again();
   };
 
-  const waiting = status
-    ? status.conflicts.length +
-      waitingCounts(status, held.data).decide +
-      (status.summary ? 1 : 0)
-    : 0;
+  const counts = status && waitingCounts(status, held.data);
+  // No number that changes as soon as the list is there.
+  const known = !!counts || !held.loading;
+  const waiting =
+    status && known
+      ? status.conflicts.length +
+        (counts?.times ?? 0) +
+        (status.summary ? 1 : 0)
+      : 0;
   const keys =
     (devices.data?.review ? 1 : 0) + (devices.data?.pending?.length ?? 0);
   const count = (label: string, n: number) => (n ? `${label} (${n})` : label);
@@ -91,6 +95,7 @@ export function SyncPage() {
             status={status}
             local={local.data}
             held={held.data}
+            loading={held.loading}
             devices={devices.data}
             last={last.data ?? null}
             openTab={setTab}

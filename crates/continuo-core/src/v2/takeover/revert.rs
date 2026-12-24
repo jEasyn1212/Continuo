@@ -1024,7 +1024,8 @@ impl Takeover<'_> {
     /// nothing is overwritten and the journals stay.
     fn undo_revert(&self, lock: &TxLock, switch: &Switch) -> std::result::Result<(), Vec<PathBuf>> {
         let unknown = |_| Vec::new();
-        if let Recovery::Blocked { paths } = self.writer.recover(lock).map_err(unknown)?.action {
+        let report = self.writer.recover(lock).map_err(|e| super::named(&e))?;
+        if let Recovery::Blocked { paths } = report.action {
             return Err(paths);
         }
         let managed = switch.nodes.iter().map(|n| n.path.as_path()).collect();
@@ -1044,10 +1045,9 @@ impl Takeover<'_> {
                 .and_then(|back| self.writer.apply(lock, &back))
                 .map_err(|_| changed(|n| &n.after))?;
         }
-        let head = self.staging.worktree_head(self.worktree).map_err(unknown)?;
-        if let Some(from) = switch.from.as_ref().filter(|_| head != switch.from) {
+        if let Some(from) = &switch.from {
             self.staging
-                .checkout(lock, self.worktree, from)
+                .resume(lock, self.worktree, from, switch.to.as_deref())
                 .map_err(|_| vec![self.worktree.to_path_buf()])?;
         }
         let paths = changed(|n| &n.before);

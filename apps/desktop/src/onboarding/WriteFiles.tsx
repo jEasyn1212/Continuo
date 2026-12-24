@@ -1,11 +1,13 @@
 import { useEffect } from "react";
 import {
   call,
+  type CodeChange,
   ErrorNotice,
   Files,
   LandingLabel,
   Said,
   ServiceError,
+  ToDecide,
   useAgents,
   useLocalAction,
   useShell,
@@ -59,7 +61,7 @@ export function WriteFiles({
 }
 
 function Target({ landing, update }: { landing: Landing; update: Update }) {
-  const { sync, openPage } = useShell();
+  const { sync } = useShell();
   const run = useLocalAction();
   const change = useChange();
   const { id, agent, status } = landing;
@@ -115,9 +117,10 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
       {held && (
         <div className="actions">
           <span className="muted">有改动在等你决定，决定完才能写入。</span>
-          <button type="button" onClick={() => openPage("sync")}>
-            去同步页决定
-          </button>
+          <ToDecide
+            items={error.details.items as string[]}
+            changes={error.details.code_changes as CodeChange[] | undefined}
+          />
         </div>
       )}
       {files.length > 0 && <Files files={files} />}

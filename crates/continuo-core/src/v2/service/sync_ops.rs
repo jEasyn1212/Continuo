@@ -21,7 +21,7 @@ use crate::{
                 local_remote_path, Drafts, PathRepair, RemotePlan, Repair, RepairPlan, Staging,
             },
         },
-        secrets::publish::{enrollment_steps, review_join, ENROLL},
+        secrets::publish::{enrollment_steps, review_join, GiveUp, NewRecord, Vault, ENROLL},
     },
     Result,
 };
@@ -93,7 +93,7 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
     let s = staging(ctx.env);
     let lock = join_lock(ctx)?;
     s.init(&lock)?;
-    if s.worktree_head(&repo)?.is_none() {
+    if !s.owns(&repo)? {
         check_target(&repo)?;
     }
     let configured = s.remote()?;
@@ -275,9 +275,48 @@ pub(super) fn backup_commit(
     Ok(json!({"removed":oid}))
 }
 
+/// Neither repair may move `main` away from a publication that the next round has to settle.
+fn unsettled(ctx: &Ctx, s: &Staging) -> Result<()> {
+    match s.head()? {
+        Some(head) => crate::v2::secrets::publish::settled(ctx.env, &head),
+        None => Ok(()),
+    }
+}
+
+/// The repairs of what an interrupted publication left (`secrets::publish`).
+fn repair_publication(ctx: &Ctx, action: Option<&str>) -> Result<Option<Prepared>> {
+    let again = match action {
+        Some("rebuild_record") => {
+            let plan = locked(ctx, |lock| NewRecord::plan(ctx.env, lock))?;
+            return Ok(Some(Prepared {
+                binding: plan.binding.clone(),
+                effects: plan.effects.clone(),
+                summary: plan.summary.clone(),
+                details: plan.details.clone(),
+                state: Box::new(plan),
+            }));
+        }
+        Some("give_up") => false,
+        Some("publish_again") => true,
+        _ => return Ok(None),
+    };
+    let plan = locked(ctx, |lock| Vault::open(ctx.env)?.give_up_plan(lock, again))?;
+    Ok(Some(Prepared {
+        binding: plan.binding.clone(),
+        effects: plan.effects.clone(),
+        summary: plan.summary.clone(),
+        details: plan.details.clone(),
+        state: Box::new(plan),
+    }))
+}
+
 pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let record = state(ctx)?;
+    if let Some(prepared) = repair_publication(ctx, text(params, "action"))? {
+        return Ok(prepared);
+    }
     let s = trusted_staging(ctx.env, &record);
+    unsettled(ctx, &s)?;
     if text(params, "action") == Some("normalize_paths") {
         let plan = locked(ctx, |lock| {
             s.path_repair_plan(lock, &record.repo, &record.repo_id)
@@ -352,6 +391,14 @@ pub(super) fn repair_commit(
             json!({"commit":commit,"active_changed":plan.current,"backup":plan.current.then_some(plan.backup),"normalized":plan.names.len(),"next":"sync.run"}),
         );
     }
+    if p.state.is::<NewRecord>() {
+        return NewRecord::write(ctx.env, &tx.lock, &proof.ok_or_else(missing)?);
+    }
+    if p.state.is::<GiveUp>() {
+        let plan: GiveUp = downcast(p)?;
+        let proof = proof.ok_or_else(missing)?;
+        return Vault::open(ctx.env)?.give_up(&tx.lock, &plan, &proof);
+    }
     let plan: RepairPlan = downcast(p)?;
     let s = trusted_staging(ctx.env, &state(ctx)?);
     let commit = s.repair(&tx.lock, &plan, &proof.ok_or_else(missing)?)?;
@@ -415,6 +462,7 @@ fn replacement(s: &Staging, lock: &TxLock, params: &Value) -> Result<RepoChanges
 
 pub(super) fn rebuild_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let s = trusted_staging(ctx.env, &state(ctx)?);
+    unsettled(ctx, &s)?;
     let (plan, binding) = locked(ctx, |lock| {
         let plan = replacement(&s, lock, params)?;
         let binding = s.rebuild_binding(lock, &plan)?;

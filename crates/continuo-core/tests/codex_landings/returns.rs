@@ -184,7 +184,8 @@ fn text_behind_an_index_line_is_judged_as_well() {
 #[test]
 fn a_rollback_asks_about_everything_an_undo_asks_about() {
     let head = |more: &str| format!("---\nname: fold\ndescription: Folds.\n{more}---\n\nFold.\n");
-    let crane = |cmd: &str| format!("transport = \"stdio\"\ncommand = \"{cmd}\"\n");
+    // It loads no code of the library, which a rollback could not bring back.
+    let crane = |cmd: &str| format!("transport = \"stdio\"\ncommand = \"/opt/paper/{cmd}\"\n");
     let old = [
         (
             "notes/house.md",

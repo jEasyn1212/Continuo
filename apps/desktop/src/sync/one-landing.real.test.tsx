@@ -20,8 +20,9 @@ const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
 
 let lab: Lab;
-const may = (mode: number) =>
-  chmodSync(path.join(lab.home, ".hermes/profiles/mambo"), mode);
+const HERMES = ".hermes/profiles/mambo";
+let closed = HERMES;
+const may = (mode: number) => chmodSync(path.join(lab.home, closed), mode);
 afterEach(() => {
   cleanup();
   // Or the folder of the test cannot be removed.
@@ -33,6 +34,7 @@ test.runIf(ownerDouble())(
   "An agent whose folder cannot be read is left out alone, and catches up once it can",
   async () => {
     lab = new Lab();
+    closed = HERMES;
     invoke.mockImplementation(lab.invoke);
     lab.sevenLandings();
     may(0o000);
@@ -79,5 +81,75 @@ test.runIf(ownerDouble())(
       timeout: 30_000,
     });
     expect(lab.read(".hermes/profiles/mambo/SOUL.md")).toContain("动手之前");
+  },
+);
+
+const TWO = ["codex", "codex-two"]
+  .map(
+    (id) => `\n[[targets]]\nid = "${id}"\nagent = "codex"\nhome = "~/.${id}"\n`,
+  )
+  .join("");
+test.runIf(ownerDouble())(
+  "What shares the place of another landing stands still with it, and both pages say so",
+  async () => {
+    lab = new Lab();
+    closed = ".codex-two";
+    invoke.mockImplementation(lab.invoke);
+    lab.codex();
+    lab.put(".codex-two/config.toml", 'model = "x"\n');
+    lab.library();
+    lab.reviewed({
+      "skills/fold/SKILL.md":
+        "---\nname: fold\ndescription: 折一只纸鹤\n---\n先对折。\n",
+      "sets/common.toml": 'title = "共用"\nskills = ["fold"]\n',
+      "layouts/default.toml": `title = "纸馆"\n\n[skills]\ninstall = "copy"\n${TWO}`,
+    });
+    for (const id of ["codex", "codex-two"])
+      lab.confirm("apply", "--target", id);
+    const skill = ".agents/skills/fold/SKILL.md";
+    expect(lab.read(skill)).toContain("先对折");
+    may(0o000);
+    // Only the second root is closed; the skill folder both read is fine.
+    lab.write("skill", "fold", (old) => old.replace("先对折", "先压平"));
+
+    render(<App />);
+    await click("同步");
+    await click("立即同步");
+    await says("2 个落点这次没有更新，别的都正常");
+    expect(page()).toMatch(/Codex( \(codex\))?：用的是同一个位置，一起停着/);
+    // The result of the round and the state of the files count them the same.
+    await says(/有 2 个落点没有更新，原因写在上面/);
+    await says("有 2 个落点停着，没有写");
+    expect(page()).toContain("~/.codex-two 没有权限读这个目录");
+    expect(page()).not.toMatch(/等你确认|等你决定|去确认/);
+    expect(lab.read(skill)).toContain("先对折");
+    const tab = await screen.findByRole("tab", { name: "等你处理" }, LONG);
+    await act(async () => fireEvent.click(tab));
+    const cards = await screen.findAllByRole("article", {}, LONG);
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      expect(card.textContent).toContain("~/.codex-two 没有权限");
+      expect(within(card).queryAllByRole("button")).toHaveLength(0);
+    }
+    expect(
+      cards.filter((c) => /用同一个位置，一起停着/.test(c.textContent!)),
+    ).toHaveLength(1);
+
+    await click("本机应用");
+    await waitFor(
+      () => expect(screen.getAllByText(/停着，没有写/)).toHaveLength(2),
+      LONG,
+    );
+    expect(page()).not.toMatch(/等你决定|去同步页/);
+
+    may(0o755);
+    await click("同步");
+    await click("立即同步");
+    await says(/本机应用了/);
+    expect(lab.read(skill)).toContain("先压平");
+    await waitFor(
+      () => expect(page()).not.toContain("个落点这次没有更新"),
+      LONG,
+    );
   },
 );

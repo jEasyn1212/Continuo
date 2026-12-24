@@ -1,5 +1,8 @@
 import {
+  byWaiting,
   oneLine,
+  type DeclinedHere,
+  type HeldEntry,
   type Landing,
   type RegionStatus,
   type Unreached,
@@ -78,6 +81,30 @@ const REGIONS: Record<RegionStatus, State> = {
     about: "本机文件和知识库一样。",
   },
 };
+/** An entry of the landing waits, and the person is who it waits for. */
+const DECIDE: State = {
+  ...REGIONS.pending_review,
+  mark: "●",
+  text: "等你决定",
+};
+/** Everything that waits does so for the agent, whose version was not right at the last round. */
+const HELD_BACK: State = {
+  ...REGIONS.pending_review,
+  about: "上次同步时没有对上 agent 的版本，这里保持上次批准的样子。",
+};
+/** Only the list on the sync page says what for, and it was not read. */
+const HELD: State = {
+  ...REGIONS.pending_review,
+  about: "有改动还没有写进来，这里保持上次批准的样子。",
+};
+/** What was undone here goes on as it was, until the person has it follow the library again. */
+const STAYS: State = {
+  rank: 18,
+  mark: "–",
+  text: "停在你选的版本",
+  about:
+    "这里有改动你撤回过，或者选了不要，所以保持原来的样子。想反悔，到同步页的「记录」里点「恢复跟随」。",
+};
 /** `kept` for one key of a file, where a folder has no locator. */
 const BY_HAND: State = {
   rank: 12,
@@ -132,6 +159,13 @@ const STOPPED: State = {
   text: "因为版本，先不写",
   about: "",
 };
+/** The answer comes by itself; the words of the service stand below it. */
+const ASKING: State = {
+  rank: 14,
+  mark: "…",
+  text: "正在问版本",
+  about: "",
+};
 export const UNREADABLE: State = {
   rank: 2,
   mark: "⚠",
@@ -159,6 +193,8 @@ export function stateOf(
   status: MachineStatus | undefined,
   otherwise: State,
   waiting: string[] = [],
+  entries?: HeldEntry[],
+  declined?: DeclinedHere[],
   unreached?: Unreached[],
 ): State {
   const { status: ready, id } = landing;
@@ -195,8 +231,9 @@ export function stateOf(
       about: `上次同步没有更新这里。${oneLine(`${barred.path}：${barred.reason}`)}。${GOES_ON}`,
     };
   if (givenBack(status, id)) return GIVEN_BACK;
-  if (stoppedOf(status, id)) return STOPPED;
   if (notStarted(status, id)) return NEVER;
+  const stopped = stoppedOf(status, id);
+  if (stopped) return stopped.reason === "asking" ? ASKING : STOPPED;
   const regions = regionsOf(status, id);
   const held = heldOf(status, id, waiting);
   const states = regions
@@ -206,11 +243,33 @@ export function stateOf(
         ? BY_HAND
         : (REGIONS[r.status] ?? UNKNOWN),
     );
-  if (held.length) states.push(REGIONS.pending_review);
+  const [old] = declinedAt(declined, id);
+  if (held.some((item) => waiting.includes(item))) {
+    const { decide, version } = byWaiting(
+      entries?.filter((e) => held.includes(e.item)),
+    );
+    states.unshift(decide.length ? DECIDE : version.length ? HELD_BACK : HELD);
+  } else if (held.length && !old) states.push(STAYS);
+  // It has what was approved here, which is not what the library has.
+  if (old)
+    states.push({
+      rank: 18,
+      mark: "–",
+      text: "用旧代码",
+      about: "除了下面这处代码，别的内容和知识库一样。",
+    });
   // Written once, and the library has nothing for it now.
   if (!states.length) return REGIONS.clean;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
 }
+
+export const declinedAt = (
+  declined: DeclinedHere[] | undefined,
+  target: string,
+) =>
+  declined?.filter((change) =>
+    change.items.some(({ item }) => item.startsWith(`${target}:`)),
+  ) ?? [];
 
 /** Why nothing is written for the agent of this landing now. */
 export const stoppedOf = (status: MachineStatus | undefined, target: string) =>
@@ -238,7 +297,10 @@ export const notStarted = (
   return !!status && (!row || !!row.not_started);
 };
 
-/** Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`. */
+/**
+ * Entries of a landing (`target:slot:id`) that stay as approved: those that wait, which is
+ * `waiting` of `sync.status`, and those that were turned down or undone here.
+ */
 export const heldOf = (
   status: MachineStatus | undefined,
   target: string,

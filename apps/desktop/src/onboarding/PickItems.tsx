@@ -229,7 +229,9 @@ export function FoundAgents({
                         {ASIDE[instance.aside]}，默认不勾
                       </span>
                     )}
-                    {instance.read_only && (
+                    {instance.asking ? (
+                      <span className="tag">正在问版本</span>
+                    ) : instance.read_only ? (
                       <span className="tag warn">
                         {instance.version
                           ? "这个版本只能导入，不能写入"
@@ -237,7 +239,7 @@ export function FoundAgents({
                             ? "这次没有问到版本，重新查找一次就好"
                             : "认不出版本，只能导入，不能写入"}
                       </span>
-                    )}
+                    ) : null}
                     {refused && (
                       <span className="tag warn">这份导入不了，其他的照常</span>
                     )}

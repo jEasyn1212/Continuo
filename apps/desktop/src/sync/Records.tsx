@@ -1,5 +1,13 @@
 import { useState } from "react";
-import { Empty, ErrorNotice, Panel } from "../common";
+import {
+  changesOf,
+  Empty,
+  ErrorNotice,
+  Fold,
+  Panel,
+  StillOld,
+  useItemName,
+} from "../common";
 import { Can, Outcome, useChange } from "./change";
 import {
   time,
@@ -8,7 +16,9 @@ import {
   type Pin,
   type Status,
 } from "./model";
-import { Changes, ItemLabel } from "./Waiting";
+import { Changes } from "./Changes";
+import { LandingName } from "./CodeChange";
+import { ItemLabel } from "./Waiting";
 
 export function Records({
   status,
@@ -34,7 +44,16 @@ export function Records({
         </Can>
       ) : (
         <>
-          <Pins pins={held.pins} reread={reread} />
+          <Pins
+            // Answered for a whole change of code: on the page of what waits.
+            pins={held.pins.filter(
+              ({ item }) =>
+                !changesOf(held.declined, [item]).length &&
+                !changesOf(held.code_changes, [item]).length,
+            )}
+            reread={reread}
+          />
+          <StillOld changes={held.declined} />
           <History
             records={held.records}
             unseen={status.notices.map((n) => n.record)}
@@ -85,14 +104,60 @@ function Notices({ status, reread }: { status: Status; reread: () => void }) {
   );
 }
 
+/** One row for all entries of the same landings: a change of code reaches many of both at once. */
 function ItemList({ items }: { items: string[] }) {
+  const itemName = useItemName();
+  const landings = new Map<string, string[]>();
+  for (const item of items) {
+    const { target } = itemName(item);
+    const entry = target ? item.slice(target.length + 1) : item;
+    landings.set(entry, [
+      ...(landings.get(entry) ?? []),
+      ...(target ? [target] : []),
+    ]);
+  }
+  const rows = new Map<string, { entries: string[]; targets: string[] }>();
+  for (const [entry, targets] of landings) {
+    const key = [...targets].sort().join("\0");
+    const row = rows.get(key) ?? { entries: [], targets };
+    row.entries.push(entry);
+    rows.set(key, row);
+  }
   return (
     <ul className="sync-items">
-      {items.map((item) => (
-        <li key={item}>
-          <ItemLabel item={item} />
-        </li>
-      ))}
+      {[...rows.values()].map(({ entries, targets }) => {
+        const names = entries.map((entry) => {
+          const { name, slot } = itemName(entry);
+          return (
+            <span key={entry} className="sync-item">
+              <strong>{name}</strong>
+              <span className="tag">{slot}</span>
+            </span>
+          );
+        });
+        const places = targets.map((id) => <LandingName key={id} id={id} />);
+        return (
+          <li key={entries[0]}>
+            {targets.length > 1 ? (
+              <Fold
+                title={
+                  <span className="sync-item">
+                    {names}
+                    <span>{targets.length} 个落点</span>
+                  </span>
+                }
+              >
+                <span className="sync-item">{places}</span>
+              </Fold>
+            ) : (
+              <span className="sync-item">
+                {names}
+                {places}
+              </span>
+            )}
+          </li>
+        );
+      })}
     </ul>
   );
 }

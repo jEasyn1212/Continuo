@@ -777,7 +777,7 @@ impl Takeover<'_> {
             }
             if let Some(stopped) = self.host.stopped(&landing.instance) {
                 let (kind, then) = match stopped.reason {
-                    Reason::NoAnswer => (BlockerKind::AgentSilent, ""),
+                    Reason::NoAnswer | Reason::Asking => (BlockerKind::AgentSilent, ""),
                     _ => (BlockerKind::AdapterReadOnly, "改好以后重新预览。"),
                 };
                 let (what, next) = (stopped.what, stopped.next);
@@ -1671,6 +1671,7 @@ impl Takeover<'_> {
         let entries = between(
             self.staging,
             self.worktree,
+            self.guard.home(),
             self.paths,
             &loaded_ledger.ledger,
             &taken,
@@ -1815,6 +1816,7 @@ impl Takeover<'_> {
                 .collect(),
             undo: None,
             left: Vec::new(),
+            order: BTreeMap::new(),
         });
         next_ledger.prune(self.now);
 

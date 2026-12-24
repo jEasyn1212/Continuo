@@ -26,7 +26,7 @@ use super::{
     git::publish::Staging,
     secrets::sealed::{Confidential, Reach},
     sync::{graded, item_effects, joined},
-    writer::Writer,
+    writer::{check_permissions, Writer},
 };
 use crate::Result;
 pub(crate) use connection::digest as connection_digest;
@@ -145,6 +145,8 @@ struct Snapshot {
     obstacle: Option<crate::Error>,
     change: Option<FileChange>,
     effects: Effects,
+    /// What the library's text of a copied skill file does ([`skills::written`]).
+    written: Effects,
     candidate: Option<Candidate>,
 }
 
@@ -420,6 +422,7 @@ impl Drift<'_> {
             obstacle: None,
             change: None,
             effects: Effects::none(),
+            written: Effects::none(),
             candidate: None,
         };
         // Fail closed per fragment. A malformed or credential-bearing file does
@@ -548,7 +551,7 @@ impl Drift<'_> {
         row.actions.push(Action::Unmanage);
         snapshot.change = Some(change);
         snapshot.effects = effects_at(plan.effects, &op);
-        snapshot.effects.extend(skills::written(&plan.ops, &op)?);
+        snapshot.written = skills::written(&plan.ops, &op)?;
         Ok(())
     }
 
@@ -761,6 +764,7 @@ impl Drift<'_> {
             }
             Action::Restore => {
                 effects = snapshot.effects;
+                effects.extend(snapshot.written);
                 fragments[idx] = replacement;
             }
             Action::Reclaim => {
@@ -779,10 +783,11 @@ impl Drift<'_> {
                     }
                     Candidate::Copy(file) => {
                         effects = snapshot.effects;
-                        source = Some(self.reclaim_copy(file, &mut effects)?);
+                        source = Some(self.reclaim_copy(file, &snapshot.written, &mut effects)?);
                     }
                     Candidate::Converged => {
                         effects = snapshot.effects;
+                        effects.extend(snapshot.written);
                         // Equal renderings need only an ownership receipt.
                         replacement.sha256.clone_from(&review.current);
                         fragments[idx] = replacement;
@@ -800,6 +805,7 @@ impl Drift<'_> {
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
         native.links = (self.host).links([&self.target(&region.target)?.0], &native)?;
+        native.changes.iter().try_for_each(check_permissions)?;
         let mut rest = transforms::derive_effects(&native, &owned);
         if action != Action::Unmanage {
             rest.extend(transforms::fragment_effects(&native, &owned));
