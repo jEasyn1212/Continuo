@@ -18,6 +18,10 @@ struct Record {
     /// The receipt whose rollback left this record alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kept: Option<String>,
+    /// How each landing comes to the connection is in `readers`. Without it the record is of an
+    /// earlier version, which bound it to every change below `sets/` ([`Ledger::renew`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    by_set: bool,
 }
 type Records = BTreeMap<String, Record>;
 
@@ -51,6 +55,7 @@ impl Record {
         }
         Ok(Self {
             readers,
+            by_set: true,
             ..Self::default()
         })
     }
@@ -65,6 +70,38 @@ impl Record {
                 _ => confirmed.is_some(),
             }
         })
+    }
+
+    /// A record of an earlier version, as this one writes it. Only one that still counts by its
+    /// own rule, here and now: everybody confirmed as they were bound then, and what is there
+    /// released with nothing changed since, not even in a set that has nothing to do with it.
+    fn renewed(&self, r: &Route, batch: &Batch) -> Result<Option<Self>> {
+        if self.by_set || self.grants.is_empty() {
+            return Ok(None);
+        }
+        let mut readers = self.readers.clone();
+        for id in r.readers() {
+            let live = r.takers.get(id).is_some_and(Option::is_some);
+            let now = readers.get_mut(&sha256_hex(id.as_bytes()));
+            match (now, r.bound.get(id)) {
+                (Some(now), Some(bound)) if *now == bound.earlier => now.clone_from(&bound.now),
+                (Some(_), _) if !live => {}
+                _ => return Ok(None),
+            }
+        }
+        let earlier = batch.earlier(r)?;
+        let mut grants = BTreeMap::new();
+        for n in 0..r.asks.slots.len() {
+            if self.grants.get(&digest_json(&(&earlier, n))?) == Some(&r.current) {
+                grants.insert(r.key(n)?, r.current.clone());
+            }
+        }
+        Ok((!grants.is_empty()).then(|| Self {
+            readers,
+            grants,
+            kept: self.kept.clone(),
+            by_set: true,
+        }))
     }
 }
 pub(super) struct Ledger {
@@ -213,7 +250,25 @@ impl Ledger {
             fragments: vec![],
         }))
     }
+    /// Any record of an earlier version that may still count.
+    pub fn earlier(&self) -> bool {
+        let mut all = self.grants.values();
+        all.any(|r| !r.by_set && !r.grants.is_empty())
+    }
+    /// Write the records of an earlier version the way this one does, as far as they count. The
+    /// others stay what they are.
+    pub fn renew(&mut self, batch: &Batch) -> Result<()> {
+        for r in &batch.routes {
+            if let Some(record) = self.grants.get_mut(&place(r)?) {
+                if let Some(renewed) = record.renewed(r, batch)? {
+                    *record = renewed;
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn retain(&mut self, batch: &Batch) -> Result<()> {
+        self.renew(batch)?;
         let mut live = Records::new();
         for r in &batch.routes {
             let at = place(r)?;
@@ -433,6 +488,40 @@ pub fn rollback_plan_except(
     }
     plan.changes.extend(Ledger::rolled_back(env, &writer, id)?);
     Ok(plan)
+}
+
+/// What an earlier version left on this machine. Like the test double of the device owner, no
+/// release build has it.
+#[cfg(any(test, feature = "test-owner-auth"))]
+pub mod testing {
+    use super::*;
+
+    /// Record every release again the way versions did that bound it to all of `sets/`.
+    pub fn as_before(env: &ServiceEnv, lock: &TxLock, host: Host) -> Result<()> {
+        let mapping = mapping(env)?;
+        let batch = Batch::read(env, Rc::new(Host { mapping, ..host }))?;
+        let mut ledger = Ledger::load(env)?;
+        for r in &batch.routes {
+            let Some(record) = ledger.grants.get_mut(&place(r)?) else {
+                continue;
+            };
+            record.by_set = false;
+            for (id, bound) in &r.bound {
+                if let Some(how) = record.readers.get_mut(&sha256_hex(id.as_bytes())) {
+                    assert_eq!(*how, bound.now);
+                    how.clone_from(&bound.earlier);
+                }
+            }
+            let earlier = batch.earlier(r)?;
+            for n in 0..r.asks.slots.len() {
+                let entry = record.grants.remove(&r.key(n)?);
+                let key = digest_json(&(&earlier, n))?;
+                record.grants.extend(entry.map(|entry| (key, entry)));
+            }
+        }
+        ledger.apply(env, lock, private::Writes::default())?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

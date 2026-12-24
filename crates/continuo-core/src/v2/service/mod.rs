@@ -604,6 +604,13 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // end (or to recovery), never cut in half.
     caller.cancel().check()?;
     super::contract::cancel::uncancellable(|| {
+        let method = ctx.op.method;
+        if matches!(
+            method,
+            "library.write" | "library.delete" | "library.rename_id"
+        ) {
+            super::secrets::grants::renew(env, &lock)?;
+        }
         let tx = Tx {
             lock: &lock,
             writer,

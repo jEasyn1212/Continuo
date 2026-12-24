@@ -8,7 +8,7 @@ use crate::v2::{
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
 };
-use place::{bound, differences, recorded, Asks, At, Layouts, Stopped, Taker};
+use place::{bound, differences, recorded, Asks, At, History, Stopped, Taker};
 use program::Program;
 use sealed::Opener;
 use std::sync::Arc;
@@ -77,6 +77,8 @@ pub(super) struct Batch {
     public: String,
     repo: PathBuf,
     pub inputs: String,
+    /// The library, the device list and this device.
+    local: String,
     ciphers: BTreeMap<String, String>,
 }
 fn read(env: &ServiceEnv, path: &Path) -> Result<Vec<u8>> {
@@ -238,6 +240,15 @@ impl Batch {
             public: approval.public.clone(),
             repo: root,
             inputs: digest_json(&(&local, &host.mapping))?,
+            local: digest_json(&(
+                &approval.list,
+                approval.generation,
+                &approval.remote,
+                &repo.repo_id,
+                &repo.device,
+                &approval.public,
+                device.backend,
+            ))?,
             ciphers,
         };
         let view = library
@@ -254,15 +265,6 @@ impl Batch {
         })?;
         expansion.require_active()?;
         let owned = Writer::new(env.paths()).ownership()?;
-        let local_binding = digest_json(&(
-            &approval.list,
-            approval.generation,
-            &approval.remote,
-            &repo.repo_id,
-            &repo.device,
-            &approval.public,
-            device.backend,
-        ))?;
         // Each landing says what it wants where. What cannot be judged stops there.
         let mut places: BTreeMap<At, Vec<Taker>> = BTreeMap::new();
         let mut stopped = Vec::new();
@@ -301,7 +303,7 @@ impl Batch {
         let mut routes = Vec::new();
         let dir = result.staging.dir().to_path_buf();
         let commit = result.head.clone();
-        let mut layouts = Layouts::new(&dir, &commit);
+        let mut history = History::new(&dir, &commit);
         for ((path, pointer), takers) in places {
             let owners = owned.get(&path).cloned().unwrap_or_default();
             let others = readers.of(&path, recorded(&owners, &pointer));
@@ -325,8 +327,8 @@ impl Batch {
                 None => result.route(
                     env,
                     &released,
-                    &local_binding,
-                    &mut layouts,
+                    library.common(),
+                    &mut history,
                     (path, pointer),
                     takers,
                     others,
@@ -551,17 +553,19 @@ impl Batch {
         &self,
         env: &ServiceEnv,
         released: &Released<'_>,
-        local_binding: &str,
-        layouts: &mut Layouts,
+        common: &str,
+        history: &mut History,
         (path, pointer): At,
         takers: Vec<Taker>,
         mut others: BTreeSet<String>,
         owners: Vec<Fragment>,
     ) -> Result<Route> {
-        let mut bindings = BTreeMap::new();
+        let (mut bindings, mut all) = (BTreeMap::new(), BTreeMap::new());
         for t in &takers {
-            let how = t.active.then(|| bound(&t.target, layouts)).transpose()?;
-            bindings.insert(t.target.id.clone(), how);
+            let how = bound(&t.target, &t.asks.mcp, common, history)?;
+            let live = t.active.then(|| how.now.clone());
+            bindings.insert(t.target.id.clone(), live);
+            all.insert(t.target.id.clone(), how);
         }
         let live: Vec<&Taker> = takers.iter().filter(|t| t.active).collect();
         if let Some(differs) = differences(&live)? {
@@ -600,6 +604,36 @@ impl Batch {
         {
             return Err(reason("native_changed"));
         }
+        let fingerprint = digest_json(&("by set", self.rests_on(&path, &pointer, &asks, None)?))?;
+        Ok(Route {
+            server: asks.mcp.id.clone(),
+            takers: bindings,
+            bound: all,
+            others,
+            path,
+            pointer,
+            asks,
+            display,
+            fingerprint,
+            before,
+            by_hand,
+            draft,
+            beside,
+            owners,
+            current: digest_json(&current)?,
+        })
+    }
+
+    /// Digest of the connection as it goes into the file, with everything of the library and of
+    /// this machine it rests on. How it comes to each landing is said in [`place::Bound`].
+    /// `more`: something else no commit may have changed.
+    fn rests_on(
+        &self,
+        path: &Path,
+        pointer: &str,
+        asks: &Asks,
+        more: Option<&str>,
+    ) -> Result<String> {
         let keys = asks
             .slots
             .iter()
@@ -619,9 +653,9 @@ impl Batch {
             &self.head,
             "--",
             &mcp_path,
-            "sets/",
             LIST,
         ];
+        args.extend(more);
         args.extend(cipher_paths.iter().map(String::as_str));
         let program_paths = asks.program.history_paths();
         args.extend(program_paths.iter().map(String::as_str));
@@ -632,23 +666,13 @@ impl Batch {
             .map_err(|_| pending())?
             .lines()
             .collect();
-        let fingerprint = digest_json(&(local_binding, &path, &pointer, &asks, keys, touch))?;
-        Ok(Route {
-            server: asks.mcp.id.clone(),
-            takers: bindings,
-            others,
-            path,
-            pointer,
-            asks,
-            display,
-            fingerprint,
-            before,
-            by_hand,
-            draft,
-            beside,
-            owners,
-            current: digest_json(&current)?,
-        })
+        digest_json(&(&self.local, path, pointer, asks, keys, touch))
+    }
+
+    /// [`Route::fingerprint`] as versions before this one made it: every change below `sets/`
+    /// ended a release, whatever it was about.
+    pub fn earlier(&self, r: &Route) -> Result<String> {
+        self.rests_on(&r.path, &r.pointer, &r.asks, Some("sets/"))
     }
 
     /// The connection of `target` that takes secret `id`: `entry`, or the only one there is.

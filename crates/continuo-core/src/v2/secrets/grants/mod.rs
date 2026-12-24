@@ -58,6 +58,8 @@ pub(crate) mod revoke;
 mod spots;
 pub(crate) use found::Found;
 pub(crate) use keep::{connection, server, Keep, Kept, Left, Readers, Released};
+#[cfg(any(test, feature = "test-owner-auth"))]
+pub use ledger::testing;
 use ledger::Ledger;
 pub use ledger::{rollback_plan, rollback_plan_except};
 use place::Route;
@@ -288,6 +290,21 @@ pub fn released(env: &ServiceEnv) -> Result<Option<BTreeMap<(String, String, Str
         }
     }
     Ok(Some(out))
+}
+
+/// The next change of a set would end every release an earlier version recorded, whatever it is
+/// about. Those that count now are recorded the way this version does before anything moves.
+/// Nothing else is touched, and what cannot be judged now waits for the next time.
+pub(crate) fn renew(env: &ServiceEnv, lock: &TxLock) -> Result<()> {
+    let Some(mut ledger) = Ledger::load(env).ok().filter(Ledger::earlier) else {
+        return Ok(());
+    };
+    let Ok(batch) = host(env).and_then(|host| Batch::read(env, host)) else {
+        return Ok(());
+    };
+    ledger.renew(&batch)?;
+    ledger.apply(env, lock, private::Writes::default())?;
+    Ok(())
 }
 
 pub fn handler() -> Handler {

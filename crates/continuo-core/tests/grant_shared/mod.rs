@@ -10,6 +10,7 @@ mod left;
 mod new_value;
 mod renamed;
 mod same_secret;
+mod sets;
 mod taken_back;
 use super::*;
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};

@@ -74,6 +74,7 @@ fn round(ctx: &Ctx, publication: &mut Value) -> Result<Value> {
     let (s, approval) = {
         let lock = ctx.env.lock()?.with_round(round.clone());
         recover(ctx.env, &lock)?;
+        crate::v2::secrets::grants::renew(ctx.env, &lock)?;
         // An interrupted publication is settled first, in one piece like the publication itself:
         // the one time a round uses the remote under the transaction lock.
         let settled = within(&mut left, || {
