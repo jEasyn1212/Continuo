@@ -591,11 +591,16 @@ const fingerprint = (h: Held) =>
 
 type Decision = keyof typeof DECIDED | "accept";
 const isLayout = (h: Held) => h.reasons.some((r) => r.reason === "layout");
+/** Its text has to be corrected in the library; there is nothing to accept. */
+const isUnreadable = (h: Held) =>
+  h.reasons.some((r) => r.reason === "unreadable");
 /** The landing left the layout; the library still has the entry. */
 const leaves = (h: Held) => h.candidate === null && isLayout(h);
 
 /** What accepting does to the files here, in one sentence or two. */
 function outcome(item: Held): string {
+  if (isUnreadable(item))
+    return "只有它先停着。agent 里现有的那份不动，也不会删。";
   const stays = !!item.kept_packages?.length;
   if (isMove(item))
     return [
@@ -674,6 +679,7 @@ function HeldCard({
   decide?: (decision: Decision) => void;
 }) {
   const { openPage } = useShell();
+  const unreadable = isUnreadable(item);
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
   // Nothing is wrong with the entry, so there is nothing to turn down or to put off either.
@@ -718,14 +724,19 @@ function HeldCard({
       )}
       <KeptPackages items={item.kept_packages} />
       <div>
-        <h3>{waits ? "为什么停着" : "为什么要你确认"}</h3>
+        <h3>{waits || unreadable ? "为什么停着" : "为什么要你确认"}</h3>
         <ul className="sync-lines">
-          {reasons.map((reason, index) => (
-            <li key={index}>{reasonText(reason)}</li>
-          ))}
+          {unreadable
+            ? // The service names the skill and the line.
+              item.effects.map((effect, index) => (
+                <li key={index}>{visible(effect.detail)}</li>
+              ))
+            : reasons.map((reason, index) => (
+                <li key={index}>{reasonText(reason)}</li>
+              ))}
         </ul>
       </div>
-      {item.effects.length > 0 && (
+      {!unreadable && item.effects.length > 0 && (
         <details>
           <summary>具体影响 {item.effects.length} 处</summary>
           <ul className="sync-lines">
@@ -766,7 +777,8 @@ function HeldCard({
                 </button>
               </>
             ) : (
-              paused && (
+              paused &&
+              !unreadable && (
                 <span className="muted">
                   现在判断不了安不安全，所以不能接受。等它有新版本再看。
                 </span>
@@ -787,6 +799,15 @@ function HeldCard({
             >
               暂缓
             </button>
+            {unreadable && (
+              <button
+                type="button"
+                className="primary"
+                onClick={() => openPage("library")}
+              >
+                去知识库改
+              </button>
+            )}
             {!edited && !paused && (
               <button
                 type="button"

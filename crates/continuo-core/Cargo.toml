@@ -47,6 +47,9 @@ sha2 = "0.10"
 # `[dev-dependencies]` may enable it, and a release build refuses to compile with it
 # (`tests/v2_owner_guard.rs` checks both).
 test-owner-auth = []
+# Lets the tests of the pages stop a write of a real process halfway (`writer/halfway.rs`).
+# Refused by a release build too.
+test-halfway = []
 
 [dev-dependencies]
 continuo-core = { path = ".", features = ["test-owner-auth"] }

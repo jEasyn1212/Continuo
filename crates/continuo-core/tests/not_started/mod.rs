@@ -2,7 +2,7 @@
 //! fetches, merges, pushes and moves the checkout on, and no round writes such a landing or
 //! freezes anything for it.
 use super::{
-    given_back::{furnished, FOLD},
+    given_back::{furnished, DESK, FOLD},
     *,
 };
 use continuo_core::v2::{
@@ -67,12 +67,15 @@ impl House {
 
 const ALL: [&str; 3] = ["claude-code", "codex", "hermes"];
 
+/// As long as [`DESK`].
+const CODEX: &str = "Codex rules.\nFold along the line before you cut it.\n";
+
 /// Only texts, no skill in the way: this is where a round used to write next to the original.
 #[test]
 fn rounds_after_an_import_write_no_text() {
     let house = House::new();
-    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
-    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/cc/CLAUDE.md", DESK);
+    house.put("paper/cx/AGENTS.md", CODEX);
     house.put("paper/hm/SOUL.md", "Soul.\n");
     house.import_all();
     let original = everything(&house);
@@ -161,7 +164,7 @@ fn a_skill_of_the_same_name_stops_neither_sync_nor_the_takeover() {
 #[test]
 fn a_landing_starts_with_its_own_apply() {
     let house = House::new();
-    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cc/CLAUDE.md", DESK);
     house.put("paper/hm/SOUL.md", "Soul.\n");
     house.import_all();
     let desk = json!({"target": "claude-code"});
@@ -198,7 +201,7 @@ fn a_landing_starts_with_its_own_apply() {
 #[test]
 fn what_was_applied_before_the_record_existed_goes_on() {
     let house = House::new();
-    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cc/CLAUDE.md", DESK);
     house.put("paper/hm/SOUL.md", "Soul.\n");
     house.import_all();
     house.ok("local.apply", json!({"target": "claude-code"}));

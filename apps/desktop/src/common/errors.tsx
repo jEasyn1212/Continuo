@@ -1,5 +1,6 @@
 import { desktopAvailable, ServiceError } from "../api";
 import { OPERATIONS, shellQuote } from "../operations";
+import type { Part } from "./shell";
 import { useTitle } from "./agents";
 import { plainText } from "./plain";
 import { waitsForAgent } from "./stopped";
@@ -76,7 +77,7 @@ export const ERRORS: Record<string, [title: string, next: string]> = {
   ],
   journal_pending: [
     "上一次写入中断了，有文件要先处理",
-    "按下面列出的文件逐个核对，处理完再试。",
+    "到「本机应用」页：最上面写着写了哪些、哪些被别的程序改过。处理完再试。",
   ],
   probe_failed: [
     "有 agent 没有回答自己的版本，没有做任何改动",
@@ -233,6 +234,64 @@ function entryText(item: string, title: Title): string {
   return id ? `${title(target)} 的 ${id}` : item;
 }
 
+/**
+ * An open landing that has something else approved at a place it shares: `details.beside` of a
+ * refused write, `sync.status`.`disagreeing` for what an earlier version left so.
+ */
+export interface Beside {
+  target: string;
+  path: string;
+  /** `target:slot:id` of what differs. */
+  items: string[];
+  why: "waiting" | "kept" | "behind" | "layout";
+}
+/** What leads out of it, each a thing the person can do. */
+export function besideText({ target, items, why }: Beside): string {
+  const ids = [...new Set(items.map((item) => item.split(":")[2] ?? item))];
+  const names = ids.length ? `的${ids.map((id) => `「${id}」`).join("")}` : "";
+  switch (why) {
+    case "waiting":
+      return `${target} ${names}有改动在等你决定。先到同步页决定它，再来一次`;
+    case "kept":
+      return `${target} ${names}你选过保持不变。先到同步页的「记录」里点「恢复跟随」，同步一次，它在等你确认就接受，再来一次`;
+    case "layout":
+      return `布局给 ${target} 的内容和这里不一样。先到知识库页把两边改成一样，或者停用其中一个，再同步一次`;
+    default:
+      return `${target} ${names}还没跟上知识库。先同步一次，它在等你确认就接受，再来一次`;
+  }
+}
+/** Where on the sync page the first step is; `null` when it is not there. */
+export const besideStep = (beside: Beside[]): Part | "overview" | null => {
+  const whys = beside.map((b) => b.why);
+  if (whys.includes("layout")) return null;
+  if (whys.includes("waiting")) return "waiting";
+  return whys.includes("kept") ? "records" : "overview";
+};
+
+/** Why nothing is written into a landing, or released for it (`details.reason`). */
+const CLOSED: Record<string, [title: string, next: string]> = {
+  not_applied: [
+    "还没有写进这个 agent，所以没有放行",
+    "先到本机应用页应用这个落点，或者接管，再回来放行。应用不用等放行：没放行的连接先待配置，其他内容照常写。",
+  ],
+  takeover_record: [
+    "这是接管写进去的，没有撤回",
+    "接管动过的文件只能整批退回：到本机应用页的「接管」里点「预览整批退回」。",
+  ],
+  given_back: [
+    "你退回了这个落点的接管，没有写任何文件",
+    "要恢复，在本机应用页对它重新应用，或者重新接管。",
+  ],
+  not_started: [
+    "还没有写进这个 agent，没有写任何文件",
+    "先在本机应用页应用这个落点，或者接管，以后才会自动更新。",
+  ],
+  takeover_lost: [
+    "这台电脑的接管记录不见了，先不写任何落点",
+    "分不清哪些落点你已经退回。从备份放回状态目录里的 takeover/state.json，或者到本机应用页重新接管。",
+  ],
+};
+
 interface Version {
   agent: string;
   before: string;
@@ -384,7 +443,7 @@ export function describeError(
   )
     return {
       title: "上一次写入中断了，写到一半的目录已经不在原处",
-      next: `把原来的目录放回 ${details.moved.join("、")}，然后到「同步」页同步一次。在这之前不会改动别的文件。${details.aside ? `原来的目录已经删掉、放不回来的话，把 ${String(details.aside)} 挪到别的文件夹再同步：之后按现在的文件接着退回，还缺什么会再列出来。` : ""}`,
+      next: `把原来的目录放回 ${details.moved.join("、")}，然后到「同步」页同步一次；放不回去，就到「本机应用」页最上面处理。在这之前不会改动别的文件。`,
       detail: detailOf(code, message, details),
     };
   const paths = names(details.paths);
@@ -412,7 +471,7 @@ export function describeError(
   if (code === "journal_pending" && Array.isArray(before) && before.length)
     return {
       title: "上一次写入停在一半，有文件后来又被改过，不敢替你决定",
-      next: `先把现在的内容另存一份，再改回那次写入之前的样子，别的内容都不行：${before.slice(0, 3).map(backText).join("；")}${before.length > 3 ? `；一共 ${before.length} 个，都在排查信息里` : ""}。然后到「同步」页同步一次，会把其余的退完。`,
+      next: `到「本机应用」页最上面处理：改过的留着，其余的退回。要连改过的也退回，先把现在的内容另存一份，再改回那次写入之前的样子，别的内容都不行：${before.slice(0, 3).map(backText).join("；")}${before.length > 3 ? `；一共 ${before.length} 个，都在排查信息里` : ""}。然后到「同步」页同步一次。`,
       detail: detailOf(code, message, details),
     };
   // What `local.status` answers while a write is still open.
@@ -520,6 +579,13 @@ export function describeError(
         : `${mode!.targets!.map(title).join("、")} 读的是同一个位置，要用同一种装法。把它们改成一样的，再试一次。`,
       detail: detailOf(code, message, details),
     };
+  const beside = details.beside as Beside[] | undefined;
+  if (code === "blocked" && Array.isArray(beside) && beside.length)
+    return {
+      title: "别的落点也在用同一个文件，定下的内容和这次不一样，没有做任何改动",
+      next: `${[...new Set(beside.map(besideText))].join("；")}。`,
+      detail: detailOf(code, message, details),
+    };
   const versions = details.versions as Version[] | undefined;
   if (code !== "probe_failed" && Array.isArray(versions) && versions.length)
     return {
@@ -527,6 +593,7 @@ export function describeError(
       next: "写入的方式可能跟着变。重新预览，核对后再继续。",
     };
   const [what, next] = REMOTE[String(details.reason)] ??
+    CLOSED[String(details.reason)] ??
     ERRORS[code] ?? ["这一步没有完成", RELOAD];
   if (code === "not_implemented")
     return {

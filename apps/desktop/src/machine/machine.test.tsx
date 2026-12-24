@@ -201,7 +201,7 @@ test("Taking over is one page: why not yet, then the whole plan", async () => {
   expect(preview.textContent).toContain("还不能接管");
   expect(preview.textContent).toContain("布局里还没有接它");
   const skipped = within(preview).getByRole("list", { name: "跳过的 agent" });
-  expect(skipped.textContent).toContain("这台电脑上没装 Hermes，跳过");
+  expect(skipped.textContent).toContain("没找到 Hermes，这次跳过");
   expect(skipped.textContent).not.toContain("Codex");
   expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
   // Old tools are named with how to stop them, and never said to be stopped.
@@ -218,7 +218,7 @@ test("Three agents are taken over with one complete plan, confirmed outside the 
   const text = preview.textContent!;
   for (const file of [".claude/CLAUDE.md", ".codex/AGENTS.md", "SOUL.md"])
     expect(text).toContain(file);
-  expect(text).toContain("段已经导入知识库的原文");
+  expect(text).toContain("处已经导入知识库的原文");
   await act(async () => fireEvent.click(go));
   const dialog = await screen.findByRole("dialog", {}, LONG);
   expect(dialog.textContent).toContain("不能在浏览器里确认");

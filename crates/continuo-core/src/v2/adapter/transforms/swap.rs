@@ -19,6 +19,7 @@ use crate::{
     Result,
 };
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -111,17 +112,27 @@ pub fn sweep(
     changes: &mut Vec<FileChange>,
     read: impl Fn(&Path) -> Result<Option<NodeState>>,
 ) -> Result<()> {
+    let names = |folder: &Path| {
+        let names = fs::read_dir(folder)?;
+        names.map(|entry| Ok(entry?.path())).collect()
+    };
+    sweep_among(changes, names, read)
+}
+
+/// [`sweep`], where `names` says what a folder holds.
+pub fn sweep_among(
+    changes: &mut Vec<FileChange>,
+    names: impl Fn(&Path) -> Result<BTreeSet<PathBuf>>,
+    read: impl Fn(&Path) -> Result<Option<NodeState>>,
+) -> Result<()> {
     let is_dir = |node: &Option<NodeState>| node.as_ref().is_some_and(NodeState::is_dir);
     let mut found = Vec::new();
     for folder in changes
         .iter()
         .filter(|c| is_dir(&c.before) && !is_dir(&c.after))
     {
-        let children: Vec<PathBuf> = fs::read_dir(&folder.path)?
-            .map(|entry| Ok(entry?.path()))
-            .collect::<Result<_>>()?;
         let goes = |path: &Path| removes(changes, path);
-        found.extend(only_litter(children, goes, &read).unwrap_or_default());
+        found.extend(only_litter(names(&folder.path)?, goes, &read).unwrap_or_default());
     }
     changes.extend(found.into_iter().map(|(path, node)| FileChange {
         path,

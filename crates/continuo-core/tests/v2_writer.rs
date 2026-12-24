@@ -26,6 +26,7 @@ use std::{
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod writer_keeping;
 mod writer_links;
 mod writer_races;
 mod writer_swap;
@@ -87,6 +88,12 @@ impl Home {
             reverts: None,
             links: Vec::new(),
         }
+    }
+
+    /// What an unfinished transaction has left on disk.
+    fn remains(&self) -> Vec<PathBuf> {
+        let halfway = self.writer.unfinished(&self.guard).unwrap();
+        halfway.map(|h| h.remains()).unwrap_or_default()
     }
 
     fn journal(&self) -> PathBuf {
@@ -1206,7 +1213,7 @@ fn what_cannot_go_back_is_named_and_the_rest_goes_back() {
     interrupt(&h, "node", "dirsync", 4)
         .apply(&h.lock, &batch)
         .unwrap_err();
-    assert_eq!(h.writer.unfinished().unwrap().len(), 4);
+    assert_eq!(h.remains().len(), 4);
     mode(0o500);
     let stuck = [locked.join("a"), locked.join("b")];
     for _ in 0..2 {
@@ -1222,12 +1229,12 @@ fn what_cannot_go_back_is_named_and_the_rest_goes_back() {
             assert_eq!(fs::read(&change.path).unwrap(), b"old");
         }
     }
-    let mut left = h.writer.unfinished().unwrap();
+    let mut left = h.remains();
     left.sort();
     assert_eq!(left, stuck);
     mode(0o755);
     let report = h.writer.recover(&h.lock).unwrap();
     assert_eq!(report.action, Recovery::RolledBack);
-    assert!(report.kept.is_empty() && h.writer.unfinished().unwrap().is_empty());
+    assert!(report.kept.is_empty() && h.remains().is_empty());
     assert_eq!(fs::read(&stuck[1]).unwrap(), b"old");
 }

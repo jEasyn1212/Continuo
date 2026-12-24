@@ -131,6 +131,12 @@ impl AdapterHost {
         !packages.iter().all(none)
     }
 
+    /// Files and directories that show, below a configuration directory of `agent`, that it has
+    /// run there. They are never read.
+    pub fn traces(&self, agent: &str) -> &'static [&'static str] {
+        version_probe::traces(agent)
+    }
+
     pub fn user_home(&self) -> &PathBuf {
         &self.user_home
     }

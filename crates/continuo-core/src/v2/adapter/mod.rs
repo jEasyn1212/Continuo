@@ -5,6 +5,7 @@
 pub mod first_party;
 pub mod host;
 pub mod manifest;
+pub mod onlookers;
 pub mod planner;
 pub mod transforms;
 

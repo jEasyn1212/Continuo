@@ -7,7 +7,8 @@ use super::{
     sealed, LIST, MANIFEST,
 };
 use crate::v2::{
-    compose, effective,
+    compose,
+    effective::{self, standing::Standing},
     effects::{secret_ids, EntryKey, Slot as EntrySlot},
 };
 use crate::{
@@ -31,6 +32,7 @@ use crate::{
         layout::single,
         library::Library,
         service::{Ctx, Handler, Prepared, ServiceEnv, Tx},
+        takeover::store::load_state,
         writer::Writer,
     },
     Result,
@@ -316,6 +318,11 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let batch = Batch::read(ctx.env, host(ctx.env)?).map_err(diagnostic)?;
     let mut ledger = Ledger::or_afresh(ctx.env)?;
     ledger.retain(&batch)?;
+    // First: what such a landing has on record does not follow the library, so no round would
+    // make the connection the one of `find`.
+    if batch.routes.iter().any(|r| r.takers.contains_key(target)) {
+        applied(ctx.env, &batch.effective.ledger, target)?;
+    }
     let index = batch.find(target, id, params["entry"].as_str())?;
     let route = &batch.routes[index];
     // A connection may take the same secret in several places: they are shown and released
@@ -426,6 +433,26 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             slots,
         }),
     })
+}
+/// A release writes the agent's configuration, so the landing has to be the person's to write
+/// first: applying it does not wait for any release.
+fn applied(env: &ServiceEnv, live: &effective::Ledger, target: &str) -> Result<()> {
+    let takeover = load_state(env.paths()).map_err(|_| reason("takeover_state"))?;
+    let Some(landing) = live.landings.get(target) else {
+        return Ok(());
+    };
+    match Standing::of(live, &takeover, target, &landing.instance) {
+        Standing::Open => Ok(()),
+        // Nothing can be applied either until the record is back.
+        Standing::Lost => Standing::Lost.check(target),
+        Standing::GivenBack | Standing::NotStarted => Err(Code::Blocked
+            .err("还没有写进这个 agent：先应用或接管这个落点，再来放行。应用不用等放行，没放行的连接先待配置，其他内容照常写")
+            .details(json!({
+                "reason": "not_applied",
+                "target": target,
+                "next": "local.apply for this target, or local.takeover; then secret.grant again",
+            }))),
+    }
 }
 fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) -> Result<Value> {
     if ctx.op.method != "secret.grant"

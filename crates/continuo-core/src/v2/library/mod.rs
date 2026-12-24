@@ -4,6 +4,10 @@
 //! `RepoFileChange`s for A5 to commit, never written into the active worktree directly.
 //! `materialize` writes a change set into a plain directory for tests and fresh trees.
 //! Reuse `crate::format_v1` for parsing and validation (A1 owns `format_v1/` in batch 1).
+pub mod head;
+
+use head::BadHead;
+
 use crate::{
     format_v1::{self, Set, SkillMetadata, SnapshotFile, SnapshotVerifier},
     v2::contract::{
@@ -767,9 +771,11 @@ impl Reviewed<'_> {
         Ok(files)
     }
 
-    pub fn skill_name(&self, root: &str) -> Result<String> {
+    /// `name` and `description` of the skill at `root`. The inner error is about this one skill:
+    /// its `SKILL.md` has no head this format can use.
+    pub fn skill_head(&self, root: &str) -> Result<std::result::Result<(String, String), BadHead>> {
         if let Some(copy) = self.vendor_copy(root) {
-            return crate::v2::vendor::copy_name(copy);
+            return Ok(head::read(&crate::v2::vendor::copy_header(copy)?));
         }
         if let Some((path, clear, prefix)) = self.sealed_package(root)? {
             let text = package_files(&path, &clear)?
@@ -779,14 +785,9 @@ impl Reviewed<'_> {
             if redact::suspect(text.as_bytes()).is_some() {
                 return Err(sealed::credential(&path));
             }
-            return Ok(header(text).map_err(|_| sealed::malformed(&path))?.0);
+            return Ok(head::read(text));
         }
-        Ok(self.skill_header(root)?.0)
-    }
-
-    /// `name` and `description` of a plain package's `SKILL.md`; both are required.
-    pub fn skill_header(&self, root: &str) -> Result<(String, String)> {
-        header(&self.text(&format!("{root}/SKILL.md"))?)
+        Ok(head::read(&self.text(&format!("{root}/SKILL.md"))?))
     }
 }
 
@@ -795,35 +796,6 @@ fn package_files<'a>(path: &str, clear: &'a Clear) -> Result<&'a Skill> {
         Clear::Skill(files) => Ok(files),
         Clear::Note(_) => Err(sealed::malformed(path)),
     }
-}
-
-/// `name` and `description` in the frontmatter of a `SKILL.md`.
-fn header(text: &str) -> Result<(String, String)> {
-    let mut lines = text.lines();
-    let malformed = || Code::InvalidFormat.err("invalid SKILL.md frontmatter");
-    if lines.next() != Some("---") {
-        return Err(malformed());
-    }
-    let mut header = String::new();
-    for line in lines {
-        if line == "---" {
-            let fields: serde_yaml::Mapping =
-                serde_yaml::from_str(&header).map_err(|_| malformed())?;
-            let field = |key: &str| {
-                fields
-                    .get(key)
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(malformed)
-            };
-            let description = field("description")?;
-            return Ok((field("name")?, description));
-        }
-        header.push_str(line);
-        header.push('\n');
-    }
-    Err(malformed())
 }
 
 fn decode_digest(hex: &str) -> Result<[u8; 32]> {

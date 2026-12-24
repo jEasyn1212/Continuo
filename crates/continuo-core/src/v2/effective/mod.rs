@@ -20,10 +20,12 @@
 //! commands and merge drivers) and the reader inventory used before freezing.
 pub mod exec;
 pub mod held;
+pub mod standing;
 pub mod status;
 
 use crate::{
     v2::{
+        adapter::onlookers::Told,
         contract::{
             digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
             NodeState, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
@@ -36,7 +38,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -90,6 +92,16 @@ impl Item {
             _ => {}
         }
         digest_json(&plain)
+    }
+
+    /// The file or directory of the library a note or a skill is, relative to its root.
+    pub fn file(&self) -> Option<String> {
+        match self {
+            Item::Always(n) => Some(format!("notes/{}.md", n.id)),
+            Item::OnDemand(n) => Some(format!("notes/{}.md", n.id)),
+            Item::Skill(s) => Some(s.root.clone()),
+            Item::Mcp(_) => None,
+        }
     }
 
     /// Backed by a file or directory of the active worktree (read through a path).
@@ -344,6 +356,13 @@ pub struct Held {
     pub unreachable: Option<status::Unreachable>,
 }
 
+impl Held {
+    /// The library's version of this skill cannot be read ([`Reason::Unreadable`]).
+    pub fn unreadable(&self) -> bool {
+        self.reasons.contains(&Reason::Unreadable)
+    }
+}
+
 /// An entry undone on this machine: it stays at the restored version until it is unpinned,
 /// and any newer candidate asks first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,10 +453,16 @@ pub struct Ledger {
     #[serde(default)]
     pub landings: BTreeMap<String, Landing>,
     /// Landings the person applied or took over on this machine, and where: only these are
-    /// written by a round. An import records a landing above before anyone does, so this is its
-    /// own record. `None` in a ledger from before it was kept ([`Self::starts`]).
+    /// written without them ([`standing`]). An import records a landing above before anyone does,
+    /// so this is its own record. It is missing only from a ledger older than the record, which
+    /// [`Self::parse`] completes once: the next write of the ledger keeps the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<BTreeMap<String, Instance>>,
+    /// Takeovers given back whose landing the person had written again since: target → batch.
+    /// The takeover state says what was given back ([`standing::Standing::of`] reads both). The
+    /// end of it is kept here, so it is written, and rolled back, with the apply that ended it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resumed: BTreeMap<String, String>,
     /// Hashes only. Maps an approved symbolic MCP operation to its exact
     /// materialized fragment. This is evidence of installation, never authority
     /// to release a value. C3 still requires a fresh destination grant.
@@ -453,6 +478,10 @@ pub struct Ledger {
     /// entries (`drift::left`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Landing>,
+    /// Agents that read through a link of their own what is written for another one, as the
+    /// person was told and went on (`adapter::onlookers`). Only what is new is asked about.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub told: BTreeSet<Told>,
 }
 
 /// The ledger as loaded, with the node it was read from (the writer's `before`).
@@ -475,17 +504,25 @@ impl Ledger {
     /// Read and verify against the newest writer receipt for the ledger path.
     pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
         let path = ledger_path(paths);
-        let node = read_private(&path)?;
+        let mut node = read_private(&path)?;
         let latest = writer
             .receipts()?
             .into_iter()
             .rev()
             .find_map(|r| r.entries.into_iter().find(|e| e.path == path));
-        let actual = node.as_ref().map(NodeState::sha256);
-        match &latest {
-            Some(entry) if entry.after == actual => {}
-            None if node.is_none() => {}
-            _ => return Err(untrusted()),
+        let trusted = |node: &Option<NodeState>| {
+            let actual = node.as_ref().map(NodeState::sha256);
+            latest
+                .as_ref()
+                .map_or(actual.is_none(), |e| e.after == actual)
+        };
+        if !trusted(&node) {
+            // An interrupted transaction got as far as the ledger: until it is finished, the
+            // one before is in force.
+            node = writer.before_interruption(&path)?.ok_or_else(untrusted)?;
+            if !trusted(&node) {
+                return Err(untrusted());
+            }
         }
         let ledger = Self::parse(&node)?;
         Ok(Loaded { ledger, node })
@@ -503,11 +540,25 @@ impl Ledger {
                         .err("the effective ledger has an unknown format; upgrade Continuo"));
                 }
                 ledger.share_skills();
+                // Before the record existed only an apply, a takeover or a round put approved
+                // entries in a landing.
+                if ledger.started.is_none() {
+                    let written = (ledger.landings.iter())
+                        .filter(|(_, l)| !items(&l.target).is_empty())
+                        .map(|(id, l)| (id.clone(), l.instance.clone()));
+                    ledger.started = Some(written.collect());
+                    let closed: Vec<String> = (ledger.landings.iter())
+                        .filter(|(id, l)| !ledger.started(id, &l.instance))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    closed.iter().for_each(|id| ledger.close(id));
+                }
                 ledger
             }
             Some(_) => return Err(untrusted()),
             None => Ledger {
                 format: FORMAT,
+                started: Some(BTreeMap::new()),
                 ..Ledger::default()
             },
         })
@@ -557,34 +608,11 @@ impl Ledger {
         })
     }
 
-    /// See `started`. An older ledger tells them by their approved entries: only an apply, a
-    /// takeover or a round put any there.
-    pub fn starts(&self) -> BTreeMap<String, Instance> {
-        self.started.clone().unwrap_or_else(|| {
-            let written = self
-                .landings
-                .iter()
-                .filter(|(_, l)| !items(&l.target).is_empty());
-            written
-                .map(|(id, l)| (id.clone(), l.instance.clone()))
-                .collect()
-        })
-    }
-
     /// Whether the person has the landing `target` at `instance` written on this machine. The
     /// same place under another name in the layout counts.
     pub fn started(&self, target: &str, instance: &Instance) -> bool {
-        self.starts()
-            .iter()
-            .any(|(id, at)| id == target || same_place(at, instance))
-    }
-
-    /// The person applied or took over the landing `target`. Part of the ledger write that goes
-    /// with it, so it holds exactly when that succeeded.
-    pub fn start(&mut self, target: &str, instance: &Instance) {
-        let mut starts = self.starts();
-        starts.insert(target.to_owned(), instance.clone());
-        self.started = Some(starts);
+        let mut starts = self.started.iter().flatten();
+        starts.any(|(id, at)| id == target || same_place(at, instance))
     }
 
     pub fn held(&self, key: &EntryKey) -> Option<&Held> {
@@ -610,14 +638,15 @@ impl Ledger {
     }
 
     /// Entries of `target` that wait for a decision on this machine or that it undid: C4
-    /// keeps them at their approved version, and nothing else may overwrite them.
+    /// keeps them at their approved version, and nothing else may overwrite them. One that does
+    /// both is named once.
     pub fn waiting(&self, target: Option<&str>) -> Vec<String> {
-        self.held
-            .iter()
-            .map(|h| &h.key)
-            .chain(self.pins.iter().map(|p| &p.key))
+        let held = self.held.iter().map(|h| &h.key);
+        let mut seen = BTreeSet::new();
+        held.chain(self.pins.iter().map(|p| &p.key))
             .filter(|k| target.is_none_or(|t| k.target == t))
             .map(|k| k.to_string())
+            .filter(|k| seen.insert(k.clone()))
             .collect()
     }
 
