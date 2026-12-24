@@ -684,9 +684,20 @@ pub(super) fn undo_commit(
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
     let Undo(p) = downcast(prepared)?;
-    with_engine(ctx.env, &tx.lock, |e| {
+    let staging = trusted_staging(ctx.env, &active(ctx.env)?.state);
+    let head = staging.head()?;
+    let mut out = with_engine(ctx.env, &tx.lock, |e| {
         Ok(serde_json::to_value(e.commit(p, confirmation.as_ref())?)?)
-    })
+    })?;
+    // The library has a commit more: it is live here like any other edit of the library, or
+    // nothing could be read until the next sync.
+    if let Some(now) = staging.head()?.filter(|now| Some(now) != head.as_ref()) {
+        out["apply"] = match round(ctx.env, &tx.lock, &now, None) {
+            Ok(report) => report,
+            Err(e) => json!({"error": e}),
+        };
+    }
+    Ok(out)
 }
 
 /// Who wrote a writer receipt through a switch.

@@ -664,7 +664,8 @@ fn a_rendered_file_this_machine_cannot_read_back_is_never_written() {
     // Original kept outside plus the block around the same text: twice the note, plus markers.
     let overhead = fs::metadata(lab.claude_md()).unwrap().len() as usize - 2 * small;
     assert_eq!(lab.ok("local.apply", json!({}))["writes"], 0);
-    assert_eq!(lab.ok("local.rollback", json!({}))["writes"], 1);
+    let rolled = lab.confirmed("local.rollback", json!({})).unwrap();
+    assert_eq!(rolled["writes"], 1);
     assert_eq!(fs::read(lab.claude_md()).unwrap(), sized(small));
 
     // The smallest note whose first apply would produce a file over the read limit (the
@@ -1019,10 +1020,8 @@ fn a_named_receipt_must_belong_to_the_named_target() {
         "not_found",
     );
     assert_eq!(fs::read(lab.claude_md()).unwrap(), written);
-    let rolled = lab.ok(
-        "local.rollback",
-        json!({"target": "claude-code", "receipt": receipt}),
-    );
+    let ask = json!({"target": "claude-code", "receipt": receipt});
+    let rolled = lab.confirmed("local.rollback", ask).unwrap();
     assert_eq!(rolled["reverted"], receipt);
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
 }

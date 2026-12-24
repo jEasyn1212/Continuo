@@ -36,6 +36,7 @@ export interface Applied {
 /** `local.receipts`: the newest first, only those that can still be rolled back. */
 export interface Receipt {
   id: string;
+  /** Whose apply it was. One listed for another landing wrote a file that one reads too. */
   targets: string[];
   files: { path: string; change: FileSummary["change"] }[];
   /** `round`: written after a sync; `takeover`: undone as a whole batch only. */
@@ -46,6 +47,8 @@ export interface Receipt {
 /** `local.rollback_preview`. `binding` is the `plan` of `local.rollback`. */
 export interface RollbackPreview {
   receipt: string;
+  /** The landings whose apply it takes back. */
+  targets?: string[];
   binding: string;
   effects: Effect[];
   files: FileSummary[];

@@ -68,6 +68,29 @@ impl Want {
     }
 }
 
+/// Whether `planned` is on record at its place for `target` at the same version, and still there
+/// as recorded: what may only be led elsewhere, never written anew.
+pub fn stands(
+    planned: &PlanOp,
+    target: &str,
+    owned: &Ownership,
+    view: &MaterializeView<'_>,
+) -> Result<bool> {
+    let (op, recorded) = (&planned.op, owned.get(planned.op.path()));
+    let whole = matches!(op, FileOp::Dir { .. });
+    let now = match whole {
+        true => None,
+        false => transforms::fragment_sha256(op, view.current(op)?.as_ref())?,
+    };
+    Ok(recorded.into_iter().flatten().any(|f| {
+        f.locator == op.locator()
+            && f.sha256.is_some()
+            && f.readers.iter().any(|r| r == target)
+            && versions(&f.sources) == versions(&planned.sources)
+            && (whole || f.sha256 == now)
+    }))
+}
+
 pub fn wants(plan: &Plan) -> Result<BTreeMap<Place, Want>> {
     let paths = PhysicalPaths::from_fs();
     let mut out = BTreeMap::new();

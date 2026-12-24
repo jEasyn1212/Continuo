@@ -691,6 +691,32 @@ test("Rolling back is previewed and bound to that preview", async () => {
   ]);
 });
 
+test("Whose apply goes back is said, when another landing wrote the shared file", async () => {
+  const receipt = {
+    id: "r-3",
+    targets: ["codex"],
+    files: [{ path: "a", change: "modify" }],
+    kind: "apply",
+    latest: true,
+  };
+  answers["local.receipts"] = () => ok({ receipts: [receipt] });
+  answers["local.rollback_preview"] = () =>
+    ok({
+      receipt: "r-3",
+      targets: ["codex"],
+      binding: "b1",
+      effects: [],
+      files: [file("a.md", "@@ -1 +1 @@\n-new\n+old")],
+    });
+  await open();
+  const history = await region_("回滚");
+  expect(history.textContent).toContain("写的是 codex");
+  expect(history.textContent).not.toContain("同时写了");
+  await click("预览退回", history);
+  const shown = await region_("退回预览");
+  expect(shown.textContent).toContain("退的是写到 codex 的那一次");
+});
+
 test("A hand edit is shown first, settled only by a choice, and its receipt tells the rest", async () => {
   status.targets = [
     {

@@ -2,7 +2,8 @@
 //! operation that writes is tried against one of each; a new one has to be added to `tries`.
 use super::*;
 use continuo_core::v2::{
-    contract::{catalog::catalog, plan::Fragment, Changeset, FileChange, NodeState},
+    contract::{catalog::catalog, plan::Fragment, Changeset, FileChange, NodeState, TxLock},
+    effective::Ledger,
     writer::Writer,
 };
 
@@ -409,7 +410,7 @@ impl House {
 }
 
 /// Applying a landing that was given back ends that; rolling the apply back brings it back, in
-/// one write with the files, also when a round came in between.
+/// one write with the files, also when a round came in between. Nobody does it alone.
 #[test]
 fn rolling_back_the_apply_that_ended_a_give_back_gives_it_back_again() {
     let house = House::texts();
@@ -427,7 +428,13 @@ fn rolling_back_the_apply_that_ended_a_give_back_gives_it_back_again() {
         } else {
             house.pushed_by_another("notes/hermes-soul.md", "Second soul.\n");
         }
-        house.ok("local.rollback", json!({"receipt": receipt}));
+        let ask = json!({"receipt": receipt});
+        for caller in alone() {
+            let e = house.service.call(&caller, "local.rollback", ask.clone());
+            assert_eq!(e.unwrap_err().code, "needs_local_confirmation");
+        }
+        assert_eq!(house.hermes(), "open", "{between}");
+        house.ok("local.rollback", ask);
         assert_eq!(house.hermes(), "given back", "{between}");
         assert_eq!(house.read(SOUL), was, "{between}");
         house.follows();
@@ -530,4 +537,126 @@ fn undoing_everything_in_a_landing_leaves_it_open() {
     house.ok("sync.unpin", json!({"item": "hermes:always:hermes-soul"}));
     house.accept_all();
     assert_eq!(house.times(SOUL, "Soul."), written);
+}
+
+const DESK: &str = "paper/cc/CLAUDE.md";
+
+/// Everything taken over, and one apply of Claude Code after a round had written its new text
+/// already: only the commits on record change with it. Returns the batch and that receipt.
+fn applied_in_place() -> (House, Value, String) {
+    let house = super::given_back::furnished();
+    let batch = house.take_over();
+    house.pushed_by_another("notes/claude-code-instructions.md", "Second rules.\n");
+    house.ok("sync.run", json!({}));
+    assert_eq!(house.times(DESK, "Second rules."), 1);
+    let done = house.ok("local.apply", json!({"target": "claude-code"}));
+    assert_eq!(done["writes"], 0, "{done:#}");
+    let receipt = done["receipt"].as_str();
+    let receipt = receipt.unwrap_or_else(|| panic!("{done:#}")).to_owned();
+    (house, batch, receipt)
+}
+
+impl House {
+    fn writer(&self) -> (Writer, ServiceEnv) {
+        let env = ServiceEnv::new(self.home.clone(), LegacyDirs::new(&self.home, None)).unwrap();
+        (Writer::new(env.paths()), env)
+    }
+
+    fn listed(&self, receipt: &str) -> bool {
+        let all = self.ok("local.receipts", json!({}));
+        let mut all = all["receipts"].as_array().unwrap().iter();
+        all.any(|r| r["id"] == receipt)
+    }
+}
+
+/// Taking back an apply that changed no file changes what the next round writes by: nobody does
+/// it alone, and once the landing was given back nobody does it at all.
+#[test]
+fn an_apply_that_changed_no_file_is_not_taken_back_without_asking() {
+    let (house, batch, receipt) = applied_in_place();
+    let named = json!({"receipt": receipt});
+    let any = json!({"target": "claude-code"});
+    let ledger = || fs::read(Ledger::path(house.writer().1.paths())).unwrap();
+    let before = (everything(&house), ledger());
+    assert!(house.listed(&receipt));
+    for caller in alone() {
+        for ask in [&named, &any] {
+            let e = house.service.call(&caller, "local.rollback", ask.clone());
+            assert_eq!(e.unwrap_err().code, "needs_local_confirmation");
+        }
+    }
+    assert_eq!((everything(&house), ledger()), before);
+
+    house.give_back(&batch);
+    let before = (everything(&house), ledger());
+    assert!(!house.listed(&receipt));
+    let person = Caller::background(Policy::FULL);
+    for ask in [&named, &any] {
+        for caller in alone().iter().chain([&person]) {
+            let e = house.service.call(caller, "local.rollback", ask.clone());
+            let e = e.unwrap_err();
+            assert_eq!(e.code, "blocked", "{e}");
+            assert_eq!(e.details.unwrap()["reason"], "given_back");
+        }
+        let e = house.call("local.rollback", ask.clone()).unwrap_err();
+        assert_eq!(e.details.unwrap()["reason"], "given_back", "{ask}");
+        let e = house.call("local.rollback_preview", ask.clone());
+        assert_eq!(e.unwrap_err().details.unwrap()["reason"], "given_back");
+    }
+    assert_eq!((everything(&house), ledger()), before);
+    house.pushed_by_another("notes/claude-code-instructions.md", "Third rules.\n");
+    house.follows();
+    assert_eq!(everything(&house), before.0);
+}
+
+/// An earlier version did: the ledger has the landing again although it was given back. A round
+/// passes over it, and it is written again once the person takes it over.
+#[test]
+fn a_record_that_came_back_after_a_give_back_stops_no_round() {
+    let (house, batch, receipt) = applied_in_place();
+    house.ok("local.apply", json!({"target": "hermes"}));
+    house.give_back(&batch);
+    let given_back = everything(&house);
+    let (writer, env) = house.writer();
+    let path = Ledger::path(env.paths());
+    let loaded = Ledger::load(env.paths(), &writer).unwrap();
+    let was = Ledger::parse(&writer.backed_up(&receipt, &path).unwrap()).unwrap();
+    let mut next = loaded.ledger.clone();
+    let record = was.landings["claude-code"].clone();
+    let empty = next.landings.insert("claude-code".into(), record.clone());
+    assert_ne!(empty, Some(record));
+    let mut set = writer
+        .rollback_plan_except(&receipt, &|p| p == path)
+        .unwrap();
+    set.changes
+        .push(next.change(env.paths(), &loaded.node).unwrap());
+    // The service refuses to write this now, whoever asks.
+    let e = writer.apply(&env.lock().unwrap(), &set).unwrap_err();
+    assert_eq!(e.details.unwrap()["reason"], "given_back");
+    {
+        let lock = TxLock::acquire(env.guard(), env.paths()).unwrap();
+        writer.apply(&lock, &set).unwrap();
+    }
+    assert_eq!(
+        house.standings()[0],
+        ("claude-code".to_owned(), "given back")
+    );
+
+    // Two rounds, with and without something new, by nobody.
+    for text in [None, Some("Third rules.\n"), None] {
+        if let Some(text) = text {
+            house.pushed_by_another("notes/claude-code-instructions.md", text);
+        }
+        for caller in alone() {
+            let round = house.service.call(&caller, "sync.run", json!({})).unwrap();
+            assert_eq!(round["apply"]["error"], Value::Null, "{round:#}");
+            assert_eq!(round["head"], round["apply"]["checkout"]);
+        }
+        assert_eq!(everything(&house), given_back);
+    }
+    assert_eq!(house.ok("sync.status", json!({}))["failure"], Value::Null);
+    house.take_over();
+    assert_eq!(house.times(DESK, "Third rules."), 1);
+    house.write_note("claude-code-instructions", "Last rules.\n");
+    assert_eq!(house.times(DESK, "Last rules."), 1);
 }

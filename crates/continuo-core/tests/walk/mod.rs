@@ -1,7 +1,7 @@
 //! Random sequences of everything that moves a landing between the states of
 //! docs/m1-interfaces.md §12.34: Codex and one of its profiles, which share a file, and Hermes.
-//! After each step no landing was written that the person did not have written, a round always
-//! gets through, and whatever a refusal or a status says to do next leads out.
+//! After each step no landing was written that the person did not have written, a round nobody
+//! watches would get through, and whatever a refusal or a status says to do next leads out.
 //!
 //! The seeds are fixed. `CONTINUO_WALK=<seed>[,<seed>…]` walks others, `CONTINUO_WALK_STEPS`
 //! longer ones; a failure prints the steps that led to it.
@@ -27,6 +27,8 @@ struct Walk {
     open: BTreeSet<String>,
     /// What each apply opened.
     opened: Vec<(Value, String)>,
+    /// Every apply that left a receipt, whatever became of its landing.
+    applied: Vec<Value>,
     batches: Vec<Value>,
     texts: usize,
 }
@@ -58,6 +60,9 @@ fn strings(v: &Value) -> Vec<String> {
 impl Walk {
     fn new(seed: u64) -> Self {
         let house = House::new();
+        // Installed and not in the layout, it would keep every takeover from being ready.
+        let claude = ".local/lib/node_modules/@anthropic-ai";
+        fs::remove_dir_all(house.home.join(claude)).unwrap();
         house.put("paper/cx/AGENTS.md", "Codex rules.\n");
         house.put("paper/cx/work.config.toml", "model = \"paper-1\"\n");
         house.put("paper/cx/skills/fold/SKILL.md", FOLD);
@@ -77,11 +82,15 @@ impl Walk {
             steps: Vec::new(),
             open: BTreeSet::new(),
             opened: Vec::new(),
+            applied: Vec::new(),
             batches: Vec::new(),
             texts: 0,
         };
         let layout = walk.house.at_main(LAYOUT).unwrap();
         walk.push_light(&layout);
+        walk.round();
+        let plan = walk.house.ok("local.takeover_preview", json!({}));
+        assert_eq!(plan["ready"], true, "{plan:#}");
         walk
     }
 
@@ -153,6 +162,25 @@ impl Walk {
         assert_eq!(status["failure"], Value::Null, "{status:#}");
     }
 
+    /// The next round, whatever this step left, gets through as well. Everything is put back
+    /// afterwards, so that a walk still meets the states a round would have cleared. The
+    /// directories stay the same ones: the approved remote is known by its own.
+    fn next_round(&mut self) {
+        let home = self.house.home.clone();
+        let saved = home.with_extension("saved");
+        let copy = |from: &Path, to: &Path| {
+            let from = format!("{}/", from.display());
+            let mut rsync = std::process::Command::new("rsync");
+            let rsync = rsync.args(["-aI", "--delete", &from]).arg(to);
+            assert!(rsync.status().unwrap().success());
+        };
+        copy(&home, &saved);
+        self.log("  and a round");
+        self.round();
+        self.steps.pop();
+        copy(&saved, &home);
+    }
+
     fn rows(&self, list: &str) -> Vec<Value> {
         let held = self.house.ok("sync.held", json!({}));
         held[list].as_array().unwrap().clone()
@@ -214,6 +242,9 @@ impl Walk {
         for _ in 0..6 {
             let e = match self.house.call("local.apply", json!({"target": target})) {
                 Ok(done) => {
+                    if !done["receipt"].is_null() {
+                        self.applied.push(done["receipt"].clone());
+                    }
                     if self.open.insert(target.to_owned()) {
                         self.opened
                             .push((done["receipt"].clone(), target.to_owned()));
@@ -228,7 +259,12 @@ impl Walk {
             if details["beside"].is_array() {
                 self.follow(&details["beside"]);
             } else if details["items"].is_array() {
+                let kept = details["next"].as_str().unwrap().contains("sync.unpin");
                 for item in strings(&details["items"]) {
+                    if kept {
+                        self.log(format!("  follow again {item}"));
+                        self.house.ok("sync.unpin", json!({"item": item}));
+                    }
                     self.accept_listed(&[item]);
                 }
             } else {
@@ -240,14 +276,15 @@ impl Walk {
 
     /// Hermes left the layout and nothing of it is here any more: nobody has it written.
     fn left(&mut self) {
-        if !self.targets().contains(&"hermes".to_owned())
-            && !self
-                .house
-                .read("paper/hm/SOUL.md")
-                .contains("continuo:start")
-        {
+        if !self.targets().contains(&"hermes".to_owned()) && !self.managed() {
             self.open.remove("hermes");
         }
+    }
+
+    /// Something of Continuo's is in the file of Hermes.
+    fn managed(&self) -> bool {
+        let soul = self.house.read("paper/hm/SOUL.md");
+        soul.contains("continuo:start")
     }
 
     /// The landings of the layout in use here.
@@ -282,10 +319,64 @@ impl Walk {
         format!("Text {}.\n{more}", self.texts)
     }
 
+    /// Rolls back like nobody would and then like the person does. What no person confirmed
+    /// starts and ends nothing.
+    fn roll_back(&mut self, ask: Value) {
+        self.log(format!("roll back {ask}"));
+        let alone = Caller::background(Policy::FULL);
+        let done = self
+            .house
+            .service
+            .call(&alone, "local.rollback", ask.clone());
+        let done = match done {
+            Ok(done) => {
+                let opened = self.opened.iter().any(|(r, _)| *r == done["reverted"]);
+                assert!(!opened, "nobody was asked: {done}");
+                done
+            }
+            Err(e) => {
+                self.log(format!("  alone: {e}"));
+                let codes = ["blocked", "not_found", "external_change"];
+                match self.may("local.rollback", ask, &codes) {
+                    Some(done) => done,
+                    None => return,
+                }
+            }
+        };
+        self.log(format!("  {done}"));
+        let opened = std::mem::take(&mut self.opened);
+        let (back, rest) = opened
+            .into_iter()
+            .partition(|(r, _)| *r == done["reverted"]);
+        self.opened = rest;
+        for (_, target) in back {
+            self.open.remove(&target);
+        }
+        self.left();
+    }
+
+    /// Gives the last batch back, and says whose it was.
+    fn give_back(&mut self) -> Vec<String> {
+        let Some(batch) = self.batches.pop() else {
+            return Vec::new();
+        };
+        self.log("give back");
+        let ask = json!({"batch": batch});
+        let Some(shown) = self.may("local.takeover_revert_preview", ask, &["blocked"]) else {
+            return Vec::new();
+        };
+        self.log(format!("  {shown}"));
+        let ask = json!({"batch": batch, "plan": shown["plan"]});
+        self.house.ok("local.takeover_revert", ask);
+        let back = strings(&shown["gives_back"]);
+        self.open.retain(|t| !back.contains(t));
+        back
+    }
+
     /// One random step, and whose files it may write although they were closed.
     fn step(&mut self) -> Vec<String> {
         let target = self.one(&ALL).unwrap();
-        match self.rng.gen_range(0..100) {
+        match self.rng.gen_range(0..110) {
             0..=15 => {
                 if !self.targets().contains(&target.to_owned()) {
                     return Vec::new();
@@ -332,31 +423,31 @@ impl Walk {
                         .call(&alone, "sync.undo_apply", ask.clone())
                     {
                         self.log(format!("  alone: {e}"));
-                        self.may("sync.undo_apply", ask, &["blocked", "undo_conflict"]);
+                        let mut codes = vec!["blocked", "undo_conflict"];
+                        if !record["undo"].is_null() {
+                            codes.push("already_exists");
+                        }
+                        let done = self.may("sync.undo_apply", ask, &codes);
+                        // Taking back that it left the layout has it written here again, which
+                        // the person was told and confirmed.
+                        if done.is_some() && !self.open.contains("hermes") && self.managed() {
+                            self.open.insert("hermes".into());
+                            return vec!["hermes".into()];
+                        }
                     }
                 }
             }
             55..=62 => {
                 let receipts = self.house.ok("local.receipts", json!({}));
                 let receipts = receipts["receipts"].as_array().unwrap().clone();
-                let ask = match self.one(&receipts) {
-                    Some(receipt) if self.chance(70) => json!({"receipt": receipt["id"]}),
+                let applied = self.applied.clone();
+                let ask = match (self.one(&receipts), self.one(&applied)) {
+                    (Some(receipt), _) if self.chance(60) => json!({"receipt": receipt["id"]}),
+                    // Also what is not offered any more.
+                    (_, Some(receipt)) if self.chance(50) => json!({"receipt": receipt}),
                     _ => json!({"target": target}),
                 };
-                self.log(format!("roll back {ask}"));
-                let codes = ["blocked", "not_found"];
-                if let Some(done) = self.may("local.rollback", ask, &codes) {
-                    self.log(format!("  {done}"));
-                    let opened = std::mem::take(&mut self.opened);
-                    let (back, rest) = opened
-                        .into_iter()
-                        .partition(|(r, _)| *r == done["reverted"]);
-                    self.opened = rest;
-                    for (_, target) in back {
-                        self.open.remove(&target);
-                    }
-                    self.left();
-                }
+                self.roll_back(ask);
             }
             63..=67 => {
                 let plan = self.house.ok("local.takeover_preview", json!({}));
@@ -371,22 +462,38 @@ impl Walk {
                     return targets;
                 }
             }
-            68..=73 => {
-                if let Some(batch) = self.batches.pop() {
-                    self.log("give back");
-                    let ask = json!({"batch": batch});
-                    let Some(shown) =
-                        self.may("local.takeover_revert_preview", ask, &["not_found"])
-                    else {
-                        return Vec::new();
-                    };
-                    self.log(format!("  {shown}"));
-                    let ask = json!({"batch": batch, "plan": shown["plan"]});
-                    self.house.ok("local.takeover_revert", ask);
-                    let back = strings(&shown["gives_back"]);
-                    self.open.retain(|t| !back.contains(t));
-                    return back;
+            68..=73 => return self.give_back(),
+            100.. => {
+                // A round wrote the text already, so the apply changes no file. Then the landing
+                // is given back, and somebody rolls the apply back.
+                if !self.targets().contains(&target.to_owned()) {
+                    return Vec::new();
                 }
+                self.texts += 1;
+                let text = format!("Text {}.\n", self.texts);
+                let id = match target {
+                    "hermes" => "hermes-soul",
+                    _ => "codex-instructions",
+                };
+                self.log(format!("push {id} {text:?}, sync, apply {target}"));
+                self.push(&format!("notes/{id}.md"), |_| text.clone());
+                self.round();
+                self.apply(target);
+                let mut may = vec![target.to_owned()];
+                if self.chance(75) {
+                    may.extend(self.give_back());
+                }
+                if self.chance(30) {
+                    self.log("  sync");
+                    self.round();
+                }
+                let applied = self.applied.last().cloned();
+                let ask = match applied {
+                    Some(receipt) if self.chance(50) => json!({"receipt": receipt}),
+                    _ => json!({"target": target}),
+                };
+                self.roll_back(ask);
+                return may;
             }
             74..=77 => {
                 let layout = self.one(&["default", "light"]).unwrap();
@@ -435,6 +542,7 @@ impl Walk {
     fn walk(&mut self, steps: usize) {
         for _ in 0..steps {
             let (before, was) = (self.files(), self.open.clone());
+            let said = self.steps.len();
             let may = self.step();
             let after = self.files();
             for path in before.keys().chain(after.keys()) {
@@ -455,6 +563,11 @@ impl Walk {
             let here = self.targets();
             let expected = self.open.iter().filter(|t| here.contains(t)).cloned();
             assert_eq!(open, expected.collect::<BTreeSet<_>>());
+            // A step that was a round, or did nothing, says nothing new.
+            let did = &self.steps[said..];
+            if !did.is_empty() && did != ["sync"] {
+                self.next_round();
+            }
         }
     }
 
@@ -509,12 +622,16 @@ impl Walk {
     }
 }
 
-#[test]
-fn whatever_the_person_does_nothing_is_written_unasked_and_a_way_out_is_said() {
+fn walks(seed: u64) {
     let list = |name| std::env::var(name).ok();
+    // The seeds that were asked for, shared out among the tests.
     let seeds: Vec<u64> = match list("CONTINUO_WALK") {
-        Some(seeds) => seeds.split(',').map(|s| s.parse().unwrap()).collect(),
-        None => (1..=4).collect(),
+        Some(seeds) => {
+            let asked = seeds.split(',').map(|s| s.parse().unwrap());
+            let mine = asked.enumerate().filter(|(i, _)| *i as u64 % 4 == seed - 1);
+            mine.map(|(_, seed)| seed).collect()
+        }
+        None => vec![seed],
     };
     let steps = list("CONTINUO_WALK_STEPS").map_or(24, |n| n.parse().unwrap());
     for seed in seeds {
@@ -529,5 +646,28 @@ fn whatever_the_person_does_nothing_is_written_unasked_and_a_way_out_is_said() {
             start.elapsed(),
             walk.steps.join("\n  ")
         );
+    }
+}
+
+/// Whatever the person does, nothing is written unasked and a way out is said.
+mod nothing_is_written_unasked_and_a_way_out_is_said {
+    #[test]
+    fn walk_1() {
+        super::walks(1);
+    }
+
+    #[test]
+    fn walk_2() {
+        super::walks(2);
+    }
+
+    #[test]
+    fn walk_3() {
+        super::walks(3);
+    }
+
+    #[test]
+    fn walk_4() {
+        super::walks(4);
     }
 }

@@ -51,6 +51,10 @@ impl House {
         self.ok("sync.run", json!({}));
     }
 
+    fn with_extra(&self) {
+        self.sets(|set| set.replacen("always = [", "always = [\"extra\", ", 1));
+    }
+
     fn without_extra(&self) {
         self.sets(|set| set.replacen("\"extra\", ", "", 1));
     }
@@ -269,4 +273,23 @@ fn a_library_stuck_between_two_landings_gets_out() {
             house.agree();
         }
     }
+}
+
+/// A note neither of them has yet joins the text both read: accepted for one, it is accepted
+/// for both, or neither could ever be.
+#[test]
+fn a_note_new_to_both_is_accepted_for_both() {
+    let house = House::profiles();
+    house.agree();
+    house.without_extra();
+    house.decide(EXTRA, "accept");
+    assert_eq!(house.held(), Vec::<String>::new());
+    house.pushed_by_another("notes/extra.md", CHANGED);
+    house.with_extra();
+    assert_eq!(house.held(), [EXTRA, "codex/work:always:extra"]);
+    house.decide(EXTRA, "accept");
+    assert_eq!(house.held(), Vec::<String>::new());
+    assert_eq!(house.times(FILE, "Extra line."), 1);
+    assert_eq!(house.disagreeing(), []);
+    house.follows();
 }

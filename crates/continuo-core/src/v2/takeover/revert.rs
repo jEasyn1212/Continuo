@@ -620,7 +620,16 @@ impl Takeover<'_> {
             .batch(batch_id)
             .ok_or_else(|| Code::NotFound.err("takeover batch not found"))?;
         if !record.revertible() {
-            return Err(Code::Blocked.err("only an active takeover batch can be reverted"));
+            let (reason, why) = match record.status {
+                BatchStatus::Reverted => ("reverted", "这一批已经退回完了，不用再做什么"),
+                _ => (
+                    "rolled_back",
+                    "这次接管没有做成，文件都已经是接管以前的样子，没有要退回的",
+                ),
+            };
+            return Err(Code::Blocked
+                .err(why)
+                .details(serde_json::json!({"reason": reason})));
         }
         Ok(())
     }

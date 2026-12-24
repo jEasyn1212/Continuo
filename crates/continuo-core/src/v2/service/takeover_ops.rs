@@ -421,6 +421,19 @@ pub(super) fn revert_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     })
 }
 
+/// How the batch an interrupted write belongs to is finished: the files somebody changed since,
+/// each to `keep` or, when `restorable`, to `restore`, and the links to choose `copies` for.
+pub(super) fn way_out(env: &ServiceEnv, lock: &TxLock, batch: &str) -> Result<Value> {
+    let shown = with_takeover(env, lock, |t| t.preview_revert(batch, &[]))?;
+    Ok(json!({
+        "batch": batch,
+        "paths": shown.external_conflicts,
+        "restorable": shown.restorable,
+        "edited_copies": shown.edited_copies,
+        "next": "local.takeover_revert_preview for this batch, then local.takeover_revert",
+    }))
+}
+
 struct Batch {
     id: String,
     keep: Vec<PathBuf>,

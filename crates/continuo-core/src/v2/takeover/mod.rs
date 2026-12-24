@@ -73,6 +73,15 @@ use std::{
 };
 
 const REVERT_INCOMPLETE_LABEL: &str = "退回未完成";
+/// The same for a takeover that stopped halfway: it goes on with giving the batch back too.
+const TAKEOVER_INCOMPLETE_LABEL: &str = "接管未完成";
+
+fn label(kind: JournalKind) -> &'static str {
+    match kind {
+        JournalKind::Takeover => TAKEOVER_INCOMPLETE_LABEL,
+        JournalKind::Revert => REVERT_INCOMPLETE_LABEL,
+    }
+}
 
 /// Host-supplied inputs for takeover (mirroring C4 `sync::Hooks`).
 pub trait Hooks {
@@ -968,7 +977,7 @@ impl Takeover<'_> {
             .filter(|h| !h.unknown.is_empty())
             .map(|h| RevertIncomplete {
                 batch_id: journal.batch_id,
-                label: REVERT_INCOMPLETE_LABEL.into(),
+                label: label(journal.kind).into(),
                 reason: INTERRUPTED.into(),
                 paths: h.unknown,
                 recorded_at: journal.started_at,
@@ -985,9 +994,10 @@ impl Takeover<'_> {
 
         if let Recovery::Blocked { paths } = report.action {
             // Marked before, or the write of another operation: nothing of it is decided here.
-            let Some(batch_id) = state.pending.as_ref().map(|j| j.batch_id.clone()) else {
+            let Some(journal) = state.pending.take() else {
                 return Ok(None);
             };
+            let (batch_id, label) = (journal.batch_id, label(journal.kind));
             if let Some(backup) = store::load_backup(self.paths, &batch_id)? {
                 let at = store::backup_file(self.paths, &batch_id)?;
                 let status = BatchStatus::RevertIncomplete;
@@ -995,26 +1005,24 @@ impl Takeover<'_> {
             }
             state.background_paused = true;
             state.legacy_paused = true;
-            state.pending = None;
             state.revert_incomplete = Some(RevertIncomplete {
                 batch_id: batch_id.clone(),
-                label: REVERT_INCOMPLETE_LABEL.into(),
+                label: label.into(),
                 reason: INTERRUPTED.into(),
                 paths: paths.clone(),
                 recorded_at: self.now,
             });
             store::save_state(lock, &state)?;
-            sync_status.paused = Some(format!(
-                "{REVERT_INCOMPLETE_LABEL}：重启恢复遇外部改动，两边自动写入保持暂停"
-            ));
+            sync_status.paused = Some(format!("{label}：重启恢复遇外部改动，两边自动写入保持暂停"));
             sync_status.save(lock)?;
-            return Err(Code::ExternalChange
+            return Err(Code::JournalPending
                 .err(format!(
-                    "{REVERT_INCOMPLETE_LABEL}：恢复遇外部改动，已保护现场"
+                    "{label}：写到一半停下以后，有文件被别处改过。先什么都不动，用整批退回收尾"
                 ))
                 .details(serde_json::json!({
-                    "status": REVERT_INCOMPLETE_LABEL,
+                    "status": label,
                     "batch_id": batch_id,
+                    "next": "local.takeover_revert",
                     "paths": paths,
                     "background_paused": true,
                     "legacy_paused": true,

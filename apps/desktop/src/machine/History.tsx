@@ -88,6 +88,8 @@ export function Receipts({
     <ul className="rows">
       {receipts.map((receipt) => {
         const others = receipt.targets.filter((t) => t !== target && !removed);
+        // It wrote a file this landing reads, and is taken back as theirs.
+        const theirs = !!target && !receipt.targets.includes(target);
         const files = receipt.files.filter((f) => f.change !== "unchanged");
         return (
           <li key={receipt.id}>
@@ -102,7 +104,7 @@ export function Receipts({
                 {receipt.at !== undefined && `${time(receipt.at)} · `}
                 {files.length} 个文件
                 {others.length > 0 &&
-                  ` · 同时写了 ${others.map(title).join("、")}`}
+                  ` · ${theirs ? "写的是" : "同时写了"} ${others.map(title).join("、")}`}
               </small>
             </span>
             {receipt.kind === "takeover" ? (
@@ -156,6 +158,9 @@ function Rollback({
       {data && (
         <>
           <h3>退回以后，文件会变成这样</h3>
+          {!removed && !!data.targets?.length && (
+            <p>退的是写到 {data.targets.map(title).join("、")} 的那一次。</p>
+          )}
           <Files files={data.files} />
           {data.kept?.map(({ path, targets }) => (
             <p key={path}>

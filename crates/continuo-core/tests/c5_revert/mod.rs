@@ -181,6 +181,9 @@ impl Lab {
         assert!(state.revert_incomplete.is_none() && state.pending.is_none());
         assert!(state.active_batch.is_none() && !state.writer_switched);
         assert_eq!(self.given_back(), self.targets(batch));
+        // Asked once more, it says that this is done, not that the batch is the wrong one.
+        let again = self.preview(batch, &[]).unwrap_err();
+        assert_eq!(again.details.unwrap()["reason"], "reverted");
         assert!(state.catch_up, "the next round brings the worktree forward");
         assert!(!state.background_paused && !state.legacy_paused);
         assert!(state.writeback_alerts.is_empty() && state.paused_targets.is_empty());
@@ -383,7 +386,6 @@ fn an_unfinished_revert_is_finished_with_the_files_to_keep() {
 #[test]
 fn a_changed_file_goes_back_when_the_person_says_so() {
     let mut lab = Lab::new();
-    let before = lab.machine();
     let batch = lab.take_over();
     lab.incomplete(&batch);
     let stopped = lab.machine();
@@ -801,7 +803,11 @@ fn stopped_halfway(taking: bool) {
             // A sync that runs in between marks the batch and touches no file.
             if at % 3 == 0 {
                 let e = lab.with(|_| false, |t, lock| t.recover(lock)).unwrap_err();
-                assert!(Code::ExternalChange.is(&e), "{case}: {e}");
+                assert!(Code::JournalPending.is(&e), "{case}: {e}");
+                let details = e.details.clone().unwrap();
+                assert_eq!(details["next"], "local.takeover_revert", "{case}");
+                let status = ["退回未完成", "接管未完成"][usize::from(taking)];
+                assert_eq!(details["status"], status, "{case}");
                 assert_eq!(lab.machine().0, halfway.0, "{case}");
                 assert_eq!(lab.state().revert_incomplete.unwrap().batch_id, batch);
             }
