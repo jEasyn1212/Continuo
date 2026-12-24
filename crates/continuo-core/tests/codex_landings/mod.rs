@@ -10,6 +10,7 @@ mod halfway;
 mod heads;
 mod install;
 mod loads;
+mod names;
 mod returns;
 mod rollback;
 

@@ -13,7 +13,9 @@
 use super::{
     adapter_ops, effective_ops,
     file_view::{self, FileView, Unavailable},
-    leaving, native_ops,
+    leaving,
+    names::{LandingNames, Names},
+    native_ops,
     repo_ops::{downcast, settled_head, text},
     state::{active, check_commit_identity, trusted_staging, Active, RepoState},
     targets::{self, Resolved},
@@ -123,7 +125,7 @@ fn kind_name(kind: EntryKind) -> &'static str {
 }
 
 /// Who uses what: sets by entry, layouts by set, and skills by the skills that require them.
-struct Index {
+pub(super) struct Index {
     common: String,
     sets: BTreeMap<String, Set>,
     layouts: BTreeMap<String, Layout>,
@@ -131,7 +133,7 @@ struct Index {
 }
 
 impl Index {
-    fn new(view: &Reviewed<'_>) -> Result<Self> {
+    pub fn new(view: &Reviewed<'_>) -> Result<Self> {
         fn all<T: serde::de::DeserializeOwned>(
             view: &Reviewed<'_>,
             dir: &str,
@@ -242,7 +244,7 @@ impl Index {
 
 /// Title and description of an entry. An entry that cannot be read as text (ciphertext, a
 /// malformed header) is listed by its ID instead of failing the list.
-fn heading(
+pub(super) fn heading(
     view: &Reviewed<'_>,
     index: &Index,
     kind: EntryKind,
@@ -601,7 +603,12 @@ fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
 }
 
 /// Compare the landings of both sides entry by entry, with the effects of each move.
-pub(super) fn reached(before: Landings, after: Landings, read: Read<'_>) -> Result<Vec<Reached>> {
+pub(super) fn reached(
+    before: Landings,
+    after: Landings,
+    called: &LandingNames,
+    read: Read<'_>,
+) -> Result<Vec<Reached>> {
     let mut old: BTreeMap<String, Resolved> = before
         .ready
         .into_iter()
@@ -633,7 +640,7 @@ pub(super) fn reached(before: Landings, after: Landings, read: Read<'_>) -> Resu
             effects.push(
                 EffectKind::LayoutChange,
                 None,
-                format!("落点 {id} 是新增、移除或换了绑定"),
+                format!("落点「{}」是新增、移除或换了绑定", called.name(&id)),
             );
         }
         let mut moved = BTreeSet::new();
@@ -896,13 +903,22 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         let mut landed = landings(ctx, main.active, &view)?;
         refuse_broken(&before_edit, &landed)?;
         let mut titles = BTreeMap::new();
-        if impact {
-            for (view, side) in [(main.view, &before_edit), (&view, &landed)] {
-                if let Some(expansion) = &side.expansion {
-                    titles.extend(adapter_ops::titles(view, expansion));
-                }
+        for (view, side) in [(main.view, &before_edit), (&view, &landed)] {
+            if let Some(expansion) = &side.expansion {
+                titles.extend(adapter_ops::titles(view, expansion));
             }
         }
+        let called = LandingNames::of(titles.clone());
+        // What is deleted or renamed has its name in the library before, what is new after.
+        let index = Index::new(main.view)?;
+        let (named, renamed) = (
+            Names::of(main.view, &index),
+            Names::of(&view, &Index::new(&view)?),
+        );
+        let names = match before.is_some() {
+            true => &named,
+            false => &renamed,
+        };
         let unresolved = landed.unresolved(&titles);
         let expansion = landed.expansion.take();
         let hidden = sealing.as_ref().map(|_| format!("{}/{id}", kind.dir()));
@@ -918,7 +934,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             let users = landed.ready.iter().filter(uses);
             (s.notice, users.map(|r| r.target.id.clone()).collect(), open)
         });
-        let mut reached = reached(before_edit, landed, &mut read)?;
+        let mut reached = reached(before_edit, landed, &called, &mut read)?;
         let confidential = Confidential::load(main.staging).with(hidden.as_deref());
         for r in &mut reached {
             confidential.screen(&mut r.effects);
@@ -927,7 +943,8 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 effects.extend(Effects(r.effects.0.clone()));
             }
         }
-        let effects = effects.dedup();
+        let mut effects = effects.dedup();
+        names.say(&mut effects);
 
         // The files of the library this edit writes; it never writes an encrypted entry.
         let differ = Differ::new(ctx.env.home(), Confidential::default());
@@ -946,21 +963,23 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         if sealing.is_some() {
             files.iter_mut().for_each(FileView::conceal);
         }
+        let name = names.entry(kind, id);
         let mut summary = vec![match (action, &new_id) {
-            (Action::Encrypt, _) => format!("把{}「{id}」整份加密", kind.label()),
-            (Action::Write, _) if before.is_none() => format!("新建{}「{id}」", kind.label()),
-            (Action::Write, _) => format!("保存{}「{id}」的改动", kind.label()),
+            (Action::Encrypt, _) => format!("把{}「{name}」整份加密", kind.label()),
+            (Action::Write, _) if before.is_none() => format!("新建{}「{name}」", kind.label()),
+            (Action::Write, _) => format!("保存{}「{name}」的改动", kind.label()),
             (Action::Update, _)
                 if upstream
                     .iter()
                     .flat_map(|(pins, next)| pins.iter().zip(next))
                     .all(|(pin, next)| pin.commit == next.commit) =>
             {
-                format!("第三方技能「{id}」的版本不变，只改来源记录")
+                format!("第三方技能「{name}」的版本不变，只改来源记录")
             }
-            (Action::Update, _) => format!("把第三方技能「{id}」更新到来源里的新版本"),
+            (Action::Update, _) => format!("把第三方技能「{name}」更新到来源里的新版本"),
+            // This changes the ID, so both are said.
             (_, Some(to)) => format!("把{}「{id}」改名为「{to}」", kind.label()),
-            (_, None) => format!("从知识库删除{}「{id}」", kind.label()),
+            (_, None) => format!("从知识库删除{}「{name}」", kind.label()),
         }];
         let mut details = Vec::new();
         summary.extend(files.iter().map(|f| {
@@ -1009,7 +1028,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 ));
             }
             details.push(format!(
-                "「{id}」的来源提交从 {} 换成 {}",
+                "「{name}」的来源提交从 {} 换成 {}",
                 pins[0].commit, next[0].commit
             ));
             for c in next {
@@ -1019,20 +1038,15 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 }
             }
         }
-        let index = Index::new(main.view)?;
         let (sets, layouts) = (index.sets(kind, id), index.layouts(kind, id));
         if matches!(action, Action::Delete | Action::Rename) {
-            let named: Vec<String> = index
-                .sets(kind, id)
-                .iter()
-                .filter_map(|v| v["id"].as_str().map(str::to_owned))
-                .collect();
-            if !named.is_empty() {
-                summary.push(format!("这些组合在用它，会一起改：{}", named.join("、")));
+            let using = names.entries(EntryKind::Set, sets.iter().filter_map(|v| v["id"].as_str()));
+            if !using.is_empty() {
+                summary.push(format!("这些组合在用它，会一起改：{using}"));
             }
             if !layouts.is_empty() {
-                let layouts: Vec<&str> = layouts.iter().map(String::as_str).collect();
-                summary.push(format!("这些布局用到它：{}", layouts.join("、")));
+                let using = names.entries(EntryKind::Layout, layouts.iter().map(String::as_str));
+                summary.push(format!("这些布局用到它：{using}"));
             }
         }
         let touched: Vec<&str> = reached
@@ -1042,11 +1056,11 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             .collect();
         summary.push(match touched.is_empty() {
             true => "这台电脑上没有落点受影响".to_owned(),
-            false => format!("这台电脑上受影响的落点：{}", touched.join("、")),
+            false => format!("这台电脑上受影响的落点：{}", called.names(touched)),
         });
         if !unresolved.is_empty() {
-            let ids: Vec<&str> = unresolved.iter().map(|u| u.target.as_str()).collect();
-            summary.push(format!("暂时算不出影响的落点：{}", ids.join("、")));
+            let which = called.names(unresolved.iter().map(|u| u.target.as_str()));
+            summary.push(format!("暂时算不出影响的落点：{which}"));
         }
         let after = match &new_id {
             // Another ciphertext every time: nothing to compare with.
@@ -1070,6 +1084,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     selection: main.active.local.as_ref().map(|l| &l.selection),
                     expansion: expansion.as_ref(),
                     sealing: hidden.as_deref(),
+                    names,
                 };
                 rows(ctx, main, &edited, &reached, &titles, &mut read)?
             }
@@ -1152,6 +1167,7 @@ pub(super) struct Edited<'a> {
     pub expansion: Option<&'a Expansion>,
     /// An entry (`notes/<id>`) the edit encrypts: its text counts as encrypted here.
     pub sealing: Option<&'a str>,
+    pub names: &'a Names,
 }
 
 /// One row per landing of this machine that the edit reaches ([`Impact::row`]).
@@ -1194,7 +1210,7 @@ pub(super) fn rows(
     };
     let mut rows = Vec::new();
     for r in reached {
-        rows.extend(at.row(r, titles.get(&r.id), read)?);
+        rows.extend(at.row(r, titles.get(&r.id), edited.names, read)?);
     }
     Ok(rows)
 }
@@ -1277,7 +1293,13 @@ impl Impact<'_> {
 
     /// One landing: its entries that move, how a round would treat them, the budget and the
     /// native files. `None` when a round would do nothing there.
-    fn row(&self, r: &Reached, title: Option<&String>, read: Read<'_>) -> Result<Option<Value>> {
+    fn row(
+        &self,
+        r: &Reached,
+        title: Option<&String>,
+        names: &Names,
+        read: Read<'_>,
+    ) -> Result<Option<Value>> {
         let mut also = self.also(r, read)?;
         if !r.touched() && also.is_empty() {
             return Ok(None);
@@ -1349,6 +1371,8 @@ impl Impact<'_> {
                 (Vec::new(), Some(e))
             }
         };
+        let mut effects = effects.dedup();
+        names.say(&mut effects);
         let budget = |side: &Option<Resolved>| side.as_ref().map(|r| compose::budget(&r.target));
         let any = r.after.as_ref().or(r.before.as_ref()).map(|r| &r.target);
         let mut out = json!({
@@ -1359,7 +1383,7 @@ impl Impact<'_> {
             "items": r.moved.iter().map(|k| key(k).to_string()).collect::<Vec<_>>(),
             "class": class_of(&reasons),
             "reasons": reasons,
-            "effects": effects.dedup(),
+            "effects": effects,
             "budget": {"before": budget(&r.before), "after": budget(&r.after)},
             "files": files,
         });

@@ -7,8 +7,9 @@
 //! for `sync.decide` or `local.apply`, by the ordinary tiers.
 use super::{
     adapter_ops, effective_ops,
-    entry_ops::{self, landings_of, with_main, Edited, Unresolved},
+    entry_ops::{self, landings_of, with_main, Edited, Index, Unresolved},
     handlers::with_grant_host,
+    names::{LandingNames, Names},
     repo_ops::{downcast, text},
     state::{reviewed_head, write_private},
     targets::{self, Approved},
@@ -135,6 +136,7 @@ fn planned(ctx: &Ctx, params: &Value, impact: bool) -> Result<Plan> {
                 titles.extend(adapter_ops::titles(main.view, expansion));
             }
         }
+        let called = LandingNames::of(titles.clone());
         let unresolved = after.unresolved(&titles);
         // A landing this machine cannot render afterwards keeps its files and is not written
         // until it can: it is named with the reason, never shown as leaving.
@@ -147,9 +149,9 @@ fn planned(ctx: &Ctx, params: &Value, impact: bool) -> Result<Plan> {
         let expansion = after.expansion.take();
         let root = main.view.library().root();
         let mut read = |_, path: &str| Ok(fs::read(root.join(path)).ok());
-        let reached = entry_ops::reached(before, after, &mut read)?;
+        let reached = entry_ops::reached(before, after, &called, &mut read)?;
 
-        let summary = summary(&vars, &reached, &unresolved, &stops);
+        let summary = summary(&vars, &reached, &unresolved, &stops, &called);
         let mut effects = Effects::none();
         let changed = text != local.text;
         if changed {
@@ -174,12 +176,14 @@ fn planned(ctx: &Ctx, params: &Value, impact: bool) -> Result<Plan> {
         let rows = match impact {
             false => Vec::new(),
             true => {
+                let names = Names::of(main.view, &Index::new(main.view)?);
                 let edited = Edited {
                     view: main.view,
                     root,
                     selection: Some(&next),
                     expansion: expansion.as_ref(),
                     sealing: None,
+                    names: &names,
                 };
                 entry_ops::rows(ctx, main, &edited, &reached, &titles, &mut read)?
             }
@@ -205,7 +209,9 @@ fn summary(
     reached: &[entry_ops::Reached],
     unresolved: &[Unresolved],
     stops: &BTreeSet<String>,
+    called: &LandingNames,
 ) -> Vec<String> {
+    let at = |id: &str| format!("落点「{}」", called.name(id));
     let mut out = Vec::new();
     for (old, new) in vars {
         let name = &new.name;
@@ -229,10 +235,10 @@ fn summary(
         };
         match (home(&r.before), home(&r.after)) {
             (Some(from), Some(to)) if from != to => out.push(format!(
-                "落点 {} 改到 {to}；原来 {from} 里由 Continuo 写的内容，应用时会移除",
-                r.id
+                "{}改到 {to}；原来 {from} 里由 Continuo 写的内容，应用时会移除",
+                at(&r.id)
             )),
-            (None, Some(to)) => out.push(format!("落点 {} 可以写了，位置是 {to}", r.id)),
+            (None, Some(to)) => out.push(format!("{}可以写了，位置是 {to}", at(&r.id))),
             _ => {}
         }
         let mcp: Vec<&str> = r
@@ -243,8 +249,8 @@ fn summary(
             .collect();
         if !mcp.is_empty() {
             out.push(format!(
-                "落点 {} 里会变的 MCP 连接：{}",
-                r.id,
+                "{}里会变的 MCP 连接：{}",
+                at(&r.id),
                 mcp.join("、")
             ));
         }
@@ -254,16 +260,14 @@ fn summary(
             let name = d["variable"].as_str();
             name.or_else(|| d["status"]["missing"][0].as_str())
         });
+        let at = at(&u.target);
         out.push(match (stops.contains(&u.target), missing) {
             (true, Some(name)) => {
-                format!(
-                    "落点 {} 会停下，已有的文件先留着：变量「{name}」没有能用的值",
-                    u.target
-                )
+                format!("{at}会停下，已有的文件先留着：变量「{name}」没有能用的值")
             }
-            (true, None) => format!("落点 {} 会停下，已有的文件先留着：{}", u.target, u.message),
-            (false, Some(name)) => format!("落点 {} 还写不了：缺变量「{name}」", u.target),
-            (false, None) => format!("落点 {} 现在就写不了：{}", u.target, u.message),
+            (true, None) => format!("{at}会停下，已有的文件先留着：{}", u.message),
+            (false, Some(name)) => format!("{at}还写不了：缺变量「{name}」"),
+            (false, None) => format!("{at}现在就写不了：{}", u.message),
         });
     }
     if !touched && stops.is_empty() {

@@ -46,14 +46,19 @@ impl Line {
     }
 }
 
-/// What an effect says, with the entry and path when the words do not name them already.
+/// What an effect says, with the entry and path when the words do not name them already. What
+/// they quote is the entry, by its ID or by its name.
 pub(super) fn line(effect: &Effect) -> Line {
-    let at: Vec<&str> = [&effect.entry, &effect.path]
-        .into_iter()
-        .flatten()
-        .map(String::as_str)
-        .filter(|at| !effect.detail.contains(at))
-        .collect();
+    let quotes = effect.detail.contains('「');
+    let at: Vec<&str> = [
+        effect.entry.as_ref().filter(|_| !quotes),
+        effect.path.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(String::as_str)
+    .filter(|at| !effect.detail.contains(at))
+    .collect();
     let at = match at.is_empty() {
         true => String::new(),
         false => format!("（{}）", at.join("，")),

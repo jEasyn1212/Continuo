@@ -15,6 +15,7 @@ import {
   type ConfirmationRequest,
 } from "../api";
 import { OPERATIONS, terminalCommand, type Method } from "../operations";
+import { useNames } from "./agents";
 import { CopyLine } from "./CopyLine";
 import { effectName } from "./effects";
 import { describeError } from "./errors";
@@ -350,6 +351,7 @@ function Lines({
 }
 
 function EffectList({ effects }: { effects: ConfirmationRequest["effects"] }) {
+  const nameOf = useNames();
   return (
     <ul className="confirm-effects">
       {effects.map((effect, index) => (
@@ -358,7 +360,7 @@ function EffectList({ effects }: { effects: ConfirmationRequest["effects"] }) {
           <span>
             {effect.detail}
             {(effect.path || effect.entry) && (
-              <code>{effect.path ?? effect.entry}</code>
+              <code>{effect.path ?? nameOf(null, effect.entry!)}</code>
             )}
           </span>
         </li>

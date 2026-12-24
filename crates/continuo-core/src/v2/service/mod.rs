@@ -27,6 +27,7 @@ mod import_ops;
 mod installs;
 mod leaving;
 mod library_ops;
+mod names;
 mod native_ops;
 mod repo_ops;
 mod round_ops;
@@ -400,7 +401,7 @@ impl Service {
             lock: None,
             confirmed: None,
         };
-        match handler {
+        let result = match handler {
             Handler::Read(read) => read(&ctx, &params),
             Handler::LockedRead(read) => {
                 // Before a machine has a library there is nothing to read, and taking the lock
@@ -446,7 +447,12 @@ impl Service {
                     commit,
                 },
             ),
+        };
+        let mut answer = result?;
+        if caller.origin() != Origin::Background {
+            names::answered(env, &mut answer);
         }
+        Ok(answer)
     }
 }
 
@@ -492,7 +498,8 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         drop(lock);
         report
     });
-    let (effects, summary) = readable(env.home(), &prepared.effects, &prepared.summary);
+    let (mut effects, summary) = readable(env.home(), &prepared.effects, &prepared.summary);
+    names::asked(env, &mut effects);
     let confirmation: Option<Confirmation> = authorize_with(
         op.confirm,
         caller,

@@ -2,8 +2,10 @@
 //! Every read comes from the approved library (`targets::Approved`), never the worktree alone.
 use super::{
     effective_ops,
+    entry_ops::Index,
     handlers::with_grant_host,
     leaving,
+    names::{LandingNames, Names},
     repo_ops::{downcast, text},
     state::{local_toml, trusted_staging, write_private, RepoState},
     targets::{self, Approved},
@@ -13,6 +15,7 @@ use crate::{
     v2::{
         contract::{
             digest_json, error::Code, Confirmation, ConfirmationBinding, EffectKind, Effects,
+            EntryKind,
         },
         layout::single::{self, select_in_local, Selection},
         writer::Writer,
@@ -128,6 +131,18 @@ fn preview(ctx: &Ctx, approved: &Approved, to: &str) -> Result<single::SwitchPre
     )
 }
 
+/// What the library calls its layouts, and the landings of the one followed now and of `to`.
+fn names(ctx: &Ctx, approved: &Approved, to: &str) -> Result<(Names, LandingNames)> {
+    let view = approved.view()?;
+    let next = current(approved)?.with_layout(to)?;
+    let sides = [
+        approved.expansion(ctx.env, &view).ok(),
+        single::expand(&view, ctx.env.home(), &next, &targets::rules()).ok(),
+    ];
+    let called = LandingNames::among(sides.iter().flatten().map(|side| (&view, side)));
+    Ok((Names::of(&view, &Index::new(&view)?), called))
+}
+
 /// Targets added, kept and removed by following another layout, and the digest `select` binds.
 pub(super) fn preview_switch(ctx: &Ctx, params: &Value) -> Result<Value> {
     let approved = Approved::load(ctx.env)?;
@@ -164,15 +179,21 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if preview.digest != expected {
         return Err(Code::PlanChanged.err("the layout preview is stale; preview the switch again"));
     }
+    let (names, called) = names(ctx, &approved, to)?;
+    let layout = |id: &str| names.entry(EntryKind::Layout, id);
     let (text, change, first) = match local {
         Some(local) => (
             select_in_local(&local.text, to)?,
-            format!("这台电脑改用布局「{to}」，原来用「{}」", local.layout),
+            format!(
+                "这台电脑改用布局「{}」，原来用「{}」",
+                layout(to),
+                layout(&local.layout)
+            ),
             None,
         ),
         None => (
             local_toml(&approved.active.state, to)?,
-            format!("这台电脑开始用布局「{to}」，之前没有选过"),
+            format!("这台电脑开始用布局「{}」，之前没有选过", layout(to)),
             Some((approved.active.state.clone(), approved.head.clone())),
         ),
     };
@@ -186,7 +207,7 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut summary = vec![change];
     let mut row = |what: &str, ids: Vec<&str>| {
         if !ids.is_empty() {
-            summary.push(format!("{what}：{}", ids.join("、")));
+            summary.push(format!("{what}：{}", called.names(ids)));
         }
     };
     row(

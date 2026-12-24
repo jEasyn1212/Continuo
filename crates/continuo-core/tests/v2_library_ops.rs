@@ -687,7 +687,7 @@ fn deleting_and_renaming_follow_every_reference() {
         summary.contains("这些组合在用它，会一起改：common、work"),
         "{summary}"
     );
-    assert!(summary.contains("受影响的落点：claude-code"), "{summary}");
+    assert!(summary.contains("受影响的落点：Claude Code"), "{summary}");
     assert!(lab.at_main("sets/work.toml").contains("paper-rules"));
     lab.fail(
         "library.read",

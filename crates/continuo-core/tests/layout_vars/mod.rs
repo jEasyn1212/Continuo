@@ -146,7 +146,7 @@ fn a_new_value_moves_a_landing_and_changes_a_connection_only_when_decided() {
     assert!(desk["effects"].to_string().contains("mcp_connection"));
     assert!(summary
         .iter()
-        .any(|l| l == "落点 claude-code 里会变的 MCP 连接：press"));
+        .any(|l| l == "落点「Claude Code (claude-code)」里会变的 MCP 连接：press"));
     assert!(result["apply"]["held"]
         .to_string()
         .contains("mcp_connection"));
@@ -170,7 +170,9 @@ fn a_new_value_moves_a_landing_and_changes_a_connection_only_when_decided() {
         "{files}"
     );
     assert!(
-        summary.iter().any(|l| l.starts_with("落点 trip 改到 ")),
+        summary
+            .iter()
+            .any(|l| l.starts_with("落点「Claude Code (trip)」改到 ")),
         "{summary:?}"
     );
     let old = lab.home.join("away/.claude/CLAUDE.md");
@@ -191,7 +193,7 @@ fn a_new_value_moves_a_landing_and_changes_a_connection_only_when_decided() {
     assert!(
         summary
             .iter()
-            .any(|l| l.starts_with("落点 trip 会停下") && l.contains("「trip」")),
+            .any(|l| l.starts_with("落点「Claude Code (trip)」会停下") && l.contains("「trip」")),
         "{summary:?}"
     );
     assert!(!local(&lab).contains("trip"));

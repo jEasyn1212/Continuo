@@ -44,19 +44,19 @@ const KINDS: [Kind; 10] = [
         "a command in a note",
         EffectKind::DynamicCommand,
         "house",
-        "文字「house」里新增或改动的这一行可能会运行命令：!`paper-date`",
+        "文字「House rules」里新增或改动的这一行可能会运行命令：!`paper-date`",
     ),
     kind(
         "an import in a note",
         EffectKind::ExternalReference,
         "house",
-        "文字「house」里新增或改动的这一行可能会读入别的文件：@~/paper-extra.md",
+        "文字「House rules」里新增或改动的这一行可能会读入别的文件：@~/paper-extra.md",
     ),
     kind(
         "a command in a note read on demand",
         EffectKind::DynamicCommand,
         "steps",
-        "文字「steps」里新增或改动的这一行可能会运行命令：First !`paper-steps`.",
+        "文字「Steps」里新增或改动的这一行可能会运行命令：First !`paper-steps`.",
     ),
     kind(
         "a command in a skill",
@@ -181,7 +181,7 @@ fn says_all(door: &str, way: &str, effects: &[Effect]) {
             .collect()
     };
     let said: Vec<&str> = of("lines").iter().map(|e| e.detail.as_str()).collect();
-    assert_eq!(said, reads("文字「lines」"), "{way}, {door}");
+    assert_eq!(said, reads("文字「Lines」"), "{way}, {door}");
 
     let (listed, files): (Vec<&Effect>, Vec<&Effect>) = of("many")
         .into_iter()
@@ -655,7 +655,7 @@ fn what_the_person_had_comes_back_judged() {
     assert_eq!(details(&said).len(), said.len(), "{said:#?}");
     // Nothing says which note a line of the person belongs to.
     let had = KINDS.iter().filter(|k| k.entry != "steps");
-    let had = had.map(|k| k.says.replace("文字「house」", "文字「CLAUDE.md」"));
+    let had = had.map(|k| k.says.replace("文字「House rules」", "文字「CLAUDE.md」"));
     assert_eq!(details(&said), had.collect());
 }
 
