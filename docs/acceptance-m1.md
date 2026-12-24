@@ -1,6 +1,6 @@
 # M1 发布验收对照表
 
-对照的代码：起初是 `jEasyn1212/m1-ui` 4bf14ec，标了「已过」的行对照 `m1-ui` b81bb21、`m1-files-fixes` 1e089b0 加上本分支（2026-12-24）。退出项 ①–⑪ 的措辞以 `docs/proposals/core-model-v2.md` §12 的 M1 一行为准，失败矩阵和接管演练以 `docs/plan-m1.md` 为准。
+对照的代码：起初是 `jEasyn1212/m1-ui` 4bf14ec，标了「已过」的行对照 `m1-ui` b81bb21、`m1-files-fixes` c045c67 加上本分支（2026-12-24）。退出项 ①–⑪ 的措辞以 `docs/proposals/core-model-v2.md` §12 的 M1 一行为准，失败矩阵和接管演练以 `docs/plan-m1.md` 为准。
 
 ## 1. 怎么读这张表
 

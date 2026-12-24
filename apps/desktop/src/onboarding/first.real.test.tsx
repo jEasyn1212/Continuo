@@ -13,7 +13,7 @@ import {
 import { readFileSync } from "node:fs";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { Lab, mayConfirm } from "../common/lab.testing";
+import { Lab, ownerDouble } from "../common/lab.testing";
 import {
   answer,
   choose,
@@ -65,7 +65,8 @@ const confirmed = async (name: string | RegExp, hidden = false) => {
   await answer("去确认");
 };
 
-test.runIf(mayConfirm())(
+// Connecting the private repository is the device owner's to confirm.
+test.runIf(ownerDouble())(
   "What the first machine imports is restored on a second one",
   async () => {
     const [desk, travel] = [new Lab(), new Lab()];

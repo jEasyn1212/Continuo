@@ -17,7 +17,11 @@ fn looked_at(id: &'static str, pair: Pair, body: fn(&mut Case, &Pair)) {
         let (answers, mut refused) = look.end();
         assert!(answers > 20, "{answers}");
         // Somebody writes at that moment, or a write was cut short and nobody finished it yet.
-        refused.retain(|code| !["busy", "journal_pending"].contains(&code.as_str()));
+        refused.retain(|e| {
+            !["busy:", "journal_pending:"]
+                .iter()
+                .any(|c| e.starts_with(c))
+        });
         case.fact("what could not be read", json!([]), json!(refused));
     }
 }

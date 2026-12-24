@@ -392,8 +392,8 @@ impl Machine {
                 if !looking.load(Ordering::SeqCst) {
                     break;
                 }
-                // Before there is a library the App shows the wizard, not its pages.
-                if !window.env().paths().repo_state().exists() {
+                // Until there is a library and a layout the App shows the wizard, not its pages.
+                if !window.env().paths().local_toml().exists() {
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -413,7 +413,7 @@ impl Machine {
                         }
                         Err(e) => {
                             assert!(!format!("{e:?}").contains(TOKEN), "{page}");
-                            refused.insert(e.code);
+                            refused.insert(format!("{}: {page}: {e}", e.code));
                         }
                     }
                     let pause = match kept_out.swap(false, Ordering::SeqCst) {
