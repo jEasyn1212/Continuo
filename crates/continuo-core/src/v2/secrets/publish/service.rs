@@ -358,7 +358,7 @@ pub(crate) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             }
             destinations.extend(v.state.drafts.keys().map(|id| format!("secrets/{id}.age")));
             let ids = v.state.drafts.keys().cloned().collect();
-            summary.extend(released_again(v.env, ids));
+            summary.extend(released_again(v.env, Some(&ids)));
         }
         "recovery.create" => {
             summary.push(
@@ -366,6 +366,23 @@ pub(crate) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             );
         }
         _ => {}
+    }
+    if matches!(
+        method,
+        "device.approve" | "device.revoke" | "device.confirm_recipient" | "recovery.create"
+    ) {
+        summary.extend(released_again(v.env, None));
+    }
+    if method == "secret.forget" {
+        let users = v.connections_with(&head, &id)?;
+        if !users.is_empty() {
+            return Err(Code::Blocked
+                .err(format!(
+                    "还有连接要用密钥「{id}」：{}。先从这些连接里去掉它，或者删掉这些连接，再移除密钥",
+                    users.join("、")
+                ))
+                .details(json!({ "connections": users })));
+        }
     }
     if method.starts_with("secret.") && id == "recovery-key" {
         return Err(invalid());

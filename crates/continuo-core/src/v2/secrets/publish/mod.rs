@@ -11,6 +11,7 @@ use crate::{
             EffectKind, Effects, FileChange, NodeState, RepoBlob, RepoChangeset, RepoEntry,
             RepoFileChange, TxLock,
         },
+        effects::secret_ids,
         git::{
             control::Git,
             publish::{Drafts, RecipientReview, Staging},
@@ -321,6 +322,22 @@ impl<'a> Vault<'a> {
             return Ok(Manifest::default());
         };
         parse(&data)
+    }
+    /// The connections of the library that ask for the secret `id`.
+    fn connections_with(&self, head: &str, id: &str) -> Result<Vec<String>> {
+        let files = self.s.files(head)?;
+        let all = files.keys().filter_map(|path| {
+            let name = path.strip_prefix("mcp/")?.strip_suffix(".toml")?;
+            Some((path, name))
+        });
+        let mut out = Vec::new();
+        for (path, name) in all {
+            let fields: Value = parse(&self.bytes(head, path)?)?;
+            if secret_ids(&fields).contains(id) {
+                out.push(name.to_owned());
+            }
+        }
+        Ok(out)
     }
     fn trust(&self, head: &str, public: &str) -> Result<Trust> {
         let list = self.list(head)?.ok_or_else(blocked)?;

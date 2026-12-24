@@ -15,7 +15,11 @@ use crate::{
             digest_json, error::Code, Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
         layout::single::{self, select_in_local, Selection},
-        secrets::{encrypt, grants, publish},
+        secrets::{
+            encrypt,
+            grants::{self, When},
+            publish,
+        },
         writer::Writer,
     },
     Result,
@@ -145,10 +149,9 @@ pub(super) fn preview_switch(ctx: &Ctx, params: &Value) -> Result<Value> {
     Ok(serde_json::to_value(preview(ctx, &approved, to)?)?)
 }
 
-/// (landing, connection) of what counts as released once the secrets `renewed` were published
-/// with a new value, which may be none; nothing when that cannot be told.
-fn released(env: &ServiceEnv, renewed: &BTreeSet<String>) -> BTreeSet<(String, String)> {
-    let released = || grants::released_after(env, renewed);
+/// (landing, connection) of what counts as released; nothing when that cannot be told.
+fn released(env: &ServiceEnv, when: When) -> BTreeSet<(String, String)> {
+    let released = || grants::released_when(env, when);
     let released = with_grant_host(env, "secret.grant", released);
     let released = released.and_then(|released| released).unwrap_or(None);
     let released = released.into_iter().flatten().filter(|(_, counts)| *counts);
@@ -157,26 +160,33 @@ fn released(env: &ServiceEnv, renewed: &BTreeSet<String>) -> BTreeSet<(String, S
         .collect()
 }
 
-/// What the person has to release again after publishing a new value of `ids`, as one line of
-/// the confirmation: judged the way the releases are when it is published. `None`: nothing.
-pub(in crate::v2) fn released_again(env: &ServiceEnv, ids: BTreeSet<String>) -> Option<String> {
-    let mut over = released(env, &BTreeSet::new());
+/// What the person has to release again after publishing a new value of the secrets `renewed`,
+/// or without them another list of devices, as one line of the confirmation. The releases are
+/// judged by the function that judges them afterwards. `None`: nothing was released.
+pub(in crate::v2) fn released_again(
+    env: &ServiceEnv,
+    renewed: Option<&BTreeSet<String>>,
+) -> Option<String> {
+    let (before, after, first) = match renewed {
+        Some(ids) => (When::Now, When::Renewed(ids), "发布以后"),
+        None => (When::Trusted, When::Relisted, "做完以后"),
+    };
+    let mut over = released(env, before);
     if over.is_empty() {
         return None;
     }
-    let left = released(env, &ids);
+    let left = released(env, after);
     over.retain(|one| !left.contains(one));
     let mut places = BTreeMap::<&str, Vec<&str>>::new();
     for (target, entry) in &over {
         places.entry(entry).or_default().push(target);
     }
-    let places = places
-        .iter()
-        .map(|(entry, at)| format!("{entry}（{}）", at.join("、")));
+    let places = places.iter();
+    let places = places.map(|(entry, at)| format!("{entry}（{}）", at.join("、")));
     let places = Vec::from_iter(places).join("、");
     (!over.is_empty()).then(|| {
         format!(
-            "发布以后有 {} 处密钥要重新放行：{places}。在那之前，agent 用的还是文件里现在的值",
+            "{first}有 {} 处密钥要重新放行：{places}。在那之前，agent 用的还是文件里现在的值",
             over.len()
         )
     })
@@ -252,7 +262,7 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // A release counts for the layout it was given in.
     let mut again = BTreeSet::new();
     if from.is_some_and(|from| from != to) {
-        again = released(ctx.env, &BTreeSet::new());
+        again = released(ctx.env, When::Now);
         again.retain(|(target, _)| preview.kept.iter().any(|k| &k.target.id == target));
     }
     if !again.is_empty() {

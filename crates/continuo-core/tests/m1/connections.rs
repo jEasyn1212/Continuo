@@ -391,3 +391,114 @@ fn a_secret_published_without_an_answer_ends_the_same_releases_later() {
         );
     }
 }
+
+/// (connection, landing) of every release that counts.
+fn counting(m: &Machine) -> Vec<[String; 2]> {
+    let uses = m.ok("secret.list", json!({}))["uses"].clone();
+    let uses = uses.as_array().unwrap().iter();
+    let mut out: Vec<_> = uses
+        .filter(|u| u["status"] == "granted")
+        .map(|u| ["entry", "target"].map(|k| u[k].as_str().unwrap().to_owned()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Releases are given by the list of devices this one trusts. Whatever puts another list in
+/// its place says which of them have to be given again, and those are the ones that end.
+#[test]
+fn another_list_of_devices_ends_every_release_and_says_so() {
+    let mut case = Case::new("G11-devices");
+    let pair = released(&mut case);
+    let (a, b) = (&pair.a, &pair.b);
+    let files = a.agents();
+    let release = || {
+        for (id, target) in [("paper-token", THREE[0]), ("press-token", THREE[1])] {
+            a.ok("secret.grant", json!({"id": id, "target": target}));
+        }
+        a.asked();
+        counting(a)
+    };
+    let mut ends = |method: &str, params: Value, counted: &[[String; 2]]| {
+        a.asked();
+        a.ok(method, params);
+        let said = a.asked()[0].text().body;
+        let said: Vec<_> = said
+            .iter()
+            .filter(|line| line.contains("重新放行"))
+            .collect();
+        let at = |entry: &str| {
+            let at = counted.iter().filter(|c| c[0] == entry);
+            format!(
+                "{entry}（{}）",
+                Vec::from_iter(at.map(|c| c[1].as_str())).join("、")
+            )
+        };
+        let line = format!(
+            "做完以后有 {} 处密钥要重新放行：{}、{}。在那之前，agent 用的还是文件里现在的值",
+            counted.len(),
+            at("gate"),
+            at("press")
+        );
+        case.fact(&format!("{method}: said"), json!([line]), json!(said));
+        a.alone();
+        case.fact(
+            &format!("{method}: what counts"),
+            json!([]),
+            json!(counting(a)),
+        );
+        case.tree(&format!("{method}: the files"), &files, &a.agents());
+    };
+
+    let six = counting(a);
+    assert_eq!(six.len(), 6);
+    let c = pair.another("third");
+    c.ok("device.setup", json!({"backend": "file"}));
+    c.ok("device.request", json!({}));
+    a.ok("sync.run", json!({}));
+    ends("device.approve", json!({"device": "third"}), &six);
+    ends("device.revoke", json!({"device": "third"}), &release());
+    ends("recovery.create", json!({}), &release());
+
+    // The other machine makes a new list, and this one is asked whether it trusts that.
+    let two = release();
+    let generation = |m: &Machine| {
+        let error = m.call("sync.run", json!({})).unwrap_err();
+        json!({"generation": error.details.unwrap()["generation"]})
+    };
+    b.ok("device.confirm_recipient", generation(b));
+    b.ok("sync.run", json!({}));
+    b.ok("recovery.create", json!({}));
+    ends("device.confirm_recipient", generation(a), &two);
+}
+
+/// A secret that a connection still asks for is not removed, which is said before anybody is
+/// asked anything.
+#[test]
+fn a_secret_a_connection_asks_for_cannot_be_removed() {
+    let mut case = Case::new("G11-forget");
+    let pair = released(&mut case);
+    let a = &pair.a;
+    let forget = || a.call("secret.forget", json!({"id": "press-token"}));
+    let counted = counting(a);
+    a.asked();
+    let error = case.refused("press asks for it", "blocked", forget());
+    assert!(
+        error.message.contains("「press-token」：press。"),
+        "{error}"
+    );
+    assert_eq!(error.details.unwrap()["connections"], json!(["press"]));
+    assert_eq!(a.asked().len(), 0);
+    case.fact("nothing ended", json!(counted), json!(counting(a)));
+
+    let press = a.ok("library.read", json!({"kind": "mcp", "id": "press"}));
+    a.ok(
+        "library.delete",
+        json!({"kind": "mcp", "id": "press", "expected": press["version"]}),
+    );
+    a.accept();
+    a.ok("sync.run", json!({}));
+    forget().unwrap();
+    let left = a.ok("secret.list", json!({}))["published"].clone();
+    case.fact("nobody asks for it: removed", json!(["paper-token"]), left);
+}

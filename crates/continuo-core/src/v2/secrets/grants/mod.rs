@@ -61,6 +61,7 @@ pub use ledger::{rollback_plan, rollback_plan_except};
 use place::Route;
 pub use publication::{Publication, PublicationState};
 use resolve::Batch;
+pub(crate) use resolve::When;
 
 const WAIT: &str = "待配置";
 fn pending() -> crate::Error {
@@ -261,15 +262,14 @@ pub fn inspect(
 /// its connection has a change that waits for a decision, or the live library is not the
 /// published one. `None`: nothing is released, this device is not set up for it.
 pub fn released(env: &ServiceEnv) -> Result<Option<BTreeMap<(String, String, String), bool>>> {
-    released_after(env, &BTreeSet::new())
+    released_when(env, When::Now)
 }
 
-/// The same, once the secrets `renewed` were published with a new value.
-pub fn released_after(
+pub(crate) fn released_when(
     env: &ServiceEnv,
-    renewed: &BTreeSet<String>,
+    when: When,
 ) -> Result<Option<BTreeMap<(String, String, String), bool>>> {
-    let batch = match Batch::read_after(env, host(env)?, renewed) {
+    let batch = match Batch::read_when(env, host(env)?, when) {
         Ok(batch) => batch,
         Err(e) if unsettled(&e) => return Ok(Some(BTreeMap::new())),
         // `inspect` drops every grant in this state.

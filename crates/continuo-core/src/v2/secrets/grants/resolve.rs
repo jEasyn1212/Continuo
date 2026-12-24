@@ -59,6 +59,18 @@ struct Item {
     sha256: String,
 }
 
+/// Of which moment the releases are judged. The later ones are for whoever confirms the step.
+#[derive(Clone, Copy)]
+pub enum When<'a> {
+    Now,
+    /// By the devices this one trusts, also while another list waits for the person.
+    Trusted,
+    /// Once these secrets were published with a new value.
+    Renewed(&'a BTreeSet<String>),
+    /// Once another list of devices is the trusted one.
+    Relisted,
+}
+
 pub(super) struct Batch {
     pub routes: Vec<Route>,
     pub stopped: Vec<Stopped>,
@@ -128,14 +140,9 @@ fn uses(m: &ResolvedMcp) -> Vec<(String, String)> {
 }
 impl Batch {
     pub fn read(env: &ServiceEnv, host: Rc<Host>) -> Result<Self> {
-        Self::read_after(env, host, &BTreeSet::new())
+        Self::read_when(env, host, When::Now)
     }
-    /// As it will be once the secrets `renewed` were published with a new value.
-    pub fn read_after(
-        env: &ServiceEnv,
-        host: Rc<Host>,
-        renewed: &BTreeSet<String>,
-    ) -> Result<Self> {
+    pub fn read_when(env: &ServiceEnv, host: Rc<Host>, when: When) -> Result<Self> {
         let device_error = || reason("device_or_library");
         if host.adapters.user_home() != env.home() {
             return Err(device_error());
@@ -155,7 +162,7 @@ impl Batch {
         if root != repo.repo
             || cfg.device != repo.device
             || device.pending.is_some()
-            || device.hold.is_some()
+            || (device.hold.is_some() && !matches!(when, When::Trusted | When::Relisted))
             || approval.repo_id != repo.repo_id
             || (cfg.key != "keychain:continuo" && cfg.key != device.backend.reference())
         {
@@ -227,9 +234,15 @@ impl Batch {
                 }
             }
         }
-        // No release was given for a value nobody has yet.
-        let replaced = ciphers.iter_mut().filter(|(id, _)| renewed.contains(*id));
-        replaced.for_each(|(_, sha256)| sha256.clear());
+        // No release was given for a value nobody has yet, nor for a list nobody made yet.
+        if let When::Renewed(ids) = when {
+            let replaced = ciphers.iter_mut().filter(|(id, _)| ids.contains(*id));
+            replaced.for_each(|(_, sha256)| sha256.clear());
+        }
+        let trusted = match when {
+            When::Relisted => "",
+            _ => &approval.list,
+        };
         let mut result = Self {
             routes: vec![],
             stopped: vec![],
@@ -262,7 +275,7 @@ impl Batch {
         expansion.require_active()?;
         let owned = Writer::new(env.paths()).ownership()?;
         let local_binding = digest_json(&(
-            &approval.list,
+            trusted,
             approval.generation,
             &approval.remote,
             &repo.repo_id,
