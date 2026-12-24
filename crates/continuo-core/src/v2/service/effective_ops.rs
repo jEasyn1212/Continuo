@@ -405,7 +405,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
                 .iter()
                 .map(|r| {
                     let mut row = record_view(r, changes.next().flatten());
-                    if let Some(batch) = takeover_of(&takeover, r) {
+                    if let Some(batch) = takeover_of(&takeover, &ledger, r) {
                         row["batch"] = json!(batch);
                     }
                     row
@@ -604,12 +604,15 @@ pub(super) fn undo_record(ctx: &Ctx, record: &str) -> Result<Prepared> {
 }
 
 /// The takeover that wrote apply record `r`. It moved files the record does not know about, so
-/// it is given back as a whole batch.
-fn takeover_of(state: &TakeoverState, r: &Record) -> Option<String> {
+/// it is given back as a whole batch. The record carries the name of its batch; one written
+/// before it did is told by its time and commit.
+fn takeover_of(state: &TakeoverState, ledger: &Ledger, r: &Record) -> Option<String> {
     let of = |b: &&BatchRecord| {
-        r.kind == crate::v2::effective::RecordKind::Confirmed
-            && b.created_at == r.at
-            && Some(&b.commit) == r.commit.as_ref()
+        b.batch_id == r.id
+            || r.kind == crate::v2::effective::RecordKind::Confirmed
+                && b.created_at == r.at
+                && Some(&b.commit) == r.commit.as_ref()
+                && ledger.record(&b.batch_id).is_none()
     };
     state.batches.iter().find(of).map(|b| b.batch_id.clone())
 }
@@ -617,7 +620,10 @@ fn takeover_of(state: &TakeoverState, r: &Record) -> Option<String> {
 fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
     let ledger = ledger(ctx.env)?;
     let state = load_state(ctx.env.paths())?;
-    if let Some(batch) = ledger.record(record).and_then(|r| takeover_of(&state, r)) {
+    if let Some(batch) = ledger
+        .record(record)
+        .and_then(|r| takeover_of(&state, &ledger, r))
+    {
         return Err(Code::Blocked
             .err("this was written by a takeover, which is given back as a whole")
             .details(json!({
@@ -852,4 +858,51 @@ pub(super) fn release_commit(
         }
         Ok(json!({"method":ctx.op.method,"scope":scope}))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::{effective::RecordKind, takeover::BatchStatus};
+
+    /// An apply confirmed in the second of a takeover, from the same commit, is not part of it.
+    #[test]
+    fn an_apply_in_the_second_of_a_takeover_is_not_taken_for_it() {
+        let batch = |id: &str| BatchRecord {
+            batch_id: id.into(),
+            layout: "default".into(),
+            commit: "c1".into(),
+            targets: vec!["codex".into()],
+            status: BatchStatus::Active,
+            created_at: 7,
+            updated_at: 7,
+            receipt_id: None,
+            switch_id: None,
+            backup_path: "backup.json".into(),
+        };
+        let record = |id: &str| Record {
+            id: id.into(),
+            kind: RecordKind::Confirmed,
+            at: 7,
+            commit: Some("c1".into()),
+            changes: Vec::new(),
+            files: Vec::new(),
+            undo: None,
+            left: Vec::new(),
+        };
+        let state = TakeoverState {
+            batches: vec![batch("t7")],
+            ..TakeoverState::default()
+        };
+        let mut ledger = Ledger {
+            records: vec![record("t7"), record("apply")],
+            ..Ledger::default()
+        };
+        let of = |ledger: &Ledger, id: &str| takeover_of(&state, ledger, &record(id));
+        assert_eq!(of(&ledger, "t7").as_deref(), Some("t7"));
+        assert_eq!(of(&ledger, "apply"), None);
+        // A takeover of before the record carried its name.
+        ledger.records = vec![record("old")];
+        assert_eq!(of(&ledger, "old").as_deref(), Some("t7"));
+    }
 }
