@@ -678,6 +678,9 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     // A revert that was interrupted before its round.
     if env.paths().takeover_state().exists() {
         takeover_ops::catch_up(env, lock)?;
+        // An earlier tool may have written again since the last round, or be cleaned up after:
+        // every write is judged by what is there now. A round says so when it cannot look.
+        let _ = takeover_ops::writeback(env, lock);
     }
     Ok(writer)
 }

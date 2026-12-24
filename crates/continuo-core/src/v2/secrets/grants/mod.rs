@@ -444,7 +444,7 @@ fn applied(env: &ServiceEnv, live: &effective::Ledger, target: &str) -> Result<(
     match Standing::of(live, &takeover, target, &landing.instance) {
         Standing::Open => Ok(()),
         // Nothing can be applied either until the record is back.
-        Standing::Lost => Standing::Lost.check(target),
+        at @ (Standing::Lost | Standing::WrittenBack) => at.check(target),
         Standing::GivenBack | Standing::NotStarted => Err(Code::Blocked
             .err("还没有写进这个 agent：先应用或接管这个落点，再来放行。应用不用等放行，没放行的连接先待配置，其他内容照常写")
             .details(json!({

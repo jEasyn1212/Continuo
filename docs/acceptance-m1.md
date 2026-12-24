@@ -22,7 +22,7 @@
 
 | 编号 | 结论 | 最要紧的缺口 | 补的编号 | 乙 / 丙 |
 |---|---|---|---|---|
-| ① 三家一次接管 | 自动能验的已证明，一处产品缺陷没修 | 说是暂停的落点仍会被写（P16） | G4 G5 G23 已过 | 乙 7.7 |
+| ① 三家一次接管 | 自动能验的已证明 | | G4 G5 G23 已过 | 乙 7.7 |
 | ② 5 处和 3 处 | 已证明 | | G3 已过 | |
 | ③ 二次零写入 | 已证明 | | | |
 | ④ 手改能收回 | 已证明 | | G13 已过 | |
@@ -34,9 +34,9 @@
 | ⑩ 自动应用、撤回、冻结 | 自动能验的已证明 | 真 App 开着等一轮 | G9 已过 | 乙 7.4 |
 | ⑪ 三种中断后重启 | 已证明 | | G9 G12 已过 | |
 | 失败矩阵 7 行 | 已证明 | 见 §4 | G9 G12 G14–G19 已过 | |
-| C5 接管演练 | 自动能验的已证明 | 见 §5，P16 没修 | G4 G5 已过 | 乙 7.7 |
+| C5 接管演练 | 自动能验的已证明 | 见 §5 | G4 G5 已过 | 乙 7.7 |
 
-查出的产品问题在 §9，其中 P1、P2、P8、P9、P10 会挡住真机切换：都已经在 `m1-ui`。P16、P20 还没改完。
+查出的产品问题在 §9，其中 P1、P2、P8、P9、P10 会挡住真机切换：都已经在 `m1-ui`。P20 还没改完。
 
 ## 3. 退出项 ①–⑪
 
@@ -48,7 +48,7 @@
 | 完成后每份内容只有一份 | `v2_import_layout::taking_over_after…`、`takeover_skills::renamed_edited_and_linked_imports_leave_no_second_copy`；Mini 的目录形状（第二个 Claude 根的 `skills` 软链回第一个）：`v2_sync_wiring::takeover_skills::shared` | | G23 |
 | 有不能接管的，整体停在预览 | `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally` | | |
 | 列出旧工具的手动入口和停用办法 | 同上（5 个入口）；页面 `machine/machine` 的 “Taking over is one page…” | | |
-| 旧标记被写回：报警，暂停相关落点 | Codex 正文：`v2_c4_wiring::legacy_write_back_after_a_takeover_is_reported_and_never_overwritten`、`v2_c4_wiring::local_ops::write_back_is_recorded_by_a_sync_only_and_once`；七个落点、技能软链指回旧仓、`.my-hub-generated` 重新出现：`m1::takeover::what_an_earlier_tool_writes_back_is_reported_and_stops_only_that_landing` | 报警和说明都对；说是暂停的落点，后台和保存后的自动应用仍会写它（P16） | G5 |
+| 旧标记被写回：报警，暂停相关落点 | Codex 正文：`v2_c4_wiring::legacy_write_back_after_a_takeover_is_reported_and_never_overwritten`、`v2_c4_wiring::local_ops::write_back_is_recorded_by_a_sync_only_and_once`；七个落点、技能软链指回旧仓、`.my-hub-generated` 重新出现：`m1::takeover::what_an_earlier_tool_writes_back_is_reported_and_stops_only_that_landing`；停着不写、清掉以后自己恢复、人自己应用、共用文件的一起停：`v2_import_layout` 的 `written_back` 四条 | | G5 |
 | 三家里有一家写不了，或者写到最后、写到一半才失败：字节、链接、旧入口都回到原样，任务仓的合并驱动没变 | `m1::takeover::everything_is_taken_over_at_once_or_not_at_all`（确认期间分别把三家的目录设成只读，写之前就拦下，什么都没写；三家都写过以后最后一处写不进去，全部退回；任务仓的驱动、自动记忆目录也在比对里）；`m1::takeover::a_folder_that_closes_halfway_is_put_back_when_it_opens`（写完 Claude 才关掉 Hermes 的目录：能退的先退，目录开回来再退回一次就和接管前一样，人自己的空文件夹都在） | | G4 |
 | 整批退回后每个文件和接管前一样 | `v2_c4_wiring::three_agents…`、`takeover_skills::…given_back`、`v2_sealed::rollback_and_takeover_give_back_the_original_files`、`machine/takeover.real` | | |
 
@@ -162,7 +162,7 @@
 | 2. 一次确认，执行前重新复核，变了就重来 | `v2_c4_wiring::three_agents…`；`m1::stale::a_takeover_is_void_when_a_file_changes_meanwhile` | | G15 |
 | 3a. 三家分别写不了，写之前就拦下；写到一半、写到最后一步才失败，整批恢复，再恢复旧入口 | `m1::takeover::everything_is_taken_over…`、`m1::takeover::a_folder_that_closes_halfway…` | | G4 |
 | 3b. 退回遇外改 | `machine/takeover.real` | | |
-| 3c. 接管后旧标记再出现 | `m1::takeover::what_an_earlier_tool_writes_back…` | P16 | G5 |
+| 3c. 接管后旧标记再出现 | `m1::takeover::what_an_earlier_tool_writes_back…`、`v2_import_layout::written_back` | | G5 |
 
 ## 6. 第二步要补的用例
 
@@ -174,7 +174,7 @@
 | G2 | 同样的输入走 App、Web、CLI、MCP，各用一份相同的 HOME 副本，比返回和文件；目录里每个会写的操作，MCP、Web、后台都只拿到 `needs_local_confirmation` | `crates/continuo-cli/tests/m1_interfaces.rs`、`apps/desktop/src/m1.real.test.tsx` | 已过 |
 | G3 | 改共用和工作正文前后，比整个 HOME；走 App 的两个命令 | `apps/desktop/src/m1.real.test.tsx` | 已过 |
 | G4 | 一次接管 7 个落点、自有技能、第三方快照、MCP；确认期间分别让三家的目录变成只读，写之前就拦下、点名目录、什么都没写；三家都写过以后最后一处写不进去，整批回到原样；写完第一家才关掉另一家的目录，开回来以后退得干净；假任务仓的驱动和自动记忆哨兵不变 | `m1/takeover.rs` | 已过 |
-| G5 | 接管后旧标记写回：另两家、软链指回旧仓、`.my-hub-generated` | `m1/takeover.rs` | 已过；其中「暂停的落点不写」按现状记着，等 P16 |
+| G5 | 接管后旧标记写回：另两家、软链指回旧仓、`.my-hub-generated` | `m1/takeover.rs` | 已过 |
 | G6 | 七个落点各回滚一次，比字节和权限位，含技能和 MCP | `m1/files.rs` | 已过 |
 | G7 | `apply` 写到一半真的杀掉进程，下一次调用恢复 | `m1/killed.rs` | 已过 |
 | G8 | 一边删一边改，两种选法各走一遍，两台电脑结果相同 | `m1/conflicts.rs` | 已过 |
@@ -363,7 +363,7 @@ G2 的「不能自批」不另写一遍场景：`tests/grades` 里每一行确�
 | P13 | 人在 agent 自己的配置里改了 MCP 连接，再选「收回知识库」：提交成功，这台电脑之后每一轮同步都报 `external_change` | 实测；提示又让人回去点「收回」，走不出来 | 收回连接后同步停住 | 我，已改：`m1-ui` 8ee1d14。那条连接照常等人确认，其他内容继续同步 |
 | P14 | 同一个密钥被同一个落点的两个连接用到时，`secret.grant` 放行不了 | 实测：回「待配置」，原因是 `ambiguous_route`，参数里又没有地方指定是哪个连接 | 导入时每个连接各建一个密钥，平时碰不到；手工让两个连接共用一个才会 | 加密那条线，已改：9eeefc3（`entry` 指定连接），已进 `m1-ui` |
 | P15 | Codex 从 `~/.agents` 读技能时，接管失败以后文件都回到原样，却留下为它建的空文件夹 | 实测，G4 分别让三家写失败 | 只多几个空文件夹 | 我，已改：本分支 e142a17，用例 `m1::takeover::everything_is_taken_over_at_once_or_not_at_all` |
-| P16 | 说是「已暂停」的落点照样会被写 | 实测，G5：旧工具写回以后报警说这个落点停了，下一轮后台同步和保存后的自动应用仍然写它；`m1::takeover` 里按现状记着 | 和旧工具互相覆盖；和界面说的不符 | 我：等 `m1-not-started` 进 `m1-ui` 以后做 |
+| P16 | 说是「已暂停」的落点照样会被写 | 实测，G5：旧工具写回以后报警说这个落点停了，下一轮后台同步和保存后的自动应用仍然写它 | 和旧工具互相覆盖；和界面说的不符 | 我，已改：`m1-old-tool-back`。停着的落点只有人点「应用」才写，确认框写明是哪个旧工具、怎么停；清掉以后自己恢复（`v2_import_layout::written_back`，§12.16） |
 | P17 | 同一处改动连续两次被打断以后，没有出路 | 实测，G12：第三次 `sync.run` 说 `blocked`，「在这台电脑上看一下」；`local.status`、`local.plan`、`local.apply` 却说「先同步」。只有再改一条内容、多一个提交才走得出来 | 少见，但碰上了页面上没有能点的 | 我，已改：本分支。只有人点的「立即同步」再试，写明哪个文件、为什么、怎么办，三个 `local.*` 也指到同一处：`m1::killed::what_failed_twice_is_only_tried_again_for_the_person` |
 | P18 | 切换布局以后，留下来的落点下一次改普通文字时会多问一次 | 实测，G21：原因写的是 `layout`；判断落点是不是同一个时，把布局的编号也算进去了（`effective::identity`） | 只会多问一次 | 我，已改：本分支。两个布局里一样的落点算同一个，旧记录升级后也认得出（`v2_c4_wiring::retire::switched` 四条）。密钥放行仍绑着布局：确认框先写明几处要重新放行，重新放行之前文件里原来的密钥还在（`m1::connections::another_layout_leaves_the_credentials_and_asks_for_each_again`） |
 | P19 | 写到一半被强行结束，留下的临时文件恢复时认不出，整台电脑停住 | 实测，G7：杀 20 多次里有一两次，macOS 已经给文件加好长度，内容却是一串 0，或者系统缓存里别的字节 | 这时强行退出或断电，就要手工删文件才能再写 | 我，已改：本分支 6c474b1 和 63cc833。临时文件写完以前谁也打不开（权限 000），恢复靠这一点认，不看内容。动了恢复的判断，要复核 |

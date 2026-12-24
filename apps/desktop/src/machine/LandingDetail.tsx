@@ -83,7 +83,6 @@ export function LandingDetail({
   const unavailable = status?.unavailable.find((u) => u.target === id);
   const steps =
     status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
-  const paused = status?.takeover?.paused_targets?.includes(id);
   const stuck = unfinished(status);
   const back = !stuck && givenBack(status, id);
   const writable =
@@ -91,7 +90,6 @@ export function LandingDetail({
     !stuck &&
     landing.status.state === "ready" &&
     !unavailable &&
-    !paused &&
     !stopped &&
     !edits.length &&
     (fresh || !held.length);

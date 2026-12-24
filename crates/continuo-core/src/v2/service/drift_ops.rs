@@ -242,8 +242,8 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "manual_steps": steps,
         });
         match Standing::of(&ledger, &takeover, &target.id, instance) {
-            // The whole takeover says so (`takeover.lost`).
-            Standing::Open | Standing::Lost => {}
+            // The whole takeover says so (`takeover.lost`, `takeover.alerts`).
+            Standing::Open | Standing::Lost | Standing::WrittenBack => {}
             Standing::GivenBack => {
                 let g = takeover.given_back(&target.id, instance);
                 row["given_back"] = json!(g.map(|g| json!({"batch_id": g.batch_id, "at": g.at})));
@@ -695,6 +695,13 @@ pub(super) fn reclaim_commit(
     }
     let plan: ReclaimPlan = downcast(prepared)?;
     let ledger = effective_ops::ledger(ctx.env)?;
+    // Putting right what an earlier tool wrote is how the landing goes on.
+    let takeover = load_state(ctx.env.paths())?;
+    let target = &plan.review.region.target;
+    let paused = ledger.landings.get(target).is_some_and(|l| {
+        Standing::of(&ledger, &takeover, target, &l.instance) == Standing::WrittenBack
+    });
+    let _by_hand = paused.then(|| tx.lock.by_hand());
     let mut inputs = Inputs::load(ctx)?;
     plan.basis.choose(ctx, &mut inputs, &ledger)?;
     let resolution = inputs.with(ctx, &tx.lock, |drift| {

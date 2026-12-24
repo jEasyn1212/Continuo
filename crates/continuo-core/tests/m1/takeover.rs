@@ -263,10 +263,6 @@ fn a_folder_that_closes_halfway_is_put_back_when_it_opens() {
     }
 }
 
-/// P16 in docs/acceptance-m1.md: a landing that is said to be paused is written all the same.
-/// `false` is how it has to be; remove this with the fix.
-const P16: bool = true;
-
 const RULES: &str =
     "<!-- my-skills:rules:start -->\nLabel every folder.\n<!-- my-skills:rules:end -->\n";
 const IDENTITY: &str = "<!-- my-hub:identity:start -->\nBe brief.\n<!-- my-hub:identity:end -->\n";
@@ -337,6 +333,31 @@ const WRITE_BACKS: [WriteBack; 4] = [
     },
 ];
 
+/// The links of a landing that stops lead to copies of what they led to for as long, or it would
+/// read what comes into the library: the same content, for this user alone.
+fn in_copies(expected: &mut Tree, stopped: &Tree, home: &str) {
+    let to = |tree: &Tree, path: &str| match tree.get(path) {
+        Some(Node::Link(to)) => to.clone(),
+        _ => String::new(),
+    };
+    let turned: Vec<String> = (expected.keys())
+        .filter(|path| path.starts_with(home) && to(expected, path).starts_with("~/library/"))
+        .filter(|path| to(stopped, path).starts_with("~/.config/continuo/out/held/"))
+        .cloned()
+        .collect();
+    for link in turned {
+        expected.insert(link.clone(), stopped[&link].clone());
+        let below = format!("{link}/");
+        for (path, node) in expected.iter_mut().filter(|(p, _)| p.starts_with(&below)) {
+            match (node, stopped.get(path)) {
+                (Node::File(_, mode), Some(Node::File(_, now))) => *mode = *now,
+                (Node::Dir(mode), Some(Node::Dir(now))) => *mode = *now,
+                _ => {}
+            }
+        }
+    }
+}
+
 #[test]
 fn what_an_earlier_tool_writes_back_is_reported_and_stops_only_that_landing() {
     let mut case = Case::new("G5");
@@ -378,22 +399,14 @@ fn what_an_earlier_tool_writes_back_is_reported_and_stops_only_that_landing() {
         for path in changed(&clean, &found) {
             expected.insert(path.clone(), found[&path].clone());
         }
-        let text = back.text.to_owned();
-        let stays = match (P16, &clean[&text], &found[&text]) {
-            // Written all the same, and what the tool put behind it is still there.
-            (true, Node::File(was, _), Node::File(is, mode)) => {
-                let Node::File(new, _) = &now.agents(DESK)[&text] else {
-                    panic!("{text}")
-                };
-                Node::File([&new[..], &is[was.len()..]].concat(), *mode)
-            }
-            (_, _, found) => found.clone(),
-        };
-        expected.insert(text, stays);
+        expected.insert(back.text.to_owned(), found[back.text].clone());
+        let stopped = a.agents();
+        let home = back.text.rsplit_once('/').unwrap().0;
+        in_copies(&mut expected, &stopped, home);
         case.tree(
             &format!("{}: the others go on", back.name),
             &expected,
-            &a.agents(),
+            &stopped,
         );
 
         (back.undo)(a);

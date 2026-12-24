@@ -8,6 +8,7 @@ import {
   describeError,
   ErrorNotice,
   mergedText,
+  oneLine,
   outcomeUnknown,
   Unknown,
   NotYet,
@@ -234,7 +235,7 @@ function After({
           text={
             takeover.error
               ? "没能检查旧的配置工具有没有又写回文件"
-              : "旧的配置工具又写回了文件，相关的落点已经暂停自动写入"
+              : "旧工具又写了 agent 的文件，那几个落点先不自动写"
           }
           action="去本机应用"
           onClick={() => openPage("machine")}
@@ -427,7 +428,7 @@ function Facts({ status, noRemote }: { status: Status; noRemote: boolean }) {
         : "时间读不出来",
     ]);
   facts.push(["上次取回私有仓的改动", time(status.fetched_at)]);
-  if (status.paused) facts.push(["自动应用", "已暂停", true]);
+  if (status.paused) facts.push(["自动应用", oneLine(status.paused), true]);
   return (
     <dl className="facts">
       {facts.map(([name, value, warn]) => (

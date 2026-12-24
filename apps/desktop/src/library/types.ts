@@ -143,6 +143,8 @@ export interface Written {
     }[];
     /** Landings nobody applied or took over on this computer yet: left alone. */
     not_started?: string[];
+    /** Landings an earlier tool writes in again: left alone until that is gone. */
+    written_back?: string[];
     error?: { code: string; message: string };
   } | null;
 }

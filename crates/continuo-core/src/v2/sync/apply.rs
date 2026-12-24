@@ -195,6 +195,7 @@ impl Engine<'_> {
             given_back: (p.given_back.iter().filter(|_| !p.lost).cloned()).collect(),
             takeover_lost: p.lost,
             not_started: p.not_started.iter().cloned().collect(),
+            written_back: p.written_back.iter().cloned().collect(),
             unreachable: p.unreachable.clone(),
             checkout: p.to.clone(),
             advanced: moves_worktree,
@@ -293,7 +294,10 @@ impl Engine<'_> {
         if p.whole || status.failure.as_ref().is_some_and(its) {
             status.succeeded();
         }
-        status.paused = None;
+        // That an earlier tool writes again stays said for as long as something waits for it.
+        if p.written_back.is_empty() {
+            status.paused = None;
+        }
         if let Some(at) = p.fetched_at {
             status.last_remote_check = Some(at);
             status.acknowledged = None;

@@ -1833,7 +1833,12 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 - 一条报警对应「批次 + 路径 + 标记」，只记一次，`detected_at` 和 `observed_digest` 是第一次发现时的。标记没了，报警和它引起的暂停随之解除。以前版本重复追加的记录，下次同步时合并。
 - `local.status` 只看不记；写进 `state.json` 的只有 `sync.run`。以前每读一次状态就追加一批，已改。
-- `paused_targets` 只是提示：C4 轮次和 `local.apply` 目前都不读它。应用不会覆盖被旧工具改过的受管内容，靠的是「手改阻断」，不是这个名单。
+- 报警在的时候，`paused_targets` 里的落点先不自动写，和已退回的一样（§12.38 的「被旧工具写回」）：后台同步、保存以后的自动应用、`sync.decide`、`sync.undo_apply`、`local.rollback`、`secret.grant` 都不写它，返回里 `details.reason` 是 `written_back`；`sync.run.apply.written_back` 列出这一轮跳过的（`library.*`、`layout.select` 返回的 `apply` 一样），改动预览里它的 `reasons` 是 `written_back`。别的落点照常。
+- 几个落点共用一个文件或技能目录时，其中一个的有报警，读那里的都停，后来才接进来的也算。一个落点停就是整个停，不只停那一个文件（和 §12.42 一个规矩）。停着时知识库照常前进，它的技能链接先改指内容一样的固定副本，agent 读到的不变。
+- 每条报警多了 `tool` 和 `stop`：是哪个旧工具写的（`me sync`、`link-rules`、`link-skills`），怎么停掉它。`sync.status.paused` 也写明停的是哪些落点、哪个工具、怎么恢复。
+- 人自己可以写：`local.apply`、`local.reclaim`（把旧工具改坏的那一处还原或收回）、再接管一次、整批退回。`local.apply` 的影响里多一条 `layout_change`，写明是哪个旧工具、怎么停，所以一律要在本机确认，MCP 和后台只能得到 `needs_local_confirmation`。旧工具写的内容还在时，应用完仍然算停着。
+- 怎么恢复：停掉旧工具，删掉它写的内容。每次要写之前都现查，所以下一次同步或保存就接着写，不用另外点。停着期间攒下的改动照常分档，该问的还是要问。
+- 只看当前这批接管动过的位置。退回以后，或者从来没有接管过的，不看。
 
 **冻结时的布局**
 
@@ -3196,13 +3201,14 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 
 「现在能不能写这个落点」只有一个答案：`effective::standing::Standing::of`。状态的每次变化都在 `effective/standing.rs`（退回在 `takeover::store::give_back`），别处只调用。
 
-**四种状态**
+**五种状态**
 
 | 状态 | 是什么 | 记在哪里 |
 |---|---|---|
 | 没开始 | 这台电脑上没有人应用或接管过它 | 生效清单的 `started` 里没有它 |
 | 已开始 | 人应用或接管成功过，以后按应用规则自动更新 | `started` 有它 |
 | 已退回 | 整批退回时还给了人，之后没有再应用 | 接管状态的 `given_back` 有它，并且生效清单的 `resumed` 没说这次退回已经结束 |
+| 被旧工具写回 | 接管过的文件里又出现了旧工具的标记（§12.16「旧工具写回的报警」） | 接管状态的 `paused_targets`；标记没了就回到已开始 |
 | 记录不见 | 接管过的痕迹还在（清单、回执、备份任一处），`state/takeover/state.json` 却没有了 | 不记，每次现查；全机一起停 |
 
 「等决定」（`held`）和「保持不变」（`pins`）是条目的状态，只有已开始的落点才有。文件归谁（`Ownership`）从写入回执算出来，不参与判断能不能写。
@@ -3225,7 +3231,8 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 - 已开始、没开始、已退回的变化都和文件在同一次写入事务里，失败、中断、回滚都一起回去。唯一的例外是退回：`given_back` 早于写第一个文件存盘（§12.29）。
 - 记录不见时一个落点都不写，同步照常取回、推送，`sync.run.apply.takeover_lost` 和 `local.status.takeover.lost` 为真。两条出路：从备份放回这个文件；或者重新接管，不在这一批里的落点按已退回处理。
 - 接管写的那条应用记录不能单独撤回：接管还动过记录里没有的内容（去掉的原文、换掉的目录），只撤条目会两边都没有。`sync.undo_apply` 返回 `blocked`、`details.reason = "takeover_record"`，`sync.held.records` 的那一行带 `batch`，要用 `local.takeover_revert` 整批退回。
-- 拒绝写入时 `details.reason` 是 `given_back`、`not_started` 或 `takeover_lost`。
+- 被旧工具写回的，操作以后的变化和已开始的一样，只是除了 `local.apply`、`local.reclaim`、接管、整批退回，别的都拒绝或跳过它。
+- 拒绝写入时 `details.reason` 是 `given_back`、`not_started`、`written_back` 或 `takeover_lost`。
 - 回滚看的是那次应用涉及的每个落点，不看有没有文件要改：有一个不是已开始，就拒绝，`local.receipts` 也不列它。`local.receipts`、`local.rollback_preview` 的 `targets` 是那次应用写的落点。
 - 不改文件、只改记录的回滚也是决定，后面的同步按记录写。它带一条 `layout_change`，要在本机确认；让落点回到没开始或已退回的也一样。
 - 几个落点共用文件时，`local.rollback {"target": "codex"}` 退的是最近一次写过这个文件的应用，可能是 `codex/work` 的。这时摘要和影响都写明退的是哪个落点，并且要在本机确认。
@@ -3263,7 +3270,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 - `local.status.takeover.edited_copies`：`[{link, copy, files}]`，没有就是空的。`.DS_Store` 不算改动，缺了文件会补齐。
 - 再次整批退回时，预览的 `edited_copies` 列出同样的内容，没选之前 `ready: false`。选择用参数 `copies: {"<链接路径>": "edited" | "original"}`：留着现在的，或换回原来的（另建一份，改过的那份留在原处）。选择进绑定和确认摘要，只影响这一个链接，其他文件照常退。`local.takeover_revert` 没有选就返回 `blocked`，同样带 `edited_copies`。
 
-**用例**：`v2_import_layout` 的 `standing`（目录里每个会写的操作，由每种调用者对没开始和已退回的落点各试一遍，新加的操作没写进 `tries` 就失败；写入器自己拒绝；记录不见；回滚回到已退回；清掉旧决定）、`beside`（每种 `why` 照提示走到底；已经卡住的库）、`walk`（固定种子的随机操作序列，三个落点、其中两个共用文件；每一步之后，在当时的样子上再试跑一轮没人看着的同步，必须能走完，然后复原；失败时打印走过的每一步，`CONTINUO_WALK=种子` 可以换别的种子）、`given_back::an_edited_copy…`、`repeats`，`v2_sync_wiring::a_secret_is_released_after_the_landing_is_applied`。
+**用例**：`v2_import_layout` 的 `standing`（目录里每个会写的操作，由每种调用者对没开始和已退回的落点各试一遍，新加的操作没写进 `tries` 就失败；写入器自己拒绝；记录不见；回滚回到已退回；清掉旧决定）、`beside`（每种 `why` 照提示走到底；已经卡住的库）、`walk`（固定种子的随机操作序列，三个落点、其中两个共用文件；每一步之后，在当时的样子上再试跑一轮没人看着的同步，必须能走完，然后复原；失败时打印走过的每一步，`CONTINUO_WALK=种子` 可以换别的种子）、`given_back::an_edited_copy…`、`repeats`、`written_back`（旧工具写回：停着、清掉以后自己恢复；人自己应用时写明工具；改坏的一处还原；共用文件的一起停），`v2_sync_wiring::a_secret_is_released_after_the_landing_is_applied`。
 
 ### 12.39 写到一半被打断以后（`m1-not-started`）
 

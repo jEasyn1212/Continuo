@@ -96,6 +96,9 @@ export interface Alert {
   path: string;
   targets: string[];
   marker: string;
+  /** Which one wrote it, and how to stop that. */
+  tool?: string;
+  stop?: string;
 }
 export interface TakeoverStatus {
   alerts: Alert[];

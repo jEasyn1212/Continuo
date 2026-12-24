@@ -212,6 +212,8 @@ pub enum Reason {
     GivenBack,
     /// Nobody applied the landing or took it over on this machine yet. The same as above.
     NotStarted,
+    /// A tool the landing was taken over from writes there again. The same as above.
+    WrittenBack,
     /// The `SKILL.md` of the library's version has no head that can be read: only this skill
     /// waits, until the library's is corrected.
     Unreadable,
@@ -248,6 +250,7 @@ impl Reason {
             | Reason::VersionUnsupported
             | Reason::GivenBack
             | Reason::NotStarted
+            | Reason::WrittenBack
             | Reason::Unreadable
             | Reason::TakeoverLost
             | Reason::Unisolated => Class::Pause,

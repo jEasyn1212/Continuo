@@ -13,6 +13,7 @@ mod not_started;
 mod repeats;
 mod standing;
 mod walk;
+mod written_back;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},

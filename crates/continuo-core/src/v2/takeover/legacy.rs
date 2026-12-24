@@ -364,6 +364,24 @@ fn cut(text: &mut String, at: Range<usize>) {
     text.replace_range(at.start..end, "");
 }
 
+/// The tool that leaves `marker` ([`super::WritebackAlert::marker`]), and what a person stops
+/// doing so that it does not come back.
+pub fn tool_of(marker: &str) -> (&'static str, &'static str) {
+    if marker.starts_with("<!-- my-skills:") {
+        ("link-rules", "不要再运行 link-rules 和 sync-all")
+    } else if marker.starts_with(RELINKED) {
+        ("link-skills", "不要再运行 link-skills 和 sync-all")
+    } else {
+        (
+            "me sync",
+            "不要再运行 me sync，也不要点 my-hub 里的「同步」",
+        )
+    }
+}
+
+/// Starts the marker of a link that leads where it did before the takeover.
+pub const RELINKED: &str = "legacy-symlink-restored:";
+
 /// Detect any legacy marker lines (`my-hub` / `my-skills`) in a managed file (used both during
 /// takeover cleanup verification and for post-takeover writeback detection).
 pub fn scan_legacy_markers(text: &str) -> Vec<String> {
