@@ -98,9 +98,10 @@ export function Overview({
     );
   };
 
+  const waits = held?.held ?? (status.held.length ? undefined : []);
   return (
     <>
-      <SaveStates states={saveStates(status, local, held?.held)} />
+      <SaveStates states={saveStates(status, local, waits)} />
       <Todos
         status={status}
         held={held}
@@ -110,10 +111,7 @@ export function Overview({
         failure={failure}
       />
       <StillOld changes={status.declined} />
-      <UnreachedLandings
-        items={status.last_error?.landings}
-        held={held?.held}
-      />
+      <UnreachedLandings items={status.last_error?.landings} held={waits} />
       {status.last_error &&
         !status.last_error.landings.length &&
         !failure &&

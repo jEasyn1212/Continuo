@@ -14,6 +14,7 @@ import {
   SyncAgain,
   type CodeChange,
   declinedText,
+  GOES_ON,
   type Declined,
   type LocalOutcome,
   Panel,
@@ -916,7 +917,7 @@ function HeldCard({
             ))
           )}
         </ul>
-        {barred && <p>处理好以后不用点什么，下一次同步会接着写。</p>}
+        {barred && <p>{GOES_ON}</p>}
       </div>
       {!barred && item.effects.length > 0 && (
         <details>

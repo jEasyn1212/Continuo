@@ -1,5 +1,6 @@
 import {
   byWaiting,
+  GOES_ON,
   oneLine,
   type CodeChange,
   type DeclinedHere,
@@ -190,8 +191,6 @@ export const UNREAD: State = {
   text: "没有读取",
   about: "",
 };
-
-const GOES_ON = "处理好以后不用点什么，下一次同步会接着写。";
 
 /** The worst state among a landing's managed places. */
 export function stateOf(

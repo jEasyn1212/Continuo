@@ -2115,6 +2115,36 @@ test("One landing that stands still is named with what helps, and the sync did n
   expect(shared.textContent).toMatch(/和 .+ 用同一个位置，一起停着/);
 });
 
+test("How many landings stand still is said once the list of what waits is read", async () => {
+  const items = [HELD.item, "codex:skill:git-flow"];
+  answers["sync.status"] = status({
+    held: items,
+    last_error: {
+      ...{ at: 1, code: "blocked", message: "" },
+      landings: [AWAY],
+    },
+  });
+  answers["local.status"] = {
+    targets: [],
+    unavailable: [{ target: AWAY.target, error: { code: "x", message: "" } }],
+  };
+  let read = (_: unknown) => {};
+  answers["sync.held"] = () => new Promise((done) => (read = done));
+  await open();
+  await screen.findByText("有落点这次没有更新，别的都正常");
+  await screen.findByText("有落点停着，没有写");
+  expect(panel()).not.toMatch(/\d 个落点/);
+  await act(async () =>
+    read(
+      lists({
+        held: items.map((item) => ({ ...HELD, item, unreachable: AWAY })),
+      }),
+    ),
+  );
+  await screen.findByText("2 个落点这次没有更新，别的都正常");
+  await screen.findByText("有 2 个落点停着，没有写");
+});
+
 test("What waits for a decision is counted without what stands still", async () => {
   const other = { ...HELD, item: "codex:skill:git-flow" };
   answers["sync.status"] = status({

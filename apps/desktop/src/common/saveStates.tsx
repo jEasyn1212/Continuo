@@ -200,7 +200,10 @@ function native(
     };
   const barred = standStill(sync.last_error?.landings, held);
   if (barred.size && local.unavailable.every((u) => barred.has(u.target)))
-    return { tone: "warn", text: `有 ${barred.size} 个落点停着，没有写` };
+    return {
+      tone: "warn",
+      text: `有${held ? ` ${barred.size} 个` : ""}落点停着，没有写`,
+    };
   const stopped = targets.filter((t) => t.stopped);
   const regions = targets
     .filter((t) => !t.stopped)

@@ -97,13 +97,16 @@ export const sharersOf = (entries: Standing[] = []): Unreached[] =>
       ? [{ ...unreachable, target }]
       : [];
   });
+/** What becomes of entries that wait for a place on this machine, once it is right again. */
+export const GOES_ON =
+  "处理好以后不用点什么，下一次同步会接着写，带命令或脚本这类的会先问你。";
 /** Every landing that stands still, once, however many of its places are the reason. */
 export const standStill = (items: Unreached[] = [], entries?: Standing[]) =>
   new Set([...items, ...sharersOf(entries)].map((i) => i.target));
 
 /**
  * Only these stand still. Nothing has to be clicked once the place is right again. `held`: what
- * waits, for the landings that share such a place.
+ * waits, for the landings that share such a place; how many there are is only said with it.
  */
 export function UnreachedLandings({
   items,
@@ -118,7 +121,9 @@ export function UnreachedLandings({
   const own = standStill(items);
   return (
     <div className="notice warn">
-      <strong>{all.size} 个落点这次没有更新，别的都正常</strong>
+      <strong>
+        {held ? `${all.size} 个` : "有"}落点这次没有更新，别的都正常
+      </strong>
       <ul className="bullets">
         {items.map(({ target, path, reason }) => (
           <li key={`${target} ${path}`}>
@@ -132,7 +137,7 @@ export function UnreachedLandings({
             <li key={target}>{title(target)}：用的是同一个位置，一起停着。</li>
           ))}
       </ul>
-      <p>处理好以后不用点什么，下一次同步会接着写。</p>
+      <p>{GOES_ON}</p>
     </div>
   );
 }
