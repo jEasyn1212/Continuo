@@ -266,6 +266,8 @@ fn by_hand(kind: Kind, copies: bool, published: bool) {
             _ => {
                 done.unwrap_or_else(|e| panic!("{case}: {e}"));
                 says(&asked, &[&at, "换回它的名字"]);
+                // The person wrote the value and nothing else of it.
+                assert!(!asked.contains("不是 Continuo 写的"), "{case}: {asked}");
                 assert_eq!(desk.text(kind.file), edited.replace(NEW, &handle));
             }
         }

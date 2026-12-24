@@ -415,3 +415,27 @@ fn a_released_place_that_was_let_go_of_comes_back_with_hermes() {
     let both = ["hermes-work", "hermes-personal"];
     comes_back_once_it_is_revoked(both[0], ".hermes", &both, FILES[3]);
 }
+
+/// Only the value is another one, written by hand: the rest is as Continuo wrote it, also where
+/// no landing uses it any more.
+#[test]
+fn a_new_value_left_behind_is_all_the_person_changed() {
+    const LATER: &str = "third-made-up-value";
+    let desk = Desk::new();
+    desk.release(PERSONAL, "press");
+    super::known::draft(&desk, "press", LATER);
+    let path = desk.d.home.join(FILES[1]);
+    let now = desk.text(FILES[1]).replace(PRIVATE, LATER);
+    let [root, aside] = [".claude-personal", "aside"].map(|p| desk.d.home.join(p));
+    fs::rename(&root, &aside).unwrap();
+    without(&desk, &[PERSONAL]);
+    desk.accept_all();
+    fs::rename(&aside, &root).unwrap();
+    fs::write(&path, &now).unwrap();
+    let (done, said) = revoke(&desk, PERSONAL);
+    done.unwrap();
+    says(&said, &[&at(&now, LATER), "这一条的其他内容都留着"]);
+    assert!(!said.contains("不是 Continuo 写的"), "{said}");
+    let name = format!("${{secret:{}}}", desk.press);
+    assert_eq!(desk.text(FILES[1]), now.replace(LATER, &name));
+}

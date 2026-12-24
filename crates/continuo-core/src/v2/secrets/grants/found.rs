@@ -98,7 +98,9 @@ pub(crate) struct Unsure {
     unknown: bool,
     /// As [`Rest::closed`].
     closed: bool,
-    /// The connection is as it was written but for its value: it can be released as it stands.
+    /// The connection is as it was written but for its value.
+    kept: bool,
+    /// That, and it can be released as it stands.
     again: bool,
     /// It stands outside the connection, and nothing on this machine says whether it was there
     /// before the release.
@@ -152,7 +154,7 @@ impl Unsure {
 
     /// What a person is told of the rest of the connection when only the value goes.
     pub fn others(&self) -> &'static str {
-        match (self.gone, self.changed) {
+        match (self.gone, self.changed && !self.kept) {
             (true, _) => "文件的其他内容都留着",
             (false, true) => "这一条的其他内容不是 Continuo 写的，都留着",
             // What the person let go of has no record to compare it with.
@@ -435,6 +437,7 @@ impl Released<'_> {
             longer: BTreeMap::new(),
             unknown: false,
             closed: false,
+            kept: false,
             again: false,
             guessed: false,
             error: None,
@@ -570,11 +573,11 @@ impl Released<'_> {
                 (after, sha256)
             });
         }
-        unsure.again = unsure.how == How::Edited
-            && (unsure.named.as_ref()).is_some_and(|(named, _)| {
-                let member = member(format, &at, Some(named));
-                member.is_some_and(|(member, _)| written_as(&member.0, &known, f.sha256.as_ref()))
-            });
+        unsure.kept = unsure.named.as_ref().is_some_and(|(named, _)| {
+            let member = member(format, &at, Some(named));
+            member.is_some_and(|(member, _)| written_as(&member.0, &known, f.sha256.as_ref()))
+        });
+        unsure.again = unsure.how == How::Edited && unsure.kept;
         unsure.apart = seen.apart;
         Found::Unsure(unsure)
     }
