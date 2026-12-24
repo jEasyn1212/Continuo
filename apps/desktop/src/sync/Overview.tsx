@@ -115,7 +115,7 @@ export function Overview({
       />
       <StillOld changes={status.declined} />
       <UnreachedLandings items={status.last_error?.landings} held={waits} />
-      <LinksInTheWay links={local?.held_back?.links} />
+      <LinksInTheWay status={local} />
       {status.last_error &&
         !status.last_error.landings.length &&
         !failure &&

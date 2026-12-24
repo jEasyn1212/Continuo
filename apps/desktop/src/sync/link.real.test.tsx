@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { Lab, ownerDouble } from "../common/lab.testing";
-import { click, LONG, page, region } from "../machine/real.testing";
+import { click, LONG, page, region, says } from "../machine/real.testing";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -65,14 +65,20 @@ test.runIf(ownerDouble())(
       const said = (await region("挡着更新的链接")).textContent;
       expect(said).toContain("知识库的更新还没有在这台电脑上生效");
       expect(said).toContain(
-        "/.claude-two/skills/fold：~/.claude-two/skills 现在是一个链接",
+        "但 ~/.claude-two/skills 现在是一个链接，Continuo 不顺着它改里面的东西",
       );
+      expect(said).toMatch(/Claude Code（claude-two） 的 \S+\/skills\/fold/);
       expect(said).toContain("或者删掉 ~/.claude-two/skills/fold");
     };
     await click("本机应用");
     await told();
+    // What it left is named apart from the agent.
+    const behind = await region("claude-two 留下的内容");
+    expect(behind.textContent).toMatch(/^Claude Code claude-two/);
     await click("去再同步一次");
     await told();
+    // The other landing was written; there is only nothing for it.
+    await says("现在没有要写的内容");
     // Nobody is asked anything.
     expect(page()).not.toMatch(/等你决定|等你确认/);
 

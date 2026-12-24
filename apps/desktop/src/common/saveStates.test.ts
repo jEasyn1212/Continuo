@@ -59,8 +59,7 @@ test("One finished step never stands in for another", () => {
 });
 
 test("Nothing written, partly written and unreadable are not called written", () => {
-  expect(saveStates(sync(), local([])).written.tone).toBe("unknown");
-  expect(saveStates(sync(), local(["clean"], [])).written.tone).toBe("todo");
+  expect(saveStates(sync(), local()).written.tone).toBe("unknown");
   expect(
     saveStates(sync(), {
       ...local(["clean"]),
@@ -69,6 +68,17 @@ test("Nothing written, partly written and unreadable are not called written", ()
   ).toBe("warn");
   expect(saveStates(sync({ applied: null })).written.tone).toBe("unknown");
   expect(saveStates(sync({ held: ["a"] })).written.tone).toBe("todo");
+});
+
+test("A landing the library has nothing for was written all the same", () => {
+  expect(saveStates(sync(), local([])).written).toEqual({
+    tone: "done",
+    text: "现在没有要写的内容",
+  });
+  expect(saveStates(sync(), local(["clean"], [])).written).toEqual({
+    tone: "done",
+    text: "原生文件已写",
+  });
 });
 
 test("A landing nobody applied yet is neither a failure nor a backlog", () => {

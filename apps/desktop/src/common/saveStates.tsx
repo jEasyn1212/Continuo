@@ -96,6 +96,13 @@ export interface LocalStatus {
       } | null;
     };
   }[];
+  /** What landings left behind, by moving or by leaving the layout. */
+  left?: {
+    target: string;
+    agent: string;
+    home: string;
+    regions: { region: { path: string } }[];
+  }[];
   /** The library of this machine stays at an earlier version. `links`: those that keep it there. */
   held_back?: { items: string[]; links?: LinkInTheWay[] };
   /** Files with encrypted content that other accounts can read; the next write tightens them. */
@@ -257,10 +264,9 @@ function native(
         .filter(Boolean)
         .join("、")}还没写入`,
     };
-  const never = targets.filter((t) => !t.regions.length).length;
-  if (never === targets.length)
-    return { tone: "unknown", text: "还没有写入过" };
-  if (never) return { tone: "todo", text: `还有 ${never} 个落点没写入` };
+  if (!targets.length) return { tone: "unknown", text: "还没有写入过" };
+  // Those never written are left out above: the library has nothing for these now.
+  if (!regions.length) return { tone: "done", text: "现在没有要写的内容" };
   return { tone: "done", text: "原生文件已写" };
 }
 

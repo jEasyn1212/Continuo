@@ -1,11 +1,12 @@
 import type { ReactNode } from "react";
 import { PathText } from "./PathText";
-import { useAgentOf, useNames, useTitle } from "./agents";
+import { agentName, useAgentOf, useAgents, useNames, useTitle } from "./agents";
 import { changesOf, type CodeChange, type Declined } from "./decisions";
 import { Said } from "./plain";
 import { useShell } from "./shell";
 import { rightNow, SyncAgain, type Sorted } from "./stopped";
-import { visible } from "./visible";
+import type { LocalStatus } from "./saveStates";
+import { oneLine, visible } from "./visible";
 
 /** What both pages that name waiting entries read of `sync.held`. */
 export interface HeldEntry {
@@ -158,30 +159,55 @@ export interface LinkInTheWay {
 }
 /** Nothing waits for a decision because of these, so nothing else says why there is no update. */
 export function LinksInTheWay({
-  links,
+  status,
   action,
 }: {
-  links?: LinkInTheWay[];
+  status?: Pick<LocalStatus, "held_back" | "left"> & {
+    targets: Pick<
+      LocalStatus["targets"][number],
+      "target" | "agent" | "regions"
+    >[];
+  };
   /** Where the page has no button of its own to sync with. */
   action?: ReactNode;
 }) {
+  const { layout } = useAgents();
+  const title = useTitle();
+  const links = status?.held_back?.links;
   if (!links?.length) return null;
+  const { left = [], targets } = status!;
+  const ownerOf = (path: string) => {
+    const row =
+      [...left, ...targets].find((r) =>
+        r.regions.some(({ region }) => region.path === path),
+      ) ?? left.find((r) => path.startsWith(`${r.home}/`));
+    if (!row) return "";
+    const { target, agent } = row;
+    // The layout no longer names one that left it.
+    return layout?.targets.some((t) => t.id === target) || target === agent
+      ? title(target)
+      : `${agentName(agent)}（${oneLine(target)}）`;
+  };
   return (
     <section className="notice warn" aria-label="挡着更新的链接">
       <strong>知识库的更新还没有在这台电脑上生效</strong>
-      <p>
-        有 {links.length}{" "}
-        条链接还指着知识库的文件夹。更新会悄悄改掉从那里读到的内容，所以先停着。
-      </p>
+      <p>要先处理{links.length > 1 && `这 ${links.length} 处`}：</p>
       <ul className="bullets">
-        {links.map(({ path, reason, next }) => (
-          <li key={path}>
-            <PathText path={path} />：<Said text={reason} />。
-            <br />
-            怎么处理：
-            <Said text={next} />。
-          </li>
-        ))}
+        {links.map(({ path, reason, next }) => {
+          const owner = ownerOf(path);
+          return (
+            <li key={path}>
+              {owner && `${owner} 的 `}
+              <PathText path={path} />
+              <br />
+              为什么停着：这里直接读知识库文件夹里的内容，一更新就会跟着变。本来可以先替它留一份现在的内容，但{" "}
+              <Said text={reason} />。
+              <br />
+              怎么处理：
+              <Said text={next} />。
+            </li>
+          );
+        })}
       </ul>
       <p>处理好以后，再同步一次就会更新。</p>
       {action}
