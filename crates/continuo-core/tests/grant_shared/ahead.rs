@@ -105,6 +105,9 @@ fn a_takeover_writes_what_was_released_while_nothing_was_managed() {
         preview["effects"]
     );
     assert!(waits("press", CONFIG), "{:#}", preview["effects"]);
+    // Nobody released those: nothing about them changed since.
+    let steps = preview["manual_steps"].to_string();
+    assert!(!steps.contains("放行过的密钥这次不写"), "{steps}");
     let done = desk.ok("local.takeover", json!({"plan": preview["plan"]}));
     says(
         &desk.said(),

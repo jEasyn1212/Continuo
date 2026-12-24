@@ -43,9 +43,12 @@ pub fn due(env: &ServiceEnv, opening: &BTreeSet<String>) -> Result<Option<Due>> 
     let mut steps = BTreeSet::new();
     match &batch {
         Some(batch) => {
-            let recorded = |server: &str| opening.iter().any(|id| ledger.recorded(id, server));
+            // Another landing's release of the same connection says nothing about this place.
+            let recorded =
+                |id: &String, server: &str| opening.contains(id) && ledger.recorded(id, server);
             for route in batch.ahead.iter().filter(|r| takes(r, opening)) {
-                if recorded(&route.server) && !ledger.ready(route)? {
+                let mut takers = route.takers.keys();
+                if takers.any(|id| recorded(id, &route.server)) && !ledger.ready(route)? {
                     let more = (0..route.asks.slots.len())
                         .map(|n| ledger.approved(route, n))
                         .collect::<Result<Vec<_>>>()?;
@@ -59,7 +62,11 @@ pub fn due(env: &ServiceEnv, opening: &BTreeSet<String>) -> Result<Option<Due>> 
                 }
             }
             for stopped in batch.stopped.iter().filter(|s| opening.contains(&s.target)) {
-                for (server, _) in stopped.uses.iter().filter(|(s, _)| recorded(s)) {
+                for (server, _) in stopped
+                    .uses
+                    .iter()
+                    .filter(|(s, _)| recorded(&stopped.target, s))
+                {
                     steps.insert(format!(
                         "连接「{server}」放行过的密钥这次不写：现在核对不了它的去向。先写密钥的名字，写完以后重新放行一次"
                     ));

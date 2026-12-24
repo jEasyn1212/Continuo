@@ -230,13 +230,12 @@ export function TakeoverPlan({
   const skippable = [
     ...new Set(plan.blockers.flatMap((b) => (b.may_skip ? [b.may_skip] : []))),
   ];
-  const waiting = [
-    ...new Set(
-      plan.effects.flatMap((e) =>
-        e.kind === "secret_destination" && e.entry ? [oneLine(e.entry)] : [],
-      ),
-    ),
-  ];
+  // Those released before are written together with the rest, and have no entry here.
+  const unreleased = plan.effects.filter(
+    (e) => e.kind === "secret_destination" && e.entry,
+  );
+  const waiting = [...new Set(unreleased.map((e) => oneLine(e.entry!)))];
+  const without = [...new Set(unreleased.flatMap((e) => e.path ?? []))];
   // The links are asked about by `OldLinks`, above the plan.
   const blockers = plan.blockers.filter((b) => b.kind !== "unverified_link");
   // Said once, for all of them: these are links that go, not the agent's files.
@@ -390,10 +389,19 @@ export function TakeoverPlan({
         <Effects effects={effects} />
       )}
       {waiting.length > 0 && (
-        <p className="warn-text">
-          接管后，{waiting.join("、")}{" "}
-          会先断开：原来写在文件里的密钥会被换掉，要逐个放行才能再用。
-        </p>
+        <>
+          <p className="warn-text">
+            接管后，{waiting.join("、")}{" "}
+            会先断开：这些文件里先不写密钥，要逐个放行才能再用。
+          </p>
+          <ul className="files">
+            {without.map((path) => (
+              <li key={path}>
+                <PathText path={path} />
+              </li>
+            ))}
+          </ul>
+        </>
       )}
       <Degradations items={plan.targets.flatMap((t) => t.degradations)} />
       <h3>备份在哪</h3>
