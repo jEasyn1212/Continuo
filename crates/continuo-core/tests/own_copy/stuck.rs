@@ -341,6 +341,12 @@ fn a_folder_where_a_file_goes_and_the_reverse() {
         fs::rename(skills.join("crane/more.md"), skills.join("crane/old")).unwrap();
     };
     skill("hermes", make, "crane/more.md", "是一个目录", mend);
+    let make = |skills: &Path| {
+        mine(&skills.join("crane"));
+        put(skills.join("crane/parts"), "Mine.\n");
+    };
+    let mend = |skills: &Path| fs::remove_file(skills.join("crane/parts")).unwrap();
+    skill("hermes", make, "crane/parts", "是一个文件", mend);
     let make = |skills: &Path| fs::write(skills.join("crane"), "Mine.\n").unwrap();
     let mend = |skills: &Path| fs::remove_file(skills.join("crane")).unwrap();
     skill("hermes", make, "crane", "是一个文件", mend);

@@ -171,7 +171,7 @@ pub fn look(op: &FileOp, view: &MaterializeView<'_>) -> std::result::Result<Opti
 }
 
 /// Why the node at `path`, with everything in it, could not be replaced and put back exactly.
-/// `files` go there, relative to it; `None` when a link takes the whole place.
+/// `files` go there with the folders they are in, relative to it; `None` when a link takes the whole place.
 pub fn returns(
     path: &Path,
     files: Option<&BTreeSet<PathBuf>>,
@@ -190,11 +190,17 @@ pub fn returns(
         return Some(Stuck::File(path.to_path_buf()));
     }
     whole(path, &node, view).err().or_else(|| {
-        let mut files = files?.iter();
+        let files = files?;
+        let mut last = files.iter().filter(|file| !holds(files, file));
         node.is_dir()
-            .then(|| files.find_map(|file| beneath(path, file, view)))
+            .then(|| last.find_map(|file| beneath(path, file, view)))
             .flatten()
     })
+}
+
+/// `at` is a folder that others of `files` are in.
+pub fn holds(files: &BTreeSet<PathBuf>, at: &Path) -> bool {
+    files.iter().any(|f| f != at && f.starts_with(at))
 }
 
 /// Everything at `path` and below can be read, and its permissions written again.

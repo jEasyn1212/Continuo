@@ -118,7 +118,7 @@ pub fn find(
                 if recorded(owned, &place) {
                     continue;
                 }
-                let folder = files.iter().any(|f| f != file && f.starts_with(file));
+                let folder = stuck::holds(&files, file);
                 let (sha256, stuck) = match view.node(&place.0) {
                     Ok(None) => continue,
                     Ok(Some(node)) => {

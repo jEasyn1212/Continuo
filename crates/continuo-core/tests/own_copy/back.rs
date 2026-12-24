@@ -44,6 +44,7 @@ impl House {
     pub(super) fn gets_crane(&self, target: &str) {
         self.pushed_by_another("skills/crane/SKILL.md", THEIRS);
         self.pushed_by_another("skills/crane/more.md", "Theirs.\n");
+        self.pushed_by_another("skills/crane/parts/one.md", "Theirs.\n");
         self.in_the_set(|set| {
             set.skills.push("crane".into());
             set.only.skills.insert("crane".into(), vec![target.into()]);
@@ -142,6 +143,7 @@ fn folder(target: &str, place: fn(&Path)) {
 fn other(at: &Path) {
     put(at.join("SKILL.md"), MINE);
     put(at.join("scripts/run.sh"), RUN);
+    put(at.join("parts/two.md"), "Mine.\n");
     mode(&at.join("scripts/run.sh"), 0o755);
     put(at.join("quiet.txt"), "Mine.\n");
     mode(&at.join("quiet.txt"), 0o600);
@@ -152,6 +154,7 @@ fn other(at: &Path) {
 fn same(at: &Path) {
     put(at.join("SKILL.md"), THEIRS);
     put(at.join("more.md"), "Theirs.\n");
+    put(at.join("parts/one.md"), "Theirs.\n");
 }
 
 /// One file is the library's, one is not, and one is the agent's alone.
