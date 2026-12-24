@@ -361,7 +361,7 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
     );
     assert_eq!(before["mode"], "0644");
     let next = details["next"].as_str().unwrap();
-    assert!(next.contains("what it was before that write"), "{next}");
+    assert!(next.contains("那次写入以前的样子"), "{next}");
     assert!(!details.to_string().contains("mine"), "{details:#}");
     let backup = before["backup"]
         .as_str()

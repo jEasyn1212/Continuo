@@ -107,6 +107,11 @@ fn stopped(landing: &targets::Failed, name: &str) -> String {
             );
         }
     }
+    if let Some(dir) = targets::missing_directory(&landing.error) {
+        return format!(
+            "这台电脑上有 {name}，但落点 `{id}` 的目录 {dir} 现在不在。移走了的，放回来；还没用过的，先运行一次 {name}；配置在别处的，到知识库改布局里的目录。再重新预览"
+        );
+    }
     if Code::NotFound.is(&landing.error) {
         return format!(
             "这台电脑上有 {name}，但落点 `{id}` 的目录里没有它的配置。先运行一次 {name}，再重新预览；配置在别处的，到知识库改布局里的目录"
@@ -204,6 +209,10 @@ impl takeover::Hooks for ServiceHooks<'_> {
         if !self.installed(agent, own.iter().map(|f| f.home.as_ref())) {
             return Ok(Without::NotInstalled {
                 targets: own.iter().map(|f| f.id.clone()).collect(),
+                away: (own.iter())
+                    .filter_map(|f| targets::missing_directory(&f.error))
+                    .map(str::to_owned)
+                    .collect(),
             });
         }
         let name = takeover::agent_name(agent);
@@ -503,17 +512,23 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         })
     })?;
     if !preview.ready {
-        return Err(Code::ExternalChange
-            .err("files changed since the takeover; nothing is overwritten, resolve them first")
+        let e = match preview.only_unwritable() {
+            Some(e) => e,
+            None => {
+                Code::ExternalChange.err("接管以后有文件被改过，怕丢改动，什么都没写，先处理它们")
+            }
+        };
+        return Err(e
             .details(json!({
                 "batch": batch,
+                "unwritable": preview.unwritable,
                 "paths": preview.external_conflicts.iter()
                     .filter(|p| !preview.kept.contains(p) && !preview.replaced.contains(p))
                     .collect::<Vec<_>>(),
                 "restorable": preview.restorable,
                 "edited_copies": preview.edited_copies,
                 "summary": preview.summary,
-                "next": "put each file back as it was before or right after the takeover, or name it in keep to leave it as it is, or, when it is listed in restorable, in restore to have it as it was before the takeover; for each of edited_copies, say in copies whether its link shows the edited copy or the original; local.takeover_revert_preview shows the result",
+                "next": "把这些文件换回接管前或者刚接管完的样子，写不了的先解开；也可以对它选「留现在的」（写进 keep），列在 restorable 里的还可以选换回接管前的（写进 restore）。edited_copies 里的每一份，在 copies 里写明它的链接用改过的还是原来的。再看一次退回预览（local.takeover_revert_preview）",
             })));
     }
     let binding = preview
@@ -522,7 +537,7 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         .ok_or_else(|| Code::Blocked.err("the revert preview has no binding to confirm"))?;
     if text(params, "plan").is_some_and(|p| p != preview.plan) {
         return Err(Code::PlanChanged
-            .err("the takeover revert changed since it was previewed; preview again")
+            .err("预览以后情况又变了，请重新预览")
             .details(json!({"plan": preview.plan})));
     }
     Ok(Prepared {
@@ -550,7 +565,7 @@ pub(super) fn revert_commit(
 ) -> Result<Value> {
     let Batch { id, keep, chosen } = downcast(prepared)?;
     let proof = confirmation
-        .ok_or_else(|| Code::NeedsLocalConfirmation.err("a revert is always confirmed locally"))?;
+        .ok_or_else(|| Code::NeedsLocalConfirmation.err("退回接管要在这台电脑上确认"))?;
     let mut out = with_choices(ctx.env, &tx.lock, chosen, |t| {
         Ok(serde_json::to_value(
             t.revert(&tx.lock, &id, &keep, &proof)?,

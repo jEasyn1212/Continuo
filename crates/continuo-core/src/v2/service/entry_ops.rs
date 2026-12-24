@@ -81,7 +81,7 @@ pub(super) fn with_main<T>(ctx: &Ctx, edit: bool, f: impl FnOnce(&Main) -> Resul
         } else {
             let head = staging
                 .head()?
-                .ok_or_else(|| Code::NotFound.err("the library has no commit yet"))?;
+                .ok_or_else(|| Code::NotFound.err("知识库里还没有任何内容"))?;
             check_commit_identity(&staging, &head, &active.state)?;
             head
         };

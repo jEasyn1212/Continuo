@@ -49,6 +49,7 @@ use std::{
 mod destination;
 mod found;
 mod keep;
+mod known;
 mod ledger;
 mod place;
 mod private;
@@ -56,6 +57,7 @@ mod program;
 mod publication;
 mod resolve;
 pub(crate) mod revoke;
+mod spots;
 pub(crate) use found::Found;
 pub(crate) use keep::{connection, server, Keep, Kept, Left, Readers, Released};
 use ledger::Ledger;
@@ -99,6 +101,7 @@ fn diagnostic(e: crate::Error) -> crate::Error {
         || Code::ProbeFailed.is(&e)
         || refused(&e)
         || transforms::in_their_hands(&e)
+        || keep::says_what(&e)
     {
         e
     } else if Code::PlanChanged.is(&e) || Code::ExternalChange.is(&e) {
@@ -110,10 +113,7 @@ fn diagnostic(e: crate::Error) -> crate::Error {
 
 /// Something this release rests on is no longer what was confirmed a moment ago.
 fn changed(_: crate::Error) -> crate::Error {
-    Code::PlanChanged.err(
-        "what this release depends on changed on this machine after it was confirmed; nothing \
-         was written, preview and confirm it again",
-    )
+    Code::PlanChanged.err("确认以后，这次放行依据的内容又变了，什么都没写，请重新预览")
 }
 
 /// Trusted process-local adapter registry and environment *names*. The
@@ -375,6 +375,22 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         };
         format!("放在{}；{how}", places.join("、"))
     }));
+    if !route.by_hand.is_empty() {
+        let lines = found::numbers(&route.by_hand.iter().copied().collect());
+        let draft = match route.draft {
+            true => "，不是你存好、还没发布的新值。要用新值，先发布再放行",
+            false => "",
+        };
+        summary.push(format!(
+            "{config} 第 {lines} 行现在是手写的密钥，这一条的其他内容没有变；放行以后密钥用知识库里现在的值{draft}"
+        ));
+    }
+    if !route.beside.is_empty() {
+        let lines = found::numbers(&route.beside.iter().copied().collect());
+        summary.push(format!(
+            "{config} 第 {lines} 行另有一份这个密钥，不在这个连接里，放行不动它；不需要就打开这个文件，把那一份删掉"
+        ));
+    }
     let users = route.recorded();
     if users.len() > 1 {
         summary.push(format!(

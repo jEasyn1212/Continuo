@@ -405,7 +405,7 @@ fn two_changes_are_two_questions() {
         let details = e.details.unwrap();
         assert_eq!(details["code_changes"], both, "{method}");
         let next = details["next"].as_str().unwrap();
-        assert!(next.contains("sync.decide") && next.contains("at once"));
+        assert!(next.contains("sync.decide") && next.contains("一次接受"));
         let two = ["claude-desk:skill:fold", "claude-desk:skill:wave"];
         assert_eq!(details["items"], json!(two));
     }

@@ -1,11 +1,12 @@
 //! What keeps a landing from being read or written now, and what the person can do about it.
 //!
-//! A directory of an agent may be a link, a plain file, closed or read-only at any moment. The
-//! landing it belongs to then waits as a whole, and so does every other that has the same
+//! A directory of an agent may be a link, a plain file, closed, read-only or not there at any
+//! moment. The landing it belongs to then waits as a whole, and so does every other that has the same
 //! directory; nobody else does. Nothing is remembered: the next round looks again.
 use super::AdapterHost;
 use crate::{
     v2::{
+        adapter::planner::retire::{self, Unseen},
         contract::{
             error::Code, paths::link_on_the_way, view, Changeset, FileChange, Fragment, Instance,
             NodeState, Ownership, PathScope, PlanOp,
@@ -17,11 +18,14 @@ use crate::{
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 const LINK: &str = "它是一个链接，不顺着它读写；换回原来的目录就能继续";
 const NOT_A_DIRECTORY: &str = "这里应该是一个目录，现在是一个文件；换回原来的目录就能继续";
+const AWAY: &str =
+    "这个目录现在不在，里面的内容看不到（可能是外接盘没插上，或者被挪走了），记录都留着；把它放回来就自动继续，真的不用这个 agent 了，就把这个落点移出布局，再接受移除";
 const CLOSED: &str = "没有权限读这个目录；改回权限就能继续";
 const READ_ONLY: &str = "这个目录现在不能写；改成可以写就能继续";
 const LOCKED: &str = "它被锁定了，改不了；解除锁定就能继续";
@@ -167,6 +171,31 @@ fn on_the_way(home: &Path, dir: &Path) -> Option<Obstacle> {
     })
 }
 
+/// The directory whose absence hides what was on record at `path`.
+pub(in crate::v2) fn away(owned: &Ownership, path: &Path) -> Option<Obstacle> {
+    match retire::away(owned, path)? {
+        Unseen::Folder(first) => Some(Obstacle::new(&first, AWAY)),
+        _ => None,
+    }
+}
+
+/// What keeps the node at `path`, or one that is to come there, from being written now.
+pub(in crate::v2) fn stuck(path: &Path) -> Option<Obstacle> {
+    if twice(path) {
+        return Some(Obstacle::new(path, TWICE));
+    }
+    if locked(path) {
+        return Some(Obstacle::new(path, LOCKED));
+    }
+    // What is missing on the way is made in the first directory there is.
+    let dir = path.ancestors().skip(1).find(|at| is_dir(at))?;
+    match (locked(dir), read_only(dir)) {
+        (true, _) => Some(Obstacle::new(dir, LOCKED)),
+        (_, true) => Some(Obstacle::new(dir, READ_ONLY)),
+        _ => None,
+    }
+}
+
 fn below(scope: &PathScope, rel: &str) -> PathBuf {
     let parts = rel.split('/').filter(|part| !part.is_empty());
     parts.fold(scope.root.clone(), |at, part| at.join(part))
@@ -176,6 +205,11 @@ impl AdapterHost {
     /// What keeps a configuration root from being looked at.
     pub(in crate::v2) fn root_obstacle(&self, root: &Path) -> Option<Obstacle> {
         on_the_way(&self.user_home, root)
+    }
+
+    /// That a configuration root something was written at is not there.
+    pub(in crate::v2) fn root_away(&self, root: &Path) -> Option<Obstacle> {
+        away(&Ownership::new(), &root.join("it"))
     }
 
     /// What keeps the directories of `scopes` from being looked at, by where it is.
@@ -196,8 +230,10 @@ impl AdapterHost {
     }
 
     /// What keeps landing `id` from being read at `instance` now: in the way of the directories
-    /// it writes in, or a closed one below them where it has something on record or `ops` go.
-    /// Something else in the place of a directory below is an edit, and judged as one.
+    /// it writes in, or a closed one below them where it has something on record or `ops` go. Also
+    /// a directory that is not there with what was on record in it; one Continuo made itself, for
+    /// a skill, is not meant. Something else in the place of a directory below is an edit, and
+    /// judged as one.
     pub(in crate::v2) fn obstacles(
         &self,
         id: &str,
@@ -210,6 +246,14 @@ impl AdapterHost {
         let reads = |f: &Fragment| f.sha256.is_some() && f.readers.iter().any(|r| r == id);
         let its = owned.iter().filter(|(_, all)| all.iter().any(reads));
         let its = its.map(|(path, _)| path.as_path());
+        let its = its.filter(|path| view::allowed(&scope.write, path));
+        for path in its.clone() {
+            let gone = |e: std::io::Error| e.kind() == ErrorKind::NotFound;
+            if path.symlink_metadata().is_err_and(gone) && !found.values().any(|o| o.hides(path)) {
+                let o = away(owned, path);
+                found.extend(o.map(|o| (o.at.clone(), o)));
+            }
+        }
         let mut seen = BTreeSet::new();
         for path in its.chain(ops.iter().map(|p| p.op.path())) {
             if !view::allowed(&scope.write, path) {
@@ -232,28 +276,14 @@ impl AdapterHost {
         changes: &'a Changeset,
     ) -> Vec<(&'a FileChange, Obstacle)> {
         let look = |c: &'a FileChange| {
-            if twice(&c.path) {
-                return Some((c, Obstacle::new(&c.path, TWICE)));
-            }
-            if c.is_noop() {
-                return None;
-            }
-            if c.before.is_some() && locked(&c.path) {
-                return Some((c, Obstacle::new(&c.path, LOCKED)));
-            }
-            let (Some(NodeState::DirMode { .. }), Some(NodeState::DirMode { .. })) =
-                (&c.before, &c.after)
-            else {
-                // What is missing on the way is made in the first directory there is.
-                let dir = c.path.ancestors().skip(1).find(|at| is_dir(at))?;
-                let why = match (locked(dir), read_only(dir)) {
-                    (true, _) => LOCKED,
-                    (_, true) => READ_ONLY,
-                    _ => return None,
-                };
-                return Some((c, Obstacle::new(dir, why)));
+            let mode = |n: &Option<NodeState>| matches!(n, Some(NodeState::DirMode { .. }));
+            let o = match (c.is_noop(), mode(&c.before) && mode(&c.after)) {
+                (true, _) => twice(&c.path).then(|| Obstacle::new(&c.path, TWICE)),
+                // Only its permissions change, and those are its own.
+                (_, true) => locked(&c.path).then(|| Obstacle::new(&c.path, LOCKED)),
+                _ => stuck(&c.path),
             };
-            None
+            Some((c, o?))
         };
         changes.changes.iter().filter_map(look).collect()
     }
@@ -274,10 +304,18 @@ impl AdapterHost {
         e.details(details)
     }
 
-    /// Refuses to write landing `target` because of `o`.
-    pub(in crate::v2) fn barred(&self, target: &str, o: &Obstacle) -> Error {
+    /// Refuses to write landing `target` of `agent`, when that is known, because of `o`.
+    pub(in crate::v2) fn barred(&self, target: &str, agent: &str, o: &Obstacle) -> Error {
+        let place = self.words(o);
+        let said = match agent {
+            "" => format!("现在写不了，什么都没写。{place}"),
+            _ => {
+                let name = self.name(agent);
+                format!("落点 {target}（{name}）现在停着，那里什么都没写。{place}")
+            }
+        };
         Code::Blocked
-            .err("a directory of this target cannot be read or written now; nothing was written there")
+            .err(said)
             .details(json!({ "target": target, "path": self.shown(&o.at), "reason": o.why }))
     }
 }

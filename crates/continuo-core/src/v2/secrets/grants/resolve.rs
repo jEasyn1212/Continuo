@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    found::numbers,
+    spots::{spots, Key},
+    *,
+};
 use crate::v2::{
     adapter::host::{filter::filter_structured_file, SecretLedger},
     git::control::{ls_tree, read_blobs},
@@ -292,6 +296,9 @@ impl Batch {
             }
         }
         let readers = Readers::live(&host.adapters, &result.effective.ledger);
+        let live = &result.effective.ledger;
+        let released = Released::new(live, &host.adapters, env.paths(), Some(env));
+        let mut routes = Vec::new();
         let dir = result.staging.dir().to_path_buf();
         let commit = result.head.clone();
         let mut layouts = Layouts::new(&dir, &commit);
@@ -317,6 +324,7 @@ impl Batch {
                 Some(s) => Err(about(s.error.clone(), "target", json!(s.target))),
                 None => result.route(
                     env,
+                    &released,
                     &local_binding,
                     &mut layouts,
                     (path, pointer),
@@ -326,7 +334,7 @@ impl Batch {
                 ),
             };
             match route {
-                Ok(route) => result.routes.push(route),
+                Ok(route) => routes.push(route),
                 Err(e) => {
                     let error = match everybody.len() {
                         1 => diagnostic(e),
@@ -342,6 +350,7 @@ impl Batch {
                 }
             }
         }
+        result.routes = routes;
         result.stopped = stopped;
         view.recheck()?;
         result.recheck(env)?;
@@ -389,7 +398,7 @@ impl Batch {
         // Where a secret goes depends on the version; one slow answer must not cost a release.
         if host.adapters.silent(&instance) {
             return Err(Code::ProbeFailed
-                .err("the agent of a connection did not say its version; nothing was decided"));
+                .err("用这个连接的 agent 这次没答上来版本，什么都没做，请再试一次"));
         }
         let Some(codec) = adapter.mcp_codec(instance.version.as_deref()) else {
             return Ok(vec![]);
@@ -541,6 +550,7 @@ impl Batch {
     fn route(
         &self,
         env: &ServiceEnv,
+        released: &Released<'_>,
         local_binding: &str,
         layouts: &mut Layouts,
         (path, pointer): At,
@@ -557,6 +567,7 @@ impl Batch {
         if let Some(differs) = differences(&live)? {
             return Err(about(reason("readers_differ"), "differs", json!(differs)));
         }
+        let active = !live.is_empty();
         let before = native(env, &path).map_err(|_| reason("native_mode"))?;
         // Landings whose live version is another one have no say in what is there.
         let index = takers.iter().position(|t| t.active).unwrap_or(0);
@@ -567,7 +578,20 @@ impl Batch {
         let owner = owners.iter().find(|f| f.locator.as_ref() == Some(&pointer));
         others.retain(|id| !bindings.get(id).is_some_and(Option::is_some));
         let known = recorded(&owners, &pointer);
-        if owner.and_then(|f| f.sha256.as_ref()) != current.as_ref()
+        let mut intact = owner.and_then(|f| f.sha256.as_ref()) == current.as_ref();
+        let (mut by_hand, mut beside, mut draft) = (Vec::new(), Vec::new(), false);
+        // The person was faster and wrote another value of the secret there, and changed nothing
+        // else: a release writes this member anyway.
+        if let Some(f) = known.filter(|_| !intact && active) {
+            if let Found::Unsure(unsure) = released.found(&path, f, &Ok(before.clone())) {
+                if unsure.again() {
+                    intact = true;
+                    (by_hand, beside) = unsure.split();
+                    draft = unsure.draft();
+                }
+            }
+        }
+        if !intact
             || known.is_some_and(|f| {
                 bindings
                     .iter()
@@ -619,6 +643,9 @@ impl Batch {
             display,
             fingerprint,
             before,
+            by_hand,
+            draft,
+            beside,
             owners,
             current: digest_json(&current)?,
         })
@@ -691,6 +718,7 @@ impl Batch {
         };
         let entry = value.insert(route.asks.entry.clone());
         let mut expected = Vec::new();
+        let mut lost = false;
         if route.asks.slots.iter().any(|s| s.variable.is_none()) {
             let key = identity::load(lock, self.backend, &self.account, false)?;
             if key.to_public().to_string() != self.public {
@@ -706,11 +734,9 @@ impl Batch {
                 }
                 let secret = envelope::decrypt(&bytes, &key)?;
                 expected.push(sha256_hex(&secret));
-                slot.fill(
-                    &route.asks.codec,
-                    entry,
-                    std::str::from_utf8(&secret).map_err(|_| pending())?,
-                )?;
+                let text = std::str::from_utf8(&secret).map_err(|_| pending())?;
+                lost |= common(route, text);
+                slot.fill(&route.asks.codec, entry, text)?;
             }
         }
         if !mcp_codec::find_secret_handles(entry).is_empty() {
@@ -733,10 +759,15 @@ impl Batch {
         // match B3's sensitive-name rules. Do not persist such a value.
         if !expected.is_empty() {
             let mut ledger = SecretLedger::new();
-            let filtered = filter_structured_file(&route.asks.rule, content, &mut ledger)?;
-            if ledger.leaks_into(&filtered.bytes) {
-                return Err(pending());
-            }
+            let filtered = filter_structured_file(&route.asks.rule, content, &mut ledger);
+            let filtered = filtered.and_then(|f| match ledger.leaks_into(&f.bytes) {
+                true => Err(pending()),
+                false => Ok(()),
+            });
+            filtered.map_err(|e| match lost {
+                true => too_common(route),
+                false => in_plain_sight(route, &ledger).unwrap_or(e),
+            })?;
             let prefix = format!("{}/", route.pointer);
             for record in ledger
                 .records()
@@ -748,7 +779,7 @@ impl Batch {
                 }
             }
             if !expected.is_empty() {
-                return Err(pending());
+                return Err(if lost { too_common(route) } else { pending() });
             }
         }
         let digest = transforms::fragment_sha256(&op.0, after.as_ref())?;
@@ -765,4 +796,65 @@ impl Batch {
         change.fragments = fragments;
         Ok(installed)
     }
+}
+
+/// A value shorter than this is easily a part of something else.
+const SHORT: usize = 8;
+
+/// Nobody finds this value again among other text: it is a word like any other, or one of those
+/// Continuo writes around it.
+fn common(route: &Route, value: &str) -> bool {
+    let around = route.asks.entry.to_string();
+    let texts = [around.as_str(), route.pointer.as_str()];
+    value.chars().count() < SHORT || texts.iter().any(|text| text.contains(value))
+}
+
+fn too_common(route: &Route) -> crate::Error {
+    Code::Blocked
+        .err(format!(
+            "连接「{}」的密钥太短或太常见，{} 里别的文字也会和它一样，放行以后分不清哪里是密钥，所以没有放行。换一个密钥（命令行是 secret.set 和 secret.publish），再放行",
+            route.server,
+            route.path.display()
+        ))
+        .details(json!({
+            "reason": keep::COMMON, "path": route.path, "entry": route.server,
+        }))
+}
+
+/// The value of a secret stands in the file where nothing says it is one, as the text of
+/// another connection: once released it could not be told from what the person wrote there.
+fn in_plain_sight(route: &Route, ledger: &SecretLedger) -> Option<crate::Error> {
+    let Some(NodeState::File { content, .. }) = &route.before else {
+        return None;
+    };
+    let text = std::str::from_utf8(content).ok()?;
+    let (all, _) = route.pointer.rsplit_once('/')?;
+    let secret = |key: &Key| {
+        let mut records = ledger.records().iter();
+        key.within(&route.pointer) || !key.name && records.any(|r| r.pointer == key.at)
+    };
+    let mut lines = BTreeSet::new();
+    for record in ledger.records() {
+        let value = ledger.raw_value(&record.handle)?.as_bytes();
+        let spots = spots(
+            route.asks.rule.format,
+            text,
+            std::str::from_utf8(value).ok()?,
+        );
+        let plain = spots
+            .iter()
+            .filter(|s| (s.keys.iter()).any(|key| key.within(all) && !secret(key)));
+        lines.extend(plain.map(|s| s.line));
+    }
+    (!lines.is_empty()).then(|| {
+        Code::Blocked
+            .err(format!(
+                "{} 第 {} 行有和密钥同样的内容，但那里看不出是密钥，放行以后没法替你收干净，所以没有放行。把这几行里的那一份删掉或者改掉，再试一次",
+                route.path.display(),
+                numbers(&lines)
+            ))
+            .details(json!({
+                "reason": keep::REMAINS, "path": route.path, "entry": route.server, "lines": lines,
+            }))
+    })
 }

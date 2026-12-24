@@ -12,7 +12,7 @@ use super::{
     history_view::{version, History},
     leaving, onlookers,
     repo_ops::{downcast, text},
-    state::{active, trusted_staging, RepoState},
+    state::{active, shown, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
@@ -391,14 +391,10 @@ pub(super) fn remember(
         Ok(report) => {
             let rows = report["unreachable"].clone();
             let landings: Vec<Unreachable> = serde_json::from_value(rows).unwrap_or_default();
-            let each = landings
-                .iter()
-                .map(|l| format!("{}（{}：{}）", l.target, l.path, l.reason));
-            let each: Vec<String> = each.collect();
-            (!each.is_empty()).then(|| LastError {
+            (!landings.is_empty()).then(|| LastError {
                 at,
                 code: Code::Blocked.as_str().to_owned(),
-                message: format!("这些落点这次没有更新，别的照常：{}", each.join("；")),
+                message: format!("这些落点这次没有更新，别的照常：{}", shown(&landings)),
                 details: None,
                 landings,
             })
@@ -911,9 +907,7 @@ fn check_one_change(
 fn check_plan(params: &Value, binding: &ConfirmationBinding) -> Result<()> {
     let digest = binding.digest()?;
     if text(params, "plan").is_some_and(|p| p != digest) {
-        return Err(
-            Code::PlanChanged.err("the frozen change moved since it was listed; list it again")
-        );
+        return Err(Code::PlanChanged.err("列出来以后这个改动又变了，请刷新再决定"));
     }
     Ok(())
 }
@@ -935,7 +929,7 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 let now = with.get(key).map(|all| version(&ledger, all));
                 if now.transpose()?.as_deref() != Some(*seen) {
                     return Err(Code::PlanChanged
-                        .err("this frozen change is not the one that was listed; list it again")
+                        .err("列出来以后这个改动又变了，请刷新再决定")
                         .details(json!({ "item": key.to_string() })));
                 }
             }
@@ -996,7 +990,7 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                         .iter()
                         .map(|k| ledger.held(k))
                         .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                        .ok_or_else(|| Code::NotFound.err("这一条没有在等决定"))?;
                     // Bound to the candidates shown: a newer arrival makes the decision stale.
                     let candidates: Vec<_> = held.iter().map(|h| &h.candidate).collect();
                     let states: Vec<_> = held
@@ -1118,9 +1112,7 @@ pub(super) fn undo_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let repository = params["revert_repository"] == true;
     if repository {
         if !ctx.caller.can_confirm() {
-            return Err(
-                Code::NeedsLocalConfirmation.err("confirm the repository revert on this machine")
-            );
+            return Err(Code::NeedsLocalConfirmation.err("撤回知识库里的提交要在这台电脑上确认"));
         }
         super::repo_ops::sync_plan(ctx)?;
     }
@@ -1293,13 +1285,11 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 for (key, seen) in &asked {
                     let which = || json!({ "item": key.to_string() });
                     let pin = ledger.pin(key).ok_or_else(|| {
-                        Code::NotFound
-                            .err("this entry is not pinned")
-                            .details(which())
+                        Code::NotFound.err("这一条没有停在旧版本").details(which())
                     })?;
                     if seen.is_some() && digest_json(pin)?.as_str() != seen.unwrap_or_default() {
                         return Err(Code::PlanChanged
-                            .err("this is not the decision that was listed; list it again")
+                            .err("列出来以后这个决定又变了，请刷新再试")
                             .details(which()));
                     }
                     pins.push(pin);

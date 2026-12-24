@@ -25,7 +25,7 @@ pub mod status;
 
 use crate::{
     v2::{
-        adapter::onlookers::Told,
+        adapter::{host::AdapterHost, onlookers::Told, transforms},
         contract::{
             digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
             NodeState, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
@@ -33,9 +33,10 @@ use crate::{
         effects::{Class, EntryKey, Reason, Slot},
         writer::Writer,
     },
-    Result,
+    Error, Result,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -279,9 +280,10 @@ impl Landing {
         for m in &mut t.mcp {
             let bound = self.bound.get(&m.id).cloned().unwrap_or_default();
             exec::expand(&mut m.fields, &mut |id| {
-                let b = bound.iter().find(|b| b.skill.id == id).ok_or_else(|| {
-                    Code::Blocked.err("an approved connection lost its skill copy")
-                })?;
+                let b = bound
+                    .iter()
+                    .find(|b| b.skill.id == id)
+                    .ok_or_else(|| Code::Blocked.err("确认过的一个连接要用的技能副本不见了"))?;
                 held::verify_skill(paths, &b.skill)
             })?;
         }
@@ -492,11 +494,55 @@ pub struct Loaded {
 }
 
 fn untrusted() -> crate::Error {
-    Code::ExternalChange
-        .err("the effective ledger is not the one this machine last wrote; nothing is applied")
+    Code::ExternalChange.err("生效记录和这台电脑上次写的不一样，什么都没写")
 }
 
 impl Ledger {
+    /// `e` refuses what stands in the directory a landing goes to (`now`) and has no record here.
+    /// That may be the directory it comes from under another name: when that one is not there,
+    /// or is the same one, the person is told both, and the way back. Nothing is guessed from it.
+    pub(in crate::v2) fn renamed<'a>(
+        &self,
+        host: &AdapterHost,
+        now: impl IntoIterator<Item = (&'a String, &'a Instance)>,
+        e: Error,
+    ) -> Error {
+        let mut details = e.details.clone().unwrap_or_default();
+        let Some(path) = details["path"]
+            .as_str()
+            .filter(|_| details["reason"] == transforms::NO_RECORD)
+        else {
+            return e;
+        };
+        let moved = now.into_iter().find_map(|(id, new)| {
+            let (old, new) = (&self.landings.get(id)?.instance.home, &new.home);
+            let found = |p: &Path| fs::canonicalize(p).ok();
+            // Where a disk does not tell upper case from lower, the old name still finds it.
+            let spelled = found(new).filter(|at| {
+                let [at, new] = [at.as_path(), new.as_path()].map(Path::as_os_str);
+                at.eq_ignore_ascii_case(new)
+            });
+            let mut all = [Some(new.clone()), spelled].into_iter().flatten();
+            let new = all.find(|at| at != old && Path::new(path).starts_with(at))?;
+            let now = match host.root_away(old) {
+                Some(_) => "现在不在",
+                None if found(old) == found(&new) => "和新的是同一处",
+                None => return None,
+            };
+            Some((host.shown(old), now, host.shown(&new)))
+        });
+        let Some((old, now, new)) = moved else {
+            return e;
+        };
+        details["old_home"] = json!(old);
+        details["new_home"] = json!(new);
+        Code::Blocked
+            .err(format!(
+                "原来的目录 {old} {now}；新的目录 {new} 里有 Continuo 以前写的、这台电脑没有记录的内容，所以没有写。如果只是给目录改了名字，把目录和布局都改回 {old} 就能继续"
+            ))
+            .details(details)
+    }
+
     pub fn path(paths: &LocalPaths) -> PathBuf {
         ledger_path(paths)
     }
@@ -528,6 +574,12 @@ impl Ledger {
         Ok(Loaded { ledger, node })
     }
 
+    /// What the file says while a write is unfinished, for a read that says so: nothing in it
+    /// counts.
+    pub fn unfinished(paths: &LocalPaths) -> Result<Ledger> {
+        Self::parse(&read_private(&ledger_path(paths))?)
+    }
+
     /// The ledger a node holds (an empty one when there is none). Callers verify the node
     /// first: [`Self::load`] against the newest receipt, a rollback against its own backup.
     pub fn parse(node: &Option<NodeState>) -> Result<Ledger> {
@@ -536,8 +588,7 @@ impl Ledger {
                 let mut ledger: Ledger =
                     serde_json::from_slice(content).map_err(|_| untrusted())?;
                 if ledger.format != FORMAT {
-                    return Err(Code::InvalidFormat
-                        .err("the effective ledger has an unknown format; upgrade Continuo"));
+                    return Err(Code::InvalidFormat.err("生效记录的格式不认识，请升级 Continuo"));
                 }
                 ledger.share_skills();
                 // Before the record existed only an apply, a takeover or a round put approved
@@ -657,9 +708,9 @@ impl Ledger {
         let held = self.held.iter().any(|h| here(&h.key));
         let kept = self.pins.iter().any(|p| here(&p.key));
         match (held, kept) {
-            (true, true) => "accept or revoke each entry under `held` in sync.held with sync.decide; let each one under `pins`, which this machine keeps at an earlier version, follow the library again with sync.unpin",
-            (false, true) => "this machine keeps an earlier version of these (`pins` in sync.held); let each follow the library again with sync.unpin",
-            _ => "list them with sync.held and accept or revoke each with sync.decide",
+            (true, true) => "先看等着决定的改动（sync.held）：`held` 里的逐条接受或拒绝（sync.decide），`pins` 里你让它停在旧版本的，恢复跟随知识库（sync.unpin）",
+            (false, true) => "这些是你让它停在旧版本的（sync.held 的 `pins`），先恢复跟随知识库（sync.unpin）",
+            _ => "先看等着决定的改动（sync.held），逐条接受或拒绝（sync.decide）",
         }
     }
 

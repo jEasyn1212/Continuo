@@ -19,6 +19,7 @@ use crate::{
             api::{Describe, OperationView, Version, API_VERSION},
             sha256_hex, Confirmation,
         },
+        effective::Ledger,
         effects::{self as fx, Slot},
         secrets::{grants, publish},
         writer::Writer,
@@ -310,9 +311,14 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 /// IDs and paths only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
-    // A write that was cut off may have left the ledger half done: that is what is wrong then.
-    let ledger = effective_ops::ledger(ctx.env)
-        .map_err(|e| Writer::new(ctx.env.paths()).settled().err().unwrap_or(e))?;
+    // A write that was cut off may have left the ledger half done: every use says so then.
+    let ledger = match effective_ops::ledger(ctx.env) {
+        Err(e) => match Writer::new(ctx.env.paths()).settled() {
+            Err(cut) => Ledger::unfinished(ctx.env.paths()).map_err(|_| cut)?,
+            Ok(()) => return Err(e),
+        },
+        ledger => ledger?,
+    };
     let mut uses = BTreeMap::new();
     for (target, landing) in &ledger.landings {
         for m in &landing.target.mcp {
@@ -334,7 +340,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
-    if uses.is_empty() {
+    if uses.is_empty() && ledger.released.is_empty() {
         out["uses"] = json!([]);
         return Ok(out);
     }
@@ -356,6 +362,9 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         }
     }
     let releases = Releases::load(ctx.env, &ledger)?;
+    for key in releases.over() {
+        uses.entry(key.clone()).or_insert(false);
+    }
     let rows = uses.iter().map(|(key, frozen)| {
         let (target, entry, id) = key;
         let (status, steps) = releases.status(key, *frozen);

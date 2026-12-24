@@ -58,6 +58,12 @@ pub(super) struct Route {
     pub display: String,
     pub fingerprint: String,
     pub before: Option<NodeState>,
+    /// The lines in which somebody wrote another value of the secret over the released one.
+    pub by_hand: Vec<usize>,
+    /// One of them is not published yet, so a release writes another one.
+    pub draft: bool,
+    /// The lines outside the connection that have a value of the secret, too.
+    pub beside: Vec<usize>,
     pub owners: Vec<Fragment>,
     pub current: String,
 }

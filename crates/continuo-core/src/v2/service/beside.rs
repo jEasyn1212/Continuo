@@ -263,7 +263,7 @@ pub(super) fn check(
         details["items"] = json!(items);
     }
     Err(Code::Blocked
-        .err("another target reads the same place and has something else approved there; nothing is written")
+        .err("另一个落点也读这个位置，那边同意过的是别的内容，什么都没写")
         .details(details))
 }
 

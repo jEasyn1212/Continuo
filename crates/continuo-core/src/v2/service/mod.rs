@@ -682,17 +682,19 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         params,
     )
     // A release that could be confirmed and cannot be made now is a changed one too.
-    .map_err(|e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
-        true => changed.err("what this release depends on changed after it was confirmed; nothing was written, preview it again"),
-        false => e,
-    })?;
+    .map_err(
+        |e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
+            true => changed.err("确认以后，这次放行依据的内容又变了，什么都没写，请重新预览"),
+            false => e,
+        },
+    )?;
     if again.binding != prepared.binding || again.effects != prepared.effects {
         let message = if typed.is_some() {
-            "the plan changed while something was being typed; what was typed is discarded"
+            "输入的时候情况变了，刚才输入的内容没有保存，请重新来一次"
         } else if confirmation.is_some() {
-            "the plan changed after it was confirmed; preview again"
+            "确认以后情况又变了，请重新看一遍再确认"
         } else {
-            "the plan changed while waiting; preview again"
+            "等待的时候情况变了，请重新来一次"
         };
         return Err(discarded(match silenced {
             true => env.probes().no_answer(),
@@ -796,7 +798,6 @@ fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
         }
     };
     if let Recovery::Blocked { paths: blocked } = &writer.action {
-        let shown = |paths: &[PathBuf]| shortened(env.home(), json!(paths));
         let before: Vec<Value> = (Writer::new(paths).earlier(blocked)?.into_iter())
             .map(|e| {
                 let mut row = json!({"path": below_home(env.home(), &e.path), "was": e.was});
@@ -811,26 +812,23 @@ fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
             .collect();
         let way = interrupted::way_out(env, lock)?;
         let mut next = format!(
-            "each listed file was changed after the interrupted write, or it is not known that it \
-             was not. {way} on this machine leaves them as they are and takes the rest of that \
-             write back. Or keep a copy of what you want of each, then make it what it was before \
-             that write, with the same permissions; no other content will do. `before` says what \
-             that was: `nothing` means move away what is there now; of a `file` the `backup` holds \
-             the bytes as base64 in `data.content`, of a `link` where it led in `data.target`. \
-             Then run the command again; nothing else is changed until then"
+            "两种办法。一是在这台电脑上处理这次中断的写入（命令行是 {way}）：这些文件留着现在的样子，那次写入的其余部分退回去。二是先另存你要的内容，再把它们改回那次写入以前的样子，权限也要一样，别的内容不行，然后再试一次。`before` 里写着以前是什么：`nothing` 是原来没有，把现在的挪走；`file` 的内容在 `backup` 的 `data.content` 里（base64），`link` 原来指到哪里在 `data.target` 里。在那以前什么都不会再写"
         );
         let mut details = json!({
             "journal": writer.journal,
-            "paths": shown(blocked),
+            "paths": shown(env, blocked),
             "moved": [],
             "before": before,
         });
         if let Some(how) = not_in_place(env, &mut details)? {
-            next = format!("{how}. For the rest, {next}");
+            next = format!("{how}。别的文件：{next}");
         }
         details["next"] = json!(next);
         return Err(Code::JournalPending
-            .err("an interrupted write left files in an unknown state; resolve them first")
+            .err(format!(
+                "上一次写入中途停了，后来 {} 又被改过，分不清该写完还是退回",
+                shown(env, blocked).join("、")
+            ))
             .details(details));
     }
     if paths.git_state().exists() {
@@ -856,21 +854,25 @@ fn not_in_place(env: &ServiceEnv, details: &mut Value) -> Result<Option<String>>
     if moved.is_empty() {
         return Ok(None);
     }
-    details["moved"] = shortened(env.home(), json!(moved));
-    let mut how = "the directories in `moved` are not the ones the interrupted write was made in: \
-                   they were moved, replaced or removed meanwhile, and what is in them cannot be \
-                   confirmed. Move the original ones back to their place, then run sync.run. When \
-                   one is gone for good, local.recover (for a takeover local.takeover_revert) on \
-                   this machine leaves it alone and takes the rest back"
-        .to_owned();
+    let moved = shown(env, &moved);
+    details["moved"] = json!(moved);
+    let mut how = format!(
+        "{} 不是写入时的那个目录：它被挪走、换掉或者删掉了，里面有什么没法确认。先把原来的目录放回原处，再同步一次（sync.run）。再也找不回来的，在这台电脑上处理这次中断的写入（命令行是 local.recover，接管的是 local.takeover_revert），那个目录不动，其余的退回去",
+        moved.join("、")
+    );
     if let Some(file) = writer.places_file()? {
         details["aside"] = json!(below_home(env.home(), &file));
         how.push_str(
-            "; or move the file `aside` out of its directory and run sync.run: it then goes by \
-             what is at each path now, and names what else has to be put back",
+            "；也可以把 `aside` 这个文件挪到别的目录，再同步一次：那样只看每个位置现在的内容，再告诉你还有哪些要放回去",
         );
     }
     Ok(Some(how))
+}
+
+/// Paths as a person reads them.
+fn shown(env: &ServiceEnv, paths: &[PathBuf]) -> Vec<String> {
+    let show = |path: &PathBuf| below_home(env.home(), path);
+    paths.iter().map(show).collect()
 }
 
 fn below_home(home: &Path, path: &Path) -> String {
@@ -915,10 +917,7 @@ fn left_open(env: &ServiceEnv, error: Error) -> Error {
         Some(how) => json!(how),
         None if details["next"].is_string() => details["next"].clone(),
         None => json!(
-            "run sync.run: it finishes the interrupted write or takes it back before anything \
-             else. When it cannot, first undo what keeps the files in `paths` from going back: \
-             missing permissions or a locked file. Files changed since stay as they are with \
-             local.recover, or local.takeover_revert when it was a takeover"
+            "再同步一次（sync.run）：先把中断的写入做完或者退回。还是不行，就先解决 `paths` 里的文件为什么退不回去：没有权限，或者被锁定了。后来改过的文件可以留着现在的样子（命令行是 local.recover，接管的是 local.takeover_revert）"
         ),
     };
     Code::JournalPending
@@ -967,15 +966,15 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Err
         Ok((false, kept)) => {
             details["rolled_back"] = json!(true);
             if kept.is_empty() {
-                "writing stopped halfway and everything is back as it was"
+                "写到一半停了，所有文件都退回了原样"
             } else {
                 details["kept"] = shortened(env.home(), json!(kept));
-                "writing stopped halfway; what was written is back as it was, and what somebody else changed meanwhile was kept"
+                "写到一半停了，写了的都退回了原样，别处后来改过的留着没动"
             }
         }
         Ok((true, _)) => {
             details["finished"] = json!(true);
-            "writing was interrupted and has been finished; read the state again before trying once more"
+            "写到一半停了，后来已经写完；先重新看一下状态，再决定要不要重试"
         }
         Err(stuck) => {
             let mut details = stuck.details.unwrap_or_else(|| json!({}));
@@ -983,7 +982,7 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Err
             return Code::JournalPending.err(stuck.message).details(details);
         }
     };
-    Error::new(&cause.code, format!("{said}: {}", cause.message)).details(details)
+    Error::new(&cause.code, format!("{said}：{}", cause.message)).details(details)
 }
 
 fn permitted(op: &Operation, caller: &Caller) -> bool {

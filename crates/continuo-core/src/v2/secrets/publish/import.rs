@@ -9,7 +9,7 @@ impl Vault<'_> {
             &self.repo.repo_id,
             &self.repo.device,
             &self.repo.repo,
-            &self.config,
+            &self.settings()?,
             &self.original,
             self.s.remote()?,
         ))

@@ -21,6 +21,7 @@
 //!   services, and never claims to disable manual commands. If legacy markers reappear after
 //!   takeover, `detect_writeback` raises an alert and pauses the affected landings.
 //! * Hermes automatic memory (`memories/`) is strictly zero-read and zero-write.
+mod aside;
 pub mod legacy;
 pub mod plan;
 mod revert;
@@ -28,6 +29,7 @@ mod skills;
 pub mod store;
 pub mod verify;
 
+pub use aside::Unwritable;
 pub use legacy::{
     default_manual_entries, LegacyBlock, LegacyController, LegacyEntry, LegacyEntryKind,
     LegacyEntryState, ManualOnlyLegacy, MY_HUB_END, MY_HUB_SKILL_MARKERS, MY_HUB_START,
@@ -72,6 +74,19 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+
+/// Why a write failed: the place and what helps there, when it was just one, which `details` get
+/// too (`AdapterHost::placed`).
+fn because(cause: &crate::Error, details: &mut serde_json::Value) -> String {
+    let of = |name: &str| cause.details.as_ref()?.get(name)?.as_str();
+    let (Some(path), Some(reason)) = (of("path"), of("reason")) else {
+        return cause.message.clone();
+    };
+    details["target"] = serde_json::json!(of("target"));
+    details["path"] = serde_json::json!(path);
+    details["reason"] = serde_json::json!(reason);
+    format!("{path}：{reason}")
+}
 
 const REVERT_INCOMPLETE_LABEL: &str = "退回未完成";
 pub(in crate::v2) const NOT_YET: &str = "还不能接管，解决这些以后再重新预览";
@@ -228,6 +243,11 @@ pub struct RevertPreview {
     /// overwritten unless the person asks for exactly that one. The revert is ready once each
     /// is put back or named in `keep` or `restore`.
     pub external_conflicts: Vec<PathBuf>,
+    /// Those of `external_conflicts` that nobody edited, or not only: they cannot be written now, or
+    /// are a directory that is not there.
+    /// Mending one is enough; a directory named in `keep` keeps what is below it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unwritable: Vec<Unwritable>,
     /// Those of `external_conflicts` that `restore` may name: files whose earlier content can
     /// take the place of what is there now.
     #[serde(default)]
@@ -443,8 +463,7 @@ impl Takeover<'_> {
                 })));
         }
         if state.pending.is_some() || self.writer.switch_pending()?.is_some() {
-            return Err(Code::JournalPending
-                .err("an earlier takeover or switch transaction is still pending; recover first"));
+            return Err(Code::JournalPending.err(crate::v2::writer::UNFINISHED));
         }
 
         // Capture pre-pause legacy states so re-verification compares against the previewed states
@@ -979,17 +998,7 @@ impl Takeover<'_> {
         if !left.is_empty() {
             details["kept"] = serde_json::json!(left);
         }
-        // Which place it was, and what helps there, when it was just one.
-        let of = |name: &str| cause.details.as_ref()?.get(name)?.as_str();
-        let why = match (of("path"), of("reason")) {
-            (Some(path), Some(reason)) => {
-                details["target"] = serde_json::json!(of("target"));
-                details["path"] = serde_json::json!(path);
-                details["reason"] = serde_json::json!(reason);
-                format!("{path}：{reason}")
-            }
-            _ => cause.message.clone(),
-        };
+        let why = because(&cause, &mut details);
         Err(Code::Io
             .err(format!(
                 "接管写入失败，已整批恢复并复验字节、模式、所有权、链接与驱动，旧入口已恢复（未撤回导入提交）：{}",

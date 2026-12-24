@@ -986,7 +986,7 @@ fn paused_unknown_and_unsupported_local_choices_stop_the_plan() {
     let text = fs::read_to_string(&local).unwrap();
     fs::write(&local, format!("{text}disabled = [\"claude-code\"]\n")).unwrap();
     let e = lab.fail("local.apply", json!({}), "blocked");
-    assert!(e.message.contains("paused"), "{e}");
+    assert!(e.message.contains("停用了"), "{e}");
     // D1 follows B2: a choice for a target the layout no longer has is a stale-local notice,
     // never a reason to stop the targets that do exist.
     fs::write(&local, format!("{text}disabled = [\"nowhere\"]\n")).unwrap();
@@ -1074,7 +1074,7 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
         assert!(details["next"]
             .as_str()
             .unwrap()
-            .contains("run the command again"));
+            .contains("改回那次写入以前的样子"));
     }
     assert_eq!(fs::read(lab.claude_md()).unwrap(), b"edited by hand\n");
     assert!(lab.config().join("state/writer/journal.json").exists());
@@ -1089,10 +1089,10 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
     assert_eq!(details["paths"], json!(["~/.claude"]));
     assert_eq!(details["moved"], json!(["~/.claude"]));
     let next = details["next"].as_str().unwrap();
-    assert!(next.contains("Move the original ones back"), "{next}");
+    assert!(next.contains("先把原来的目录放回原处"), "{next}");
     let aside = "~/.config/continuo/state/writer/places.json";
     assert_eq!(details["aside"], aside);
-    assert!(next.contains("gone for good"), "{next}");
+    assert!(next.contains("再也找不回来的"), "{next}");
     fs::remove_dir_all(&dir).unwrap();
     fs::rename(&away, &dir).unwrap();
     fs::write(lab.claude_md(), ORIGINAL).unwrap();

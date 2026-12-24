@@ -294,7 +294,7 @@ pub fn plan<'a>(
     )?;
     if !outcome.conflicts.is_empty() {
         return Err(Code::Blocked
-            .err("shared resource planning found conflicts; nothing will be written")
+            .err("几个落点对同一个位置的要求不一样，什么都没写")
             .details(json!({ "conflicts": outcome.conflicts })));
     }
     Ok(outcome.merged.expect("no conflicts implies a merged plan"))
@@ -393,7 +393,7 @@ pub fn inspect<'a>(
         conflicts.push(PlanConflict::InstallMode {
             path,
             targets: targets.into_iter().collect(),
-            detail: "a symlink and a copy cannot share the same install path".into(),
+            detail: "同一个位置不能又放软链又放副本".into(),
         });
     }
     if !conflicts.is_empty() {
@@ -437,7 +437,7 @@ pub fn inspect<'a>(
                                 conflicts: vec![PlanConflict::InstallMode {
                                     path: dest,
                                     targets: vec![tp.target_id.clone()],
-                                    detail: "a copy cannot be installed through a symlink".into(),
+                                    detail: "副本不能装到一个链接里面去".into(),
                                 }],
                             });
                         }
@@ -561,8 +561,7 @@ pub fn inspect<'a>(
             conflicts.push(PlanConflict::NodeKind {
                 path: path.clone(),
                 targets: tgts,
-                detail: "a whole-node operation and a fragment operation target the same path"
-                    .into(),
+                detail: "同一个文件，一边要整个换掉，一边只改其中一段".into(),
             });
             continue;
         }
@@ -610,15 +609,15 @@ pub fn inspect<'a>(
                     conflicts.push(PlanConflict::InstallMode {
                         path: path.clone(),
                         targets: tgts,
-                        detail: "targets disagree on symlink vs copy install mode for this shared resource".into(),
+                        detail: "几个落点共用这个位置，一个要软链，一个要副本，要先选同一种装法"
+                            .into(),
                     });
                 } else {
                     conflicts.push(PlanConflict::Content {
                         path: path.clone(),
                         locator: None,
                         targets: tgts,
-                        detail: "targets produce different content for the same physical path"
-                            .into(),
+                        detail: "几个落点都写这个位置，内容却不一样".into(),
                     });
                 }
                 continue;
@@ -688,8 +687,7 @@ pub fn inspect<'a>(
                         path: path.clone(),
                         locator: Some(loc),
                         targets: authors.into_iter().collect(),
-                        detail: "targets produce different content for the same managed region"
-                            .into(),
+                        detail: "几个落点都写这一处，内容却不一样".into(),
                     });
                     path_conflict = true;
                     continue;

@@ -286,9 +286,7 @@ pub fn authorize_with(
 ) -> Result<Option<Confirmation>> {
     let tier = effects.tier();
     if tier == Tier::Pause {
-        return Err(
-            Code::Blocked.err("the effect of this change could not be determined; it stays paused")
-        );
+        return Err(Code::Blocked.err("判断不了这个改动会带来什么，先停在这里"));
     }
     if confirm != Confirm::Always && tier == Tier::Auto {
         return Ok(None);
@@ -296,7 +294,7 @@ pub fn authorize_with(
     let request = request(binding, effects, summary, details)?;
     let Some(confirmer) = caller.confirmer() else {
         return Err(Code::NeedsLocalConfirmation
-            .err("confirm this change in the Continuo App or an interactive CLI")
+            .err("这个改动要在 Continuo App 或者命令行里当面确认")
             .details(request.fields()));
     };
     if request.assurance == Assurance::Owner {
@@ -311,9 +309,9 @@ pub fn authorize_with(
                 binding: request.binding,
             }))
         }
-        Decision::Decline => Err(Code::ConfirmationDeclined.err("the change was not confirmed")),
+        Decision::Decline => Err(Code::ConfirmationDeclined.err("没有确认，什么都没做")),
         Decision::Stale => Err(Code::ConfirmationStale
-            .err("the plan changed since it was confirmed; preview again")
+            .err("确认以后情况又变了，请重新看一遍再确认")
             .details(json!({"binding": request.binding}))),
     }
 }

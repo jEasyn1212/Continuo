@@ -56,14 +56,17 @@ use uuid::Uuid;
 const INTERRUPTED: &str = "injected writer interruption";
 
 fn changed() -> crate::Error {
-    Code::ExternalChange
-        .err("a native node changed; preserve the current files and review the plan")
+    Code::ExternalChange.err("要写的文件刚刚被改过，现在的内容都留着，没有覆盖")
 }
 
 // `NodeState` equality compares file modes and raw link target bytes (`demo` != `demo/`).
 fn same(left: &Option<NodeState>, right: &Option<NodeState>) -> bool {
     left == right
 }
+
+/// Said by whatever cannot go on before an interrupted write is dealt with. Every operation that
+/// writes does that first.
+pub(crate) const UNFINISHED: &str = "上一次写入中途停了，还没有处理完；先运行一次同步";
 
 /// One node of the pending transaction, as [`Writer::replace`] has to know it.
 struct Step<'a> {
@@ -185,7 +188,7 @@ impl Writer {
             }
             // What plans a write names what is in the way there (see `transforms::check_owned`).
             if c.swaps_kind() && !c.checked_swap() {
-                return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
+                return Err(Code::Blocked.err("这里现在是一个目录，不能换成文件"));
             }
             check_permissions(c)?;
         }
@@ -315,7 +318,7 @@ impl Writer {
         self.check_pending()?;
         let receipt = self
             .receipt(id)?
-            .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
+            .ok_or_else(|| Code::NotFound.err("找不到那次写入的记录"))?;
         let earlier = self.ownership_until(Some(id))?;
         let mut changes = Changeset {
             changes: Vec::new(),
@@ -392,7 +395,7 @@ impl Writer {
     pub fn backed_up(&self, id: &str, path: &Path) -> Result<Option<NodeState>> {
         let receipt = self
             .receipt(id)?
-            .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
+            .ok_or_else(|| Code::NotFound.err("找不到那次写入的记录"))?;
         let (index, entry) = receipt
             .entries
             .iter()
@@ -407,7 +410,7 @@ impl Writer {
     pub fn settled(&self) -> Result<()> {
         self.check_pending()?;
         if self.switch_pending()?.is_some() {
-            return Err(Code::JournalPending.err("an earlier apply round is still pending"));
+            return Err(Code::JournalPending.err(UNFINISHED));
         }
         Ok(())
     }
@@ -538,16 +541,13 @@ pub fn check_permissions(c: &FileChange) -> Result<()> {
     if special(&c.before) || special(&c.after) || after_dir {
         return Err(special_permissions(
             c,
-            "setuid, setgid and sticky bits are neither written nor brought back",
+            "它带 setuid、setgid 或 sticky 权限，这些改了以后还原不回来，所以不动它",
         ));
     }
     match &c.before {
-        Some(NodeState::DirMode { mode }) if mode & 0o700 != 0o700 || mode & 0o7000 != 0 => {
-            Err(special_permissions(
-                c,
-                "the permissions of a directory this would change cannot be brought back",
-            ))
-        }
+        Some(NodeState::DirMode { mode }) if mode & 0o700 != 0o700 || mode & 0o7000 != 0 => Err(
+            special_permissions(c, "这个目录的权限不寻常，改了以后还原不回来，所以不动它"),
+        ),
         _ => Ok(()),
     }
 }
@@ -605,7 +605,7 @@ fn validate_tree(changes: &Changeset) -> Result<()> {
                 .skip(1)
                 .any(|p| non_directories.contains(p))
         {
-            return Err(Code::OutOfScope.err("planned parent is not a directory"));
+            return Err(Code::OutOfScope.err("要写的位置，上一级不是目录"));
         }
     }
     Ok(())

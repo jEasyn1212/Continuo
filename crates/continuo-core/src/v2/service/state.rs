@@ -4,12 +4,18 @@
 //!
 //! Nothing here is a cache: the repository record is what `repo_mismatch` is judged against,
 //! and `local.toml` is only written once the first layout exists (format v1 section 4).
-use super::{leaving, ServiceEnv};
+use super::{
+    leaving::{self, Holding},
+    ServiceEnv,
+};
 use crate::{
     format_v1,
     v2::{
         contract::{error::Code, is_id, paths, sha256_hex, RepoChangeset, TxLock},
-        effective::{status::Status, Ledger},
+        effective::{
+            status::{Status, Unreachable},
+            Ledger,
+        },
         git::{control::Git, publish::Staging, scan::Host},
         layout::single::Selection,
         library::Library,
@@ -19,7 +25,7 @@ use crate::{
     Error, Result,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
@@ -93,14 +99,14 @@ pub(super) fn check_commit_identity(
     let text = staging
         .show(commit, "continuo.toml")?
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .ok_or_else(|| Code::InvalidFormat.err("the library commit has no continuo.toml"))?;
-    let head: Head = toml::from_str(&text)
-        .map_err(|_| Code::InvalidFormat.err("continuo.toml is unreadable"))?;
+        .ok_or_else(|| {
+            Code::InvalidFormat.err("这个版本里没有 continuo.toml，不像是 Continuo 的知识库")
+        })?;
+    let head: Head =
+        toml::from_str(&text).map_err(|_| Code::InvalidFormat.err("continuo.toml 读不了"))?;
     if head.repo_id != state.repo_id {
         return Err(Code::RepoMismatch
-            .err(
-                "the staging repository holds a different library than the one this machine trusts",
-            )
+            .err("本机存的不是这台电脑认可的那个知识库")
             .details(json!({"commit": commit})));
     }
     Ok(())
@@ -113,7 +119,7 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
     let staging = trusted_staging(env, state);
     let head = staging
         .head()?
-        .ok_or_else(|| Code::NotFound.err("the library has no commit yet"))?;
+        .ok_or_else(|| Code::NotFound.err("知识库里还没有任何内容"))?;
     check_commit_identity(&staging, &head, state)?;
     if staging.worktree_head(&state.repo)?.as_deref() != Some(head.as_str()) {
         // Review B N2: C4 keeping the worktree back is not an unfinished import.
@@ -125,7 +131,7 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
             return Err(refusal);
         }
         return Err(Code::Blocked
-            .err("the active worktree is not at the library's latest commit; run sync, or the import that stopped, again to finish it")
+            .err("知识库目录还没到最新的版本；再同步一次，或者把停下的导入再做一次，就会接上")
             .details(json!({"commit": head})));
     }
     Ok(head)
@@ -144,57 +150,127 @@ pub(super) struct HeldBack {
 impl HeldBack {
     /// What an operation that needs the active worktree at `main` answers meanwhile.
     pub fn refusal(&self, env: &ServiceEnv) -> Error {
-        let items = self.ledger.waiting(None);
         let links = leaving::holding(env, self).unwrap_or_default();
-        let mut message = "changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first".to_owned();
-        let next = if !items.is_empty() {
-            format!("{}; what one change of library code stopped (`code_changes`) can be decided at once; local.status, local.plan and local.reclaim keep working on everything else", self.ledger.settle(None))
-        } else if links.is_empty() || self.declined(env) {
-            // All of it was decided: what was refused or taken back keeps it.
-            "what was refused or taken back keeps the active library where it is: `declined` in sync.held lists such code, and sync.unpin with those `items` asks about it again; local.status, local.plan and local.reclaim keep working on everything else".to_owned()
-        } else {
-            message = leaving::held_by(env, &links);
-            leaving::BY_LINKS.to_owned()
-        };
-        let mut details = json!({
-            "commit": self.head,
-            "checkout": self.checkout,
-            "items": items,
-            "next": next,
-        });
-        if !links.is_empty() {
-            details["links"] = json!(links);
+        let why = self.waits(env, &links);
+        let mut details = self.told(
+            env,
+            &links,
+            "别的内容照常能看、能应用（local.status、local.plan、local.reclaim）",
+        );
+        details["commit"] = json!(self.head);
+        details["checkout"] = json!(self.checkout);
+        let mut message = Vec::new();
+        if !why.places.is_empty() {
+            message.push(format!(
+                "知识库先停在这台电脑确认过的版本，要先处理好这些位置：{}",
+                shown(&why.places)
+            ));
         }
-        Code::Blocked.err(message).details(details)
-    }
-
-    /// What lets the active worktree go on, for the person.
-    pub fn until(&self, env: &ServiceEnv, links: bool) -> String {
-        let (held, kept) = (!self.ledger.held.is_empty(), !self.ledger.pins.is_empty());
-        let steps = [
-            (held, "`items` 里等你决定的更新，在同步页逐条接受或者不要"),
+        if !links.is_empty() {
+            message.push(leaving::held_by(env, &links));
+        }
+        let rest = [
             (
-                kept,
-                "`items` 里你选过保持不变的，在同步页的「记录」里点「恢复跟随」",
+                why.held,
+                "还有改动在等你决定，知识库先停在这台电脑确认过的版本；先决定那些改动",
             ),
             (
-                links,
-                "`links` 里的链接还指着这个文件夹，照每一条写的办法处理好，再同步一次",
+                why.kept,
+                "你让一些内容保持在旧版本，知识库也先停在那个版本；要继续，先让它们恢复跟随",
+            ),
+            (
+                why.declined,
+                "你不要或者撤回过一些代码，知识库先停在还没有它们的版本",
+            ),
+            (
+                message.is_empty() && !why.known(),
+                "知识库还停在这台电脑确认过的版本；再同步一次",
             ),
         ];
-        let steps: Vec<_> = steps
-            .iter()
-            .filter(|(is, _)| *is)
-            .map(|(_, s)| *s)
-            .collect();
-        let then = match steps.len() {
-            0 if self.declined(env) => "它停着，是因为你不要或者撤回过一些代码：sync.held 的 `declined` 里列着，用 sync.unpin 恢复跟随，就会再来问你",
-            0 => "同步一次就会跟上",
-            1 => "做完就会跟上",
-            _ => "都做完就会跟上",
+        let rest = rest.into_iter().filter(|(is, _)| *is);
+        message.extend(rest.map(|(_, words)| words.to_owned()));
+        Code::Blocked.err(message.join("。")).details(details)
+    }
+
+    /// Why the library waits, besides `links`. Another landing that cannot be written now is in
+    /// nobody's way: the last round says so (`last_error`). Where nothing else explains it, it is
+    /// what the entries that wait wait for.
+    fn waits(&self, env: &ServiceEnv, links: &[Holding]) -> Waits {
+        let entries = &self.ledger.held;
+        let held = entries.iter().any(|h| h.unreachable.is_none());
+        let kept = !self.ledger.pins.is_empty();
+        let status = Status::load(env.paths()).unwrap_or_default();
+        let last = status.last_error.map(|e| e.landings).unwrap_or_default();
+        let waiting = entries.iter().filter_map(|h| h.unreachable.clone());
+        let known = |all: &[Unreachable], place: &Unreachable| {
+            all.iter()
+                .any(|p| (&p.target, &p.path) == (&place.target, &place.path))
         };
-        let steps: String = steps.iter().map(|s| format!("{s}。")).collect();
-        format!("知识库文件夹先停在这台电脑同意过的版本。{steps}{then}，别的照常")
+        let (mut library, mut others) = (Vec::new(), Vec::new());
+        for place in last.into_iter().filter(|p| p.library).chain(waiting) {
+            let out = match place.library {
+                true => &mut library,
+                false => &mut others,
+            };
+            if !known(out, &place) {
+                out.push(place);
+            }
+        }
+        let explained = held || kept || !library.is_empty();
+        let declined = !explained && self.declined(env);
+        let places = match explained || declined || !links.is_empty() {
+            true => library,
+            false => others,
+        };
+        Waits {
+            held,
+            kept,
+            declined,
+            places,
+        }
+    }
+
+    /// `held_back` of an answer: what waits, and what a person does about each of it.
+    /// `meanwhile` is what holds until then.
+    pub fn told(&self, env: &ServiceEnv, links: &[Holding], meanwhile: &str) -> Value {
+        let why = self.waits(env, links);
+        let places = format!(
+            "这些位置处理好，再同步一次就继续，不用你决定什么：{}",
+            shown(&why.places)
+        );
+        let steps = [
+            (
+                why.held,
+                "`items` 里等你决定的更新，在同步页逐条接受或者不要（sync.held、sync.decide）；同一处代码改动停下的可以一次决定",
+            ),
+            (
+                why.kept,
+                "`items` 里你选过保持不变的，在同步页的「记录」里点「恢复跟随」（sync.unpin）",
+            ),
+            (!why.places.is_empty(), places.as_str()),
+            (
+                !links.is_empty(),
+                "`links` 里的链接还指着知识库文件夹，照每一条写的办法处理好，再同步一次（sync.run）",
+            ),
+            (
+                why.declined,
+                "你不要或者撤回过的代码列在 sync.held 的 `declined` 里，恢复跟随（sync.unpin）就会再来问你",
+            ),
+            (
+                !why.known() && links.is_empty(),
+                "再同步一次（sync.run）就会跟上",
+            ),
+        ];
+        let steps = steps.iter().filter(|(is, _)| *is).map(|(_, words)| *words);
+        let next: Vec<&str> = steps.chain([meanwhile]).collect();
+        let mut out = json!({"items": self.ledger.waiting(None), "next": next.join("；")});
+        if !why.places.is_empty() {
+            out["unreachable"] = json!(why.places);
+        }
+        if !links.is_empty() {
+            out["links"] = json!(links);
+        }
+        out
     }
 
     /// Code was refused or taken back that connections load from the active worktree.
@@ -205,6 +281,31 @@ impl HeldBack {
         });
         whole.is_ok_and(|(_, whole)| !whole.is_empty())
     }
+}
+
+/// See [`HeldBack::waits`].
+struct Waits {
+    /// Entries a person can decide on now.
+    held: bool,
+    /// Entries the person keeps at an earlier version.
+    kept: bool,
+    /// Code that was refused or taken back, when no entry and no place explains it.
+    declined: bool,
+    places: Vec<Unreachable>,
+}
+
+impl Waits {
+    fn known(&self) -> bool {
+        self.held || self.kept || self.declined || !self.places.is_empty()
+    }
+}
+
+/// Each place in the way with what is wrong there.
+pub(super) fn shown(places: &[Unreachable]) -> String {
+    let each = places
+        .iter()
+        .map(|p| format!("{}（{}：{}）", p.target, p.path, p.reason));
+    each.collect::<Vec<_>>().join("；")
 }
 
 /// `Some` when the active worktree is behind `main` because a C4 round kept it there (see
@@ -591,13 +692,12 @@ pub(super) struct Active {
 impl Active {
     /// The selected layout and this machine's choices; stops on settings not honoured yet.
     pub fn choice(&self) -> Result<&LocalChoice> {
-        let local = self.local.as_ref().ok_or_else(|| {
-            Code::NotFound.err("no layout is selected on this machine yet; import first")
-        })?;
+        let local = self
+            .local
+            .as_ref()
+            .ok_or_else(|| Code::NotFound.err("这台电脑还没有选布局，先导入"))?;
         if local.unsupported {
-            return Err(Code::Blocked.err(
-                "local.toml uses a setting this release cannot honour yet; nothing is rendered",
-            ));
+            return Err(Code::Blocked.err("local.toml 里有这个版本还不支持的设置，什么都没写"));
         }
         Ok(local)
     }
@@ -605,22 +705,20 @@ impl Active {
 
 pub(super) fn active(env: &ServiceEnv) -> Result<Active> {
     let state = RepoState::load(env)?
-        .ok_or_else(|| Code::NotFound.err("this machine has no library yet; run init first"))?;
+        .ok_or_else(|| Code::NotFound.err("这台电脑还没有知识库，先创建一个或者加入已有的"))?;
     checked(env, &state.repo)?;
     let library = Library::open(&state.repo)?;
     if library.repo_id() != state.repo_id {
-        return Err(Code::RepoMismatch.err(
-            "the active worktree holds a different library than the one this machine trusts",
-        ));
+        return Err(Code::RepoMismatch.err("知识库目录里不是这台电脑认可的那个知识库"));
     }
     let local = match read_state(env, &env.paths().local_toml())? {
         None => None,
         Some(text) => {
             let local: format_v1::Local = format_v1::parse("local.toml", &text)?;
             if expand_path(env, &local.repo)? != state.repo || local.device != state.device {
-                return Err(Code::RepoMismatch.err(
-                    "local.toml names another repository or device than this machine trusts",
-                ));
+                return Err(
+                    Code::RepoMismatch.err("local.toml 里写的知识库或设备，和这台电脑认可的不一样")
+                );
             }
             let unsupported = local.merge_drivers.is_some()
                 || local.projects.is_some()
