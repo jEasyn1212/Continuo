@@ -699,6 +699,7 @@ test("What cannot be accepted offers no accept button", async () => {
   await screen.findByRole("heading", { level: 1, name: "本机应用" });
 });
 
+const SCRIPT = { reason: "effect", kind: "executable_content" };
 const STOPPED = {
   agent: "claude-code",
   reason: "version_unknown",
@@ -716,21 +717,34 @@ test("An entry that waits for its agent says which one and what to do, and offer
     effects: [],
   });
   answers["sync.held"] = lists({
-    held: [waiting("one"), waiting("two"), HELD],
+    held: [
+      waiting("one"),
+      { ...waiting("two"), reasons: [...waiting("two").reasons, SCRIPT] },
+      HELD,
+    ],
     stopped: [{ ...STOPPED, target: "claude-code" }],
   });
   await open();
+  // Only what somebody can decide is counted as waiting for them.
+  await screen.findByText("1 项改动等你确认，本机还在用原来的版本");
+  await screen.findByText("2 项改动因为 agent 的版本先不写，不用你确认");
+  expect(screen.getByRole("tab", { name: "等你处理 (1)" })).toBeTruthy();
   await tab(/^等你处理/);
   expect(screen.getAllByText(/^认不出 Claude Code 的版本/)).toHaveLength(1);
   expect(panel()).toContain("只找 ~/.local/bin");
   expect(panel()).toContain("内容没有问题");
-  const [one, two, other] = screen.getAllByRole("article");
+  expect(panel()).toContain("2 项，不用你确认");
+  const [other, one, two] = screen.getAllByRole("article");
   for (const card of [one, two]) {
     expect(within(card).queryAllByRole("button")).toHaveLength(0);
     expect(card.textContent).toContain("现在不用你决定");
     expect(card.textContent).toContain("认不出这个 agent 的版本");
     expect(card.textContent).not.toContain("判断不了安不安全");
   }
+  // What runs something is never promised to be written by itself.
+  expect(one.textContent).toContain("就会自动写入");
+  expect(two.textContent).toContain("之后会先问你");
+  expect(two.textContent).not.toContain("自动写入");
   expect(within(other).getByRole("button", { name: "接受" })).toBeTruthy();
   expect(
     within(other).getByRole("button", { name: "不要这个候选" }),

@@ -1,5 +1,5 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { useLatest, useLoad } from "./requests";
 afterEach(cleanup);
 
@@ -68,4 +68,52 @@ test("An older action is stale once a newer one began or the page is gone", () =
   expect([first(), second()]).toEqual([false, true]);
   unmount();
   expect(second()).toBe(false);
+});
+
+test("An answer that waits for a version is shown at once and replaced when that comes", async () => {
+  vi.useFakeTimers();
+  try {
+    const answers = [
+      { version: null, other: "2.1.143", asking: ["hermes"] },
+      { version: null, other: "2.1.143", asking: ["hermes"] },
+      { version: "0.22.5", other: "2.1.143" },
+    ];
+    let asked = 0;
+    const { result } = renderHook(() =>
+      useLoad("k", () => Promise.resolve(answers[asked++])),
+    );
+    await act(async () => {});
+    expect(result.current.data).toEqual(answers[0]);
+    expect(result.current.loading).toBe(false);
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(asked).toBe(2);
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(result.current).toMatchObject({ data: answers[2], loading: false });
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(asked).toBe(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("Nothing is asked again for an entry that was left", async () => {
+  vi.useFakeTimers();
+  try {
+    let asked = 0;
+    const { rerender, unmount } = renderHook(
+      ({ id }) =>
+        useLoad(id, () => {
+          asked++;
+          return Promise.resolve({ asking: id === "a" ? ["hermes"] : [] });
+        }),
+      { initialProps: { id: "a" } },
+    );
+    await act(async () => {});
+    rerender({ id: "b" });
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(asked).toBe(2);
+    unmount();
+  } finally {
+    vi.useRealTimers();
+  }
 });
