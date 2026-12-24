@@ -307,15 +307,15 @@ impl Engine<'_> {
     }
 
     /// Where the checkout may go, the best first and where it is last: to `commit`; to where the
-    /// connections were approved, when it is somewhere else; and for an undo to where they were
-    /// before. `after` is what becomes of the entries that change.
-    pub(super) fn ways<'v>(
+    /// connections of `then` were approved, when it is somewhere else; and for an undo to where
+    /// they were before. The same for `back`, entries of `then` that others read from there.
+    pub(super) fn ways(
         &self,
         commit: &Option<String>,
         head: &Option<String>,
         owned: &Ownership,
-        approved: &Entries,
-        after: impl Iterator<Item = (&'v EntryKey, Option<&'v Versioned>)>,
+        then: &Entries,
+        back: &BTreeSet<EntryKey>,
         undo: bool,
         holding: &mut Vec<Holding>,
     ) -> Result<VecDeque<Option<String>>> {
@@ -324,22 +324,16 @@ impl Engine<'_> {
             ways.push_back(commit.clone());
         }
         if let Some(head) = head {
-            let mut then = approved.clone();
-            for (key, v) in after.filter(|_| undo) {
-                match v {
-                    Some(v) => then.insert(key.clone(), v.clone()),
-                    None => then.remove(key),
-                };
-            }
-            for key in self.unlike(owned, &then, head)? {
-                let to = Some(then[&key].commit.clone());
+            let connections = self.unlike(owned, then, head)?;
+            for key in connections.union(back) {
+                let to = Some(then[key].commit.clone());
                 if ways.contains(&to) {
                     continue;
                 }
                 match to.as_deref().is_some_and(|to| self.may_return(to)) {
                     true => ways.push_back(to),
                     false => holding.push(Holding::item(
-                        &key,
+                        key,
                         "它要用的那一版知识库，这台电脑上已经换不回去了",
                     )),
                 }

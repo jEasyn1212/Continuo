@@ -848,7 +848,8 @@ pub(super) fn impact(
         let found = beside(ctx, resolved, ledger, expansion, &m.owned)?;
         let agent = |_: &str| Some(resolved.instance.agent.clone());
         let library = physical_path(&active(ctx.env)?.state.repo);
-        let folder = (library.as_path(), Ahead::Reads);
+        let folder = |_: &EntryKey| Ahead::Edited;
+        let folder: (&Path, &dyn Fn(&EntryKey) -> Ahead) = (&library, &folder);
         for (k, list) in noticed(&m.changes, &m.owned, moving, &agent, &found, folder) {
             let (new, known): (Vec<_>, Vec<_>) =
                 list.into_iter().partition(|n| n.asks(&ledger.told));

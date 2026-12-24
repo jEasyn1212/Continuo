@@ -9,6 +9,7 @@ use super::{
     order::{self, Orders},
     readers::{self, Reads},
     redacted,
+    straight::Reader,
     together::{layout, Together},
     Absent, Engine, Request, Unreadable,
 };
@@ -29,7 +30,7 @@ use crate::{
             api::KeptPackage,
             digest_json,
             display::{bounded, DETAIL_LIMIT},
-            paths::{link_on_the_way, physical_path},
+            paths::{identity, link_on_the_way, physical_path},
             sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
             EntryKind, FieldRule, FileChange, FileOp, Fragment, Instance, LocalPaths, NodeState,
             Ownership, PathScope, PlanOp, ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView,
@@ -54,7 +55,8 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    fs,
+    path::{Component, Path, PathBuf},
 };
 
 /// An entry at one version, with the commit its bytes come from and, for connections, the
@@ -224,6 +226,19 @@ fn cannot_move(holding: &[Holding], item: &EntryKey, undo: bool) -> crate::Error
     }))
 }
 
+/// `entries` once the entries `moving` names are what it says.
+fn follow<'a>(
+    entries: &mut Entries,
+    moving: impl IntoIterator<Item = (&'a EntryKey, &'a Option<Versioned>)>,
+) {
+    for (k, v) in moving {
+        match v {
+            Some(v) => entries.insert(k.clone(), v.clone()),
+            None => entries.remove(k),
+        };
+    }
+}
+
 fn key_of(target: &str, slot: Slot, id: &str) -> EntryKey {
     EntryKey::new(target, slot, id)
 }
@@ -351,8 +366,8 @@ fn behind_a_link(home: &Path, path: &Path) -> bool {
 }
 
 /// Whatever is on record and may be a link into `worktree` at something `changed` names, by its
-/// path: where it leads there, or `None` when it cannot be read. One seen through another link
-/// is judged where it really is, if that is on record too.
+/// path: where it leads there, however it is written, or `None` when it cannot be read. One seen
+/// through another link is judged where it really is, if that is on record too.
 pub(crate) fn links_into(
     worktree: &Path,
     changed: &BTreeSet<String>,
@@ -363,10 +378,17 @@ pub(crate) fn links_into(
         let real = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
         behind_a_link(home, path) && real().is_some_and(|real| owned.contains_key(&real))
     };
+    let root = physical_path(worktree);
+    let links = owned.keys().filter_map(|p| fs::symlink_metadata(p).ok());
+    let links = links.filter(|meta| meta.file_type().is_symlink());
+    let on_record: BTreeSet<_> = links.map(|meta| identity(&meta)).collect();
     let mut out = BTreeMap::new();
     for path in owned.keys() {
         let leads = match held::read_node(path) {
-            Ok(node) => match leads_into(worktree, changed, &node) {
+            Ok(node) => match leads_into(worktree, changed, &node).or_else(|| {
+                let to = really(path, &node, &on_record)?;
+                under(&to, &root).filter(|rel| touches(changed, rel))
+            }) {
                 Some(rel) => Some(rel),
                 None => continue,
             },
@@ -379,6 +401,48 @@ pub(crate) fn links_into(
         }
     }
     out
+}
+
+/// The place the link `node` at `path` leads to, whatever name it has for it. Not one it reaches
+/// by way of another link on record: that one is judged itself.
+fn really(
+    path: &Path,
+    node: &Option<NodeState>,
+    on_record: &BTreeSet<(u64, u64)>,
+) -> Option<PathBuf> {
+    let Some(NodeState::Symlink { target }) = node else {
+        return None;
+    };
+    let mut at = path.parent()?.canonicalize().ok()?;
+    let mut rest = vec![target.clone()];
+    // As many links in a row as macOS follows.
+    for _ in 0..32 {
+        let way: PathBuf = rest.iter().rev().collect();
+        rest.clear();
+        let mut parts = way.components();
+        while let Some(part) = parts.next() {
+            at.push(part);
+            if part == Component::ParentDir {
+                at.pop();
+                at.pop();
+            }
+            let Ok(meta) = fs::symlink_metadata(&at) else {
+                return Some(physical_path(&at.join(parts.as_path())));
+            };
+            if meta.file_type().is_symlink() {
+                if on_record.contains(&identity(&meta)) {
+                    return None;
+                }
+                rest = vec![parts.as_path().to_owned(), fs::read_link(&at).ok()?];
+                at.pop();
+                break;
+            }
+        }
+        if rest.is_empty() {
+            return Some(physical_path(&at));
+        }
+    }
+    None
 }
 
 fn leads_into(
@@ -2328,11 +2392,62 @@ impl Engine<'_> {
 
         // Render the mixed state until no new entry is frozen, then check the worktree.
         let mut holding = Vec::new();
-        let mut ways = {
-            let after = changed.iter().map(|(k, (_, _, v))| (k, v.as_ref()));
-            let undo = matches!(request, Request::Undo { .. });
-            self.ways(&commit, &head, &owned, &approved, after, undo, &mut holding)?
+        // Looked for when they may read what changes, once: nothing is written while this runs.
+        let mut onlookers: Option<Vec<Onlooker>> = None;
+        let checkout = physical_path(self.worktree);
+        let look = |known: &mut Option<Vec<Onlooker>>| -> Result<()> {
+            if known.is_none() {
+                let at = commit.as_deref().or(l.applied.as_deref());
+                *known = Some(self.hooks.onlookers(at, &l, &owned)?);
+            }
+            Ok(())
         };
+        // Of the entries of landings that are written, those with a file somebody reads from the
+        // checkout who would have other code there, not confirmed yet, or taken back.
+        let ours = |all: &Entries| -> Entries {
+            let all = all.iter().filter(|(k, _)| !by_hand.contains(&k.target));
+            all.map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let read_there = |known: &mut Option<Vec<Onlooker>>,
+                          then: &Entries,
+                          there: &Entries,
+                          files: &BTreeSet<String>,
+                          to: &str|
+         -> Result<Vec<Reader>> {
+            let files = self.unconfirmed((&ours(then), &ours(there)), files, to)?;
+            if files.is_empty() {
+                return Ok(Vec::new());
+            }
+            look(known)?;
+            let known = known.as_deref().unwrap_or_default();
+            Ok(Self::read_there(&files, known, &checkout))
+        };
+        let undo = matches!(request, Request::Undo { .. });
+        let mut wanted = approved.clone();
+        if undo {
+            follow(&mut wanted, changed.iter().map(|(k, (_, _, v))| (k, v)));
+        }
+        let mut readers: Vec<Reader> = Vec::new();
+        if let Some(h) = &head {
+            if let Some(c) = commit.as_ref().filter(|c| *c != h) {
+                let files = self.staging.changed(h, c)?;
+                readers = read_there(&mut onlookers, &approved, &desired, &files, c)?;
+            } else if undo {
+                let mut files = BTreeSet::new();
+                for v in changed.keys().filter_map(|k| wanted.get(k)) {
+                    if v.item.file().is_some() {
+                        files.extend(self.staging.changed(&v.commit, h)?);
+                    }
+                }
+                readers = read_there(&mut onlookers, &wanted, &Entries::new(), &files, h)?;
+            }
+        }
+        // What becomes of these entries, they decide for the checkout as well.
+        let decides: BTreeSet<EntryKey> = (readers.iter().flat_map(|r| r.keys.iter().cloned()))
+            .filter(|k| !undo || changed.contains_key(k))
+            .collect();
+        let back = decides.iter().filter(|_| undo).cloned().collect();
+        let mut ways = self.ways(&commit, &head, &owned, &wanted, &back, undo, &mut holding)?;
         // The orders a decision accepts, with the ones they replace. Any other stays out of it.
         let mut turned: BTreeMap<String, Turned> = BTreeMap::new();
         let mut stay = BTreeSet::new();
@@ -2355,12 +2470,14 @@ impl Engine<'_> {
         let held_by_tiers = |tiers: &Tiers, k: &EntryKey| -> bool {
             matches!(request, Request::Round { .. }) && tiers.held(k)
         };
-        // Looked for when there is something to write, once: nothing is written while this runs.
-        let mut onlookers: Option<Vec<Onlooker>> = None;
-        let checkout = physical_path(self.worktree);
-        let ahead = |w: &Option<String>| match commit.is_none() || *w == commit {
-            true => Ahead::Reads,
-            false => Ahead::Soon,
+        let mut looked = false;
+        let ahead = |w: &Option<String>, k: &EntryKey| match request {
+            Request::Round { .. } if decides.contains(k) => Ahead::Then,
+            Request::Round { .. } if *w != commit => Ahead::Soon,
+            Request::Round { .. } => Ahead::Reads,
+            _ if *w != head => Ahead::Then,
+            Request::Decide { .. } if *w == commit => Ahead::Reads,
+            _ => Ahead::Stays,
         };
         let agent_of = |id: &str| {
             let now = pairs.iter().find(|(_, t)| t.id == id).map(|(i, _)| i);
@@ -2369,7 +2486,7 @@ impl Engine<'_> {
         };
         // What a try with the checkout at one place found is no matter when it goes to another.
         let before = (tiers.clone(), content.clone());
-        let (served, rendered, moving, derived, beside, copies, w, then) = loop {
+        let (served, rendered, moving, mut derived, beside, copies, w, then) = loop {
             let w = ways.pop_front().unwrap_or_else(|| head.clone());
             let advance = !ways.is_empty();
             (tiers, content) = before.clone();
@@ -2507,21 +2624,15 @@ impl Engine<'_> {
                     true => BTreeMap::new(),
                     // Working out what they read takes a walk through their folders.
                     false => {
-                        let looking = match &onlookers {
-                            Some(known) => known,
-                            None => {
-                                let at = commit.as_deref().or(l.applied.as_deref());
-                                onlookers.insert(self.hooks.onlookers(at, &l, &owned)?)
-                            }
-                        };
-                        let folder = (checkout.as_path(), ahead(&w));
+                        look(&mut onlookers)?;
+                        looked = true;
                         noticed(
                             &rendered.native,
                             &owned,
                             &moving_keys,
                             &agent_of,
-                            looking,
-                            folder,
+                            onlookers.as_deref().unwrap_or_default(),
+                            (&checkout, &|k| ahead(&w, k)),
                         )
                     }
                 };
@@ -2704,12 +2815,7 @@ impl Engine<'_> {
                 continue;
             };
             let mut then = approved.clone();
-            for (k, v) in &moving {
-                match v {
-                    Some(v) => then.insert(k.clone(), v.clone()),
-                    None => then.remove(k),
-                };
-            }
+            follow(&mut then, &moving);
             // Those that would run other code there than they are approved with.
             let odd = match &w {
                 Some(w) => self.unlike(&owned, &then, w)?,
@@ -2719,7 +2825,13 @@ impl Engine<'_> {
                 odd.into_iter().partition(|k| moving.contains_key(k));
             if advance {
                 holding.extend(Self::kept_by(&l, &others));
-                if !own.is_empty() || !others.is_empty() {
+                let mut early = Vec::new();
+                if let (Some(h), Some(c)) = (&head, &w) {
+                    let files = self.staging.changed(h, c)?;
+                    early = read_there(&mut onlookers, &then, &at_w, &files, c)?;
+                    holding.extend(self.read_by(&l, &early));
+                }
+                if !own.is_empty() || !others.is_empty() || !early.is_empty() {
                     continue;
                 }
                 if let (Some(h), Some(c)) = (&head, &w) {
@@ -2734,8 +2846,7 @@ impl Engine<'_> {
                         continue;
                     }
                 }
-            } else if let Some(first) = own.first() {
-                let undo = matches!(request, Request::Undo { .. });
+            } else if let Some(first) = own.first().or(back.first()) {
                 return Err(cannot_move(&holding, first, undo));
             }
             break (served, rendered, moving, derived, beside, copies, w, then);
@@ -2763,7 +2874,6 @@ impl Engine<'_> {
             changed.insert(k, (base, candidate, d.cloned()));
         }
 
-        let looked = onlookers.is_some();
         if let (Request::Round { .. }, Some(c)) = (request, &commit) {
             // What waits is not kept from an agent that reads the library's folder by itself.
             let mut waiting: BTreeMap<String, Vec<(&EntryKey, bool)>> = BTreeMap::new();
@@ -2775,23 +2885,22 @@ impl Engine<'_> {
             }
             let held: BTreeSet<&EntryKey> = changed.keys().filter(|k| tiers.held(k)).collect();
             if !held.is_empty() {
-                let known = match onlookers.take() {
-                    Some(known) => known,
-                    None => self.hooks.onlookers(Some(c), &l, &owned)?,
-                };
+                look(&mut onlookers)?;
+                let known = onlookers.as_deref().unwrap_or_default();
                 let there: BTreeSet<String> = self.staging.files(c)?.into_keys().collect();
                 let files = waiting.keys().map(String::as_str);
-                for (file, o, seen) in straight(&known, &checkout, files) {
+                for (file, o, seen) in straight(known, &checkout, files) {
                     let below = format!("{file}/");
                     let there = there.iter().any(|p| p == file || p.starts_with(&below));
                     for (k, gone) in &waiting[file] {
-                        let now = match (gone, there) {
-                            (true, false) if ahead(&w) == Ahead::Reads => Ahead::Lost,
+                        let now = match (ahead(&w, k), gone, there) {
+                            (Ahead::Reads, true, false) => Ahead::Lost,
+                            (Ahead::Then, true, _) => Ahead::Then,
                             // Encrypted since: the folder has nothing they could read.
-                            (_, false) => continue,
-                            _ => ahead(&w),
+                            (_, _, false) => continue,
+                            (now, _, true) => now,
                         };
-                        if seen.how == How::Unsure {
+                        if seen.how == How::Unsure && now != Ahead::Then {
                             continue;
                         }
                         let e = effect_straight(&agent_name(&o.agent), &seen, now);
@@ -2810,7 +2919,7 @@ impl Engine<'_> {
                         continue;
                     };
                     for op in &rendered.plan.ops {
-                        let along = along(op.op.path(), &i.agent, &known, &checkout);
+                        let along = along(op.op.path(), &i.agent, known, &checkout);
                         let its = op.sources.iter();
                         for k in
                             its.flat_map(|s| keys_for(&t.id, s.kind, &s.id, |k| held.contains(k)))
@@ -2824,7 +2933,31 @@ impl Engine<'_> {
                         }
                     }
                 }
-                onlookers = Some(known);
+            }
+        }
+
+        // Whoever has it from the checkout, however the landings have it installed. What is taken
+        // back they may keep, so that is said of text as well.
+        if undo && !moving.is_empty() {
+            look(&mut onlookers)?;
+            for k in moving.keys() {
+                let file = approved.get(k).and_then(|v| v.item.file());
+                let known = onlookers.as_deref().unwrap_or_default();
+                let found = straight(known, &checkout, file.as_deref());
+                readers.extend(found.into_iter().map(|(_, o, seen)| Reader {
+                    agent: agent_name(&o.agent),
+                    seen,
+                    keys: BTreeSet::from([k.clone()]),
+                }));
+            }
+        }
+        for r in &readers {
+            for k in r.keys.iter().filter(|k| moving.contains_key(k)) {
+                let e = effect_straight(&r.agent, &r.seen, ahead(&w, k));
+                let of = &mut derived.entry(k.clone()).or_default().0;
+                if !of.contains(&e) {
+                    of.push(e);
+                }
             }
         }
 

@@ -10,7 +10,10 @@ use crate::{
             onlookers::{Onlooker, Reads},
             transforms::swap,
         },
-        contract::{paths::physical_path, Instance, NodeState, Ownership},
+        contract::{
+            paths::{identity, physical_path},
+            Instance, NodeState, Ownership,
+        },
         effective::Ledger,
         layout::single::Expansion,
         writer::Writer,
@@ -19,7 +22,8 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
 };
 
 /// A landing of this machine; `written`: Continuo writes it now.
@@ -100,9 +104,21 @@ pub(super) fn onlookers(
     }
     let enter = env.guard().outside_legacy();
     let receipts = Writer::new(env.paths()).receipts()?;
+    // The links on record that are where the record says, by what they are on the disk.
+    let id = |path: &Path| fs::symlink_metadata(path).ok().map(|meta| identity(&meta));
+    let links = owned.keys().filter(|path| {
+        let dir = path.parent();
+        path.is_symlink() && dir.is_some_and(|dir| physical_path(dir) == dir)
+    });
+    let links: BTreeMap<_, &PathBuf> = links.filter_map(|p| Some((id(p)?, p))).collect();
     let ours = |path: &Path, to: &Path| {
         let target = to.to_path_buf();
-        swap::made(owned, path, &NodeState::Symlink { target }, &receipts)
+        let recorded = match owned.contains_key(path) {
+            true => path,
+            // Somebody may spell its path in another way.
+            false => id(path).and_then(|id| links.get(&id)).map_or(path, |p| p),
+        };
+        swap::made(owned, recorded, &NodeState::Symlink { target }, &receipts)
     };
     let mut out = Vec::new();
     for Place { instance, written } in &places {

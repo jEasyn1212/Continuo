@@ -394,22 +394,36 @@ pub enum Ahead {
     Lost,
     /// The new content as soon as the folder moves on, which it cannot for now.
     Soon,
+    /// Something else once this is confirmed: the folder waits for that.
+    Then,
+    /// What it had: confirming this does not move the folder.
+    Stays,
+    /// An edit nobody made yet.
+    Edited,
 }
 
-/// Like [`effect`] for a place in the library's folder: confirming does not decide what the
-/// agent reads.
+/// Like [`effect`] for a place in the library's folder.
 pub fn effect_straight(name: &str, seen: &Seen, ahead: Ahead) -> Effect {
     let (through, place) = (seen.through.display(), seen.place.display());
     let now = match ahead {
         Ahead::Reads => "它已经读到新内容，不等这里确认",
         Ahead::Lost => "那里已经删掉，它现在就读不到了，不等这里确认",
         Ahead::Soon => "那个文件夹一更新，它就读到新内容，不等这里确认",
+        Ahead::Then => "那里的代码确认以后才会变，它读到的到时也一起变",
+        Ahead::Stays => "那个文件夹这次不变，它读到的还是现在这一份",
+        Ahead::Edited => "改了以后，文字它马上读到，代码确认以后它才读到",
+    };
+    let how = match seen.how {
+        How::Unsure => {
+            format!("说不准 {name} 是不是直接读着知识库文件夹：{through} 里的内容太多，没有看完")
+        }
+        _ => format!("{name} 直接读着知识库文件夹：它读的 {through} 经链接指到 {place}"),
     };
     Effect {
         kind: EffectKind::VisibilityExpansion,
         path: seen.place.to_str().map(str::to_owned),
         entry: None,
-        detail: format!("{name} 直接读着知识库文件夹：它读的 {through} 经链接指到 {place}。{now}"),
+        detail: format!("{how}。{now}"),
     }
 }
 

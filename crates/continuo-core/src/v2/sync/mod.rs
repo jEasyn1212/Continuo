@@ -30,6 +30,7 @@ mod native;
 mod noticed;
 mod order;
 pub mod readers;
+mod straight;
 mod together;
 pub use together::{OneChange, With};
 

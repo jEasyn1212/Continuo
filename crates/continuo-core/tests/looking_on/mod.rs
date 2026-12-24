@@ -9,6 +9,7 @@ use std::os::unix::fs::symlink;
 
 mod moved;
 mod open;
+mod straight;
 
 const SHARED: &str = "paper/cc/CLAUDE.md";
 const SOUL: &str = "paper/hm/SOUL.md";
@@ -285,7 +286,7 @@ fn a_skill_asks_the_same() {
 /// A link that leads into the library's folder itself, like a copy of the one Continuo made for
 /// Claude Code: what waits here is what Codex reads already, and that is what is said.
 #[test]
-fn who_reads_the_library_itself_has_it_before_anybody_confirms() {
+fn who_reads_the_library_itself_has_its_text_before_anybody_confirms() {
     let house = furnished();
     house.remove_codex_program();
     let plan = house.without("codex");
@@ -310,21 +311,24 @@ fn who_reads_the_library_itself_has_it_before_anybody_confirms() {
     house.accept(fold);
     assert_eq!(house.waiting(), Vec::<Value>::new());
 
-    // Told of the text; code that comes later names who has it as well.
+    // Told of the text. Code that comes later is there for nobody before that is confirmed.
+    let then = "确认以后";
     house.pushed_by_another("skills/fold/run.sh", "#!/bin/sh\necho fold\n");
     house.round();
-    house.has_already(fold, skill, new);
-    assert!(house.home.join(skill).join("run.sh").exists());
+    house.has_already(fold, skill, then);
+    assert!(!house.home.join(skill).join("run.sh").exists());
     assert!(!house.home.join("paper/cc/skills/fold/run.sh").exists());
     house.accept(fold);
+    assert!(house.home.join(skill).join("run.sh").exists());
 
     house.becomes(rules, &format!("library/{NOTE}"));
     house.pushed_by_another(NOTE, "Desk rules, second.\nRun !`date` first.\n");
     house.round();
-    house.has_already(note, rules, new);
-    assert_eq!(house.times(rules, "Desk rules, second."), 1);
+    house.has_already(note, rules, then);
+    assert_eq!(house.times(rules, "Desk rules, second."), 0);
     assert_eq!(house.times(SHARED, "Desk rules, second."), 0);
     house.accept(note);
+    assert_eq!(house.times(rules, "Desk rules, second."), 1);
     assert_eq!(house.times(SHARED, "Desk rules, second."), 1);
 }
 
