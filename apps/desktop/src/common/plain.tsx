@@ -9,7 +9,7 @@ import { oneLine, place } from "./visible";
  * for people already.
  */
 const WORDS: [RegExp, string][] = [
-  [/（命令行是[^）]*）/g, ""],
+  [/（(?:命令行是[^）]*|(?:secret|local|sync)\.[a-z_]+)）/g, ""],
   [/，?先用 local\.reclaim 决定怎么处理/g, "，先决定怎么处理它"],
   [
     /；确定不要了，就对落点 .+? 选「不再管理这一处」.*$/,

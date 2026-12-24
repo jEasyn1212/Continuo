@@ -520,7 +520,7 @@ function Release({
   const { status, manual_steps: steps = [] } = use;
   // The line is only named where the value was found, or it stands as it was written.
   const stands = steps.find((step) =>
-    /第 [\d、 ]+ 行还有|密钥还在里面/.test(step),
+    /第 [\d、 ]+ 行(还有|有这个密钥)|密钥还在里面/.test(step),
   );
   return (
     <li>

@@ -2061,7 +2061,7 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
       }),
       use("post", "unknown", {
         manual_steps: [
-          "连接「post」写在 /tmp/config.toml，被手工改过，第 7 行还有放行过的密钥。可以收回放行（命令行是 secret.revoke），只去掉密钥",
+          "连接「post」写在 /tmp/config.toml，被手工改过，第 7 行有这个密钥存好、还没发布的新值。还要用就先发布新值（命令行是 secret.publish），再重新放行一次（命令行是 secret.grant），不用了就收回放行（secret.revoke），只去掉密钥",
         ],
       }),
     ],
@@ -2093,7 +2093,9 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
   expect(buttons("github")).toEqual(["收回"]);
   expect(buttons("mail")).toEqual(["收回"]);
   // Edited by hand: where it stands, not that a change waits.
-  expect(row("post").textContent).toContain("第 7 行还有放行过的密钥");
+  expect(row("post").textContent).toContain(
+    "第 7 行有这个密钥存好、还没发布的新值。还要用就先发布新值，再重新放行一次，不用了就收回放行，只去掉密钥",
+  );
   expect(row("post").textContent).toContain("被手工改过，密钥还在");
   expect(row("post").textContent).not.toContain("说不准");
   expect(row("gone").textContent).toContain("密钥还在");
