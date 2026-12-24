@@ -1510,6 +1510,22 @@ struct Inverse {
     after: Ledger,
 }
 
+/// Says which file it is that a rollback finds changed.
+fn changed_since(ctx: &Ctx, e: crate::Error) -> crate::Error {
+    let e = super::at_home(ctx.env.home(), e);
+    let details = e.details.as_ref().filter(|d| d["reason"].is_null());
+    let Some(path) = details
+        .and_then(|d| d["path"].as_str())
+        .filter(|_| Code::ExternalChange.is(&e))
+    else {
+        return e;
+    };
+    let message = format!(
+        "{path} 在那次写入以后又变过（手改过，或者后来又写过一次），所以这次没有恢复，什么都没改"
+    );
+    crate::Error { message, ..e }
+}
+
 /// The inverse of an ordinary receipt as it can be applied now, with the recorded ownership.
 /// Places other landings came to read since stay with them (`shared`).
 fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
@@ -1520,7 +1536,7 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     let copies = held::root(ctx.env.paths());
     let unseen = |e: crate::Error| match writer.receipt(id) {
         Ok(Some(receipt)) if Code::OutOfScope.is(&e) || Code::ExternalChange.is(&e) => {
-            targets::veiled(ctx.env, &receipt, e)
+            changed_since(ctx, targets::veiled(ctx.env, &receipt, e))
         }
         _ => e,
     };
@@ -1616,7 +1632,7 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     {
         return Err(Code::NotFound.err("nothing to roll back"));
     }
-    code_is_there(ctx, &owned, &now.ledger, &next)?;
+    code_is_there(ctx, &now.ledger, &next)?;
     Ok(Inverse {
         settled,
         owned,
@@ -1648,14 +1664,13 @@ fn code_as_it_is(then: &mut Ledger, now: &Ledger) {
 
 /// A rollback leaves the library checkout where it is. A connection that goes back to an
 /// approval of other code would run what is there now all the same, so it does not go back.
-fn code_is_there(ctx: &Ctx, owned: &Ownership, now: &Ledger, then: &Ledger) -> Result<()> {
+fn code_is_there(ctx: &Ctx, now: &Ledger, then: &Ledger) -> Result<()> {
     let state = active(ctx.env)?.state;
     let staging = trusted_staging(ctx.env, &state);
     let Some(head) = staging.worktree_head(&state.repo)? else {
         return Ok(());
     };
-    let odd =
-        |l: &Ledger, at: &str| not_as_approved(&staging, &state.repo, ctx.env.home(), owned, l, at);
+    let odd = |l: &Ledger, at: &str| not_as_approved(&staging, &state.repo, ctx.env.home(), l, at);
     let back = &odd(then, &head)? - &odd(now, &head)?;
     let Some(first) = back.first() else {
         return Ok(());

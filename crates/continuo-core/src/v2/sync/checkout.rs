@@ -6,6 +6,8 @@
 //! * A change of that code is one question for all of them ([`Held::loads`]). Once accepted the
 //!   checkout goes to it with all of them; when it cannot, nothing is accepted and what keeps it
 //!   is named ([`Holding`]).
+//! * One whose file is not there now is one of them all the same ([`Away`]): the file may be back
+//!   at any moment, and with it the agent runs what is there. It leaves with its record only.
 //! * Once refused ([`Pin::code`]) the checkout stays. What else becomes of such a connection, and
 //!   a new one, is offered with the code that is there.
 //! * Taken back, the checkout goes back with them, or nothing does.
@@ -20,7 +22,8 @@ use super::{
 use crate::{
     format_v1::nfc,
     v2::{
-        contract::{EntryKind, Fragment, Ownership},
+        adapter::host::Obstacle,
+        contract::{view, Code, EntryKind, Fragment, Ownership},
         effective::{slot_key, Item, Ledger, Pin},
         effects::{EntryKey, Slot},
         git::publish::Staging,
@@ -30,7 +33,6 @@ use crate::{
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs, io,
     path::Path,
 };
 
@@ -67,27 +69,39 @@ impl Holding {
     }
 }
 
+/// Connections of a landing in a file that is not there now.
+pub(crate) struct Away {
+    pub keys: BTreeSet<EntryKey>,
+    /// The name of the agent, and its file with the home directory as `~`.
+    pub agent: String,
+    pub file: String,
+    /// What is not there, the file or a directory it is in, and the ways on.
+    place: Obstacle,
+}
+
+impl Away {
+    /// Their names.
+    pub fn ids(&self) -> String {
+        let ids: Vec<&str> = self.keys.iter().map(|k| k.id.as_str()).collect();
+        ids.join("、")
+    }
+
+    /// Why nothing may go on without the file, in the words of [`AdapterHost::words`].
+    fn holds(&self, words: &str) -> Option<Holding> {
+        let first = self.keys.first()?;
+        Some(Holding::item(first, format!("{} 的 {words}", self.agent)))
+    }
+}
+
 /// Of `entries`, the connections for which `at` has other library code than they were approved
-/// with. One is none of them while every file it was written to is gone: no agent starts it.
+/// with.
 fn unlike(
     staging: &Staging,
     worktree: &Path,
     home: &Path,
-    owned: &Ownership,
     entries: &Entries,
     at: &str,
 ) -> Result<BTreeSet<EntryKey>> {
-    let gone = |key: &EntryKey| {
-        let its = |f: &Fragment| {
-            let is = |id: &str, kind| kind == EntryKind::Mcp && id == key.id;
-            f.readers.contains(&key.target) && f.sources.iter().any(|s| is(&s.id, s.kind))
-        };
-        let mut files = owned.iter().filter(|(_, all)| all.iter().any(its));
-        let missing = |path: &Path| {
-            fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        };
-        files.clone().next().is_some() && files.all(|(path, _)| missing(path))
-    };
     // Most were approved at the same commit.
     let mut changed: BTreeMap<&str, Option<BTreeSet<String>>> = BTreeMap::new();
     let mut out = BTreeSet::new();
@@ -105,7 +119,7 @@ fn unlike(
         let other = files
             .as_ref()
             .is_none_or(|all| all.iter().any(|path| reads.code(path)));
-        if other && !gone(key) {
+        if other {
             out.insert(key.clone());
         }
     }
@@ -118,11 +132,10 @@ pub(crate) fn not_as_approved(
     staging: &Staging,
     worktree: &Path,
     home: &Path,
-    owned: &Ownership,
     l: &Ledger,
     at: &str,
 ) -> Result<BTreeSet<EntryKey>> {
-    unlike(staging, worktree, home, owned, &approved(l), at)
+    unlike(staging, worktree, home, &approved(l), at)
 }
 
 /// How the connections that load code from the checkout stand to the code the library has.
@@ -152,13 +165,72 @@ pub(super) fn with_code(v: &Versioned, commit: &str) -> Versioned {
 }
 
 impl Engine<'_> {
-    pub(super) fn unlike(
+    pub(super) fn unlike(&self, entries: &Entries, at: &str) -> Result<BTreeSet<EntryKey>> {
+        unlike(self.staging, self.worktree, self.home(), entries, at)
+    }
+
+    /// Those of `keys`, connections of `l`, whose file is not there now, by that file.
+    pub(crate) fn away<'k>(
         &self,
+        l: &Ledger,
         owned: &Ownership,
-        entries: &Entries,
-        at: &str,
-    ) -> Result<BTreeSet<EntryKey>> {
-        unlike(self.staging, self.worktree, self.home(), owned, entries, at)
+        keys: impl IntoIterator<Item = &'k EntryKey>,
+    ) -> Result<Vec<Away>> {
+        let mut out: BTreeMap<(&str, &Path), Away> = BTreeMap::new();
+        for key in keys {
+            let Some(landing) = l.landings.get(&key.target) else {
+                continue;
+            };
+            // Not where the landing was before it went to another root.
+            let scope = self.host.scope(&landing.instance)?;
+            let its = |f: &Fragment| {
+                let is = |id: &str, kind| kind == EntryKind::Mcp && id == key.id;
+                f.readers.contains(&key.target) && f.sources.iter().any(|s| is(&s.id, s.kind))
+            };
+            let files = owned.iter().filter(|(path, all)| {
+                key.slot == Slot::Mcp
+                    && all.iter().any(its)
+                    && view::allowed(&scope.write, path.as_path())
+            });
+            for (path, _) in files {
+                let Some(place) = self.host.not_there(owned, path) else {
+                    continue;
+                };
+                let known = out.entry((&key.target, path)).or_insert_with(|| Away {
+                    keys: BTreeSet::new(),
+                    agent: self.host.name(&landing.instance.agent),
+                    file: self.host.shown(path),
+                    place,
+                });
+                known.keys.insert(key.clone());
+            }
+        }
+        Ok(out.into_values().collect())
+    }
+
+    /// What becomes of a hand edit where an entry waits to be decided: only what is approved can go
+    /// back there ([`crate::v2::drift::Action::Restore`]).
+    pub(super) fn edited(&self) -> String {
+        format!(
+            "它在 agent 的文件里被手改过。这时只能先恢复成批准的那份（local.reclaim 的 restore），你改的内容会被换掉；想留着，先自己另存一份。恢复以前的整个文件会备份在 {}，恢复以后再来接受",
+            self.host.shown(&self.lock.paths().writer_state())
+        )
+    }
+
+    /// Refuses to change what connections are approved with while their file is not there.
+    pub(super) fn without(&self, away: &[Away], undo: bool) -> crate::Error {
+        let done = if undo { "撤回" } else { "接受" };
+        let holds = |a: &Away| a.holds(&self.host.words(&a.place));
+        let holding: Vec<Holding> = away.iter().filter_map(holds).collect();
+        Code::Blocked
+            .err(format!(
+                "有 agent 的配置文件现在不在，所以这次没有{done}，什么都没改"
+            ))
+            .details(serde_json::json!({
+                "item": away.iter().find_map(|a| a.keys.first()).map(EntryKey::to_string),
+                "holding": holding,
+                "next": "放回来再试一次；真的不用这个 agent 了，就把它的落点移出布局，同步一次，再接受移除（sync.held、sync.decide）",
+            }))
     }
 
     /// Whether the checkout may simply go to `to`: nothing this machine approved reads something
@@ -167,7 +239,7 @@ impl Engine<'_> {
     pub fn may_follow(&self, to: &str) -> Result<bool> {
         let l = Ledger::load(self.lock.paths(), self.writer)?.ledger;
         let owned = self.writer.ownership()?;
-        if !self.unlike(&owned, &approved(&l), to)?.is_empty() {
+        if !self.unlike(&approved(&l), to)?.is_empty() {
             return Ok(false);
         }
         let Some(from) = self.staging.worktree_head(self.worktree)? else {
@@ -205,12 +277,12 @@ impl Engine<'_> {
     /// An earlier version let one connection accept newer code while the checkout stayed at
     /// `head` for others. It still runs what is there, as before, so that is what it is approved
     /// with, and the newer code waits for all of them.
-    pub(super) fn as_it_runs(&self, l: &mut Ledger, owned: &Ownership, head: &str) -> Result<()> {
+    pub(super) fn as_it_runs(&self, l: &mut Ledger, head: &str) -> Result<()> {
         let all = approved(l);
-        let ahead = self.unlike(owned, &all, head)?;
+        let ahead = self.unlike(&all, head)?;
         for key in &ahead {
             let commit = &all[key].commit;
-            let kept = !self.unlike(owned, &all, commit)?.is_subset(&ahead);
+            let kept = !self.unlike(&all, commit)?.is_subset(&ahead);
             if kept && self.staging.ancestor(head, commit)? {
                 if let Some(landing) = l.landings.get_mut(&key.target) {
                     let entry = slot_key(key.slot, &key.id);
@@ -225,14 +297,13 @@ impl Engine<'_> {
     pub(super) fn stand(
         &self,
         l: &Ledger,
-        owned: &Ownership,
         desired: &Entries,
         head: Option<&str>,
         to: &str,
     ) -> Result<Stand> {
         let approved = approved(l);
         let mut out = Stand {
-            other: self.unlike(owned, &approved, to)?,
+            other: self.unlike(&approved, to)?,
             ..Stand::default()
         };
         let mut all = !out.other.is_empty();
@@ -251,7 +322,7 @@ impl Engine<'_> {
         if let Some(first) = out.other.first().filter(|_| all) {
             // Where the checkout is, as long as that is what they were approved with.
             let head = match head {
-                Some(head) if self.unlike(owned, &approved, head)?.is_empty() => Some(head),
+                Some(head) if self.unlike(&approved, head)?.is_empty() => Some(head),
                 _ => None,
             };
             let stays = head.unwrap_or(&approved[first].commit);
@@ -313,7 +384,6 @@ impl Engine<'_> {
         &self,
         commit: &Option<String>,
         head: &Option<String>,
-        owned: &Ownership,
         approved: &Entries,
         after: impl Iterator<Item = (&'v EntryKey, Option<&'v Versioned>)>,
         undo: bool,
@@ -331,7 +401,7 @@ impl Engine<'_> {
                     None => then.remove(key),
                 };
             }
-            for key in self.unlike(owned, &then, head)? {
+            for key in self.unlike(&then, head)? {
                 let to = Some(then[&key].commit.clone());
                 if ways.contains(&to) {
                     continue;
@@ -355,7 +425,6 @@ impl Engine<'_> {
     /// `from` to `to`, for the person who confirms it.
     pub(super) fn runs_then(
         &self,
-        owned: &Ownership,
         then: &Entries,
         moving: &BTreeMap<EntryKey, Option<Versioned>>,
         stand: &Stand,
@@ -368,7 +437,7 @@ impl Engine<'_> {
         let short = |commit: &str| commit.chars().take(12).collect::<String>();
         if from != to {
             let how = if undo { "退回" } else { "换" };
-            let other = !self.unlike(owned, then, from)?.is_empty();
+            let other = !self.unlike(then, from)?.is_empty();
             return Ok(other.then(|| {
                 format!(
                     "知识库目录从版本 {} {how}到 {}，从那里加载代码的连接都跑那一版的代码",

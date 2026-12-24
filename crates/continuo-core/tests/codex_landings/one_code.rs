@@ -15,6 +15,14 @@ pub(super) const SERVER: &str = "skills/tool/server.py";
 const RUN: &str = "skills/fold/scripts/run.sh";
 pub(super) const TRIO: [&str; 3] = ["claude-desk", "claude-trip", "codex"];
 
+/// Where the agent of `target` has its connections, below home.
+pub(super) fn file_of(target: &str) -> String {
+    match target {
+        "codex" => ".codex/config.toml".into(),
+        claude => format!(".{claude}/.claude.json"),
+    }
+}
+
 pub(super) fn ledger(lab: &Lab) -> Value {
     serde_json::from_str(&text(lab, LEDGER)).unwrap()
 }
@@ -91,6 +99,10 @@ fn odd_in(lab: &Lab, seen: &mut Seen) -> Vec<String> {
         for m in landing["target"]["mcp"].as_array().unwrap() {
             let id = m["id"].as_str().unwrap();
             if let Some(skill) = landing["bound"][id].get(0) {
+                // Nothing starts it while the file is not there.
+                if !lab.home.join(file_of(target)).exists() {
+                    continue;
+                }
                 let native = native(lab, target, id);
                 let runs = fs::read_to_string(native["command"].as_str().unwrap());
                 let approved = seen.script(lab, skill["commit"].as_str().unwrap());
@@ -134,12 +146,12 @@ fn odd_in(lab: &Lab, seen: &mut Seen) -> Vec<String> {
 
 /// The connection `id` as the agent of `target` has it.
 fn native(lab: &Lab, target: &str, id: &str) -> Value {
+    let text = text(lab, &file_of(target));
     if target == "codex" {
-        let config: toml::Value = toml::from_str(&text(lab, ".codex/config.toml")).unwrap();
+        let config: toml::Value = toml::from_str(&text).unwrap();
         return serde_json::to_value(&config["mcp_servers"][id]).unwrap();
     }
-    let config: Value =
-        serde_json::from_str(&text(lab, &format!(".{target}/.claude.json"))).unwrap();
+    let config: Value = serde_json::from_str(&text).unwrap();
     config["mcpServers"][id].clone()
 }
 
@@ -252,7 +264,7 @@ fn step(lab: &Lab, dice: &mut Dice) -> (String, Result<Value, Error>) {
         let what = format!("{} {}", params["decision"], names.join(" "));
         (what, lab.confirmed("sync.decide", params).0)
     };
-    match dice.of(14) {
+    match dice.of(16) {
         // Saved here, or by another device: that waits for a round.
         0 | 1 => {
             let code = format!("n = {}\n", dice.of(4));
@@ -318,6 +330,22 @@ fn step(lab: &Lab, dice: &mut Dice) -> (String, Result<Value, Error>) {
                 lab.confirmed(method, json!({"target": target})).0,
             )
         }
+        // A file of an agent is moved away, and is back after a while. One that is there by then
+        // is newer.
+        13 | 14 => {
+            let file = lab.home.join(file_of(TRIO[dice.of(3)]));
+            let aside = file.with_extension("aside");
+            let what = match (aside.exists(), file.exists()) {
+                (false, false) => Ok("none"),
+                (false, true) => fs::rename(&file, &aside).map(|()| "away"),
+                (true, false) => fs::rename(&aside, &file).map(|()| "back"),
+                (true, true) => fs::remove_file(&aside).map(|()| "newer than the one away"),
+            };
+            (
+                format!("{} {}", what.unwrap(), file.display()),
+                Ok(Value::Null),
+            )
+        }
         _ => {
             let Some(row) = dice.one(&list["declined"]) else {
                 return ("round".into(), lab.batch("sync.run", json!({})));
@@ -368,7 +396,7 @@ fn at_random(seed: u64) {
                 let run = lab.ok("sync.run", json!({}));
                 assert!(run["apply"]["error"].is_null(), "{said:#?} {run:#}");
             }
-            "invalid_params" | "blocked" | "not_found" | "already_exists" => {
+            "invalid_params" | "blocked" | "not_found" | "already_exists" | "external_change" => {
                 assert!(state(&lab) == was, "{said:#?} {out:?}");
             }
             _ => panic!("{said:#?} {out:?}"),
@@ -391,6 +419,12 @@ fn what_runs_is_what_was_approved_2() {
 #[test]
 fn what_runs_is_what_was_approved_3() {
     at_random(3);
+}
+
+/// Found by a review: the file of one landing was away while the others were accepted.
+#[test]
+fn what_runs_is_what_was_approved_115() {
+    at_random(115);
 }
 
 /// The same for longer, by hand.

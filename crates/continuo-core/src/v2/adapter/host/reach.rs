@@ -26,6 +26,8 @@ const LINK: &str = "它是一个链接，不顺着它读写；换回原来的目
 const NOT_A_DIRECTORY: &str = "这里应该是一个目录，现在是一个文件；换回原来的目录就能继续";
 const AWAY: &str =
     "这个目录现在不在，里面的内容看不到（可能是外接盘没插上，或者被挪走了），记录都留着；把它放回来就自动继续，真的不用这个 agent 了，就把这个落点移出布局，再接受移除";
+const FILE_AWAY: &str =
+    "这个文件现在不在，里面的内容看不到（可能被挪走或者删掉了），记录都留着；把它放回来就能继续，真的不用这个 agent 了，就把这个落点移出布局，再接受移除";
 const CLOSED: &str = "没有权限读这个目录；改回权限就能继续";
 const READ_ONLY: &str = "这个目录现在不能写；改成可以写就能继续";
 const LOCKED: &str = "它被锁定了，改不了；解除锁定就能继续";
@@ -193,6 +195,15 @@ impl AdapterHost {
     /// That a configuration root something was written at is not there.
     pub(in crate::v2) fn root_away(&self, root: &Path) -> Option<Obstacle> {
         away(&Ownership::new(), &root.join("it"))
+    }
+
+    /// What is not there where something was written to the file `path`: the file, or a directory
+    /// it is in. For who has to know what an agent runs once it is back; everywhere else a file
+    /// that is gone from a directory that is there was taken away by hand.
+    pub(in crate::v2) fn not_there(&self, owned: &Ownership, path: &Path) -> Option<Obstacle> {
+        let e = path.symlink_metadata().err()?;
+        let gone = || away(owned, path).unwrap_or_else(|| Obstacle::new(path, FILE_AWAY));
+        (e.kind() == ErrorKind::NotFound).then(gone)
     }
 
     /// What keeps the directories of `scopes` from being looked at, by where it is.
