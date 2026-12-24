@@ -38,4 +38,10 @@ impl Reader {
     pub fn listed(&self, list: &[u8]) -> bool {
         parse::<List>(list).is_ok_and(|l| l.member(&self.device, &self.public))
     }
+
+    /// Whether a recipient list names this device, with whichever key; `None` when it is none.
+    pub fn names(&self, list: &[u8]) -> Option<bool> {
+        let list = parse::<List>(list).ok()?;
+        Some(list.devices.iter().any(|d| d.id == self.device))
+    }
 }

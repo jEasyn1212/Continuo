@@ -6,6 +6,8 @@ use crate::v2::{
     adapter::planner::retire::Region,
     contract::{EntryKind, FieldRule, LocalPaths, Ownership, Plan, Receipt},
 };
+use found::{numbers, Apart, Rest};
+use known::Known;
 use std::cell::OnceCell;
 
 /// The files with settings each landing on this machine reads.
@@ -47,19 +49,34 @@ impl Readers {
 /// What was released and never taken back, and what this machine wrote last, to compare a file
 /// with.
 pub(crate) struct Released<'a> {
-    live: &'a effective::Ledger,
+    pub(super) live: &'a effective::Ledger,
     host: &'a AdapterHost,
     pub(super) paths: &'a LocalPaths,
+    /// The machine, where its library may be opened.
+    pub(super) env: Option<&'a ServiceEnv>,
     receipts: OnceCell<Vec<Receipt>>,
+    fields: OnceCell<Vec<FieldRule>>,
+    here: OnceCell<Vec<(PathBuf, Fragment)>>,
+    /// By file and member.
+    pub(super) known: RefCell<BTreeMap<(PathBuf, Option<String>), Rc<Known>>>,
 }
 
 impl<'a> Released<'a> {
-    pub fn new(live: &'a effective::Ledger, host: &'a AdapterHost, paths: &'a LocalPaths) -> Self {
+    pub fn new(
+        live: &'a effective::Ledger,
+        host: &'a AdapterHost,
+        paths: &'a LocalPaths,
+        env: Option<&'a ServiceEnv>,
+    ) -> Self {
         Self {
             live,
             host,
             paths,
+            env,
             receipts: OnceCell::new(),
+            fields: OnceCell::new(),
+            here: OnceCell::new(),
+            known: RefCell::default(),
         }
     }
 
@@ -69,17 +86,41 @@ impl<'a> Released<'a> {
         self.receipts.get_or_init(read)
     }
 
-    /// The members of `owned`, and of what the person took out of Continuo's hands, that a
-    /// value may still stand in.
+    /// The members of `owned` that a value may still stand in, and those Continuo once had a
+    /// connection in with a release on record: a value may be there however it was given up.
+    /// The last of them have no digest.
     pub fn places(&self, owned: &Ownership) -> Vec<(PathBuf, Fragment)> {
         if self.live.released.is_empty() {
             return Vec::new();
         }
-        let ours = (owned.iter()).flat_map(|(path, all)| all.iter().map(move |f| (path, f)));
-        let ours = ours.map(|(path, f)| (path.clone(), f.clone()));
-        let gone = crate::v2::drift::unmanaged(self.receipts()).into_iter();
-        let gone = gone.map(|((path, _), f)| (path, Fragment { sha256: None, ..f }));
-        ours.chain(gone).filter(|(_, f)| self.has(f)).collect()
+        let mut out = BTreeMap::new();
+        let mut note = |path: &PathBuf, f: &Fragment, sha256: Option<String>| {
+            if self.has(f) {
+                let at = (path.clone(), f.locator.clone());
+                let f = f.clone();
+                out.insert(at, Fragment { sha256, ..f });
+            }
+        };
+        for entry in self.receipts().iter().flat_map(|r| &r.entries) {
+            for f in entry.fragments.iter().filter(|f| f.sha256.is_some()) {
+                note(&entry.path, f, None);
+            }
+        }
+        for (path, all) in owned {
+            for f in all.iter().filter(|f| f.sha256.is_some()) {
+                note(path, f, f.sha256.clone());
+            }
+        }
+        let out = out.into_iter();
+        out.map(|((path, _), f)| (path, f)).collect()
+    }
+
+    /// [`Self::places`] by what this machine recorded last.
+    pub(super) fn here(&self) -> &[(PathBuf, Fragment)] {
+        self.here.get_or_init(|| {
+            let owned = Writer::new(self.paths).ownership().unwrap_or_default();
+            self.places(&owned)
+        })
     }
 
     /// Whether the value released for a connection may still be in a file once `changes` are
@@ -101,7 +142,7 @@ impl<'a> Released<'a> {
                 Some(c) => Ok(c.after.clone()),
                 None => read(&path),
             };
-            mine && !matches!(self.found(&path, &f, &node()), Found::Nothing)
+            mine && !matches!(self.found(&path, &f, &node()), Found::Nothing(_))
         })
     }
 
@@ -110,10 +151,12 @@ impl<'a> Released<'a> {
     }
 
     /// The settings of any file a landing reads here, or read before it left.
-    pub(super) fn fields(&self) -> Vec<FieldRule> {
-        let here = self.live.landings.values().chain(&self.live.left);
-        let scopes = here.filter_map(|l| self.host.scope(&l.instance).ok());
-        scopes.flat_map(|s| s.fields).collect()
+    pub(super) fn fields(&self) -> &[FieldRule] {
+        self.fields.get_or_init(|| {
+            let here = self.live.landings.values().chain(&self.live.left);
+            let scopes = here.filter_map(|l| self.host.scope(&l.instance).ok());
+            scopes.flat_map(|s| s.fields).collect()
+        })
     }
 
     /// Something was released for the connection `f` is about, and never taken back.
@@ -190,7 +233,7 @@ pub(crate) fn connection(f: &Fragment) -> Option<String> {
     }
 }
 
-fn released_as(reader: &str, server: &str) -> String {
+pub(super) fn released_as(reader: &str, server: &str) -> String {
     EntryKey::new(reader, EntrySlot::Mcp, server).to_string()
 }
 
@@ -216,6 +259,9 @@ pub(crate) struct Kept {
     pub left: Vec<Left>,
     /// The members the change renders itself.
     planned: BTreeSet<(PathBuf, String)>,
+    /// Where a value is or was, and who comes to read the file now: they are told what of it
+    /// is the person's own.
+    watch: BTreeMap<(PathBuf, String), (Fragment, BTreeSet<String>)>,
 }
 pub(crate) struct Left {
     pub path: PathBuf,
@@ -380,7 +426,7 @@ impl Keep<'_> {
         else {
             return Ok(());
         };
-        kept.planned.insert((path.clone(), pointer.clone()));
+        let at = (path.clone(), pointer.clone());
         let raw = transforms::fragment_sha256(&op.op, c.before.as_ref())?;
         let place = self.place(path, f, &source.id);
         let (mut has, mut lacks) = (Vec::new(), Vec::new());
@@ -400,15 +446,19 @@ impl Keep<'_> {
                 return Ok(());
             };
             let standing = self.released.standing(path, old, c.before.as_ref())?;
+            // It is not what was written: [`Self::strangers`] looks what is left of it.
             if standing.is_empty() {
                 return Ok(());
             }
+            kept.planned.insert(at);
             let was = self.released.op(path, old).ok_or_else(pending)?;
             let asks = matches!(&op.op, FileOp::StructKey { value: Some(value), .. }
                 if !mcp_codec::find_secret_handles(value).is_empty());
             let why = "它的地址、命令或设置变了，原来的放行不算数";
-            return self.taken(&place, &was, c.before.clone(), asks.then_some(why), c, kept);
+            let why = asks.then_some(why);
+            return self.taken(&place, old, &was, c.before.clone(), why, c, kept);
         }
+        kept.planned.insert(at);
         let new = |id: &String| moving(&EntryKey::new(id, EntrySlot::Mcp, &source.id));
         let moves = f.readers.iter().any(new);
         if !lacks.is_empty() || moves || f.sources != op.sources {
@@ -416,7 +466,8 @@ impl Keep<'_> {
                 true => "这次的改动涉及它".to_owned(),
                 false => stranger(&lacks),
             };
-            return self.taken(&place, op, c.before.clone(), Some(&why), c, kept);
+            let f = f.clone();
+            return self.taken(&place, &f, op, c.before.clone(), Some(&why), c, kept);
         }
         let Some(NodeState::File { content, .. }) = &c.before else {
             return Err(pending());
@@ -463,6 +514,11 @@ impl Keep<'_> {
         if lacks.is_empty() {
             return Ok(());
         }
+        let arriving = self.arriving(path, &lacks);
+        if !arriving.is_empty() {
+            let at = (path.to_owned(), place.pointer.clone());
+            kept.watch.insert(at, (f.clone(), arriving));
+        }
         let known = changes.changes.iter().position(|c| c.path == path);
         let node = match known {
             Some(at) => Ok(changes.changes[at].before.clone()),
@@ -493,7 +549,7 @@ impl Keep<'_> {
             });
         };
         match self.released.found(path, f, &node) {
-            Found::Nothing => return Ok(()),
+            Found::Nothing(_) => return Ok(()),
             Found::Unsure(unsure) => {
                 stuck(unsure.error(), kept);
                 return Ok(());
@@ -521,8 +577,12 @@ impl Keep<'_> {
             }
             Err(e) => return Err(e),
         };
-        if let Some(lines) = leftover(&op.op, after.as_ref(), named.as_ref())? {
-            stuck(remains(path, server, &lines), kept);
+        let more = [(&op.op, node.as_ref())];
+        let rest = self
+            .released
+            .rest(path, f, node.as_ref(), named.as_ref(), &more);
+        if !rest.lines.is_empty() {
+            stuck(remains(path, server, &rest), kept);
             return Ok(());
         }
         let at = match known {
@@ -548,7 +608,7 @@ impl Keep<'_> {
                 ..f.clone()
             }),
         }
-        self.taken(&place, &op, after, Some(&stranger(&lacks)), c, kept)
+        self.taken(&place, f, &op, after, Some(&stranger(&lacks)), c, kept)
     }
 
     /// `changes` restores older bytes and leaves the landings `after` has: a secret that is not
@@ -559,7 +619,10 @@ impl Keep<'_> {
         changes: &mut Changeset,
         kept: &mut Kept,
     ) -> Result<()> {
-        let then = Released::new(after, self.released.host, self.released.paths);
+        let Released {
+            host, paths, env, ..
+        } = self.released;
+        let then = Released::new(after, host, paths, env);
         for c in &mut changes.changes {
             for n in 0..c.fragments.len() {
                 let f = &c.fragments[n];
@@ -586,7 +649,8 @@ impl Keep<'_> {
                 c.after = named;
                 c.fragments[n].sha256 = sha256;
                 let why = "恢复以前的内容不会把密钥也带回来";
-                self.taken(&place, &op, was.0.clone(), Some(why), c, kept)?;
+                let f = c.fragments[n].clone();
+                self.taken(&place, &f, &op, was.0.clone(), Some(why), c, kept)?;
             }
         }
         Ok(())
@@ -595,9 +659,11 @@ impl Keep<'_> {
     /// `c` leaves the name of the secret where `was` holds the value: nothing of it is left in
     /// the bytes that are written (which the writer reads back), and nobody else may read what
     /// is still released in there. `why` asks for a new release.
+    #[allow(clippy::too_many_arguments)]
     fn taken(
         &self,
         place: &Place,
+        f: &Fragment,
         op: &PlanOp,
         was: Option<NodeState>,
         why: Option<&str>,
@@ -605,16 +671,24 @@ impl Keep<'_> {
         kept: &mut Kept,
     ) -> Result<()> {
         let was = private::Node(was);
-        if let Some(lines) = leftover(&op.op, was.0.as_ref(), c.after.as_ref())? {
-            let readers: Vec<&str> = place.readers.iter().map(String::as_str).collect();
+        let more = [(&op.op, was.0.as_ref()), (&op.op, c.before.as_ref())];
+        let (now, after) = (c.before.as_ref(), c.after.as_ref());
+        let rest = self.released.rest(&place.path, f, now, after, &more);
+        let readers: Vec<&str> = place.readers.iter().map(String::as_str).collect();
+        let arriving = self.arriving(&place.path, &readers);
+        if !rest.lines.is_empty() {
             kept.left.push(Left {
                 path: place.path.clone(),
-                error: remains(&place.path, &place.server, &lines),
+                error: remains(&place.path, &place.server, &rest),
                 remains: true,
-                strangers: self.arriving(&place.path, &readers),
+                strangers: arriving,
                 holds: BTreeSet::new(),
             });
             return Ok(());
+        }
+        if !arriving.is_empty() {
+            let at = (place.path.clone(), place.pointer.clone());
+            kept.watch.insert(at, (f.clone(), arriving));
         }
         if let Some(NodeState::File { mode, .. }) = &mut c.after {
             *mode = 0o600;
@@ -639,7 +713,7 @@ impl Keep<'_> {
             let records = self.owned.get(path).into_iter().flatten();
             for f in records.filter(|f| f.sha256.is_some() && &f.locator == at) {
                 let there = match self.released.found(path, f, &(self.read)(path)) {
-                    Found::Nothing => continue,
+                    Found::Nothing(_) => continue,
                     Found::Standing(_) => "放行过的密钥还在里面",
                     Found::Unsure(_) => "里面可能还有放行过的密钥",
                 };
@@ -680,7 +754,7 @@ impl Keep<'_> {
             let mut released = Vec::new();
             for f in records.filter(|f| f.sha256.is_some()) {
                 let after = Ok(c.after.clone());
-                if !matches!(self.released.found(&c.path, f, &after), Found::Nothing) {
+                if !matches!(self.released.found(&c.path, f, &after), Found::Nothing(_)) {
                     released.extend(server(f).map(str::to_owned));
                 }
             }
@@ -708,7 +782,44 @@ impl Keep<'_> {
         let left = &kept.left;
         kept.taken_back
             .retain(|(path, _), _| left.iter().all(|l| &l.path != path));
+        self.tell(changes, kept);
         Ok(())
+    }
+
+    /// Whoever comes to read a file reads what the person has there themselves, too.
+    pub fn tell(&self, changes: &Changeset, kept: &mut Kept) {
+        let mut all: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
+        for ((path, _), (f, ids)) in &kept.watch {
+            if kept.left.iter().any(|l| &l.path == path) {
+                continue;
+            }
+            let after = match changes.changes.iter().find(|c| &c.path == path) {
+                Some(c) => Ok(c.after.clone()),
+                None => (self.read)(path),
+            };
+            let Ok(after) = after.map(private::Node) else {
+                continue;
+            };
+            let Apart { own, .. } = self
+                .released
+                .rest(path, f, None, after.0.as_ref(), &[])
+                .apart;
+            if !own.is_empty() {
+                let servers = all.entry((path, ids, own)).or_default();
+                servers.extend(connection(f));
+            }
+        }
+        for ((path, ids, own), servers) in all {
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let servers: Vec<String> = servers.into_iter().collect();
+            kept.steps.insert(format!(
+                "{} 第 {} 行还有和连接「{}」的密钥同样的内容，放行以前就在那里，是你自己的，所以不动；落点 {} 也读得到",
+                path.display(),
+                numbers(&own),
+                servers.join("」「"),
+                ids.join("、")
+            ));
+        }
     }
 }
 
@@ -724,18 +835,23 @@ fn open_to_others(path: &Path, mode: u32, servers: &[String]) -> String {
     )
 }
 
-pub(super) fn remains(path: &Path, server: &str, lines: &[usize]) -> crate::Error {
-    let at = match lines.is_empty() {
-        true => "别的地方".to_owned(),
-        false => format!("第 {} 行", found::numbers(lines)),
-    };
+/// The value stands in lines only the person can change, which `lines` names.
+pub(super) const REMAINS: &str = "value_remains";
+
+pub(super) fn says_where(e: &crate::Error) -> bool {
+    let details = e.details.as_ref();
+    details.is_some_and(|d| d["reason"] == REMAINS)
+}
+
+pub(super) fn remains(path: &Path, server: &str, rest: &Rest) -> crate::Error {
+    let at = numbers(&rest.lines.iter().copied().collect());
     let path_text = path.display();
     Code::Blocked
         .err(format!(
-            "连接「{server}」的密钥收不回来：{path_text} {at}另有一份同样的内容，所以没有写。打开这个文件，把那一份删掉，再试一次"
+            "连接「{server}」的密钥收不回来：{path_text} 第 {at} 行另有一份同样的内容，所以没有写。打开这个文件，把那一份删掉，再试一次"
         ))
         .details(json!({
-            "reason": "value_remains", "path": path, "entry": server, "lines": lines,
+            "reason": REMAINS, "path": path, "entry": server, "lines": rest.lines,
         }))
 }
 
@@ -794,140 +910,9 @@ pub(super) fn values(named: &Value, raw: &Value, out: &mut Vec<(String, String)>
     }
 }
 
-/// How often `value` stands in the strings of `node`.
-pub(super) fn times(node: &Value, value: &str) -> usize {
-    match node {
-        Value::String(text) => text.matches(value).count(),
-        Value::Array(items) => items.iter().map(|v| times(v, value)).sum(),
-        Value::Object(map) => map.values().map(|v| times(v, value)).sum(),
-        _ => 0,
-    }
-}
-
-/// The lines of `was` in which a value would still stand after `now` is written, of those `was`
-/// holds where `op` has names; `None` when none of them does. A second member of the same name,
-/// which nobody reads and everybody can see, and a comment count; what the same value stands
-/// for in other settings does not.
-pub(super) fn leftover(
-    op: &FileOp,
-    was: Option<&NodeState>,
-    now: Option<&NodeState>,
-) -> Result<Option<Vec<usize>>> {
-    let FileOp::StructKey {
-        format,
-        pointer,
-        value: Some(named),
-        ..
-    } = op
-    else {
-        return Ok(None);
-    };
-    let text = |node: Option<&NodeState>| match node {
-        Some(NodeState::File { content, .. }) => {
-            String::from_utf8(content.clone()).map_err(|_| pending())
-        }
-        _ => Ok(String::new()),
-    };
-    let was = zeroize::Zeroizing::new(text(was)?);
-    let now = zeroize::Zeroizing::new(text(now)?);
-    let raw = transforms::structured::extract(*format, &was, pointer)?;
-    let Some(raw) = raw.map(private::Json) else {
-        return Ok(None);
-    };
-    let file = private::Json(transforms::structured::parse_document(*format, Some(&now))?);
-    let mut found = Vec::new();
-    values(named, &raw.0, &mut found);
-    let found = private::Pairs(found);
-    let there = |text: &str, value: &str| text.matches(value).count();
-    let left = found.0.iter().filter(|(_, value)| {
-        !value.is_empty() && {
-            let now = there(&now, value);
-            now > there(&was, value).saturating_sub(times(&raw.0, value))
-                || now > times(&file.0, value)
-        }
-    });
-    let mut out = None;
-    for (_, value) in left {
-        let same = |n: &usize| {
-            let line = was.lines().nth(n - 1).unwrap_or_default();
-            now.lines().any(|other| other == line)
-        };
-        let lines = found::lines_of(&was, value);
-        let all: &mut BTreeSet<usize> = out.get_or_insert_default();
-        all.extend(lines.into_iter().filter(same));
-    }
-    Ok(out.map(|lines| lines.into_iter().collect()))
-}
-
-/// Whether one of the values `was` holds where `op` has names is in `now` all the same, in
-/// another setting.
-pub(super) fn elsewhere(
-    op: &FileOp,
-    was: Option<&NodeState>,
-    now: Option<&NodeState>,
-) -> Result<bool> {
-    let FileOp::StructKey {
-        format,
-        pointer,
-        value: Some(named),
-        ..
-    } = op
-    else {
-        return Ok(false);
-    };
-    let (Some(NodeState::File { content: was, .. }), Some(NodeState::File { content: now, .. })) =
-        (was, now)
-    else {
-        return Ok(false);
-    };
-    let text = |content| std::str::from_utf8(content).map_err(|_| pending());
-    let raw = transforms::structured::extract(*format, text(was)?, pointer)?;
-    let mut found = Vec::new();
-    if let Some(raw) = raw.map(private::Json) {
-        values(named, &raw.0, &mut found);
-    }
-    let (found, now) = (private::Pairs(found), text(now)?);
-    let mut found = found.0.iter().filter(|(_, value)| !value.is_empty());
-    Ok(found.any(|(_, value)| now.contains(value.as_str())))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v2::contract::StructFormat;
-
-    #[test]
-    fn a_value_is_gone_only_when_no_copy_of_it_is_left() {
-        let op = FileOp::StructKey {
-            path: PathBuf::from("/x"),
-            format: StructFormat::Yaml,
-            pointer: "/m/press".into(),
-            value: Some(
-                json!({"url": "https://a.invalid/?a=${secret:one}&b=${secret:two}",
-                "headers": {"A": "Bearer ${secret:one}", "B": "plain"}}),
-            ),
-        };
-        let node = |text: &str| Some(NodeState::file(text));
-        let member = |one: &str| {
-            format!("  press:\n    url: https://a.invalid/?a={one}&b=TWO\n    headers: {{A: Bearer {one}, B: plain}}\n")
-        };
-        let was = format!("m:\n{}  own: {{A: ONE}}\n", member("ONE"));
-        let named = "m:\n  press: {A: '${secret:one}'}\n";
-        let check =
-            |was: &str, now: &str| leftover(&op, node(was).as_ref(), node(now).as_ref()).unwrap();
-        let own = format!("{named}  own: {{A: ONE}}\n");
-        assert_eq!(check(&was, &own), None);
-        assert_eq!(check(&was, "m: {}\n"), None);
-        for left in ["  own: {A: ONE, B: ONE}\n", "  own: {A: ONE}\n# TWO\n"] {
-            assert!(check(&was, &format!("{named}{left}")).is_some(), "{left}");
-        }
-        assert_eq!(check(&was, &was), Some(vec![3, 4, 5]));
-        // A copy nobody reads is named by its line, also when it was there before.
-        let noted = format!("{was}# ONE\n");
-        assert_eq!(check(&noted, &format!("{own}# ONE\n")), Some(vec![5, 6]));
-        // Nothing was there.
-        assert_eq!(check("k: 1\n", "k: ONE\n"), None);
-    }
 
     #[test]
     fn values_are_what_stands_where_a_name_stood() {

@@ -461,6 +461,12 @@ impl Ledger {
         Ok(Loaded { ledger, node })
     }
 
+    /// What the file says while a write is unfinished, for a read that says so: nothing in it
+    /// counts.
+    pub fn unfinished(paths: &LocalPaths) -> Result<Ledger> {
+        Self::parse(&read_private(&ledger_path(paths))?)
+    }
+
     /// The ledger a node holds (an empty one when there is none). Callers verify the node
     /// first: [`Self::load`] against the newest receipt, a rollback against its own backup.
     pub fn parse(node: &Option<NodeState>) -> Result<Ledger> {

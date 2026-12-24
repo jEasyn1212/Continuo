@@ -349,8 +349,7 @@ impl Takeover<'_> {
                 })));
         }
         if state.pending.is_some() || self.writer.switch_pending()?.is_some() {
-            return Err(Code::JournalPending
-                .err("an earlier takeover or switch transaction is still pending; recover first"));
+            return Err(Code::JournalPending.err(crate::v2::writer::UNFINISHED));
         }
 
         // Capture pre-pause legacy states so re-verification compares against the previewed states

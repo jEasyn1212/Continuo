@@ -147,7 +147,7 @@ impl Writer {
             return Err(Code::Internal.err("invalid switch journal ID"));
         }
         if self.switch_pending()?.is_some() {
-            return Err(Code::JournalPending.err("an earlier apply round is still pending"));
+            return Err(Code::JournalPending.err(super::UNFINISHED));
         }
         self.checkpoint("switch", "begin")?;
         nodes::private_dir(&self.dir)?;

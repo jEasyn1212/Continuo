@@ -34,6 +34,7 @@ use crate::{
             scan,
         },
         secrets::sealed::{self, Opener},
+        service::ServiceEnv,
     },
     Result,
 };
@@ -266,6 +267,11 @@ impl Staging {
     pub(crate) fn with_opener(mut self, opener: std::sync::Arc<Opener>) -> Self {
         self.opener = Some(opener);
         self
+    }
+
+    /// The machine this repository is on, where encrypted entries may be opened.
+    pub(crate) fn env(&self) -> Option<&ServiceEnv> {
+        self.opener.as_deref().map(Opener::env)
     }
 
     /// Test synchronization point (`push:scanned`). No environment or request toggles.

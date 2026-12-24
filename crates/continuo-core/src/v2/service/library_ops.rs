@@ -272,16 +272,13 @@ pub(super) fn encrypt_commit(
     let failed = |e: &crate::Error| json!({ "error": e });
     let round = round.and_then(|round| round);
     out["apply"] = round.map_or_else(|e| failed(&e), |mut round| round["apply"].take());
-    let why = match out["apply"]["error"]["message"].as_str() {
-        None => {
-            let ledger = effective_ops::ledger(ctx.env)?;
-            let moved = ledger.checkout.as_ref() == Some(&commit);
-            (!moved).then(|| "还有改动在等你决定".to_owned())
-        }
-        Some(why) => Some(why.to_owned()),
+    let error = out["apply"]["error"]["message"].as_str();
+    let moved = match error {
+        None => effective_ops::ledger(ctx.env)?.checkout.as_ref() == Some(&commit),
+        Some(_) => false,
     };
-    if let Some(why) = why.filter(|_| out["notice"] == encrypt::preview(false)) {
-        out["notice"] = json!(encrypt::left_behind(&why));
+    if !moved && out["notice"] == encrypt::preview(false) {
+        out["notice"] = json!(encrypt::left_behind(error));
     }
     Ok(out)
 }

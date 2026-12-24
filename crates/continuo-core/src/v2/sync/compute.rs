@@ -623,6 +623,10 @@ pub(crate) fn between(
 }
 
 impl Engine<'_> {
+    fn released<'a>(&'a self, live: &'a Ledger) -> grants::Released<'a> {
+        grants::Released::new(live, self.host, self.lock.paths(), self.staging.env())
+    }
+
     /// Desired entries of `commit`; a `${skill_dir:}` that names no skill of that commit
     /// leaves the connection unbound (`unknown`).
     fn desired(
@@ -1209,7 +1213,7 @@ impl Engine<'_> {
             });
             there.extend(here.map(|s| (&s.id, &s.instance)));
             let keep = grants::Keep {
-                released: grants::Released::new(ledger, self.host, self.lock.paths()),
+                released: self.released(ledger),
                 owned,
                 readers: grants::Readers::new(self.host, there),
                 pins: pins.clone(),
@@ -1792,7 +1796,7 @@ impl Engine<'_> {
                 // A released value may still be in what the person edited where `k` is written.
                 let now = pairs.iter().chain(&approved_rendered);
                 let readers = grants::Readers::new(self.host, now.map(|(i, t)| (&t.id, i)));
-                let released = grants::Released::new(&l, self.host, self.lock.paths());
+                let released = self.released(&l);
                 let read = |path: &Path| verify::read_node(self.lock.guard(), path);
                 let unsure = |k: &EntryKey| {
                     let here = |path: &Path, f: &Fragment| {
@@ -1988,6 +1992,13 @@ impl Engine<'_> {
             }
         }
 
+        // What stays at an earlier version once this is applied.
+        let pins: BTreeSet<EntryKey> = (l.pins.iter())
+            .filter(|p| !pins_removed.contains(&p.key))
+            .chain(&undo_pins)
+            .map(|p| p.key.clone())
+            .collect();
+
         // No round writes `path` for any of its `readers`, and the agents that may still read it
         // can be told.
         let idle = |path: &Path, recorded: &[Fragment]| {
@@ -2001,14 +2012,6 @@ impl Engine<'_> {
             (place.is_some() || !managed || rest.all(|rests| rests))
                 && agents.all(|landing| self.hooks.judged(landing))
         };
-
-        // What stays at an earlier version once this is applied.
-        let pins: BTreeSet<EntryKey> = (l.pins.iter())
-            .filter(|p| !pins_removed.contains(&p.key))
-            .chain(&undo_pins)
-            .map(|p| p.key.clone())
-            .collect();
-
         // Render the mixed state until no new entry is frozen, then check the worktree.
         let want = match (&commit, &head) {
             (Some(c), Some(h)) => c != h,
@@ -2262,7 +2265,7 @@ impl Engine<'_> {
                         let mut keys = moving_keys.iter().filter(|k| k.slot == Slot::Mcp);
                         server.is_some_and(|server| keys.any(|k| k.id == server))
                     };
-                    let released = grants::Released::new(&l, self.host, self.lock.paths());
+                    let released = self.released(&l);
                     let read = |path: &Path| verify::read_node(self.lock.guard(), path);
                     return Err(match released.unsure(&owned, &read, moves) {
                         Some(unsure) => unsure.refuses(details),
@@ -2409,7 +2412,7 @@ impl Engine<'_> {
         // A credential's record goes with its connection, unless the credential stays behind in
         // what a person edited; then it goes once that is gone. Everybody who reads the file has
         // one, also without the connection.
-        let released = grants::Released::new(&l, self.host, self.lock.paths());
+        let released = self.released(&l);
         let readers = grants::Readers::live(self.host, &next);
         let read = |path: &Path| verify::read_node(self.lock.guard(), path);
         let moving_away: BTreeSet<String> = moving.keys().map(EntryKey::to_string).collect();

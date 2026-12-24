@@ -47,6 +47,7 @@ use std::{
 mod destination;
 mod found;
 mod keep;
+mod known;
 mod ledger;
 mod place;
 mod private;
@@ -54,6 +55,7 @@ mod program;
 mod publication;
 mod resolve;
 pub(crate) mod revoke;
+mod spots;
 pub(crate) use found::Found;
 pub(crate) use keep::{connection, server, Keep, Kept, Left, Readers, Released};
 use ledger::Ledger;
@@ -97,6 +99,7 @@ fn diagnostic(e: crate::Error) -> crate::Error {
         || Code::ProbeFailed.is(&e)
         || refused(&e)
         || transforms::in_their_hands(&e)
+        || keep::says_where(&e)
     {
         e
     } else if Code::PlanChanged.is(&e) || Code::ExternalChange.is(&e) {

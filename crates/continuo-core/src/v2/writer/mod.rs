@@ -56,6 +56,10 @@ fn same(left: &Option<NodeState>, right: &Option<NodeState>) -> bool {
     left == right
 }
 
+/// Said by whatever cannot go on before an interrupted write is dealt with. Every operation that
+/// writes does that first.
+pub(crate) const UNFINISHED: &str = "上一次写入中途停了，还没有处理完；先运行一次同步";
+
 #[derive(Debug, Clone)]
 pub struct Writer {
     dir: PathBuf,
@@ -326,7 +330,7 @@ impl Writer {
     pub fn settled(&self) -> Result<()> {
         self.check_pending()?;
         if self.switch_pending()?.is_some() {
-            return Err(Code::JournalPending.err("an earlier apply round is still pending"));
+            return Err(Code::JournalPending.err(UNFINISHED));
         }
         Ok(())
     }
@@ -399,6 +403,31 @@ impl Writer {
     /// wrote may be wherever they went, so it can be neither finished nor taken back.
     pub fn displaced(&self) -> Result<Vec<PathBuf>> {
         Ok(self.journal()?.map_or_else(Vec::new, |j| self.places(&j).1))
+    }
+
+    /// For a read, what keeps an unfinished transaction from being recovered: the directories
+    /// of [`Self::displaced`], and the links and files somebody changed since.
+    /// [`Self::recover`] looks again, and closer.
+    pub fn stuck(&self) -> Result<Vec<PathBuf>> {
+        let Some(j) = self.journal()? else {
+            return Ok(Vec::new());
+        };
+        let mut paths = self.places(&j).1;
+        let away = j.changes.links.iter().filter(|l| !l.leads());
+        paths.extend(away.map(|l| l.link.clone()));
+        let managed = managed(&j.changes);
+        for c in &j.changes.changes {
+            if paths.iter().any(|dir| c.path.starts_with(dir)) {
+                continue;
+            }
+            let known = nodes::read_among(&managed, &c.path).is_ok_and(|now| {
+                same(&now, &c.before) || same(&now, &c.after) || now.is_none() && c.swaps_kind()
+            });
+            if !known {
+                paths.push(c.path.clone());
+            }
+        }
+        Ok(paths)
     }
 
     /// Classify every node first. A single unknown state freezes the whole batch.

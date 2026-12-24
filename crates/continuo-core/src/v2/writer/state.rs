@@ -136,7 +136,7 @@ impl Writer {
 
     pub(super) fn check_pending(&self) -> Result<()> {
         if nodes::read(&self.dir.join("journal.json"))?.is_some() {
-            return Err(Code::JournalPending.err("recover the pending writer transaction first"));
+            return Err(Code::JournalPending.err(super::UNFINISHED));
         }
         Ok(())
     }

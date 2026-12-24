@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    found::numbers,
+    spots::{spots, Key},
+    *,
+};
 use crate::v2::{
     adapter::host::{filter::filter_structured_file, SecretLedger},
     git::control::{ls_tree, read_blobs},
@@ -733,10 +737,12 @@ impl Batch {
         // match B3's sensitive-name rules. Do not persist such a value.
         if !expected.is_empty() {
             let mut ledger = SecretLedger::new();
-            let filtered = filter_structured_file(&route.asks.rule, content, &mut ledger)?;
-            if ledger.leaks_into(&filtered.bytes) {
-                return Err(pending());
-            }
+            let filtered = filter_structured_file(&route.asks.rule, content, &mut ledger);
+            let filtered = filtered.and_then(|f| match ledger.leaks_into(&f.bytes) {
+                true => Err(pending()),
+                false => Ok(()),
+            });
+            filtered.map_err(|e| in_plain_sight(route, &ledger).unwrap_or(e))?;
             let prefix = format!("{}/", route.pointer);
             for record in ledger
                 .records()
@@ -765,4 +771,42 @@ impl Batch {
         change.fragments = fragments;
         Ok(installed)
     }
+}
+
+/// The value of a secret stands in the file where nothing says it is one, as the text of
+/// another connection: once released it could not be told from what the person wrote there.
+fn in_plain_sight(route: &Route, ledger: &SecretLedger) -> Option<crate::Error> {
+    let Some(NodeState::File { content, .. }) = &route.before else {
+        return None;
+    };
+    let text = std::str::from_utf8(content).ok()?;
+    let (all, _) = route.pointer.rsplit_once('/')?;
+    let secret = |key: &Key| {
+        let mut records = ledger.records().iter();
+        key.within(&route.pointer) || !key.name && records.any(|r| r.pointer == key.at)
+    };
+    let mut lines = BTreeSet::new();
+    for record in ledger.records() {
+        let value = ledger.raw_value(&record.handle)?.as_bytes();
+        let spots = spots(
+            route.asks.rule.format,
+            text,
+            std::str::from_utf8(value).ok()?,
+        );
+        let plain = spots
+            .iter()
+            .filter(|s| (s.keys.iter()).any(|key| key.within(all) && !secret(key)));
+        lines.extend(plain.map(|s| s.line));
+    }
+    (!lines.is_empty()).then(|| {
+        Code::Blocked
+            .err(format!(
+                "{} 第 {} 行有和密钥同样的内容，但那里看不出是密钥，放行以后没法替你收干净，所以没有放行。把这几行里的那一份删掉或者改掉，再试一次",
+                route.path.display(),
+                numbers(&lines)
+            ))
+            .details(json!({
+                "reason": keep::REMAINS, "path": route.path, "entry": route.server, "lines": lines,
+            }))
+    })
 }

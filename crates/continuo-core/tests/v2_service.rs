@@ -1068,7 +1068,7 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
         assert!(details["next"]
             .as_str()
             .unwrap()
-            .contains("run the command again"));
+            .contains("改回你动手以前的样子"));
     }
     assert_eq!(fs::read(lab.claude_md()).unwrap(), b"edited by hand\n");
     assert!(lab.config().join("state/writer/journal.json").exists());
@@ -1083,7 +1083,7 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
     assert_eq!(details["paths"], json!(["~/.claude"]));
     assert_eq!(details["moved"], json!(["~/.claude"]));
     let next = details["next"].as_str().unwrap();
-    assert!(next.contains("Move the original directory back"));
+    assert!(next.contains("先把原来的目录放回原处"));
     fs::remove_dir_all(&dir).unwrap();
     fs::rename(&away, &dir).unwrap();
     fs::write(lab.claude_md(), ORIGINAL).unwrap();

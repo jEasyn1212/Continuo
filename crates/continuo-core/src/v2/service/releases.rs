@@ -21,11 +21,26 @@ pub(super) struct Releases {
     counts: Option<BTreeMap<Use, bool>>,
     /// (landing, connection) → what its file still has.
     found: BTreeMap<(String, String), There>,
-    /// A write was cut off and nobody finished it yet: nothing on record is certain.
-    unfinished: bool,
+    /// A write was cut off and nobody finished it yet: nothing on record is certain. What to do.
+    unfinished: Option<String>,
 }
 
-const UNFINISHED: &str = "上一次写入中途停了，还没有恢复，现在说不准文件里有没有密钥。运行一次同步，它会先把那次写入处理完";
+/// What a person does about a write that was cut off.
+fn unfinished(env: &ServiceEnv, writer: &Writer) -> Option<String> {
+    writer.settled().err()?;
+    let stuck = writer.stuck().unwrap_or_default();
+    let why = "现在说不准文件里有没有密钥";
+    Some(match stuck.is_empty() {
+        true => {
+            format!("上一次写入中途停了，还没有恢复，{why}。运行一次同步，它会先把那次写入处理完")
+        }
+        false => format!(
+            "上一次写入中途停了，后来 {} 又被改过，所以同步也处理不了，{why}。{}，然后运行一次同步",
+            super::shown(env, &stuck).join("、"),
+            super::PUT_BACK
+        ),
+    })
+}
 
 /// A released value in a file, and what a person can do when its release does not count.
 #[derive(Clone)]
@@ -38,13 +53,13 @@ enum There {
 impl Releases {
     pub fn load(env: &ServiceEnv, ledger: &Ledger) -> Result<Self> {
         let writer = Writer::new(env.paths());
-        let unfinished = writer.settled().is_err();
+        let unfinished = unfinished(env, &writer);
         let owned = writer.ownership()?;
         let counts = with_grant_host(env, "secret.grant", || grants::released(env))
             .and_then(|released| released)
             .unwrap_or(None);
         let host = env.adapters();
-        let released = grants::Released::new(ledger, &host, env.paths());
+        let released = grants::Released::new(ledger, &host, env.paths(), Some(env));
         let mut found = BTreeMap::new();
         for (path, f) in released.places(&owned) {
             let Some(entry) = grants::connection(&f) else {
@@ -52,7 +67,7 @@ impl Releases {
             };
             let node = verify::read_node(env.guard(), &path);
             let (targets, there) = match released.found(&path, &f, &node) {
-                Found::Nothing => continue,
+                Found::Nothing(_) => continue,
                 Found::Standing(targets) => {
                     let words = format!(
                         "连接「{entry}」写在 {}，以前的放行已经不算数，但密钥还在里面。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
@@ -88,8 +103,8 @@ impl Releases {
     /// The status of one use in `secret.list`, and what to do about it. A `frozen` connection
     /// takes nothing before it is accepted.
     pub fn status(&self, key: &Use, frozen: bool) -> (&'static str, Vec<&str>) {
-        if self.unfinished {
-            return ("unknown", vec![UNFINISHED]);
+        if let Some(what) = &self.unfinished {
+            return ("unknown", vec![what.as_str()]);
         }
         let there = self.found.get(&(key.0.clone(), key.1.clone()));
         let counts = match frozen {
