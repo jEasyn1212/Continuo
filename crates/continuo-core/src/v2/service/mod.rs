@@ -459,7 +459,7 @@ impl Service {
                 // would create state for it: the handler says so itself.
                 let library = state::RepoState::load(env)?.is_some();
                 // Everything is read under the lock, never a part of it before waiting.
-                asked_first(env, || {
+                let seen = asked_first(env, || {
                     let lock = library.then(|| env.lock()).transpose()?;
                     read(
                         &Ctx {
@@ -468,7 +468,9 @@ impl Service {
                         },
                         &params,
                     )
-                })
+                });
+                env.probes().start_asking(env.guard());
+                seen
             }
             Handler::Join if op.method == "repo.join" && op.confirm == Confirm::Always => {
                 sync_ops::join(&ctx, &params)

@@ -150,12 +150,16 @@ impl Probes {
             return Some(known.answer);
         }
         let told = match self.source(agent, guard)? {
-            Source::Ask(question) if self.ahead && self.want != Want::Shown => {
+            Source::Ask(question) if self.ahead => {
                 let by = Some(question.look().0);
                 match asks::at_once(&question, self.want) {
                     Some(answer) => Told { answer, by },
+                    // A page does not wait for it afterwards either ([`Probes::start_asking`]).
                     None => Told {
-                        answer: Answer::Silent(UNASKED),
+                        answer: Answer::Silent(match self.want {
+                            Want::Shown => ASKING,
+                            _ => UNASKED,
+                        }),
                         by: None,
                     },
                 }
@@ -177,6 +181,16 @@ impl Probes {
         let silence = self.silence().into_iter();
         let asking = silence.filter(|(_, why)| *why == ASKING);
         asking.map(|(agent, _)| agent).collect()
+    }
+
+    /// Once a page has given the lock back: ask those it goes without, for the next time it
+    /// reads. Nobody waits here.
+    pub(crate) fn start_asking(&self, guard: &PathGuard) {
+        for agent in self.asking() {
+            if let Some(Source::Ask(question)) = self.source(&agent, guard) {
+                asks::ask(question, self.patience, Want::Shown);
+            }
+        }
     }
 
     /// Every agent that did not answer in this operation, and why.
