@@ -23,6 +23,7 @@ import {
   visible,
   type LastCheck,
   type LocalStatus,
+  LinksInTheWay,
   UnreachedLandings,
 } from "../common";
 import { Can, Outcome, useChange, type Change } from "./change";
@@ -114,6 +115,7 @@ export function Overview({
       />
       <StillOld changes={status.declined} />
       <UnreachedLandings items={status.last_error?.landings} held={waits} />
+      <LinksInTheWay links={local?.held_back?.links} />
       {status.last_error &&
         !status.last_error.landings.length &&
         !failure &&

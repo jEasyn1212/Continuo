@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { PathText } from "./PathText";
 import { useAgentOf, useNames, useTitle } from "./agents";
 import { changesOf, type CodeChange, type Declined } from "./decisions";
+import { Said } from "./plain";
 import { useShell } from "./shell";
 import { rightNow, SyncAgain, type Sorted } from "./stopped";
 import { visible } from "./visible";
@@ -146,6 +147,45 @@ export function UnreachedLandings({
       </ul>
       <p>{GOES_ON}</p>
     </div>
+  );
+}
+
+/** A link into the library that Continuo can neither move nor point at a copy. */
+export interface LinkInTheWay {
+  path: string;
+  reason: string;
+  next: string;
+}
+/** Nothing waits for a decision because of these, so nothing else says why there is no update. */
+export function LinksInTheWay({
+  links,
+  action,
+}: {
+  links?: LinkInTheWay[];
+  /** Where the page has no button of its own to sync with. */
+  action?: ReactNode;
+}) {
+  if (!links?.length) return null;
+  return (
+    <section className="notice warn" aria-label="挡着更新的链接">
+      <strong>知识库的更新还没有在这台电脑上生效</strong>
+      <p>
+        有 {links.length}{" "}
+        条链接还指着知识库的文件夹。更新会悄悄改掉从那里读到的内容，所以先停着。
+      </p>
+      <ul className="bullets">
+        {links.map(({ path, reason, next }) => (
+          <li key={path}>
+            <PathText path={path} />：<Said text={reason} />。
+            <br />
+            怎么处理：
+            <Said text={next} />。
+          </li>
+        ))}
+      </ul>
+      <p>处理好以后，再同步一次就会更新。</p>
+      {action}
+    </section>
   );
 }
 

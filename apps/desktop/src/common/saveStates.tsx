@@ -2,6 +2,7 @@ import {
   standStill,
   type DeclinedHere,
   type HeldEntry,
+  type LinkInTheWay,
   type Unreached,
 } from "./held";
 import type { Stopped } from "./stopped";
@@ -95,7 +96,8 @@ export interface LocalStatus {
       } | null;
     };
   }[];
-  held_back?: { items: string[] };
+  /** The library of this machine stays at an earlier version. `links`: those that keep it there. */
+  held_back?: { items: string[]; links?: LinkInTheWay[] };
   /** Files with encrypted content that other accounts can read; the next write tightens them. */
   readable_by_others?: { paths: string[] };
   /** Only on a machine where a takeover was made or tried. */
