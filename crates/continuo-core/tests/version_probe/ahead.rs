@@ -1,6 +1,6 @@
 //! Nobody waits for an agent while holding the transaction lock. An agent that never answers
 //! costs its own landings a round and delays only what needs its version; the lock is held for
-//! this machine's own work alone (measured with [`locked`]).
+//! this machine's own work alone (watched with [`locked`]).
 use super::*;
 use continuo_core::v2::contract::{Cancel, TxLock};
 use std::{
@@ -10,9 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long an agent may take here. Holding the lock while one is silent would show as at least
-/// this long, far more than the work under the lock takes.
-const PATIENCE: Duration = Duration::from_secs(8);
+/// How long an agent may take here: long enough for the pages to be read meanwhile, also on a
+/// busy machine.
+const PATIENCE: Duration = Duration::from_secs(15);
 
 fn patient(lab: &Lab) -> Service {
     Service::new(lab.service.env().clone().with_version_wait(PATIENCE))
@@ -43,15 +43,37 @@ fn asked(lab: &Lab, program: &str) {
     }
 }
 
-/// Run `call`; also the longest time anybody held the transaction lock meanwhile.
-fn locked<T>(lab: &Lab, call: impl FnOnce() -> T) -> (T, Duration) {
+/// What was seen of the transaction lock during a call.
+struct Seen {
+    /// Nobody else held it for longer. The machine's speed counts here, so it is only printed.
+    longest: Duration,
+    /// So many programs were being asked at the same time.
+    together: usize,
+}
+
+/// Run `call`. Whoever waits for a program while holding the lock holds it for all of the
+/// program's life, so the lock has to be free at some moment of each.
+fn locked<T>(lab: &Lab, call: impl FnOnce() -> T) -> (T, Seen) {
+    let started = || -> BTreeSet<i32> {
+        let of = |program| fs::read_to_string(pids(lab, program)).unwrap_or_default();
+        let all = of("codex") + &of("hermes");
+        all.lines().map(|pid| pid.parse().unwrap()).collect()
+    };
+    // SAFETY: signal 0 only asks whether the process is there.
+    let runs = |pid: &i32| unsafe { libc::kill(*pid, 0) } == 0;
     let (env, over) = (lab.service.env(), AtomicBool::new(false));
     thread::scope(|scope| {
         let watch = scope.spawn(|| {
             let (mut longest, mut since) = (Duration::ZERO, None);
+            let (mut free, mut together) = (BTreeSet::new(), 0);
             while !over.load(Ordering::SeqCst) {
                 match TxLock::acquire_within(env.guard(), env.paths(), Duration::ZERO) {
-                    Ok(_) => since = None,
+                    Ok(_lock) => {
+                        since = None;
+                        let asked: Vec<i32> = started().into_iter().filter(runs).collect();
+                        together = together.max(asked.len());
+                        free.extend(asked);
+                    }
                     Err(_) => {
                         let since: &mut Instant = since.get_or_insert_with(Instant::now);
                         longest = longest.max(since.elapsed());
@@ -59,7 +81,7 @@ fn locked<T>(lab: &Lab, call: impl FnOnce() -> T) -> (T, Duration) {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            longest
+            (free, Seen { longest, together })
         });
         struct Over<'a>(&'a AtomicBool);
         impl Drop for Over<'_> {
@@ -71,7 +93,13 @@ fn locked<T>(lab: &Lab, call: impl FnOnce() -> T) -> (T, Duration) {
             let _over = Over(&over);
             call()
         };
-        (out, watch.join().unwrap())
+        let (free, seen) = watch.join().unwrap();
+        assert_eq!(
+            free,
+            started(),
+            "the lock was held while a program was asked"
+        );
+        (out, seen)
     })
 }
 
@@ -105,7 +133,7 @@ fn a_save_and_the_pages_go_on_beside_a_round_that_asks() {
     let page = Service::new(service.env().clone().for_page());
     let batch = || Caller::cli_batch(Policy::FULL);
     let began = Instant::now();
-    let ((), longest) = locked(&lab, || {
+    let ((), seen) = locked(&lab, || {
         thread::scope(|scope| {
             let round = scope.spawn(|| service.call(&batch(), "sync.run", json!({})).unwrap());
             asked(&lab, "hermes");
@@ -127,8 +155,11 @@ fn a_save_and_the_pages_go_on_beside_a_round_that_asks() {
             assert_eq!(save.join().unwrap()["written"], true);
         })
     });
-    println!("one silent: all {:?}, lock {longest:?}", began.elapsed());
-    assert!(longest < PATIENCE, "the lock was held for {longest:?}");
+    println!(
+        "one silent: all {:?}, lock {:?}",
+        began.elapsed(),
+        seen.longest
+    );
     assert!(lab.claude_md().contains("Something new."));
 }
 
@@ -145,12 +176,14 @@ fn two_silent_agents_take_the_time_of_one() {
     let service = patient(&lab);
     let caller = Caller::cli_batch(Policy::FULL);
     let began = Instant::now();
-    let (round, longest) = locked(&lab, || service.call(&caller, "sync.run", json!({})));
-    let took = began.elapsed();
-    println!("two silent: round {took:?}, lock {longest:?}");
+    let (round, seen) = locked(&lab, || service.call(&caller, "sync.run", json!({})));
+    println!(
+        "two silent: round {:?}, lock {:?}",
+        began.elapsed(),
+        seen.longest
+    );
     assert_eq!(holds(&round.unwrap()), BTreeSet::from(["codex", "hermes"]));
-    assert!(took < PATIENCE * 2, "one after the other: {took:?}");
-    assert!(longest < PATIENCE, "the lock was held for {longest:?}");
+    assert_eq!(seen.together, 2, "one after the other");
     assert!(lab.claude_md().contains("Something new."));
 }
 
