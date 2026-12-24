@@ -100,18 +100,10 @@ fn what_leaves_the_layout_takes_only_its_own_things_along() {
         left.insert(format!("~/{path}"), Node::File(rest.into(), 0o644));
     }
     case.tree("out of the layout", &left, &b.agents());
-    // P18 in docs/acceptance-m1.md: the one that stays is asked about once, for the other layout.
-    pair.by_hand(&[("notes/rules.md", "Label every box.\n")]);
-    b.alone();
-    case.fact(
-        "the first edit after it is asked about",
-        json!(["claude-code:always:rules"]),
-        json!(b.waiting()),
-    );
-    case.tree("the first edit after it", &left, &b.agents());
-    b.accept();
+    // The one that stays is the same as before: plain words go on arriving by themselves.
     pair.by_hand(&[("notes/rules.md", "Label every folder twice.\n")]);
     b.alone();
+    case.fact("what waits after it", json!([]), json!(b.waiting()));
     let mut later = left;
     pair.a.ok("sync.run", json!({}));
     later.extend(of(&pair.a.agents(), &claude));

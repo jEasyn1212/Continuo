@@ -175,16 +175,19 @@ fn ordered_keys(t: &ResolvedTarget) -> Vec<(Slot, String)> {
     keys
 }
 
-/// Identity of a landing apart from its entries: a change here is a layout change.
+/// Identity of a landing apart from its entries: a change here is a layout change. Which layout
+/// lists it is no part of it, so one that stays when the person follows another is the same.
 pub fn identity(instance: &Instance, target: &ResolvedTarget) -> Result<String> {
     let mut shape = target.clone();
+    shape.layout.clear();
+    shape.home = physical_path(&target.home);
     shape.always.clear();
     shape.on_demand.clear();
     shape.skills.clear();
     shape.mcp.clear();
     digest_json(&(
         &instance.agent,
-        &instance.home,
+        physical_path(&instance.home),
         &instance.native_profile,
         &shape,
     ))

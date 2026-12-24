@@ -521,7 +521,10 @@ function Release({
           <small>{readers.map(title).join("、")} 也读得到这个文件</small>
         )}
         {status === "lapsed" && (
-          <small className="warn-text">放行已失效，文件里还留着密钥</small>
+          <small className="warn-text">
+            换了布局，或者连接、读它的 agent
+            有了变化，要重新放行；在那之前，agent 文件里原来的密钥还在
+          </small>
         )}
         {status === "unknown" && (
           <small>

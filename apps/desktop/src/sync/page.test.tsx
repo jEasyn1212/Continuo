@@ -1535,7 +1535,8 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
     within(row(name))
       .queryAllByRole("button")
       .map((b) => b.textContent);
-  expect(row("press").textContent).toContain("放行已失效，文件里还留着密钥");
+  for (const words of ["换了布局", "要重新放行", "原来的密钥还在"])
+    expect(row("press").textContent).toContain(words);
   expect(row("press").textContent).toMatch(/personal.* 也读得到这个文件/);
   expect(row("press").textContent).not.toContain("放行一次就都能用");
   expect(row("mirror").textContent).not.toContain("还留着");

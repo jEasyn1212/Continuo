@@ -15,11 +15,13 @@ use crate::{
             digest_json, error::Code, Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
         layout::single::{self, select_in_local, Selection},
+        secrets::grants,
         writer::Writer,
     },
     Result,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 /// Resolution of each target of the selected layout (or the one named): notes, skills and
 /// servers it would receive, where each came from, and the resident and index budget.
@@ -143,6 +145,16 @@ pub(super) fn preview_switch(ctx: &Ctx, params: &Value) -> Result<Value> {
     Ok(serde_json::to_value(preview(ctx, &approved, to)?)?)
 }
 
+/// (landing, connection) of what counts as released now; nothing when that cannot be told.
+fn released(ctx: &Ctx) -> BTreeSet<(String, String)> {
+    let released = with_grant_host(ctx.env, "secret.grant", || grants::released(ctx.env));
+    let released = released.and_then(|released| released).unwrap_or(None);
+    let released = released.into_iter().flatten().filter(|(_, counts)| *counts);
+    released
+        .map(|((target, entry, _), _)| (target, entry))
+        .collect()
+}
+
 struct SelectPlan {
     layout: String,
     text: String,
@@ -209,6 +221,21 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         "暂时写不了的落点",
         preview.paused.iter().map(|t| t.id.as_str()).collect(),
     );
+    let from = local.map(|l| l.layout.as_str());
+    // A release counts for the layout it was given in.
+    let mut again = BTreeSet::new();
+    if from.is_some_and(|from| from != to) {
+        again = released(ctx);
+        again.retain(|(target, _)| preview.kept.iter().any(|k| &k.target.id == target));
+    }
+    if !again.is_empty() {
+        let entries: BTreeSet<&str> = again.iter().map(|(_, entry)| entry.as_str()).collect();
+        summary.push(format!(
+            "切换以后有 {} 处密钥要重新放行：{}。在那之前，agent 文件里原来的密钥还在",
+            again.len(),
+            Vec::from_iter(entries).join("、"),
+        ));
+    }
     summary.push("现在只改这个选择；agent 的文件要到下次应用时才会变".into());
     Ok(Prepared {
         binding: ConfirmationBinding::new(

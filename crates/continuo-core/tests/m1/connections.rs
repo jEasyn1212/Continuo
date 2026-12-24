@@ -1,6 +1,6 @@
 //! G11: a credential goes to the address or the program it was released to, and nowhere else.
 use crate::{
-    lab::{for_three, Machine, Pair, THREE, TOKEN},
+    lab::{for_three, git, Machine, Pair, THREE, TOKEN},
     record::{Case, Node, Tree},
 };
 use continuo_core::v2::contract::{Caller, Policy};
@@ -73,12 +73,11 @@ fn uses(m: &Machine, entry: &str) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn a_changed_address_or_program_gets_no_credential_until_it_is_released_again() {
-    let mut case = Case::new("G11");
+/// Two connections that ask for a credential each, both released to all three agents of the
+/// first machine.
+fn released(case: &mut Case) -> Pair {
     let pair = Pair::sharing(&for_three(), &THREE);
     let (a, b) = (&pair.a, &pair.b);
-    let home = a.home.to_str().unwrap();
     let mut programs = String::new();
     for target in THREE {
         programs += &format!("[programs.{target}]\n");
@@ -134,7 +133,82 @@ fn a_changed_address_or_program_gets_no_credential_until_it_is_released_again() 
             json!(uses(a, entry)),
         );
     }
+    pair
+}
 
+/// The three landings are the same in another layout, but a credential was released to them
+/// where they were: nothing is taken out or asked in the background, words still arrive, and
+/// each is released again.
+#[test]
+fn another_layout_leaves_the_credentials_and_asks_for_each_again() {
+    let mut case = Case::new("G11-layout");
+    let pair = released(&mut case);
+    let (a, b) = (&pair.a, &pair.b);
+    let layout = git(
+        &a.home.join("library"),
+        &["show", "HEAD:layouts/default.toml"],
+    );
+    pair.by_hand(&[("layouts/travel.toml", &layout)]);
+    a.ok("sync.run", json!({}));
+    let before = a.agents();
+    let switch = a.ok("layout.preview_switch", json!({"layout": "travel"}));
+    let chosen = json!({"layout": "travel", "plan": switch["digest"]});
+    a.ok("layout.select", chosen);
+    let said = a.asked().pop().unwrap().text().body.join("\n");
+    let again = "切换以后有 6 处密钥要重新放行：gate、press。在那之前，agent 文件里原来的密钥还在";
+    assert!(said.contains(again), "{said}");
+    a.alone();
+    case.tree("in the other layout", &before, &a.agents());
+    for entry in ["gate", "press"] {
+        case.fact(
+            &format!("{entry}: released for the layout before"),
+            json!(vec!["lapsed"; 3]),
+            json!(uses(a, entry)),
+        );
+    }
+
+    for row in a.ok("secret.list", json!({}))["uses"].as_array().unwrap() {
+        let step = row["manual_steps"][0].as_str().unwrap();
+        assert!(step.contains("换了布局") && step.contains("还在"), "{row}");
+    }
+
+    b.write("note", "rules", None, "Label every drawer.\n");
+    b.ok("sync.run", json!({}));
+    a.alone();
+    let mut after = before;
+    for path in [
+        "~/.claude/CLAUDE.md",
+        "~/.codex/AGENTS.md",
+        "~/.hermes/SOUL.md",
+    ] {
+        let Some(Node::File(bytes, _)) = after.get_mut(path) else {
+            panic!("{path}")
+        };
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        *bytes = text.replace("every folder.", "every drawer.").into_bytes();
+    }
+    case.tree("words that arrive", &after, &a.agents());
+    case.fact("what waits", json!([]), json!(a.waiting()));
+    assert_eq!(a.asked().len(), 0);
+
+    a.ok(
+        "secret.grant",
+        json!({"id": "paper-token", "target": THREE[0]}),
+    );
+    case.tree("released again", &after, &a.agents());
+    case.fact(
+        "gate: released for this layout to one of them",
+        json!(["granted", "lapsed", "lapsed"]),
+        json!(uses(a, "gate")),
+    );
+}
+
+#[test]
+fn a_changed_address_or_program_gets_no_credential_until_it_is_released_again() {
+    let mut case = Case::new("G11");
+    let pair = released(&mut case);
+    let (a, b) = (&pair.a, &pair.b);
+    let home = a.home.to_str().unwrap();
     let mut texts = [("gate", GATE.to_owned()), ("press", PRESS.to_owned())];
     for (what, entry, id, from, to) in [
         ("address", 0, "paper-token", "gate.paper", "other.paper"),

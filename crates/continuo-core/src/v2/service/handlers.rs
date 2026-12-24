@@ -294,6 +294,9 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
     Ok((programs, variables, Some(sha256_hex(text.as_bytes()))))
 }
 
+/// A release that does not count any more is no secret taken back.
+const LAPSED: &str = "以前的放行不算数了：换了布局，或者连接、程序、读它的 agent 有了变化。要接着用就重新放行；在那之前，agent 文件里原来的密钥还在";
+
 /// `secret.list` with `uses`: which connection of which target takes which secret, from what is
 /// live or frozen on this machine, and `with` which other landings read the same place: one
 /// release is for all of them. IDs only.
@@ -366,6 +369,8 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     }
     let mut rows = Vec::new();
     for ((target, entry, id), status) in &uses {
+        let standing = standing.contains(&(target.clone(), entry.as_str()));
+        let lapsed = *status == Some(false) && standing;
         rows.push(json!({
             "id": id,
             "with": with.get(&(target, entry.as_str())).cloned().unwrap_or_default(),
@@ -373,10 +378,11 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             "entry": entry,
             "status": match status {
                 Some(true) => "granted",
-                Some(false) if standing.contains(&(target.clone(), entry.as_str())) => "lapsed",
+                Some(false) if standing => "lapsed",
                 Some(false) => "pending",
                 None => "unknown",
             },
+            "manual_steps": if lapsed { vec![LAPSED] } else { vec![] },
         }));
     }
     out["uses"] = json!(rows);

@@ -271,7 +271,21 @@ fn decisions_and_layout_changes_leave_what_was_given_back_alone() {
         ("blocked", &json!("claude-code"))
     );
 
+    // Following another layout that has them starts none of them.
     let layout = house.at_main("layouts/default.toml").unwrap();
+    house.pushed_by_another("layouts/travel.toml", &layout);
+    house.follows();
+    for name in ["travel", "default"] {
+        let switch = house.ok("layout.preview_switch", json!({ "layout": name }));
+        let chosen = json!({"layout": name, "plan": switch["digest"]});
+        house.ok("layout.select", chosen);
+        let text = format!("Rules for {name}.\n");
+        house.write_note("claude-code-instructions", &text);
+        house.follows();
+        assert_eq!(house.left(), TARGETS, "{name}");
+        assert_eq!(everything(&house), files, "{name}");
+    }
+
     house.pushed_by_another(
         "layouts/default.toml",
         &layout.replace("\"claude-code\"", "\"desk\""),
