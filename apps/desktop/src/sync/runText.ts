@@ -1,4 +1,4 @@
-import { standStill } from "../common";
+import { besides, standStill } from "../common";
 import { place } from "../common/visible";
 import type { RunReport, Settled } from "./model";
 
@@ -61,7 +61,7 @@ export function runText({
     said.push(`本机应用了 ${apply.applied.length} 项改动。`);
   if (apply?.unreachable?.length)
     said.push(
-      `有 ${standStill(apply.unreachable, apply.held).size} 个落点没有更新，原因写在上面，别的都正常。`,
+      `有 ${standStill(apply.unreachable, apply.held).size} 个落点没有更新，原因写在上面，${besides(apply.unreachable)}。`,
     );
   const stopped = new Set(apply?.stopped?.map((s) => s.what));
   for (const what of stopped)

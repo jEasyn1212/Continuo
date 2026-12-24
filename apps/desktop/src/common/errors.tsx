@@ -4,7 +4,7 @@ import { useTitle } from "./agents";
 import { plainText } from "./plain";
 import type { Unreached } from "./held";
 import { waitsForAgent } from "./stopped";
-import { oneLine } from "./visible";
+import { oneLine, place } from "./visible";
 
 export interface ErrorText {
   /** What happened, in one plain sentence. */
@@ -477,15 +477,15 @@ export function describeError(
       next: "这条连接现在没有放行，文件里也没有它的密钥。",
     };
   // One place on this machine: which one and what helps is a sentence, not a code.
-  const place =
+  const spot =
     typeof details.path === "string" &&
     /[\u4e00-\u9fff]/.test(String(details.reason))
       ? `${details.path}：${plainText(String(details.reason))}。`
       : "";
-  if (place && code === "blocked")
+  if (spot && code === "blocked")
     return {
       title: `${details.target ? title(String(details.target)) : "这个落点"} 现在停着，没有写`,
-      next: place,
+      next: spot,
       detail: detailOf(code, message, details),
     };
   // Of a whole batch: each place, and what helps there.
@@ -501,7 +501,7 @@ export function describeError(
   if (details.rolled_back === true)
     return {
       title: "写到一半没有成功，已经全部退回原样",
-      next: place || (ERRORS[code]?.[1] ?? RELOAD),
+      next: spot || (ERRORS[code]?.[1] ?? RELOAD),
       detail: detailOf(code, message, details),
     };
   if (details.finished === true)
@@ -525,35 +525,37 @@ export function describeError(
     };
   // What waits, or was turned down, keeps the library folder of this machine where it is; so does
   // a place that cannot be seen or an old link, and about those there is nothing to decide.
-  const places = Array.isArray(details.unreachable)
-    ? (details.unreachable as Unreached[])
-    : [];
-  if (
-    code === "blocked" &&
-    details.checkout &&
-    details.commit &&
-    (places.length || details.links) &&
-    !said.includes("sync.decide")
-  )
+  if (code === "blocked" && details.checkout && details.commit) {
+    const rows = <T,>(value: unknown) =>
+      (Array.isArray(value) ? value : []) as T[];
+    const end = (text: string) => plainText(text).replace(/。$/, "");
+    const ways = [
+      ...rows<Unreached>(details.unreachable).map(
+        (l) => `${title(l.target)} 的 ${l.path}：${end(l.reason)}`,
+      ),
+      ...rows<{ path: string; reason: string; next: string }>(
+        details.links,
+      ).map(
+        (l) =>
+          `以前装的链接 ${place(l.path)}：${end(l.reason)}。${end(l.next)}`,
+      ),
+    ];
+    const decide = !ways.length || said.includes("sync.decide");
     return {
-      title:
-        "知识库的新版本还没有在这台电脑上生效，所以这一步先不能做，没有做任何改动",
-      next: places.length
-        ? `${places
-            .map(
-              (l) =>
-                `${title(l.target)} 的 ${l.path}：${plainText(l.reason).replace(/。$/, "")}`,
-            )
-            .join("；")}。处理好以后再同步一次就行，不用你决定什么。`
-        : `${plainText(message).replace(/。$/, "")}。`,
+      title: ways.length
+        ? "知识库的新版本还没有在这台电脑上生效，所以这一步先不能做，没有做任何改动"
+        : "这一步要用知识库里最新的代码，没有做任何改动",
+      next: [
+        ways.length > 0 &&
+          `${ways.join("；")}。处理好以后再同步一次${decide ? "。" : "就行，不用你决定什么。"}`,
+        decide &&
+          `${ways.length ? "另外，" : ""}到同步页的「等你处理」里，先决定还在等的改动；选过不要的代码，要点「重新决定」再接受。然后再试一次。`,
+      ]
+        .filter(Boolean)
+        .join(""),
       detail: detailOf(code, message, details),
     };
-  if (code === "blocked" && details.checkout && details.commit)
-    return {
-      title: "这一步要用知识库里最新的代码，没有做任何改动",
-      next: "到同步页的「等你处理」里，先决定还在等的改动；选过不要的代码，要点「重新决定」再接受。然后再试一次。",
-      detail: detailOf(code, message, details),
-    };
+  }
   // Connections that load the same code were not all named.
   const missing = names(details.missing);
   if (Array.isArray(details.together) && missing.length)

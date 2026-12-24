@@ -242,29 +242,31 @@ test("A place that keeps the library back is named, and nothing is asked to be d
     path: "~/.agents/skills",
     reason: "现在不在，放回来就一起继续",
   };
-  const said = (next: string, more: object, message = "raw") =>
+  const said = (next: string, more: object) =>
     describeError(
-      new ServiceError("blocked", message, {
+      new ServiceError("blocked", "raw", {
         ...{ commit: "b", checkout: "a", items: ["codex:skill:fold"], next },
         ...more,
       }),
     );
-  const away = said("这些位置处理好，再同步一次就继续", {
+  const only = said("这些位置处理好，再同步一次就继续", {
     unreachable: [place],
   });
-  expect(away.title).toContain("没有做任何改动");
-  expect(away.next).toBe(
-    "codex 的 ~/.agents/skills：现在不在，放回来就一起继续。处理好以后再同步一次就行，不用你决定什么。",
+  expect(only.title).toContain("没有做任何改动");
+  const away = "codex 的 ~/.agents/skills：现在不在，放回来就一起继续";
+  expect(only.next).toBe(`${away}。处理好以后再同步一次就行，不用你决定什么。`);
+  // Several things may be in the way at once, and each is told.
+  const links = [
+    { path: "/Users/me/bin/a", reason: "它指着知识库", next: "删掉它。" },
+  ];
+  const all = said("逐条接受或拒绝（sync.decide）", {
+    unreachable: [place],
+    links,
+  }).next;
+  expect(all).toContain(
+    `${away}；以前装的链接 ~/bin/a：它指着知识库。删掉它。处理好以后再同步一次。`,
   );
-  const link =
-    "有 1 个以前装的链接还指着它。处理好再同步一次：~/bin/a（删掉它）";
-  expect(said("按每个链接写的办法处理", { links: [{}] }, link).next).toBe(
-    `${link}。`,
-  );
-  // Something else does wait for the person.
-  expect(
-    said("逐条接受或拒绝（sync.decide）", { unreachable: [place] }).next,
-  ).toContain("先决定还在等的改动");
+  expect(all).toContain("另外，到同步页的「等你处理」里，先决定还在等的改动");
 });
 
 test("A directory that is not there is not something deleted from the library", () => {
