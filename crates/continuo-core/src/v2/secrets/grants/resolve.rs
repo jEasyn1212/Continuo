@@ -579,7 +579,7 @@ impl Batch {
         others.retain(|id| !bindings.get(id).is_some_and(Option::is_some));
         let known = recorded(&owners, &pointer);
         let mut intact = owner.and_then(|f| f.sha256.as_ref()) == current.as_ref();
-        let mut by_hand = Vec::new();
+        let (mut by_hand, mut draft) = (Vec::new(), false);
         // The person was faster and wrote another value of the secret there, and changed nothing
         // else: a release writes this member anyway.
         if let Some(f) = known.filter(|_| !intact && active) {
@@ -587,6 +587,7 @@ impl Batch {
                 if unsure.again() {
                     intact = true;
                     by_hand = unsure.lines().to_vec();
+                    draft = unsure.draft();
                 }
             }
         }
@@ -643,6 +644,7 @@ impl Batch {
             fingerprint,
             before,
             by_hand,
+            draft,
             owners,
             current: digest_json(&current)?,
         })

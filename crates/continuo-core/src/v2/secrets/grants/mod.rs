@@ -370,8 +370,12 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }));
     if !route.by_hand.is_empty() {
         let lines = found::numbers(&route.by_hand.iter().copied().collect());
+        let draft = match route.draft {
+            true => "，不是你存好、还没发布的新值。要用新值，先发布再放行",
+            false => "",
+        };
         summary.push(format!(
-            "{config} 第 {lines} 行现在是手写的密钥，这一条的其他内容没有变；放行以后密钥用知识库里现在的值"
+            "{config} 第 {lines} 行现在是手写的密钥，这一条的其他内容没有变；放行以后密钥用知识库里现在的值{draft}"
         ));
     }
     let users = route.recorded();

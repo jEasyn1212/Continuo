@@ -60,6 +60,8 @@ pub(super) struct Route {
     pub before: Option<NodeState>,
     /// The lines in which somebody wrote another value of the secret over the released one.
     pub by_hand: Vec<usize>,
+    /// One of them is not published yet, so a release writes another one.
+    pub draft: bool,
     pub owners: Vec<Fragment>,
     pub current: String,
 }

@@ -1,8 +1,8 @@
 //! The values of a connection, for looking whether any of them is in the file. This machine's own
 //! copies say what was released: the file before and after each release. The library says what
 //! its secrets are and were: a person may have written a new value before it was released, and
-//! where a copy is gone nothing else says what was. A secret that has one version there and was
-//! released needs nothing opened.
+//! where a copy is gone nothing else says what was. So does a value this device keeps until it is
+//! published. A secret that has one version and was released needs nothing opened.
 //! Kept in memory for one operation; none of it leaves this module but as a place in a file.
 use super::{
     found::variable,
@@ -32,6 +32,8 @@ pub(super) struct Token {
     pub guessed: bool,
     /// The library has it since the release: only a person can have written it.
     pub ahead: bool,
+    /// This device has it, and it is not published yet: only a person can have written it.
+    pub draft: bool,
 }
 
 impl Token {
@@ -44,6 +46,7 @@ impl Token {
             times: 1,
             guessed: true,
             ahead: false,
+            draft: false,
         }
     }
 }
@@ -53,8 +56,8 @@ pub(super) struct Known {
     pub tokens: Vec<Token>,
     /// Everything that was released is among them.
     pub sure: bool,
-    /// The library had yet another value, and this device cannot open it now: a person may have
-    /// written that one.
+    /// There was or is yet another value, in the library or kept here until it is published, and
+    /// this device cannot open it now: a person may have written that one.
     pub closed: bool,
 }
 
@@ -232,6 +235,7 @@ impl Released<'_> {
                     times,
                     guessed: false,
                     ahead: false,
+                    draft: false,
                 });
             }
         }
@@ -248,32 +252,42 @@ impl Released<'_> {
             let known = out.tokens.iter().any(|t| &t.name == id);
             let all = library.as_ref().and_then(|library| library.versions(id));
             let changed = all.as_ref().is_some_and(|all| all.len() > 1);
-            if known && !lost && !changed {
+            let draft = library
+                .as_ref()
+                .map_or(Ok(None), |library| library.draft(id));
+            if known && !lost && !changed && matches!(draft, Ok(None)) {
                 continue;
             }
             let values = (all.as_ref()).and_then(|all| library.as_ref()?.values(all));
-            let Some(values) = values else {
+            if values.is_none() {
                 whole = false;
                 out.closed |= changed;
-                continue;
-            };
+            }
+            if draft.is_err() {
+                whole = false;
+                out.closed = true;
+            }
             let places = |value: &Value| value.to_string().matches(&handle(id)).count();
             let times = symbolic.map_or(1, places).max(1);
-            for (n, value) in values.iter().enumerate() {
-                if out.tokens.iter().any(|t| t.text == *value) {
+            let values = values.unwrap_or_default().into_iter().enumerate();
+            let values = values.map(|(n, value)| (value, changed && (n == 0 || !lost), false));
+            let draft = draft.unwrap_or_default().map(|value| (value, false, true));
+            for (value, ahead, draft) in values.chain(draft) {
+                if out.tokens.iter().any(|t| t.text == value) {
                     continue;
                 }
                 let own = match lost {
                     true => BTreeSet::new(),
-                    false => self.own(path, format, &kept, value),
+                    false => self.own(path, format, &kept, &value),
                 };
                 out.tokens.push(Token {
                     name: id.clone(),
-                    text: value.clone(),
+                    text: value,
                     own,
                     times,
                     guessed: lost,
-                    ahead: changed && (n == 0 || !lost),
+                    ahead,
+                    draft,
                 });
             }
         }
@@ -421,6 +435,8 @@ pub(super) struct Library<'e> {
     staging: Staging,
     head: String,
     reader: OnceCell<Option<Reader>>,
+    /// What is not published yet, by secret; `None` when this machine cannot read its record.
+    drafts: Option<BTreeMap<String, Vec<u8>>>,
 }
 
 impl<'e> Library<'e> {
@@ -432,7 +448,25 @@ impl<'e> Library<'e> {
             staging,
             head,
             reader: OnceCell::new(),
+            drafts: Reader::drafts(env).ok(),
         })
+    }
+
+    fn reader(&self) -> Option<&Reader> {
+        let open = || Reader::open(self.env).ok();
+        self.reader.get_or_init(open).as_ref()
+    }
+
+    /// The new value of the secret `id` that waits here to be published, if there is one. An
+    /// error when nobody can tell now which it is.
+    fn draft(&self, id: &str) -> Result<Option<Zeroizing<String>>> {
+        let drafts = self.drafts.as_ref().ok_or_else(pending)?;
+        let Some(cipher) = drafts.get(id) else {
+            return Ok(None);
+        };
+        let value = self.reader().ok_or_else(pending)?.decrypt(cipher)?;
+        let value = std::str::from_utf8(&value).map_err(|_| pending())?;
+        Ok(Some(Zeroizing::new(value.to_owned())))
     }
 
     /// (commit, object) of every version of the secret `id`, newest first; nothing is opened.
@@ -473,8 +507,7 @@ impl<'e> Library<'e> {
     /// What `versions` of a secret say, in their order. `None` when this device cannot open one
     /// that somebody may have written here.
     fn values(&self, versions: &[(String, String)]) -> Option<Vec<Zeroizing<String>>> {
-        let open = || Reader::open(self.env).ok();
-        let reader = self.reader.get_or_init(open).as_ref()?;
+        let reader = self.reader()?;
         let objects: Vec<&str> = versions.iter().map(|(_, object)| object.as_str()).collect();
         let max = crate::v2::secrets::MAX as u64;
         let ciphers = read_blobs(&Git::default(), self.staging.dir(), &objects, max).ok()?;

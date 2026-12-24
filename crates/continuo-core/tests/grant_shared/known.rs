@@ -125,13 +125,19 @@ impl LocalInput for Renews {
 
 /// The library has `value` for the secret of `entry` from now on.
 pub(super) fn renew(desk: &Desk, entry: &str, value: &'static str) {
-    for (method, params) in [
-        ("secret.set", json!({ "id": desk.secret(entry) })),
-        ("secret.publish", json!({})),
-    ] {
-        let caller = Caller::cli_interactive(Policy::FULL, Box::new(Renews(value)));
-        desk.d.svc.call(&caller, method, params).unwrap();
-    }
+    draft(desk, entry, value);
+    publish(desk);
+}
+
+/// A new value that stays on this device.
+pub(super) fn draft(desk: &Desk, entry: &str, value: &'static str) {
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(Renews(value)));
+    let params = json!({ "id": desk.secret(entry) });
+    desk.d.svc.call(&caller, "secret.set", params).unwrap();
+}
+
+pub(super) fn publish(desk: &Desk) {
+    desk.ok("secret.publish", json!({}));
     desk.d.timed().unwrap();
     desk.accept_all();
 }

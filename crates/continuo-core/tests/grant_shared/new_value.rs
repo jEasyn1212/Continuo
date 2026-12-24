@@ -1,7 +1,13 @@
 //! A secret has a new value in the library and is not released again yet. The person is faster
 //! and writes the new value into the file by hand: it is what the connection uses now, so it is
-//! looked for like one that was released, and it can be released where it stands.
-use super::{by_hand::lose_copies, known::renew, taken_back::*, *};
+//! looked for like one that was released, and it can be released where it stands. The same goes
+//! for a new value this device keeps and nobody published yet.
+use super::{
+    by_hand::lose_copies,
+    known::{draft, publish, renew},
+    taken_back::*,
+    *,
+};
 use tempfile::TempDir;
 
 const NEW: &str = "second-made-up-value";
@@ -182,15 +188,19 @@ fn line(text: &str) -> String {
     format!("第 {at} 行")
 }
 
-/// `copies`: this machine still has what it kept of the release.
-fn by_hand(kind: Kind, copies: bool) {
+/// `copies`: this machine still has what it kept of the release. `published`: the library has
+/// the new value, not just this device.
+fn by_hand(kind: Kind, copies: bool, published: bool) {
     let desk = kind.desk();
     desk.release(kind.old, "press");
-    renew(&desk, "press", NEW);
+    draft(&desk, "press", NEW);
+    if published {
+        publish(&desk);
+    }
     let start = Kept::of(&desk);
     let handle = format!("${{secret:{}}}", desk.press);
     for place in [Place::There, Place::Renamed, Place::Beside] {
-        let case = format!("{} {place:?} copies={copies}", kind.file);
+        let case = format!("{} {place:?} {copies} {published}", kind.file);
         println!("{case}");
         start.back(&desk);
         let edited = kind.edit(&desk.text(kind.file), place);
@@ -204,12 +214,20 @@ fn by_hand(kind: Kind, copies: bool) {
         let guess = !copies && place != Place::There;
 
         let (state, said) = row(&desk, kind.old, "press");
-        assert_ne!(state, "pending", "{case}: {said}");
-        says(&said, &["「press」", kind.file, &at, "重新放行"]);
-        if !guess {
-            says(&said, &["secret.revoke"]);
+        if place == Place::Beside && !published {
+            // The release still counts: what is somewhere else is told where it matters.
+            assert_eq!((state, said), ("granted".into(), "".into()), "{case}");
+        } else {
+            assert_ne!(state, "pending", "{case}: {said}");
+            says(&said, &["「press」", kind.file, &at, "重新放行"]);
+            for words in ["还没发布的新值", "secret.publish"] {
+                assert_eq!(said.contains(words), !published, "{case}: {said}");
+            }
+            if !guess {
+                says(&said, &["secret.revoke"]);
+            }
+            says(&steps(&desk, kind.old), &["「press」", &at]);
         }
-        says(&steps(&desk, kind.old), &["「press」", &at]);
 
         kind.newcomer(&desk);
         kind.waits(&desk, &at, &case);
@@ -247,6 +265,19 @@ fn by_hand(kind: Kind, copies: bool) {
         if place == Place::Renamed {
             continue;
         }
+        if !published {
+            // Before it is published a release writes what the library has.
+            desk.asked();
+            desk.release(kind.old, "press");
+            let asked = desk.asked()[0].summary.join("\n");
+            let there = place == Place::There;
+            assert_eq!(asked.contains("还没发布的新值"), there, "{case}: {asked}");
+            let text = desk.text(kind.file);
+            assert_eq!(text.matches(PRIVATE).count(), 1, "{case}: {text}");
+            assert_eq!(text.contains(NEW), !there, "{case}: {text}");
+            written.back(&desk);
+            publish(&desk);
+        }
         desk.release(kind.old, "press");
         let text = desk.text(kind.file);
         assert!(!text.contains(PRIVATE), "{case}: {text}");
@@ -270,32 +301,76 @@ fn by_hand(kind: Kind, copies: bool) {
 
 #[test]
 fn a_new_value_written_by_hand_is_found_in_toml() {
-    by_hand(TOML, true);
+    by_hand(TOML, true, true);
 }
 
 #[test]
 fn it_is_found_without_the_copies_in_toml() {
-    by_hand(TOML, false);
+    by_hand(TOML, false, true);
 }
 
 #[test]
 fn a_new_value_written_by_hand_is_found_in_json() {
-    by_hand(JSON, true);
+    by_hand(JSON, true, true);
 }
 
 #[test]
 fn it_is_found_without_the_copies_in_json() {
-    by_hand(JSON, false);
+    by_hand(JSON, false, true);
 }
 
 #[test]
 fn a_new_value_written_by_hand_is_found_in_yaml() {
-    by_hand(YAML, true);
+    by_hand(YAML, true, true);
 }
 
 #[test]
 fn it_is_found_without_the_copies_in_yaml() {
-    by_hand(YAML, false);
+    by_hand(YAML, false, true);
+}
+
+#[test]
+fn a_value_that_is_not_published_yet_is_found_in_toml() {
+    by_hand(TOML, true, false);
+}
+
+#[test]
+fn a_value_that_is_not_published_yet_is_found_in_json() {
+    by_hand(JSON, true, false);
+}
+
+#[test]
+fn a_value_that_is_not_published_yet_is_found_in_yaml() {
+    by_hand(YAML, true, false);
+}
+
+#[test]
+fn a_value_that_is_not_published_yet_is_found_without_the_copies() {
+    by_hand(TOML, false, false);
+}
+
+/// Kept here, and this device cannot open it now.
+#[test]
+fn a_value_that_is_not_published_yet_and_nobody_can_open_is_not_called_gone() {
+    let desk = solo();
+    desk.release("codex/work", "press");
+    draft(&desk, "press", NEW);
+    let edited = desk.text(CONFIG).replace(PRIVATE, NEW);
+    TOML.write(&desk, &edited);
+    desk.spare();
+    fs::remove_file(desk.d.home.join(".config/continuo/keys/device.key")).unwrap();
+    let (state, said) = row(&desk, "codex/work", "press");
+    assert_eq!(state, "unknown");
+    says(&said, &["还没发布", "说不准", "secret.revoke"]);
+    let e = desk.call("local.apply", json!({"target": "codex/spare"}));
+    says(&e.unwrap_err().to_string(), &["codex/spare", "说不准"]);
+    assert_eq!(desk.text(CONFIG), edited);
+    let (done, asked) = TOML.revoke(&desk);
+    done.unwrap();
+    says(&asked, &["还没发布", "请自己打开这个文件"]);
+    for gone in ["不再留在", "已经没有"] {
+        assert!(!asked.contains(gone), "{asked}");
+    }
 }
 
 /// The connection goes with the landing somebody else comes in place of. What was copied out of

@@ -887,9 +887,9 @@ pub(super) fn remains(path: &Path, server: &str, rest: &Rest) -> crate::Error {
         .details(details)
 }
 
-/// What is said where the library had another value that this device cannot open.
+/// What is said where there is another value that this device cannot open.
 pub(super) const CLOSED: &str =
-    "这个密钥在知识库里重新加密过，可能换了值，本机现在解不开，说不准文件里还有没有手写的那个值";
+    "这个密钥在知识库里重新加密过，或者存了新值还没发布，可能换了值，本机现在解不开，说不准文件里还有没有手写的那个值";
 
 /// The values that stand where `named` has the name of a secret, each with that name; without
 /// one when the text around it is not what it was.

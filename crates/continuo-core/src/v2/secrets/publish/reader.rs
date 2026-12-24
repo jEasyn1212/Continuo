@@ -30,6 +30,14 @@ impl Reader {
         })
     }
 
+    /// The new values this device keeps until they are published, still encrypted; nothing is
+    /// opened. By secret.
+    pub fn drafts(env: &ServiceEnv) -> Result<BTreeMap<String, Vec<u8>>> {
+        let (_, state) = record::load(env)?;
+        let all = state.drafts.into_iter();
+        Ok(all.map(|(id, draft)| (id, draft.cipher)).collect())
+    }
+
     pub fn decrypt(&self, cipher: &[u8]) -> Result<Secret> {
         envelope::decrypt(cipher, &self.key)
     }

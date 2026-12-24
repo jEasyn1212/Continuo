@@ -2,7 +2,8 @@
 //! for all of it: every place the value stands in is found ([`spots`]), and any of them counts
 //! unless a setting of the person's had the value there before it was released, or another
 //! release put it there. Only when there is no place at all is the value gone. Another value the
-//! library has for the secret counts the same: the person was faster and wrote it by hand.
+//! library has for the secret, or this device until it is published, counts the same: the person
+//! was faster and wrote it by hand.
 use super::{
     keep::{connection, Released},
     known::{handle, member, tokens, Known, Token},
@@ -63,7 +64,7 @@ pub(super) struct Rest {
     /// Those of the lines that have a longer value the value is a part of, by the connection
     /// that was released with it: that one goes first.
     pub longer: BTreeMap<String, BTreeSet<usize>>,
-    /// The library had yet another value and nobody here can open it: it may be there.
+    /// There is yet another value and nobody here can open it ([`Known::closed`]): it may be there.
     pub closed: bool,
     pub apart: Apart,
 }
@@ -83,6 +84,8 @@ pub(crate) struct Unsure {
     lines: Vec<usize>,
     /// Those of the lines that have a value nobody released yet: the library has it since.
     ahead: BTreeSet<usize>,
+    /// Those that have a new value this device did not publish yet.
+    draft: BTreeSet<usize>,
     /// As [`Rest::longer`].
     longer: BTreeMap<String, BTreeSet<usize>>,
     /// Nothing on this machine says what the value was.
@@ -150,10 +153,17 @@ impl Unsure {
         self.again
     }
 
+    /// One of the lines has a value that is not published yet: a release writes another one.
+    pub fn draft(&self) -> bool {
+        !self.draft.is_empty()
+    }
+
     /// Why nobody can look for the value.
     fn blind(&self) -> &'static str {
         match self.closed {
-            true => "这个密钥在知识库里重新加密过，可能换了值，本机现在解不开",
+            true => {
+                "这个密钥在知识库里重新加密过，或者存了新值还没发布，可能换了值，本机现在解不开"
+            }
             false => "写进去的那份副本不在了，知识库里的也解不开",
         }
     }
@@ -174,8 +184,10 @@ impl Unsure {
         let place = format!("连接「{}」写在 {}", self.server, self.path.display());
         let theirs: BTreeSet<usize> = self.longer.values().flatten().copied().collect();
         let mine = self.lines.iter().filter(|line| !theirs.contains(line));
+        let (draft, mine): (BTreeSet<usize>, BTreeSet<usize>) =
+            mine.partition(|line| self.draft.contains(line));
         let (ahead, old): (BTreeSet<usize>, BTreeSet<usize>) =
-            mine.partition(|line| self.ahead.contains(line));
+            mine.into_iter().partition(|line| self.ahead.contains(line));
         let mut there = Vec::new();
         if !old.is_empty() {
             there.push(format!("第 {} 行还有放行过的密钥", numbers(&old)));
@@ -183,6 +195,10 @@ impl Unsure {
         if !ahead.is_empty() {
             let at = numbers(&ahead);
             there.push(format!("第 {at} 行有这个密钥在知识库里换过的值"));
+        }
+        if !draft.is_empty() {
+            let at = numbers(&draft);
+            there.push(format!("第 {at} 行有这个密钥存好、还没发布的新值"));
         }
         there.extend(longer(&self.longer));
         if there.is_empty() {
@@ -220,22 +236,30 @@ impl Unsure {
             false => "",
         };
         let place = format!("{place}，{how}，{there}{perhaps}");
-        if old.is_empty() && ahead.is_empty() && !theirs.is_empty() {
+        let new = !ahead.is_empty() || !draft.is_empty();
+        if old.is_empty() && !new && !theirs.is_empty() {
             return format!("{place}，再处理这一条");
         }
+        // A release writes what the library has.
+        let publish = match draft.is_empty() {
+            true => "",
+            false => "先发布新值（命令行是 secret.publish），再",
+        };
         if self.again {
             return format!(
-                "{place}。还要用就重新放行一次（命令行是 secret.grant），不用了就收回放行（secret.revoke），只去掉密钥，别的内容都留着"
+                "{place}。还要用就{publish}重新放行一次（命令行是 secret.grant），不用了就收回放行（secret.revoke），只去掉密钥，别的内容都留着"
             );
         }
         let whole = self.named.is_some() || self.guessed;
-        let what = match (self.how == How::Edited, ahead.is_empty()) {
-            (true, false) if whole => {
-                "把这一条里别的改动改回去，就可以重新放行，密钥不用改；或者删掉这几行里的密钥"
+        let what = match (self.how == How::Edited, new) {
+            (true, true) if whole => {
+                format!("把这一条里别的改动改回去，就可以{publish}重新放行，密钥不用改；或者删掉这几行里的密钥")
             }
-            (true, false) => "只留这一条自己用的那一份，别处的都删掉，就可以重新放行",
-            (true, true) => "把这一条改回原样，或者删掉这几行里的密钥",
-            _ => "删掉这几行里的密钥",
+            (true, true) => {
+                format!("只留这一条自己用的那一份，别处的都删掉，就可以{publish}重新放行")
+            }
+            (true, false) => "把这一条改回原样，或者删掉这几行里的密钥".to_owned(),
+            _ => "删掉这几行里的密钥".to_owned(),
         };
         let first = match (self.named.is_some(), self.how == How::Left) {
             (true, true) => {
@@ -382,6 +406,7 @@ impl Released<'_> {
             },
             lines: Vec::new(),
             ahead: BTreeSet::new(),
+            draft: BTreeSet::new(),
             longer: BTreeMap::new(),
             unknown: false,
             closed: false,
@@ -487,8 +512,12 @@ impl Released<'_> {
         unsure.guessed = seen.rest.iter().any(guessed);
         let lines: BTreeSet<usize> = seen.rest.iter().map(|(_, spot)| spot.line).collect();
         unsure.lines = lines.into_iter().collect();
-        let ahead = seen.rest.iter().filter(|(n, _)| known.tokens[*n].ahead);
-        unsure.ahead = ahead.map(|(_, spot)| spot.line).collect();
+        let of = |is: fn(&Token) -> bool| {
+            let those = seen.rest.iter().filter(|(n, _)| is(&known.tokens[*n]));
+            those.map(|(_, spot)| spot.line).collect()
+        };
+        unsure.ahead = of(|token| token.ahead);
+        unsure.draft = of(|token| token.draft);
         unsure.longer = seen.longer;
         let now = member(format, &at, Some(node));
         unsure.whole = f.sha256.is_some() && now.map(|(_, sha256)| sha256) == f.sha256;
