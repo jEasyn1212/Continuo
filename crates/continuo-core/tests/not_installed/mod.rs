@@ -116,6 +116,16 @@ fn the_layout_may_have_landings_for_an_agent_that_is_not_here() {
     assert_eq!(plan["skipped"][0]["targets"], json!(["hermes"]));
     let detail = plan["skipped"][0]["detail"].as_str().unwrap();
     assert!(!detail.contains("再导入"), "{detail}");
+    // Its directory is not there: that is said, not that there is no configuration in it.
+    let away = "paper/hm 现在不在，这次不接管它";
+    assert!(detail.contains(away), "{detail}");
+    // An empty one is there, without a configuration.
+    fs::create_dir_all(house.home.join("paper/hm")).unwrap();
+    let plan = house.preview();
+    let detail = plan["skipped"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("没装 Hermes"), "{detail}");
+    house.uninstall("hermes");
+    let plan = house.preview();
 
     // What was confirmed left Hermes out: once it is there, that is another plan.
     let old = json!({"plan": plan["plan"]});
@@ -128,6 +138,16 @@ fn the_layout_may_have_landings_for_an_agent_that_is_not_here() {
     house.ok("local.takeover", old);
     house.follows();
     assert_eq!(house.ok("sync.held", json!({}))["held"], json!([]));
+    let status = house.ok("local.status", json!({}));
+    let [row] = &status["unavailable"].as_array().unwrap()[..] else {
+        panic!("{status:#}");
+    };
+    assert_eq!(row["target"], "hermes");
+    assert_eq!(row["error"]["code"], "not_found");
+    let words = row["error"]["message"].as_str().unwrap();
+    assert!(words.contains(away), "{words}");
+    let details = &row["error"]["details"];
+    assert_eq!(details["missing_directory"], "~/paper/hm");
 
     house.put(".hermes/hermes-agent/VERSION", "0.22.5\n");
     house.put("paper/hm/SOUL.md", SOUL);
@@ -159,7 +179,8 @@ fn an_agent_that_is_there_but_cannot_be_taken_over_is_not_passed_over() {
     let (blocker, detail) = house.blocked();
     assert_eq!(blocker["kind"], "missing_required_resource");
     assert_eq!(blocker["target"], "codex");
-    assert!(detail.contains("先运行一次 Codex"), "{detail}");
+    let says = ["先运行一次 Codex", "paper/cx 现在不在"];
+    assert!(says.iter().all(|w| detail.contains(w)), "{detail}");
 
     // Not a program anybody would run, but something is there.
     house.uninstall("codex");

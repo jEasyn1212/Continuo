@@ -265,7 +265,7 @@ fn resolve_among(
     let instance = instances_at(env, adapter.as_ref(), &target.home)?
         .into_iter()
         .find(|i| i.native_profile == target.native_profile)
-        .ok_or_else(|| Code::NotFound.err("这个目录里没有这个 agent 的配置"))?;
+        .ok_or_else(|| nothing_at(env, id, &target.home))?;
     let host = env.adapters();
     let shadowed = host.shadowed(&instance)?;
     if !shadowed.is_empty() {
@@ -282,6 +282,25 @@ fn resolve_among(
         instance,
         target: composed.target,
     })
+}
+
+/// Nothing of its agent is where landing `id` is: the directory is there without its
+/// configuration, or it is not there now.
+fn nothing_at(env: &ServiceEnv, id: &str, root: &Path) -> crate::Error {
+    if env.adapters().root_away(root).is_none() {
+        return Code::NotFound.err("这个目录里没有这个 agent 的配置");
+    }
+    let shown = portable(env.home(), root);
+    Code::NotFound
+        .err(format!(
+            "目录 {shown} 现在不在，这次不接管它。放回来以后，再接管一次"
+        ))
+        .details(json!({ "target": id, "missing_directory": shown }))
+}
+
+/// The directory of a landing that is not there now, when that is what `e` says.
+pub(super) fn missing_directory(e: &crate::Error) -> Option<&str> {
+    e.details.as_ref()?.get("missing_directory")?.as_str()
 }
 
 /// Refuses a landing whose configuration root cannot be looked at: finding its agent there would

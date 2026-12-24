@@ -2696,6 +2696,7 @@ Programs::of(home).find("codex") // Missing | Refused { path, why } | Found { pa
 ```
 
 - `targets` 是布局里它的落点；空的就是布局里也没有，装好以后先「再导入」接进布局。
+- 布局里有它、写的那个目录现在不在：可能是被挪走了（装在 `~/.hermes` 里的程序也跟着没了），也可能真的没装过，分不出来，所以 `detail` 不写「没装」，写「Hermes 的目录 ~/.hermes 现在不在，这次不接管它。移走了的，放回来以后再接管一次；还没装过的，装好并运行过以后，再接管一次」。`local.status` 的 `unavailable` 里，它的 `error.code` 仍是 `not_found`，`message` 是「目录 ~/.hermes 现在不在，这次不接管它。放回来以后，再接管一次」，`details` 有 `missing_directory`（写成 `~/…`）；目录在、里面没有配置的，没有这个字段，仍是「这个目录里没有这个 agent 的配置」。
 - `detail` 也写进确认摘要，`skipped:<agent>` 进绑定的范围：看过预览以后它装上了，按 `plan_changed` 重新看，不会悄悄多接或漏接。
 - 三家都没装时没有落点，照旧不能接管。
 

@@ -88,6 +88,11 @@ fn stopped(landing: &targets::Failed, name: &str) -> String {
             );
         }
     }
+    if let Some(dir) = targets::missing_directory(&landing.error) {
+        return format!(
+            "这台电脑上有 {name}，但落点 `{id}` 的目录 {dir} 现在不在。移走了的，放回来；还没用过的，先运行一次 {name}；配置在别处的，到知识库改布局里的目录。再重新预览"
+        );
+    }
     if Code::NotFound.is(&landing.error) {
         return format!(
             "这台电脑上有 {name}，但落点 `{id}` 的目录里没有它的配置。先运行一次 {name}，再重新预览；配置在别处的，到知识库改布局里的目录"
@@ -168,6 +173,10 @@ impl takeover::Hooks for ServiceHooks<'_> {
         if !self.installed(agent, own.iter().map(|f| f.home.as_ref())) {
             return Ok(Without::NotInstalled {
                 targets: own.iter().map(|f| f.id.clone()).collect(),
+                away: (own.iter())
+                    .filter_map(|f| targets::missing_directory(&f.error))
+                    .map(str::to_owned)
+                    .collect(),
             });
         }
         let name = takeover::agent_name(agent);

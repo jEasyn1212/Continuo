@@ -129,8 +129,12 @@ pub struct Blocker {
 /// Why a takeover has no landing for a required agent ([`super::Hooks::without`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Without {
-    /// It is not on this machine. `targets`: the landings the layout has for it.
-    NotInstalled { targets: Vec<String> },
+    /// It is not on this machine. `targets`: the landings the layout has for it. `away`: their
+    /// directories that are not there, as shown to the person; it may have been there before.
+    NotInstalled {
+        targets: Vec<String>,
+        away: Vec<String>,
+    },
     /// It is, or nobody can tell: the takeover waits until this is dealt with.
     Blocked {
         target: Option<String>,
@@ -579,15 +583,22 @@ impl Takeover<'_> {
                 continue;
             }
             match self.hooks.without(agent)? {
-                Without::NotInstalled { targets } => {
-                    let next = match targets.is_empty() {
-                        true => "装好以后，先在知识库页「再导入」，把它接进布局，再接管一次",
-                        false => "装好并运行过以后，再接管一次",
+                Without::NotInstalled { targets, away } => {
+                    let name = agent_name(agent);
+                    let detail = if !away.is_empty() {
+                        format!(
+                            "{name} 的目录 {} 现在不在，这次不接管它。移走了的，放回来以后再接管一次；还没装过的，装好并运行过以后，再接管一次",
+                            away.join("、")
+                        )
+                    } else if targets.is_empty() {
+                        format!("这台电脑上没装 {name}，跳过；装好以后，先在知识库页「再导入」，把它接进布局，再接管一次")
+                    } else {
+                        format!("这台电脑上没装 {name}，跳过；装好并运行过以后，再接管一次")
                     };
                     skipped.push(Skipped {
                         agent: agent.clone(),
-                        detail: format!("这台电脑上没装 {}，跳过；{next}", agent_name(agent)),
                         targets,
+                        detail,
                     });
                 }
                 Without::Blocked { target, detail } => blockers.push(blocker(
