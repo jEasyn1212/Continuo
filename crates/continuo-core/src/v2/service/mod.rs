@@ -671,14 +671,28 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         true => Code::ConfirmationStale,
         false => Code::PlanChanged,
     };
-    let (lock, silenced) =
+    let write = || {
         lock_to_write(ctx, params, confirmation.is_some(), changed).map_err(|e| {
             match changed.is(&e) || Code::ProbeFailed.is(&e) {
                 true => discarded(e),
                 false => e,
             }
-        })?;
+        })
+    };
+    let (mut lock, mut silenced) = write()?;
     let mut writer = recover(env, &lock)?;
+    // A revert was cut off meanwhile, and its round needs agents this operation never asked.
+    let needed = env.probes().needed();
+    if !needed.is_empty() {
+        drop(lock);
+        env.probes().ask_anew(&needed, env.guard())?;
+        let (held, silent) = write()?;
+        (lock, silenced) = (held, silenced || silent);
+        let report = recover(env, &lock)?;
+        if report.action != Recovery::None {
+            writer = report;
+        }
+    }
     if let (Recovery::None, Some(early)) = (&writer.action, early) {
         writer = early;
     }

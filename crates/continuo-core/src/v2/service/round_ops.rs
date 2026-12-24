@@ -202,9 +202,10 @@ fn within<T>(left: &mut Duration, step: impl FnOnce() -> T) -> T {
 
 /// The transaction lock for step 3, with the remote verified at most `FRESH` before it
 /// (`confirm`, when it has something new) and every agent asked for its version before it. Under
-/// the lock only the programs that answered are looked at: one that was replaced meanwhile is
-/// asked once more without the lock, and when that happens again its targets wait. Others may
-/// keep this machine busy; then the round gives up like any operation that waits too long.
+/// the lock only the programs that answered are looked at: one that was replaced meanwhile, or
+/// that only the recovery of an interrupted revert needs, is asked once more without the lock,
+/// and when that happens again its targets wait. Others may keep this machine busy; then the
+/// round gives up like any operation that waits too long.
 fn lock_while_fresh(
     ctx: &Ctx,
     confirm: Option<impl Fn() -> Result<()>>,
@@ -227,7 +228,9 @@ fn lock_while_fresh(
         recover(env, &lock)?;
         ctx.caller.cancel().check()?;
         let replaced = probes.replaced(env.guard());
-        let settled = replaced.is_empty() || asked_again;
+        let mut again = probes.needed();
+        again.extend(replaced.iter().cloned());
+        let settled = again.is_empty() || asked_again;
         if settled && (confirm.is_none() || seen.elapsed() <= FRESH) {
             probes.give_up(replaced);
             return Ok(lock);
@@ -235,7 +238,7 @@ fn lock_while_fresh(
         drop(lock);
         if !settled {
             asked_again = true;
-            probes.ask_anew(&replaced, env.guard())?;
+            probes.ask_anew(&again, env.guard())?;
         }
         look_again(&mut seen)?;
     }

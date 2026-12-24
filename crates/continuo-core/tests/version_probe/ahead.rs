@@ -2,7 +2,10 @@
 //! costs its own landings a round and delays only what needs its version; the lock is held for
 //! this machine's own work alone (watched with [`locked`]).
 use super::*;
-use continuo_core::v2::contract::{Cancel, TxLock};
+use continuo_core::v2::{
+    contract::{Cancel, TxLock},
+    takeover::store::{load_state, save_state},
+};
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicBool, Ordering},
@@ -418,4 +421,46 @@ fn a_machine_without_a_library_asks_its_agents() {
     }
     assert_eq!(codex(&list), "supported");
     assert_eq!(codex(&lab.ok("adapter.list", json!({}))), "supported");
+}
+
+/// Confirms, and does something else to the machine while the person reads.
+struct Meanwhile<F>(F);
+
+impl<F: Fn() + Send + Sync> LocalConfirmer for Meanwhile<F> {
+    fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+        (self.0)();
+        continuo_core::v2::contract::owner::testing::approve(request)
+    }
+}
+
+/// Another operation gives a takeover back while the person reads, and is cut off before the
+/// round that follows. The one they confirm finishes that first. The round needs an agent this
+/// operation never asked: it is asked with the lock free, in the same call. What the round comes
+/// to is not looked at here.
+#[test]
+fn the_round_of_a_revert_that_was_cut_off_asks_whom_it_needs() {
+    let lab = Lab::new();
+    three_agents(&lab);
+    lab.take_over();
+    lab.note("Run !`make check` first.\n");
+    hangs(&lab, "hermes");
+    let script = format!(
+        "echo $$ >> '{}'\nsleep 1\necho 'Hermes Agent v0.22.5'",
+        pids(&lab, "hermes").display()
+    );
+    stopped::run(&lab.home.join(".local/bin/hermes"), &script);
+    let (env, asked) = (lab.service.env().clone(), pids(&lab, "hermes"));
+    let cut_off = move || {
+        assert!(!asked.exists(), "asked before");
+        let mut state = load_state(env.paths()).unwrap();
+        state.catch_up = true;
+        save_state(&env.lock().unwrap(), &state).unwrap();
+    };
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(Meanwhile(cut_off)));
+    let codex = json!({"target": "codex"});
+    let (done, _) = locked(&lab, || lab.service.call(&caller, "local.apply", codex));
+    assert_eq!(done.unwrap()["writes"], 1);
+    let state = load_state(lab.service.env().paths()).unwrap();
+    assert!(!state.catch_up, "the round is still to come");
+    assert!(pids(&lab, "hermes").exists());
 }
