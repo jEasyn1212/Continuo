@@ -266,3 +266,73 @@ fn a_folder_of_a_stopped_agent_that_moved_stops_only_itself() {
 fn nor_does_one_of_an_agent_that_is_written() {
     stops_alone(&both().0);
 }
+
+/// Codex had a link of the person's own to Claude Code's skill before Continuo came. The takeover
+/// puts Continuo's there and giving it back brings theirs back, which is no link of Continuo's
+/// then, whoever wrote it last.
+fn theirs_came_back(moved: bool) {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cc/skills/fold/SKILL.md", FOLD);
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.becomes(OURS, CLAUDE);
+    house.import_all();
+    let mut set: Set = toml::from_str(&house.at_main("sets/common.toml").unwrap()).unwrap();
+    let both = ["claude-code", "codex"].map(str::to_owned).to_vec();
+    set.only.skills.insert("fold".into(), both);
+    let set = toml_edit::ser::to_string(&set).unwrap();
+    house.pushed_by_another("sets/common.toml", &set);
+    house.round();
+    let batch = house.take_over();
+    assert_eq!(house.leads(OURS), house.home.join("library/skills/fold"));
+    house.give_back(&batch);
+    assert_eq!(house.leads(OURS), house.home.join(CLAUDE));
+    if moved {
+        house.moves_away();
+    }
+
+    fs::remove_dir_all(house.home.join(CLAUDE)).unwrap();
+    let (done, asked) = house.asked("local.apply", json!({"target": "claude-code"}));
+    done.unwrap();
+    house.names_codex(asked[0].effects.0.iter().map(|e| e.detail.as_str()));
+    // Told once, and again when something waits anyway.
+    house.arrives("Twice.");
+    assert_eq!(house.waiting(), Vec::<Value>::new());
+    assert!(house.reads(CLAUDE, "Twice.") && house.reads(OURS, "Twice."));
+    house.pushed_by_another("skills/fold/run.sh", "#!/bin/sh\necho fold\n");
+    house.round();
+    house.waits_and_names_codex(OF_CLAUDE.0);
+    assert!(!house.home.join(OURS).join("run.sh").exists());
+    house.box_names_codex(OF_CLAUDE.0);
+    assert!(house.home.join(OURS).join("run.sh").exists());
+}
+
+#[test]
+fn a_link_that_was_given_back_to_the_person_is_theirs() {
+    theirs_came_back(false);
+}
+
+#[test]
+fn nor_is_it_ours_when_its_folder_moved_since() {
+    theirs_came_back(true);
+}
+
+/// Continuo pointed its link at a copy, and the person points it at the library again, where
+/// Continuo's own had led before: that one is theirs, so it is left as it is and named.
+#[test]
+fn a_link_put_back_to_where_ours_once_led_is_theirs() {
+    let house = applied_before();
+    let library = house.home.join("library/skills/fold");
+    house.arrives("Twice.");
+    assert_ne!(house.leads(OURS), library);
+    assert_eq!(house.holding(), Vec::<String>::new());
+    house.becomes(OURS, "library/skills/fold");
+    for text in ["Three times.", "Four times."] {
+        house.arrives(text);
+        assert!(house.reads(OF_HERMES.1, text));
+        assert!(house.reads(OURS, "Twice."));
+        assert_eq!(house.leads(OURS), library);
+        assert_eq!(house.holding(), [OURS]);
+    }
+}
