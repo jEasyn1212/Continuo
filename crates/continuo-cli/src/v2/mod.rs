@@ -15,7 +15,10 @@ mod terminal;
 
 use continuo_core::{
     v2::{
-        contract::{Caller, LegacyDirs, Policy},
+        contract::{
+            display::{bounded, is_unsafe, DETAIL_LIMIT},
+            Caller, LegacyDirs, Policy,
+        },
         service::{envelope, Service, ServiceEnv},
     },
     Error, Result,
@@ -566,7 +569,7 @@ fn diagnose(error: &Value) {
         let _ = writeln!(err, "  journal {journal}");
     }
     for path in details["paths"].as_array().into_iter().flatten() {
-        let _ = writeln!(err, "  unresolved {}", text(path));
+        let _ = writeln!(err, "  unresolved {}", bounded(&text(path), DETAIL_LIMIT));
     }
     let commands = finish_batch(details);
     for command in &commands {
@@ -575,6 +578,21 @@ fn diagnose(error: &Value) {
     if let Some(next) = details["next"].as_str().filter(|_| commands.is_empty()) {
         let _ = writeln!(err, "  next: {next}");
     }
+}
+
+/// `value` as JSON in which every character that would act on the display, or not be seen, is
+/// written as a number: what is read is what runs.
+fn visible(value: &Value) -> String {
+    let mut out = String::new();
+    // Outside of strings JSON is plain ASCII, so this only meets characters of a string.
+    for c in value.to_string().chars() {
+        match is_unsafe(c) {
+            true => (c.encode_utf16(&mut [0; 2]).iter())
+                .for_each(|unit| out.push_str(&format!("\\u{unit:04x}"))),
+            false => out.push(c),
+        }
+    }
+    out
 }
 
 /// An interrupted takeover or revert is finished with `local.takeover_revert`, which has no
@@ -611,7 +629,7 @@ fn finish_batch(details: &Value) -> Vec<String> {
                 params["copies"][link] = json!(copies);
             }
         }
-        let quoted = params.to_string().replace('\'', r"'\''");
+        let quoted = visible(&params).replace('\'', r"'\''");
         format!("continuo call {method} --input <(printf %s '{quoted}')")
     };
     let revert = "local.takeover_revert";
@@ -703,6 +721,25 @@ mod tests {
             let (called, given) = said.split_once('\n').unwrap();
             assert_eq!(called, method);
             assert_eq!(serde_json::from_str::<Value>(given).unwrap(), params);
+        }
+        // A name that turns the line around, or hides something, is seen as it is and still
+        // names the same file.
+        let name = "/lab/\u{202e}dm.edualc\u{200b}\u{e0041}\u{7f}/it's 中文";
+        let details = json!({"batch": "b1", "paths": [name], "restorable": []});
+        let commands = finish_batch(&details);
+        for line in &commands {
+            assert!(!line.chars().any(is_unsafe), "{line:?}");
+        }
+        assert!(commands[1].contains(r"/lab/\u202edm.edualc\u200b\udb40\udc41\u007f/"));
+        for shell in ["bash", "zsh"] {
+            let script = format!("continuo() {{ cat \"$4\"; }}; {}", commands[3]);
+            let ran = std::process::Command::new(shell)
+                .args(["-c", &script])
+                .output();
+            // The Linux of the CI has no zsh.
+            let Ok(ran) = ran else { continue };
+            let given: Value = serde_json::from_slice(&ran.stdout).unwrap();
+            assert_eq!(given["keep"], json!([name]), "{shell}");
         }
         // Where only the batch is known, the command that lists the rest.
         let marked = json!({"batch_id": "b1", "paths": [], "next": "local.takeover_revert"});
