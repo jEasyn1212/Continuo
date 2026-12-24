@@ -20,7 +20,8 @@ impl Vault<'_> {
     /// `kind`/`id`, stored in the library as plain text, as `library.encrypt` would leave it.
     pub(crate) fn sealing(&self, kind: &str, id: &str) -> Result<Sealing> {
         self.require_member()?;
-        if self.state.hold.is_some() || self.state.pending.is_some() {
+        self.idle()?;
+        if self.state.hold.is_some() {
             return Err(blocked());
         }
         let head = self.head()?;

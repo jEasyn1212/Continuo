@@ -88,13 +88,37 @@ export interface HeldList {
   conflicts?: Conflict[];
 }
 export type RepairAction =
-  "review_main" | "resume_import" | "abandon" | "normalize_paths";
+  | "review_main"
+  | "resume_import"
+  | "abandon"
+  | "normalize_paths"
+  /** The three for an operation whose push was interrupted, and for the record of it. */
+  | "give_up"
+  | "publish_again"
+  | "rebuild_record";
+/** An operation nobody knows yet whether it was pushed. */
+export interface Unfinished {
+  title: string;
+  /** Why no sync settles it: only the person can decide. */
+  stop: "built_on" | "taken_back" | "replaced" | null;
+}
 export type Status = SyncStatus & {
   path_backups?: { commit: string; name: string; remove: string }[];
   source?: { stamp?: unknown; drafts?: string[] } | null;
   repair?: { action: RepairAction } | null;
+  publication?: Unfinished | null;
   external_paths?: string[];
 };
+/** What became of an operation whose push had been interrupted. */
+export interface Settled {
+  title: string;
+  publication: "published" | "not_published";
+  /** The person had given it up, and it had arrived nevertheless; `undo` says how to undo it. */
+  given_up?: boolean;
+  undo?: string;
+  /** Published, but what goes with it could not be done here; or why it was not taken. */
+  error?: { message: string };
+}
 export interface RunReport {
   /** `null`: no remote is configured. */
   remote: string | null;
@@ -104,6 +128,7 @@ export interface RunReport {
   unpushed?: number | null;
   /** `false`: pushed, but this machine could not write that down; the next round does. */
   recorded?: boolean;
+  settled?: Settled;
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];
