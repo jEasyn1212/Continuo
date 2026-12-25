@@ -45,7 +45,7 @@ pub(super) struct Row {
     stuck: bool,
     state: State,
     why: String,
-    next: &'static str,
+    next: String,
 }
 
 impl Row {
@@ -65,7 +65,7 @@ impl Row {
             stuck,
             state,
             why,
-            next,
+            next: next.to_owned(),
         }
     }
 }

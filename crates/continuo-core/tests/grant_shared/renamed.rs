@@ -105,6 +105,44 @@ fn linked(from: &Path, to: &Path) {
     std::os::unix::fs::symlink(to, from).unwrap();
 }
 
+/// The agent made its directory again under the old name, and has nothing of Continuo's there.
+/// What was there is gone like something the person deleted: both ways on are said.
+#[test]
+fn a_directory_whose_old_name_was_made_again_is_told_and_goes_back() {
+    let [target, old, new, file] = CLAUDE;
+    let desk = renamed(CLAUDE, |from, _| {
+        fs::create_dir(from).unwrap();
+        fs::write(from.join(file), "{\"numStartups\": 1}\n").unwrap();
+    });
+    let [from, to] = [old, new].map(|dir| desk.d.home.join(dir));
+    let whole = fs::read_to_string(to.join(file)).unwrap();
+    let held = desk.ok("sync.held", json!({}))["held"].clone();
+    let mut mine = held.as_array().unwrap().iter();
+    let mine = mine.find(|h| h["key"]["target"] == target).unwrap();
+    let accept = json!({"item": mine["item"], "decision": "accept"});
+    let e = desk.call("sync.decide", accept).unwrap_err();
+    assert_eq!(e.code, "external_change", "{e} {:?}", e.details);
+    let way = [
+        &format!("原来的目录 ~/{old} 里已经没有 Continuo 写的内容"),
+        &format!("~/{new}"),
+        &format!("先把现在的 ~/{old} 挪开，再把目录和布局都改回 ~/{old} 就能继续"),
+        "手改",
+    ];
+    says(&e.message, &way);
+    let next = e.details.as_ref().unwrap()["next"].to_string();
+    says(&next, &["local.reclaim"]);
+    assert_eq!(fs::read_to_string(to.join(file)).unwrap(), whole);
+
+    fs::rename(&from, desk.d.home.join("made-again")).unwrap();
+    fs::rename(&to, &from).unwrap();
+    point(&desk, new, old);
+    assert_eq!(desk.ok("sync.held", json!({}))["held"], json!([]));
+    assert_eq!(row(&desk, target, "press").0, "lapsed");
+    desk.release(target, "press");
+    desk.settled(beside(target));
+    assert_eq!(fs::read_to_string(from.join(file)).unwrap(), whole);
+}
+
 /// Only the case is another one.
 #[cfg(target_os = "macos")]
 #[test]

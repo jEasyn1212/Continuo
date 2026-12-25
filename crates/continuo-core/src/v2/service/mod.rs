@@ -58,6 +58,7 @@ use super::{
         Origin, PathGuard, Recovery, RecoveryReport, RoundLock, TxLock,
     },
     diff::Differ,
+    effective::status::Status,
     git::{control::Git, publish::Staging},
     secrets::sealed::Confidential,
     writer::{SwitchOutcome, Writer},
@@ -73,6 +74,7 @@ use std::{
 };
 
 pub use handlers::Handler;
+pub(super) use library_ops::released_again;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandlerKind {
@@ -822,13 +824,33 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     // A revert that was interrupted before its round.
     if env.paths().takeover_state().exists() {
         takeover_ops::catch_up(env, lock)?;
+        // An earlier tool may have written again since the last round, or be cleaned up after:
+        // every write is judged by what is there now. A round says so when it cannot look.
+        let _ = takeover_ops::writeback(env, lock);
     }
     Ok(writer)
 }
 
 /// Every write that stopped halfway is finished or taken back. Nothing new is started, so this
-/// can also end what such a round left.
+/// can also end what such a round left. One that cannot end keeps every round from starting:
+/// `sync.status` says so for as long as it is open.
 fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
+    let ended = end_each(env, lock);
+    let known = Status::load(env.paths()).ok().and_then(|s| s.last_error);
+    let open = known.filter(|e| e.code == Code::JournalPending.as_str());
+    let now = match (&ended, open) {
+        // The one that left it open also knew why.
+        (Err(e), Some(open)) if open.message == e.message => return ended,
+        (Err(e), _) => Err(e),
+        (Ok(_), Some(_)) => Ok(&Value::Null),
+        (Ok(_), None) => return ended,
+    };
+    // That it cannot be kept changes nothing.
+    let _ = effective_ops::remember(env, lock, now);
+    ended
+}
+
+fn end_each(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     let paths = env.paths();
     if paths.takeover_state().exists() {
         takeover_ops::recover(env, lock)?;
@@ -1026,7 +1048,10 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Err
         Err(stuck) => {
             let mut details = stuck.details.unwrap_or_else(|| json!({}));
             details["cause"] = json!({"code": cause.code, "message": cause.message});
-            return Code::JournalPending.err(stuck.message).details(details);
+            let open = Code::JournalPending.err(stuck.message).details(details);
+            // As in `end_writes`, now with the cause.
+            let _ = effective_ops::remember(env, lock, Err(&open));
+            return open;
         }
     };
     Error::new(&cause.code, format!("{said}：{}", cause.message)).details(details)

@@ -30,12 +30,15 @@ mod native;
 mod noticed;
 mod order;
 pub mod readers;
+mod straight;
 mod together;
 pub use together::{OneChange, With};
 
 pub(crate) use apply::note_stop;
 pub(crate) use checkout::{declined, not_as_approved, Holding};
-pub(crate) use compute::{between, fresh_effects, item_effects, left_as_own, links_into, Back};
+pub(crate) use compute::{
+    between, follow_again, fresh_effects, item_effects, left_as_own, links_into, Back,
+};
 pub(crate) use native::{graded, joined, standing};
 pub(crate) use noticed::noticed;
 
@@ -75,7 +78,7 @@ use std::{
 /// Landings a layout has that are not rendered here → their root, when it is known.
 pub type Absent = BTreeMap<String, Option<PathBuf>>;
 
-/// Skills whose `SKILL.md` cannot be read → why, and the version of the entry that is about.
+/// Skills and notes whose head cannot be read → why, and the version of the entry that is about.
 pub type Unreadable = BTreeMap<EntryKey, (String, String)>;
 
 /// What the integrator supplies.
@@ -106,7 +109,7 @@ pub trait Hooks {
     fn dropped(&self, _commit: &str) -> Result<BTreeMap<String, Stopped>> {
         Ok(BTreeMap::new())
     }
-    /// Skills left out of `landings(commit)` one by one because their `SKILL.md` cannot be read.
+    /// Entries left out of `landings(commit)` one by one because their head cannot be read.
     /// Never taken for removed: the version this machine approved stays, everything else goes on.
     fn unreadable(&self, _commit: &str) -> Result<Unreadable> {
         Ok(Unreadable::new())
@@ -226,6 +229,9 @@ pub struct Report {
     /// Landings this round left alone because nobody applied them or took them over here yet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_started: Vec<String>,
+    /// Landings this round left alone because an earlier tool writes there again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub written_back: Vec<String>,
     /// Landings that wait as a whole because one of their places cannot be read or written.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unreachable: Vec<Unreachable>,
@@ -519,6 +525,7 @@ impl Engine<'_> {
             keys: keys.iter().cloned().collect(),
         };
         self.prepare(request, Confirm::Always)
+            .map_err(|e| self.way_out(keys, e))
     }
 
     /// Undo one apply on this machine only (`sync.undo_apply`). The entries are pinned.

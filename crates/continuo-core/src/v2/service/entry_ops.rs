@@ -240,7 +240,7 @@ impl Index {
     }
 }
 
-/// Title and description of an entry, and why the head of a skill cannot be read. An entry that
+/// Title and description of an entry, and why its head cannot be read. An entry that
 /// cannot be read as text (ciphertext, a malformed header) is listed by its ID instead of failing
 /// the list.
 fn heading(
@@ -253,8 +253,12 @@ fn heading(
     let mut unreadable = None;
     let (title, description) = match (kind, storage) {
         (_, Storage::Encrypted) => (None, None),
-        (EntryKind::Note, _) => match view.note(id) {
-            Ok((meta, ..)) => (meta.title, meta.description),
+        (EntryKind::Note, _) => match view.read_note(id) {
+            Ok(Ok((meta, ..))) => (meta.title, meta.description),
+            Ok(Err((bad, _))) => {
+                unreadable = Some(bad.words());
+                (None, None)
+            }
             Err(_) => (None, None),
         },
         (EntryKind::Skill, _) => {
@@ -406,7 +410,10 @@ pub(super) fn read(ctx: &Ctx, params: &Value) -> Result<Value> {
         let metadata = format!("skills.d/{id}.toml");
         let fields: Option<Value> = match kind {
             _ if storage == Storage::Encrypted => None,
-            EntryKind::Note => Some(serde_json::to_value(view.note(id)?.0)?),
+            EntryKind::Note => match view.read_note(id)? {
+                Ok((meta, ..)) => Some(serde_json::to_value(meta)?),
+                Err(_) => None,
+            },
             EntryKind::Skill if view.contains(&metadata) => Some(view.parse(&metadata)?),
             EntryKind::Skill => None,
             _ => Some(view.parse(&file)?),
@@ -594,22 +601,27 @@ impl Landings {
 
 /// An edit after which a landing no longer resolves (conflicting load modes, a missing
 /// trigger, the root whose skills directory it shares gone) is refused: this machine could not
-/// render it. So is one after which a skill there cannot be read any more.
+/// render it. So is one after which an entry there cannot be read any more.
 fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
     let unreadable = after.ready.iter().flat_map(|now| {
         let old = before.ready.iter().find(|r| r.target.id == now.target.id);
         let new = now
             .unreadable
             .iter()
-            .filter(move |(id, _)| old.is_some_and(|old| !old.unreadable.contains_key(*id)));
-        new.map(|(id, skill)| {
-            json!({
+            .filter(move |(key, _)| old.is_some_and(|old| !old.unreadable.contains_key(*key)));
+        new.map(|((_, id), one)| {
+            let mut row = json!({
                 "target": now.target.id,
                 "code": Code::InvalidFormat.as_str(),
-                "message": skill.words(id),
-                "skill": id,
-                "line": skill.why.line,
-            })
+                "message": one.words(id),
+                "line": one.line(),
+            });
+            let kind = match one.kind() {
+                EntryKind::Skill => "skill",
+                _ => "note",
+            };
+            row[kind] = json!(id);
+            row
         })
     });
     let failed: Vec<_> = after
@@ -735,7 +747,10 @@ fn written_effects(
                 if !view.contains(&format!("notes/{id}.md")) {
                     return Ok(None);
                 }
-                let (head, body, _) = view.note(id)?;
+                // One that cannot be read is written nowhere: whatever replaces it is new.
+                let Ok((head, body, _)) = view.read_note(id)? else {
+                    return Ok(None);
+                };
                 let shown = [head.title, head.description, Some(body)];
                 Ok(Some(
                     shown.into_iter().flatten().collect::<Vec<_>>().join("\n"),
@@ -1337,7 +1352,7 @@ impl Impact<'_> {
         for key in live.keys().chain(main.keys()).collect::<BTreeSet<_>>() {
             let entry = EntryKey::new(&r.id, key.0, &key.1);
             if r.moved.contains(key)
-                || (key.0 == Slot::Skill && after.unreadable.contains_key(&key.1))
+                || after.unreadable.contains_key(key)
                 || self.ledger.held(&entry).is_some()
                 || self.ledger.pin(&entry).is_some()
             {
@@ -1408,6 +1423,7 @@ impl Impact<'_> {
             Standing::Open => None,
             Standing::GivenBack => Some(Reason::GivenBack),
             Standing::NotStarted => Some(Reason::NotStarted),
+            Standing::WrittenBack => Some(Reason::WrittenBack),
             Standing::Lost => Some(Reason::TakeoverLost),
         };
         let files = match &r.after {
@@ -1564,6 +1580,7 @@ impl Impact<'_> {
         let resolved = Resolved {
             unreadable: after.unreadable.clone(),
             kept: BTreeMap::new(),
+            first: false,
             instance: after.instance.clone(),
             target,
         };

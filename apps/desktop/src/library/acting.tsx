@@ -349,9 +349,11 @@ export function Receipt({
               <span>
                 {preview?.unresolved?.length
                   ? `有 ${preview.unresolved.length} 个落点暂时算不出影响，其他落点不用更新。`
-                  : written.apply?.not_started?.length
-                    ? "还没有写进过的 agent，应用或接管以后才会自动更新。"
-                    : "这台电脑上没有落点因为这次改动要更新。"}
+                  : written.apply?.written_back?.length
+                    ? "旧工具又写了 agent 的文件，先不自动写。怎么处理写在本机应用页最上面。"
+                    : written.apply?.not_started?.length
+                      ? "还没有写进过的 agent，应用或接管以后才会自动更新。"
+                      : "这台电脑上没有落点因为这次改动要更新。"}
               </span>
             </li>
           )}

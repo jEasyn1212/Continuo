@@ -6,7 +6,7 @@ use crate::v2::{
     adapter::planner::retire::Region,
     contract::{EntryKind, FieldRule, LocalPaths, Ownership, Plan, Receipt},
 };
-use found::{longer, numbers, Apart, Rest};
+use found::{longer, numbers, vague, Apart, Rest};
 use known::{member, Known, Library};
 use std::cell::OnceCell;
 
@@ -919,8 +919,10 @@ pub(super) fn remains(path: &Path, server: &str, rest: &Rest) -> crate::Error {
 fn copies(rest: &Rest) -> String {
     let theirs: BTreeSet<usize> = rest.longer.values().flatten().copied().collect();
     let extra = rest.lines.iter().copied().filter(|l| !theirs.contains(l));
-    let extra: BTreeSet<usize> = extra.collect();
+    let (unclear, extra): (BTreeSet<usize>, BTreeSet<usize>) =
+        extra.partition(|line| rest.vague.contains(line));
     let mut said = longer(&rest.longer);
+    said.extend(vague(&unclear));
     if !extra.is_empty() {
         said.push(format!(
             "第 {} 行另有一份同样的内容，打开这个文件，把那一份删掉",

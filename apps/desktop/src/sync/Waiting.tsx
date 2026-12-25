@@ -24,6 +24,7 @@ import {
   useNames,
   useShell,
   useTitle,
+  Versions,
   visible,
   waitsForAgent,
   type Sorted,
@@ -797,7 +798,9 @@ const leaves = (h: Held) => h.candidate === null && isLayout(h);
 /** What accepting does to the files here, in one sentence or two. */
 function outcome(item: Held): string {
   if (isUnreadable(item))
-    return "只有它先停着。agent 里现有的那份不动，也不会删。";
+    return item.base === null
+      ? "只有它先停着，还没有写进 agent。其他内容照常。"
+      : "只有它先停着。agent 里现有的那份不动，也不会删。";
   const stays = !!item.kept_packages?.length;
   if (isMove(item))
     return [
@@ -899,7 +902,7 @@ function HeldCard({
               : outcome(item)}
         </strong>
       </p>
-      {!waits && others.length > 0 && (
+      {!waits && !unreadable && others.length > 0 && (
         <div className="inset">
           <strong>接受这一项，会一起接受另外 {others.length} 项</strong>
           <ul className="sync-items">
@@ -937,6 +940,14 @@ function HeldCard({
           )}
         </ul>
         {barred && <p>{GOES_ON}</p>}
+        {unreadable && (
+          <Versions
+            kind={item.key.slot === "skill" ? "skill" : "note"}
+            id={item.key.id}
+            broken={item.broken}
+            kept={item.kept}
+          />
+        )}
       </div>
       {!barred && !unreadable && item.effects.length > 0 && (
         <details open={isStuck(item)}>

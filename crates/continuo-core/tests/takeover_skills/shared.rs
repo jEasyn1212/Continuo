@@ -100,12 +100,12 @@ impl Device {
         self.write("set", set, json!({ "fields": fields }));
     }
 
-    fn held(&self) -> Vec<Value> {
+    pub(crate) fn held(&self) -> Vec<Value> {
         let held = self.call("sync.held", json!({})).unwrap()["held"].clone();
         held.as_array().unwrap().clone()
     }
 
-    fn accept_all(&self) {
+    pub(crate) fn accept_all(&self) {
         while let Some(first) = self.held().first() {
             let left = self.held().len();
             let params = json!({"item":first["item"],"decision":"accept"});

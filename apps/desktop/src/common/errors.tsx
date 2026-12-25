@@ -285,6 +285,10 @@ const CLOSED: Record<string, [title: string, next: string]> = {
     "还没有写进这个 agent，没有写任何文件",
     "先在本机应用页应用这个落点，或者接管，以后才会自动更新。",
   ],
+  written_back: [
+    "旧工具又写了这个落点的文件，免得来回覆盖，没有写任何文件",
+    "停掉旧工具，删掉它写的内容，再同步一次就继续。是哪个工具、怎么停，写在本机应用页最上面；也可以在那里自己点「写入到这个 agent」。",
+  ],
   takeover_lost: [
     "这台电脑的接管记录不见了，先不写任何落点",
     "分不清哪些落点你已经退回。从备份放回状态目录里的 takeover/state.json，或者到本机应用页重新接管。",
@@ -662,8 +666,18 @@ export function describeError(
       next: "到同步页的「等你处理」里，先决定还在等的改动；选过不要的代码，要点「重新决定」再接受。然后再试一次。",
       detail: detailOf(code, message, details),
     };
-  // Only the commit is named: a sync or an import stopped between it and the library folder.
-  if (code === "blocked" && Object.keys(details).join() === "commit")
+  // The library went on and its folder here did not: a sync or an import stopped in between. The
+  // service names the place where it can.
+  if (code === "blocked" && details.reason === "behind" && details.cause)
+    return {
+      title: "知识库的新内容还没写到这台电脑上，没有做任何改动",
+      next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
+  if (
+    code === "blocked" &&
+    (details.reason === "behind" || Object.keys(details).join() === "commit")
+  )
     return {
       title: "上一次同步或导入还没有做完，没有做任何改动",
       next: "到「同步」页点「立即同步」，会接着做完。上次停在导入的话，照原来的选择再导入一次。",

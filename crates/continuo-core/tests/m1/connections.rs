@@ -1,6 +1,6 @@
 //! G11: a credential goes to the address or the program it was released to, and nowhere else.
 use crate::{
-    lab::{for_three, git, Machine, Pair, THREE, TOKEN},
+    lab::{chmod, for_three, git, Machine, Pair, THREE, TOKEN},
     record::{Case, Node, Tree},
 };
 use continuo_core::v2::contract::{Caller, Policy};
@@ -104,7 +104,10 @@ fn released(case: &mut Case) -> Pair {
     for id in ["paper-token", "press-token"] {
         a.ok("secret.set", json!({"id": id}));
     }
+    a.asked();
     a.ok("secret.publish", json!({}));
+    let said = a.asked()[0].text().body.join("\n");
+    assert!(!said.contains("重新放行"), "nothing was released: {said}");
     a.write("mcp", "press", None, PRESS);
     a.ok(
         "library.write",
@@ -136,6 +139,15 @@ fn released(case: &mut Case) -> Pair {
     pair
 }
 
+/// `m` follows `layout` from now on: what the person was asked.
+fn follow(m: &Machine, layout: &str) -> String {
+    let switch = m.ok("layout.preview_switch", json!({"layout": layout}));
+    m.asked();
+    let chosen = json!({"layout": layout, "plan": switch["digest"]});
+    m.ok("layout.select", chosen);
+    m.asked().pop().unwrap().text().body.join("\n")
+}
+
 /// The three landings are the same in another layout, but a credential was released to them
 /// where they were: nothing is taken out or asked in the background, words still arrive, and
 /// each is released again.
@@ -151,10 +163,7 @@ fn another_layout_leaves_the_credentials_and_asks_for_each_again() {
     pair.by_hand(&[("layouts/travel.toml", &layout)]);
     a.ok("sync.run", json!({}));
     let before = a.agents();
-    let switch = a.ok("layout.preview_switch", json!({"layout": "travel"}));
-    let chosen = json!({"layout": "travel", "plan": switch["digest"]});
-    a.ok("layout.select", chosen);
-    let said = a.asked().pop().unwrap().text().body.join("\n");
+    let said = follow(a, "travel");
     let again = "切换以后有 6 处密钥要重新放行：gate、press。在那之前，agent 文件里原来的密钥还在";
     assert!(said.contains(again), "{said}");
     a.alone();
@@ -171,6 +180,21 @@ fn another_layout_leaves_the_credentials_and_asks_for_each_again() {
         let step = row["manual_steps"][0].as_str().unwrap();
         assert!(step.contains("换了布局") && step.contains("还在"), "{row}");
     }
+
+    // Back at once: what was released there counts again, and the question says so.
+    let said = follow(a, "default");
+    let counts = "以前给布局「default」放行过的 6 处密钥会重新算数，不用再放行：gate、press";
+    assert!(said.contains(counts), "{said}");
+    assert!(!said.contains("要重新放行"), "{said}");
+    for entry in ["gate", "press"] {
+        case.fact(
+            &format!("{entry}: back in the first layout"),
+            json!(vec!["granted"; 3]),
+            json!(uses(a, entry)),
+        );
+    }
+    let said = follow(a, "travel");
+    assert!(said.contains(again), "{said}");
 
     b.write("note", "rules", None, "Label every drawer.\n");
     b.ok("sync.run", json!({}));
@@ -201,6 +225,18 @@ fn another_layout_leaves_the_credentials_and_asks_for_each_again() {
         json!(["granted", "lapsed", "lapsed"]),
         json!(uses(a, "gate")),
     );
+
+    // That release took the place of those for the layout before.
+    let said = follow(a, "default");
+    let again = "切换以后有 1 处密钥要重新放行：gate。";
+    assert!(said.contains(again) && !said.contains("重新算数"), "{said}");
+    for entry in ["gate", "press"] {
+        case.fact(
+            &format!("{entry}: back in the first layout after a release"),
+            json!(vec!["lapsed"; 3]),
+            json!(uses(a, entry)),
+        );
+    }
 }
 
 #[test]
@@ -281,4 +317,221 @@ fn a_changed_address_or_program_gets_no_credential_until_it_is_released_again() 
         }
         case.tree(&format!("{what}: released again"), &after, &native(a));
     }
+}
+
+/// The remote takes the next push, and nobody hears of it: the connection is gone until
+/// `back_online`.
+fn cut_after_the_push(pair: &Pair) {
+    let hooks = pair.remote.join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("reference-transaction");
+    let (here, away) = (pair.remote.display(), pair.remote.with_extension("away"));
+    let text = format!(
+        "#!/bin/sh\ncat >/dev/null\n[ \"$1\" = committed ] || exit 0\n\
+         mv \"{here}\" \"{}\" && kill -9 $PPID\n",
+        away.display()
+    );
+    fs::write(&hook, text).unwrap();
+    chmod(&hook, 0o755);
+}
+
+fn back_online(pair: &Pair) {
+    fs::rename(pair.remote.with_extension("away"), &pair.remote).unwrap();
+    fs::remove_file(pair.remote.join("hooks/reference-transaction")).unwrap();
+}
+
+/// A release is for one version of a secret. Whether its successor is known to be published at
+/// once or a round finds out later, the same releases end, and the same is said about them.
+#[test]
+fn a_secret_published_without_an_answer_ends_the_same_releases_later() {
+    let mut case = Case::new("G11-unanswered");
+    let pair = released(&mut case);
+    let a = &pair.a;
+    let told = |entry: &str| {
+        let uses = a.ok("secret.list", json!({}))["uses"].clone();
+        let uses = uses.as_array().unwrap().iter();
+        let steps = uses.filter(|u| u["entry"] == entry);
+        steps
+            .map(|u| u["manual_steps"].to_string().replace(entry, "<entry>"))
+            .collect::<Vec<_>>()
+    };
+    // What the confirmation says has to be released again.
+    let ends = |entry: &str| {
+        let at = THREE.join("、");
+        format!("发布以后有 3 处密钥要重新放行：{entry}（{at}）。在那之前，agent 用的还是文件里现在的值")
+    };
+    let before = a.agents();
+
+    a.ok("secret.set", json!({"id": "press-token"}));
+    a.asked();
+    a.ok("secret.publish", json!({}));
+    let said = a.asked()[0].text().body;
+    assert!(said.contains(&ends("press")), "{said:?}");
+    a.alone();
+    case.fact(
+        "published at once: its releases ended",
+        json!(vec!["lapsed"; 3]),
+        json!(uses(a, "press")),
+    );
+    let at_once = told("press");
+    for step in &at_once {
+        assert!(step.contains("还在里面"), "{step}");
+    }
+    case.fact(
+        "published at once: those of the other secret did not",
+        json!(vec!["granted"; 3]),
+        json!(uses(a, "gate")),
+    );
+
+    a.ok("secret.set", json!({"id": "paper-token"}));
+    cut_after_the_push(&pair);
+    a.asked();
+    let error = a.call("secret.publish", json!({})).unwrap_err();
+    let said = a.asked()[0].text().body;
+    assert!(said.contains(&ends("gate")), "{said:?}");
+    case.fact(
+        "no answer",
+        json!("unknown"),
+        error.details.unwrap()["publication"].clone(),
+    );
+    a.unattended().unwrap_err();
+    back_online(&pair);
+    a.asked();
+    let round = a.alone();
+    case.fact(
+        "the next round finds out",
+        json!({"operation": "secret.publish", "publication": "published"}),
+        json!({
+            "operation": round["settled"]["operation"],
+            "publication": round["settled"]["publication"],
+        }),
+    );
+    case.fact(
+        "found out later: its releases ended",
+        json!(vec!["lapsed"; 3]),
+        json!(uses(a, "gate")),
+    );
+    assert_eq!(told("gate"), at_once);
+    case.tree("nothing was taken out or written", &before, &a.agents());
+    assert_eq!(a.asked().len(), 0);
+
+    for (id, entry) in [("press-token", "press"), ("paper-token", "gate")] {
+        a.ok("secret.grant", json!({"id": id, "target": THREE[0]}));
+        case.fact(
+            &format!("{entry}: released again"),
+            json!(["granted", "lapsed", "lapsed"]),
+            json!(uses(a, entry)),
+        );
+    }
+}
+
+/// (connection, landing) of every release that counts.
+fn counting(m: &Machine) -> Vec<[String; 2]> {
+    let uses = m.ok("secret.list", json!({}))["uses"].clone();
+    let uses = uses.as_array().unwrap().iter();
+    let mut out: Vec<_> = uses
+        .filter(|u| u["status"] == "granted")
+        .map(|u| ["entry", "target"].map(|k| u[k].as_str().unwrap().to_owned()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Releases are given by the list of devices this one trusts. Whatever puts another list in
+/// its place says which of them have to be given again, and those are the ones that end.
+#[test]
+fn another_list_of_devices_ends_every_release_and_says_so() {
+    let mut case = Case::new("G11-devices");
+    let pair = released(&mut case);
+    let (a, b) = (&pair.a, &pair.b);
+    let files = a.agents();
+    let release = || {
+        for (id, target) in [("paper-token", THREE[0]), ("press-token", THREE[1])] {
+            a.ok("secret.grant", json!({"id": id, "target": target}));
+        }
+        a.asked();
+        counting(a)
+    };
+    let mut ends = |method: &str, params: Value, counted: &[[String; 2]]| {
+        a.asked();
+        a.ok(method, params);
+        let said = a.asked()[0].text().body;
+        let said: Vec<_> = said
+            .iter()
+            .filter(|line| line.contains("重新放行"))
+            .collect();
+        let at = |entry: &str| {
+            let at = counted.iter().filter(|c| c[0] == entry);
+            format!(
+                "{entry}（{}）",
+                Vec::from_iter(at.map(|c| c[1].as_str())).join("、")
+            )
+        };
+        let line = format!(
+            "做完以后有 {} 处密钥要重新放行：{}、{}。在那之前，agent 用的还是文件里现在的值",
+            counted.len(),
+            at("gate"),
+            at("press")
+        );
+        case.fact(&format!("{method}: said"), json!([line]), json!(said));
+        a.alone();
+        case.fact(
+            &format!("{method}: what counts"),
+            json!([]),
+            json!(counting(a)),
+        );
+        case.tree(&format!("{method}: the files"), &files, &a.agents());
+    };
+
+    let six = counting(a);
+    assert_eq!(six.len(), 6);
+    let c = pair.another("third");
+    c.ok("device.setup", json!({"backend": "file"}));
+    c.ok("device.request", json!({}));
+    a.ok("sync.run", json!({}));
+    ends("device.approve", json!({"device": "third"}), &six);
+    ends("device.revoke", json!({"device": "third"}), &release());
+    ends("recovery.create", json!({}), &release());
+
+    // The other machine makes a new list, and this one is asked whether it trusts that.
+    let two = release();
+    let generation = |m: &Machine| {
+        let error = m.call("sync.run", json!({})).unwrap_err();
+        json!({"generation": error.details.unwrap()["generation"]})
+    };
+    b.ok("device.confirm_recipient", generation(b));
+    b.ok("sync.run", json!({}));
+    b.ok("recovery.create", json!({}));
+    ends("device.confirm_recipient", generation(a), &two);
+}
+
+/// A secret that a connection still asks for is not removed, which is said before anybody is
+/// asked anything.
+#[test]
+fn a_secret_a_connection_asks_for_cannot_be_removed() {
+    let mut case = Case::new("G11-forget");
+    let pair = released(&mut case);
+    let a = &pair.a;
+    let forget = || a.call("secret.forget", json!({"id": "press-token"}));
+    let counted = counting(a);
+    a.asked();
+    let error = case.refused("press asks for it", "blocked", forget());
+    assert!(
+        error.message.contains("「press-token」：press。"),
+        "{error}"
+    );
+    assert_eq!(error.details.unwrap()["connections"], json!(["press"]));
+    assert_eq!(a.asked().len(), 0);
+    case.fact("nothing ended", json!(counted), json!(counting(a)));
+
+    let press = a.ok("library.read", json!({"kind": "mcp", "id": "press"}));
+    a.ok(
+        "library.delete",
+        json!({"kind": "mcp", "id": "press", "expected": press["version"]}),
+    );
+    a.accept();
+    a.ok("sync.run", json!({}));
+    forget().unwrap();
+    let left = a.ok("secret.list", json!({}))["published"].clone();
+    case.fact("nobody asks for it: removed", json!(["paper-token"]), left);
 }

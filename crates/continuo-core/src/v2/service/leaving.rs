@@ -501,6 +501,8 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
         if source.is_some_and(follows) {
             continue;
         }
+        // Something else is where its directory was, or nobody may look into it.
+        let instead = path.parent().and_then(|dir| host.root_obstacle(dir));
         let (reason, next) = match (link, leads) {
             (Some(link), _) => (
                 format!("{} 现在是一个链接，Continuo 不顺着它改里面的东西", shown(&link)),
@@ -512,7 +514,10 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
             ),
             (None, None) => (
                 "它现在读不到，没法判断指向哪里".to_owned(),
-                "先让它能正常读取，或者删掉它".to_owned(),
+                match instead {
+                    Some(o) => host.words(&o),
+                    None => "先让它能正常读取，或者删掉它".to_owned(),
+                },
             ),
             (None, Some(_)) => (
                 "它没有落点在用，Continuo 这次也没能替它换成固定副本：它被改过，或者那里的 agent 现在没法判断"
@@ -560,6 +565,8 @@ pub(super) struct Release {
     pub effects: Effects,
     pub summary: Vec<String>,
     pub changes: Changeset,
+    /// The connections among it that a secret was released for.
+    pub released: BTreeSet<String>,
 }
 
 /// `None` when `params` name nothing of the kind: a region, everything below a path, or
@@ -631,6 +638,7 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
     )];
     let released = grants::Released::new(&ledger, &host, env.paths(), Some(env));
     let mut secrets = Vec::new();
+    let mut entries = BTreeSet::new();
     for (path, of) in picked.keys() {
         effects.push(
             EffectKind::LayoutChange,
@@ -652,9 +660,16 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
                     false => format!("（{}）", ids.join("、")),
                 }
             ));
+            entries.insert(entry);
         }
     }
     summary.extend(secrets.iter().cloned());
+    if !entries.is_empty() {
+        summary.push(format!(
+            "以后不能直接退回这一次：要等文件又看得到，先收回连接{}的放行，再退回",
+            quoted(&entries)
+        ));
+    }
     let reasons: BTreeSet<&Unseen> = picked.values().collect();
     summary.extend(reasons.iter().map(|why| why.why()));
     summary.push("落点以后换回来，也不会再写这些地方".to_owned());
@@ -673,7 +688,14 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
         effects: effects.dedup(),
         summary,
         changes,
+        released: entries,
     }))
+}
+
+/// Connections in one sentence.
+pub(super) fn quoted(entries: &BTreeSet<String>) -> String {
+    let all: Vec<String> = entries.iter().map(|entry| format!("「{entry}」")).collect();
+    all.join("、")
 }
 
 /// What was written at `path`, in the words of the person who may still have it there.

@@ -147,10 +147,10 @@ impl Library {
         Ok(change(path, before, meta.canonical_toml()?))
     }
 
-    /// Whole-tree format-1 validation (`format_v1::validate`).
+    /// Whole-tree format-1 validation (`format_v1::validate_found`).
     pub fn validate(&self) -> Result<()> {
         self.check_identity()?;
-        format_v1::validate(&self.root, None)?;
+        format_v1::validate_found(&self.root, None)?;
         Ok(())
     }
 
@@ -361,6 +361,10 @@ impl Library {
     }
 }
 
+/// Metadata, body and version of a note; or what is wrong with its head, and the version.
+pub(crate) type ReadNote =
+    std::result::Result<(format_v1::Note, String, String), (format_v1::BadNote, String)>;
+
 impl Reviewed<'_> {
     pub fn library(&self) -> &Library {
         self.library
@@ -528,6 +532,12 @@ impl Reviewed<'_> {
     }
 
     pub fn note(&self, id: &str) -> Result<(format_v1::Note, String, String)> {
+        self.read_note(id)?.map_err(|(bad, _)| bad.error(id))
+    }
+
+    /// [`note`](Self::note), or why the head of a plain one cannot be read, and its version.
+    /// Text that looks like a credential is refused first, whatever its head is like.
+    pub(crate) fn read_note(&self, id: &str) -> Result<ReadNote> {
         check_id(id)?;
         let path = format!("notes/{id}.md");
         let sealed = format!("{path}.age");
@@ -543,11 +553,14 @@ impl Reviewed<'_> {
                 out.message = format!("{}（{sealed}，加密的）", e.message);
                 out
             })?;
-            return Ok((meta, body.to_owned(), sha256_hex(text.as_bytes())));
+            return Ok(Ok((meta, body.to_owned(), sha256_hex(text.as_bytes()))));
         }
         let text = self.text(&path)?;
-        let (meta, body) = format_v1::split_note(id, &text)?;
-        Ok((meta, body.to_owned(), self.entries[&path].sha256.clone()))
+        let version = self.entries[&path].sha256.clone();
+        Ok(match format_v1::read_note(id, &text) {
+            Ok((meta, body)) => Ok((meta, body.to_owned(), version)),
+            Err(bad) => Err((bad, version)),
+        })
     }
 
     /// Local-only secrets have a virtual record; never read a keychain value.
