@@ -741,6 +741,8 @@ sequenceDiagram
 - **同一个密钥里，空格一处写成 `%20`、一处写成 `+`，找不出来**（§12.32）：密钥自己要有两个以上的空格，又被人写进地址、两种写法混着用，才会碰到。只用其中一种的找得到。
 - **共用技能目录只看权限位**（§12.34）：真实目录用访问控制列表（ACL）放开给别人写，或上层的 `~/.claude` 是 0777，仍然会认。
 - **停用真实目录那个落点，共用它的另一个也停**（§12.34）：停用的落点不写，那个目录就没有落点在写。启用后恢复。
+- **有一种一处写不了会拖住整台电脑**：目录或文件用访问控制列表（ACL）禁止删除时，事先看不出来。写到那里失败以后，连自己的临时文件也删不掉，这次写入就停在中间（`journal_pending`），别的落点也不更新。文件都没变，报错和 `sync.status` 的 `last_error` 说得出是哪个文件；权限改好以后，下一轮自己收好、补齐。只读的目录、锁定的文件、硬链接都只停那一处（§12.42）。
+- **换到目录是软链的布局，刚换完没有提示**：要等来了新内容，才说这个目录是一个链接、不顺着它读写。不会写错地方，只是说得晚。
 - **退回和回滚不还原修改时间**：内容、权限和链接文字都还原，重写过的文件和目录的修改时间、文件号是新的。
 
 ## 10. B1 格式与组合
@@ -1740,7 +1742,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `meanwhile` | 中间变过，又变了回来 |
 
 - `again` 还有 `new_value`：`true` 是密钥换了新值，`false` 是和文件里的一样，`null` 是说不准（这次没有解开，或者解不开）。列表不专门为它解密：找手写的值时已经解开了才比，确认框里一定是比过的。
-- `alone` 另有 `reason`：`by_hand`（文件里是手写的新值）、`no_record`（记录是旧版本写的，或者丢过，说不出哪里变了；单独放行一次以后就有了）、`device`（这台机器的钥匙、设备名或远端换过）、`connection`（命令、地址或别的设置不一样）、`program`（程序或脚本换过）、`reader`（有落点从没放行过，或者放行以后多了经自己的链接也读得到这个文件的 agent）、`not_there`（文件里不是上次放行写的那一份）、`not_now`（现在还放行不了，例如共用的落点要的不一样）。
+- `alone` 另有 `reason`：`by_hand`（文件里是手写的新值）、`no_record`（记录是旧版本写的，或者丢过，说不出哪里变了；单独放行一次以后就有了）、`device`（这台机器的钥匙、设备名或远端换过）、`connection`（命令、地址或别的设置不一样）、`program`（程序或脚本换过）、`written_back`（旧工具又写了这个文件，§12.16）、`reader`（有落点从没放行过，或者放行以后多了经自己的链接也读得到这个文件的 agent）、`not_there`（文件里不是上次放行写的那一份）、`not_now`（现在还放行不了，例如共用的落点要的不一样）。
 
 **`secret.grant_again`**（一起重新放行）：参数 `{items?: [{target, entry}]}`，不传就是 `again` 里的全部，人去掉几条时传留下的那些，`target` 可以是 `with` 里的。需要机主验证，和 `secret.grant` 同一档，整批只验证一次；MCP、网页、后台和批处理只得到 `needs_local_confirmation`。
 
@@ -1802,8 +1804,8 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - **同一处改动连续两次没写成**：之后只有人在 App 的「同步」页点「立即同步」，或在终端运行 `continuo sync`，才再试一次。后台、网页、MCP 和没有终端的命令行不再试，照样取回、合并和推送。每次再试都先把上次没写完的收好；人可以一直试，不设总次数。再试还是没写成，`apply.error` 也是下面这个错误，次数加一。
   - 错误是 `blocked`，`details` 为 `{reason: "failed_before", count, path?, cause?, next}`。`path` 是停在哪个文件（`~/` 开头），`cause: {code, message}` 是那次写入报的错；没有 `cause` 说明是写到一半程序被关掉了。
   - `sync.run` 的 `apply.error`、`sync.status` 的 `failure.error`、还有因此停下的 `local.status`、`local.plan`、`local.apply`，返回的是同一个错误，都指向「立即同步」。
-  - 又有新的改动时按新的一次算，重新从零计数。只是某个落点的一处写不了时不算在内：那个落点停下，别的照常写（§12.42）。
-  - 用例 `m1::killed::what_failed_twice_is_only_tried_again_for_the_person`、`a_switch_cut_short_never_shows_an_agent_what_waits`。
+  - 「同一处」是停在的那个文件，加上要写给它的内容。只有它写成了，或者一整轮里已经没有它了，才不再算。别的操作成功（例如 MCP 撤回另一条）、别的内容又来了新的，都不重新计数；要写给这个文件的内容变了，才从头算。只是某个落点的一处写不了时不算在内：那个落点停下，别的照常写（§12.42）。
+  - 用例 `m1::killed::what_failed_twice_is_only_tried_again_for_the_person`、`what_works_meanwhile_does_not_start_the_count_again`、`a_switch_cut_short_never_shows_an_agent_what_waits`。
 - **退回后留下的空目录**：`out/held` 里只剩目录、一个文件都没有的副本按「没有」处理，下次重新写入。以前会当成有人改过副本，`local.apply` 和同步轮次从此一直返回 `external_change`。少了部分文件、内容不同或多出东西的，照旧拒绝。访达留下的 `.DS_Store`（普通文件，和 §12.21 同一个判断 `swap::litter`）在副本目录里不算东西：只剩它时按空目录处理，和副本文件放在一起时也不算改过；同名的软链或目录照旧算。
   - 副本被改过（`external_change`）或读不了（`io_error`，如没有读权限）时，报错里写明是哪个文件或目录，`details.path` 也有。子目录被换成文件，点名的是那个子目录。
   - 用例 `codex_landings::halfway::a_copy_that_was_taken_back_is_written_again`、`effective::held` 的 `what_is_wrong_with_a_copy_is_named`。
@@ -1903,7 +1905,13 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 - 一条报警对应「批次 + 路径 + 标记」，只记一次，`detected_at` 和 `observed_digest` 是第一次发现时的。标记没了，报警和它引起的暂停随之解除。以前版本重复追加的记录，下次同步时合并。
 - `local.status` 只看不记；写进 `state.json` 的只有 `sync.run`。以前每读一次状态就追加一批，已改。
-- `paused_targets` 只是提示：C4 轮次和 `local.apply` 目前都不读它。应用不会覆盖被旧工具改过的受管内容，靠的是「手改阻断」，不是这个名单。
+- 报警在的时候，`paused_targets` 里的落点先不自动写，和已退回的一样（§12.38 的「被旧工具写回」）：后台同步、保存以后的自动应用、`sync.decide`、`sync.undo_apply`、`local.rollback`、`secret.grant` 都不写它，返回里 `details.reason` 是 `written_back`；`secret.grant_again` 也不带它，排在 `alone` 里；`sync.run.apply.written_back` 列出这一轮跳过的（`library.*`、`layout.select` 返回的 `apply` 一样），改动预览里它的 `reasons` 是 `written_back`。别的落点照常。
+- 几个落点共用一个文件或技能目录时，其中一个的有报警，读那里的都停，后来才接进来的也算。一个落点停就是整个停，不只停那一个文件（和 §12.42 一个规矩）。停着时知识库照常前进，它的技能链接先改指内容一样的固定副本，agent 读到的不变。
+- 每条报警多了 `tool` 和 `stop`：是哪个旧工具写的（`me sync`、`link-rules`、`link-skills`），怎么停掉它。`sync.status.paused` 也写明停的是哪些落点、哪个工具、怎么恢复。
+- 人自己可以写：`local.apply`、`local.reclaim`（把旧工具改坏的那一处还原或收回）、再接管一次、整批退回。`local.apply` 的影响里多一条 `layout_change`，写明是哪个旧工具、怎么停，所以一律要在本机确认，MCP 和后台只能得到 `needs_local_confirmation`。旧工具写的内容还在时，应用完仍然算停着。
+- 怎么恢复：停掉旧工具，删掉它写的内容。每次要写之前都现查，所以下一次同步或保存就接着写，不用另外点。停着期间攒下的改动照常分档，该问的还是要问。
+- 只看当前这批接管动过的位置。退回以后，或者从来没有接管过的，不看。
+- Continuo 自己写进去、之后没人动过的不算：说明文件里它那一段，复制安装的技能文件，配置里它写的那条连接。知识库的笔记或技能里本来就可以有旧标记。那一段以外的照样认；那一段被改过，也当作可能是旧工具改的，一起看。人自己改了那一段、里面又正好有旧标记时也会停，把那一处还原或收回就恢复。
 
 **冻结时的布局**
 
@@ -2347,7 +2355,10 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
   - `apply.error`：布局已经换好，只是还没算出要撤什么。页面写「已切换，要移除的内容还没算出来」，不要报成切换失败；下次 `sync.run` 会列出来。
 - 新旧布局里编号不同、目录相同的落点算接手：原地改写，不会先删再装。`sync.decide` 把两边放在一次确认里；直接对新落点 `local.apply` 也可以，`manual_steps` 写明接手了谁。新布局不要的部分一并移除。
 - **两个布局里都有的落点算同一个**：编号、agent、配置目录的真实路径、profile、人格和装法都一样，只是由另一个布局列出来，就接着原来的往下走。换布局时确认过一次，之后来的纯文字照常自动写，别的照常分级；已退回、没开始的状态也跟着它走。以前的生效清单里记着布局编号，升级后照样认得出，不会重问，也不会变成没开始。
-- 密钥放行仍然只对放行时的那个布局有效。`layout.select` 的确认框先写明有几处要重新放行；换完以后 `secret.list` 对这些连接写 `lapsed`。在重新放行之前，agent 文件里已经写好的密钥不动，后台不会拿走。
+- 密钥放行仍然只对放行时的那个布局有效。`layout.select` 的确认框先写明有几处要重新放行；换完以后 `secret.list` 对这些连接写 `lapsed`。在重新放行之前，agent 文件里已经写好的密钥不动，后台不会拿走。接着又换回来，以前给原来那个布局放行、之后没有失效的会重新算数，确认框也写明：「以前给布局「default」放行过的 6 处密钥会重新算数，不用再放行：gate、press」。换过去以后在那边又放行过一次的，原来那些就不再算了。
+- 密钥发布了新值，用到它的连接也要重新放行；同一条连接的几个密钥里换了一个，整条都要。别的密钥的放行不受影响。`secret.publish` 的确认框写明有几处、是哪些连接和落点，例如「发布以后有 3 处密钥要重新放行：press（claude-code、codex、hermes）。在那之前，agent 用的还是文件里现在的值」；没有放行过的，或者现在说不准的（`secret.list` 里是 `unknown`），不写这一行。说的和发布以后真正失效的用同一个判断（`grants::released_when`）。推上去了却没收到回音、下一轮才核对出来的，失效的也是这几处。
+- 放行绑着这台电脑信任的设备名单，名单一换，所有放行都要重来。`device.approve`、`device.revoke`、`recovery.create`、`device.confirm_recipient` 的确认框同样多一行：「做完以后有 6 处密钥要重新放行：gate（…）、press（…）。在那之前，agent 用的还是文件里现在的值」。
+- 还有连接要用的密钥移除不了。`secret.forget` 在问人之前就返回 `blocked`，消息写明是哪些连接，`details.connections` 是它们的 ID；先从连接里去掉它，或者删掉连接，再移除。
 - 同一个编号换了目录（换布局，或改了本机的目录映射）：条目内容没变也会整个落点进 `sync.held`，原因是 `layout`，效果里有一条 `layout_change`。接受后新目录写入、旧目录撤除，是一次确认；撤销时回到旧目录。
 - 旧目录直接改名成新目录的（包括只改大小写、原处留一个指过去的软链）：新目录里有 Continuo 以前写的内容，但这台电脑没有在那里写过的记录，不自动当成同一个目录。`sync.decide`、`local.apply`、`local.takeover_preview` 照旧停下（只改大小写的，同步那一轮就停下，看 `sync.status` 的 `last_error`），报错写明旧目录是哪个（现在不在，或者和新的是同一处）、新目录是哪个，`details` 是 `{reason: "no_record", path, locator, old_home, new_home}`。办法是把目录和布局都改回原来的名字：没有东西要重写；布局动过，放行过的密钥还在文件里，要重新放行一次。
 - 新布局里占着同一个目录的落点还没准备好时，`sync.decide` 返回 `blocked`，`details` 有 `target`、`waits_for`、`next`，文件不动。
@@ -3371,13 +3382,14 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 
 「现在能不能写这个落点」只有一个答案：`effective::standing::Standing::of`。状态的每次变化都在 `effective/standing.rs`（退回在 `takeover::store::give_back`），别处只调用。
 
-**四种状态**
+**五种状态**
 
 | 状态 | 是什么 | 记在哪里 |
 |---|---|---|
 | 没开始 | 这台电脑上没有人应用或接管过它 | 生效清单的 `started` 里没有它 |
 | 已开始 | 人应用或接管成功过，以后按应用规则自动更新 | `started` 有它 |
 | 已退回 | 整批退回时还给了人，之后没有再应用 | 接管状态的 `given_back` 有它，并且生效清单的 `resumed` 没说这次退回已经结束 |
+| 被旧工具写回 | 接管过的文件里又出现了旧工具的标记（§12.16「旧工具写回的报警」） | 接管状态的 `paused_targets`；标记没了就回到已开始 |
 | 记录不见 | 接管过的痕迹还在（清单、回执、备份任一处），`state/takeover/state.json` 却没有了 | 不记，每次现查；全机一起停 |
 
 「等决定」（`held`）和「保持不变」（`pins`）是条目的状态，只有已开始的落点才有。要写的位置上有 agent 自己的内容时，那一条也在这两个状态里：先等决定，人选了不要就是保持不变（§12.40）。文件归谁（`Ownership`）从写入回执算出来，不参与判断能不能写。
@@ -3403,7 +3415,8 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 - 已开始、没开始、已退回的变化都和文件在同一次写入事务里，失败、中断、回滚都一起回去。唯一的例外是退回：`given_back` 早于写第一个文件存盘（§12.29）。
 - 记录不见时一个落点都不写，同步照常取回、推送，`sync.run.apply.takeover_lost` 和 `local.status.takeover.lost` 为真。两条出路：从备份放回这个文件；或者重新接管，不在这一批里的落点按已退回处理。
 - 接管写的那条应用记录不能单独撤回：接管还动过记录里没有的内容（去掉的原文、换掉的目录），只撤条目会两边都没有。`sync.undo_apply` 返回 `blocked`、`details.reason = "takeover_record"`，`sync.held.records` 的那一行带 `batch`，要用 `local.takeover_revert` 整批退回。
-- 拒绝写入时 `details.reason` 是 `given_back`、`not_started` 或 `takeover_lost`。
+- 被旧工具写回的，操作以后的变化和已开始的一样，只是除了 `local.apply`、`local.reclaim`、接管、整批退回，别的都拒绝或跳过它。
+- 拒绝写入时 `details.reason` 是 `given_back`、`not_started`、`written_back` 或 `takeover_lost`。
 - 回滚看的是那次应用涉及的每个落点，不看有没有文件要改：有一个不是已开始，就拒绝，`local.receipts` 也不列它。`local.receipts`、`local.rollback_preview` 的 `targets` 是那次应用写的落点。
 - 不改文件、只改记录的回滚也是决定，后面的同步按记录写。它带一条 `layout_change`，要在本机确认；让落点回到没开始或已退回的也一样。
 - 几个落点共用文件时，`local.rollback {"target": "codex"}` 退的是最近一次写过这个文件的应用，可能是 `codex/work` 的。这时摘要和影响都写明退的是哪个落点，并且要在本机确认。
@@ -3441,7 +3454,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 - `local.status.takeover.edited_copies`：`[{link, copy, files}]`，没有就是空的。`.DS_Store` 不算改动，缺了文件会补齐。
 - 再次整批退回时，预览的 `edited_copies` 列出同样的内容，没选之前 `ready: false`。选择用参数 `copies: {"<链接路径>": "edited" | "original"}`：留着现在的，或换回原来的（另建一份，改过的那份留在原处）。选择进绑定和确认摘要，只影响这一个链接，其他文件照常退。`local.takeover_revert` 没有选就返回 `blocked`，同样带 `edited_copies`。
 
-**用例**：`v2_import_layout` 的 `standing`（目录里每个会写的操作，由每种调用者对没开始和已退回的落点各试一遍，新加的操作没写进 `tries` 就失败；写入器自己拒绝；记录不见；回滚回到已退回；清掉旧决定）、`beside`（每种 `why` 照提示走到底；已经卡住的库）、`walk`（固定种子的随机操作序列，三个落点、其中两个共用文件；每一步之后，在当时的样子上再试跑一轮没人看着的同步，必须能走完，然后复原；失败时打印走过的每一步，`CONTINUO_WALK=种子` 可以换别的种子）、`given_back::an_edited_copy…`、`repeats`，`v2_sync_wiring::a_secret_is_released_after_the_landing_is_applied`。
+**用例**：`v2_import_layout` 的 `standing`（目录里每个会写的操作，由每种调用者对没开始和已退回的落点各试一遍，新加的操作没写进 `tries` 就失败；写入器自己拒绝；记录不见；回滚回到已退回；清掉旧决定）、`beside`（每种 `why` 照提示走到底；已经卡住的库）、`walk`（固定种子的随机操作序列，三个落点、其中两个共用文件；每一步之后，在当时的样子上再试跑一轮没人看着的同步，必须能走完，然后复原；失败时打印走过的每一步，`CONTINUO_WALK=种子` 可以换别的种子）、`given_back::an_edited_copy…`、`repeats`、`written_back`（旧工具写回：停着、清掉以后自己恢复；人自己应用时写明工具；改坏的一处还原；共用文件的一起停；笔记、技能、连接里本来就有旧标记的不停），`v2_sync_wiring::a_secret_is_released_after_the_landing_is_applied`。
 
 ### 12.39 写到一半被打断以后（`m1-not-started`）
 
@@ -3676,6 +3689,7 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 
 - `sync.run` 的 `apply.unreachable`：`[{target, agent, path, reason}]`，`path` 写成 `~/…`。没有就不出现。这时 `apply.error` 是空的。
 - `sync.status` 的 `last_error`：上一轮的结果，后台同步出的错也在这里。下一轮都写成了就变回 `null`。
+  - 写入停在中间、退不干净时（`journal_pending`），不管是哪个操作留下的，都写在这里，`details` 和那次的报错一样：停在哪些文件，知道原因的带 `cause`。收好以后变回 `null`。
 
   ```json
   {"at": 1798065908, "code": "blocked",

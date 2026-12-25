@@ -54,6 +54,7 @@ export const BY_HAND: Record<string, string> = {
   given_back: "你退回了它的接管，重新应用或重新接管以后才写",
   not_started: "还没有写进这个 agent，应用或接管以后才会自动更新",
   takeover_lost: "这台电脑的接管记录不见了，先不写任何落点",
+  written_back: "旧工具又写了它的文件，停掉旧工具、删掉它写的内容以后才写",
 };
 export type RegionStatus =
   | "clean"
@@ -133,9 +134,13 @@ export interface TakeoverStatus {
     path: string;
     targets: string[];
     marker: string;
+    /** Which one wrote it, and how to stop that. */
+    tool?: string;
+    stop?: string;
     observed_digest: string | null;
     detected_at: number;
   }[];
+  /** Landings nothing writes by itself while such a mark is in a file of theirs. */
   paused_targets: string[];
   /** The batch Continuo manages now. */
   active: {
@@ -233,6 +238,12 @@ function native(
   }
   if (local.takeover?.lost)
     return { tone: "warn", text: "接管记录不见了，先不写任何落点" };
+  const again = local.takeover?.paused_targets?.length;
+  if (again)
+    return {
+      tone: "warn",
+      text: `旧工具又写了 ${again} 个落点的文件，先不写它们`,
+    };
   // What only the person writes, given back or never applied, is not waiting for anything.
   const targets = local.targets.filter((t) => !t.given_back && !t.not_started);
   if (local.targets.length && !targets.length)

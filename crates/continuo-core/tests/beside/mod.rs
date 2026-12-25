@@ -78,7 +78,7 @@ impl House {
         apart(&self.ok("sync.status", json!({}))["disagreeing"])
     }
 
-    fn held(&self) -> Vec<String> {
+    pub(super) fn held(&self) -> Vec<String> {
         let held = self.ok("sync.held", json!({}));
         let rows = held["held"].as_array().unwrap().iter();
         rows.map(|h| h["item"].as_str().unwrap().to_owned())

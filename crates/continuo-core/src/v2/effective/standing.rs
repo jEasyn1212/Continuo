@@ -2,8 +2,9 @@
 //! that writes agents' files asks for, and the one the writer asks for itself.
 //!
 //! A landing is written once the person applied it or took it over here, and until they give it
-//! back. `Ledger::started` keeps the first and is set by nothing but an apply or a takeover that
-//! succeeded; the takeover state keeps the second, and `Ledger::resumed` its end. `Writer::apply` holds every change set
+//! back; and not while a tool it was taken over from writes there again. `Ledger::started` keeps
+//! the first and is set by nothing but an apply or a takeover that succeeded; the takeover state
+//! keeps the second, and `Ledger::resumed` its end. `Writer::apply` holds every change set
 //! written under the service's lock against both, so an operation that forgot to ask is refused
 //! as well. What only goes on record (the effective ledger, who a place belongs to) is asked for
 //! like a file: a later round writes from it. Only a write the person confirmed for the landing itself is let through
@@ -32,6 +33,9 @@ pub enum Standing {
     GivenBack,
     /// Nobody applied it or took it over here yet.
     NotStarted,
+    /// A tool it was taken over from wrote there again, and what it wrote is still there
+    /// ([`TakeoverState::paused_targets`]). It is open again once that is gone.
+    WrittenBack,
     /// The takeover record is gone ([`TakeoverState::lost`]), and with it which landings were
     /// given back: it may be any of them.
     Lost,
@@ -122,6 +126,8 @@ impl Standing {
             Self::GivenBack
         } else if !ledger.started(target, at) {
             Self::NotStarted
+        } else if takeover.is_target_paused(target) {
+            Self::WrittenBack
         } else {
             Self::Open
         }
@@ -137,6 +143,9 @@ impl Standing {
             Self::NotStarted => {
                 "还没有写进这个 agent；先应用到这个落点，或者接管，以后才会自动更新"
             }
+            Self::WrittenBack => {
+                "旧工具又写了这个落点的文件，这里先不写，免得和它来回覆盖；停掉旧工具，删掉它写的内容，就会自己恢复"
+            }
             Self::Lost => {
                 "这台电脑接管过，但接管记录不见了，分不清哪些落点已经退回，所以先不写任何落点；从备份放回这个文件，或者重新接管"
             }
@@ -145,10 +154,14 @@ impl Standing {
             Self::Open => return Ok(()),
             Self::GivenBack => "given_back",
             Self::NotStarted => "not_started",
+            Self::WrittenBack => "written_back",
             Self::Lost => "takeover_lost",
         };
         let next = match self {
             Self::Lost => "put state/takeover/state.json back from a backup, or local.takeover",
+            Self::WrittenBack => {
+                "stop the earlier tool and take out what it wrote (takeover.alerts in local.status names both), then sync.run; or local.apply for this target"
+            }
             _ => "local.apply for this target, or local.takeover",
         };
         Err(Code::Blocked.err(why).details(serde_json::json!({

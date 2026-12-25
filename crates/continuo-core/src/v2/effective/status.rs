@@ -73,6 +73,22 @@ pub struct Failure {
     /// The last time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<Stop>,
+    /// The version that was to be at the place in `stop`. A later plan that brings the same
+    /// there is the same change again, whatever else is new in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<String>,
+}
+
+impl Failure {
+    /// Where it stopped, when it was at a file.
+    pub fn place(&self) -> Option<&Path> {
+        self.stop.as_ref()?.path.as_deref()
+    }
+
+    /// `brings` is what `plan` brings to [`Self::place`].
+    fn again(&self, plan: &str, brings: Option<&str>) -> bool {
+        self.plan == plan || (brings.is_some() && self.wanted.as_deref() == brings)
+    }
 }
 
 /// Where a switch stopped and what stopped it.
@@ -238,12 +254,19 @@ impl Status {
         !same
     }
 
-    pub fn failed(&mut self, plan: &str) {
-        let before = self.failure.take().filter(|f| f.plan == plan);
+    /// `plan` failed at [`Self::stop`], where it was to bring `wanted`.
+    pub fn failed(&mut self, plan: &str, wanted: Option<String>) {
+        let stop = self.stop.take();
+        let at = stop.as_ref().and_then(|s| s.path.as_deref());
+        let before = self.failure.take().filter(|f| {
+            let same = f.place() == at;
+            f.again(plan, wanted.as_deref().filter(|_| same))
+        });
         self.failure = Some(Failure {
             plan: plan.to_owned(),
             count: before.map_or(0, |f| f.count).saturating_add(1),
-            stop: self.stop.take(),
+            stop,
+            wanted,
         });
     }
 
@@ -251,11 +274,12 @@ impl Status {
         (self.failure, self.stop) = (None, None);
     }
 
-    /// The same plan already failed twice in a row.
-    pub fn stopped(&self, plan: &str) -> bool {
+    /// The same change already failed twice in a row; `brings` is what `plan` brings to the
+    /// place of that failure.
+    pub fn stopped(&self, plan: &str, brings: Option<&str>) -> bool {
         self.failure
             .as_ref()
-            .is_some_and(|f| f.plan == plan && f.count >= MAX_FAILURES)
+            .is_some_and(|f| f.count >= MAX_FAILURES && f.again(plan, brings))
     }
 
     /// What everybody is told who needs the change that failed twice: which file, why, and that
@@ -320,17 +344,39 @@ mod tests {
     #[test]
     fn same_plan_twice_stops() {
         let mut s = Status::default();
-        s.failed("p");
-        assert!(!s.stopped("p"));
-        s.failed("q");
-        s.failed("p");
+        s.failed("p", None);
+        assert!(!s.stopped("p", None));
+        s.failed("q", None);
+        s.failed("p", None);
         assert!(
-            !s.stopped("p"),
+            !s.stopped("p", None),
             "a different plan in between resets the count"
         );
-        s.failed("p");
-        assert!(s.stopped("p"));
-        assert!(!s.stopped("q"));
+        s.failed("p", None);
+        assert!(s.stopped("p", None));
+        assert!(!s.stopped("q", None));
+    }
+
+    #[test]
+    fn the_same_file_in_another_plan_is_the_same_change() {
+        let fails = |s: &mut Status, plan: &str, path: &str, wanted: &str| {
+            s.stop = Some(Stop {
+                switch: plan.to_owned(),
+                path: Some(path.into()),
+                cause: None,
+            });
+            s.failed(plan, Some(wanted.to_owned()));
+        };
+        let mut s = Status::default();
+        fails(&mut s, "p", "/a", "1");
+        fails(&mut s, "q", "/a", "1");
+        assert!(s.stopped("r", Some("1")));
+        assert!(!s.stopped("r", Some("2")), "something else is to be there");
+        assert!(!s.stopped("r", None), "this plan leaves the file alone");
+        fails(&mut s, "r", "/a", "2");
+        assert!(!s.stopped("r", Some("2")));
+        fails(&mut s, "s", "/b", "2");
+        assert!(!s.stopped("s", Some("2")), "another file");
     }
 
     #[test]

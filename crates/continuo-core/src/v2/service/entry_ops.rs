@@ -1355,6 +1355,7 @@ impl Impact<'_> {
             Standing::Open => None,
             Standing::GivenBack => Some(Reason::GivenBack),
             Standing::NotStarted => Some(Reason::NotStarted),
+            Standing::WrittenBack => Some(Reason::WrittenBack),
             Standing::Lost => Some(Reason::TakeoverLost),
         };
         let files = match &r.after {

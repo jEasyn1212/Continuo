@@ -67,12 +67,28 @@ struct Item {
     sha256: String,
 }
 
+/// Of which moment the releases are judged. The later ones are for whoever confirms the step.
+#[derive(Clone, Copy)]
+pub enum When<'a> {
+    Now,
+    /// By the devices this one trusts, also while another list waits for the person.
+    Trusted,
+    /// Once these secrets were published with a new value.
+    Renewed(&'a BTreeSet<String>),
+    /// Once another list of devices is the trusted one.
+    Relisted,
+    /// Once this machine follows another layout.
+    Following(&'a str),
+}
+
 pub(super) struct Batch {
     pub routes: Vec<Route>,
     pub stopped: Vec<Stopped>,
     /// Landings that are not to be written: nobody applied them, or they were given back. They
     /// have no say in what is released to the others.
     pub asleep: BTreeSet<String>,
+    /// Landings an earlier tool writes to again: nothing is released to them meanwhile.
+    pub written_back: BTreeSet<String>,
     /// The landings of the layout that work on this machine.
     pub here: BTreeSet<String>,
     /// Where a secret goes once such a landing is applied ([`super::ahead`]), for everybody who
@@ -187,6 +203,9 @@ fn uses(m: &ResolvedMcp) -> Vec<(String, String)> {
 }
 impl Batch {
     pub fn read(env: &ServiceEnv, host: Rc<Host>) -> Result<Self> {
+        Self::read_when(env, host, When::Now)
+    }
+    pub fn read_when(env: &ServiceEnv, host: Rc<Host>, when: When) -> Result<Self> {
         let device_error = || reason("device_or_library");
         if host.adapters.user_home() != env.home() {
             return Err(device_error());
@@ -194,7 +213,10 @@ impl Batch {
         Vault::open(env)?;
         let local = local_inputs(env).map_err(|_| device_error())?;
         let repo: Repo = super::super::parse(&local[0])?;
-        let cfg: crate::format_v1::Local = super::super::parse(&local[1])?;
+        let mut cfg: crate::format_v1::Local = super::super::parse(&local[1])?;
+        if let When::Following(layout) = when {
+            cfg.layout = layout.to_owned();
+        }
         let anchor: Anchor = serde_json::from_slice(&local[2])?;
         let device: Device = serde_json::from_slice(&local[3])?;
         let approval = &device.approved;
@@ -206,7 +228,7 @@ impl Batch {
         if root != repo.repo
             || cfg.device != repo.device
             || device.pending.is_some()
-            || device.hold.is_some()
+            || (device.hold.is_some() && !matches!(when, When::Trusted | When::Relisted))
             || approval.repo_id != repo.repo_id
             || (cfg.key != "keychain:continuo" && cfg.key != device.backend.reference())
         {
@@ -280,10 +302,20 @@ impl Batch {
                 }
             }
         }
+        // No release was given for a value nobody has yet, nor for a list nobody made yet.
+        if let When::Renewed(ids) = when {
+            let replaced = ciphers.iter_mut().filter(|(id, _)| ids.contains(*id));
+            replaced.for_each(|(_, sha256)| sha256.clear());
+        }
+        let trusted = match when {
+            When::Relisted => "",
+            _ => &approval.list,
+        };
         let mut result = Self {
             routes: vec![],
             stopped: vec![],
             asleep: BTreeSet::new(),
+            written_back: BTreeSet::new(),
             here: BTreeSet::new(),
             ahead: vec![],
             effective: effective::Ledger::load(env.paths(), &Writer::new(env.paths()))
@@ -295,7 +327,7 @@ impl Batch {
                 &approval.public,
                 device.backend,
             ))?,
-            list: digest_json(&(&approval.list, approval.generation))?,
+            list: digest_json(&(trusted, approval.generation))?,
             staging,
             remote: anchor.remote,
             inventory: entries,
@@ -307,7 +339,7 @@ impl Batch {
             repo: root,
             inputs: digest_json(&(&local, &host.mapping))?,
             local: digest_json(&(
-                &approval.list,
+                trusted,
                 approval.generation,
                 &approval.remote,
                 &repo.repo_id,
@@ -336,10 +368,14 @@ impl Batch {
         for target in expansion.ready().filter_map(|l| l.ready()) {
             let at = instance(&host, target);
             let live = &result.effective.ledger;
-            if let Standing::GivenBack | Standing::NotStarted =
-                Standing::of(live, &takeover, &target.id, &at)
-            {
-                result.asleep.insert(target.id.clone());
+            match Standing::of(live, &takeover, &target.id, &at) {
+                Standing::GivenBack | Standing::NotStarted => {
+                    result.asleep.insert(target.id.clone());
+                }
+                Standing::WrittenBack => {
+                    result.written_back.insert(target.id.clone());
+                }
+                Standing::Open | Standing::Lost => {}
             }
             result.here.insert(target.id.clone());
             everywhere.insert(target.id.clone(), at);

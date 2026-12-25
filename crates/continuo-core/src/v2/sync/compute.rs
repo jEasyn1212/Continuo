@@ -94,10 +94,15 @@ pub(super) type Entries = BTreeMap<EntryKey, Versioned>;
 /// What landings could not write, found while this call planned or wrote.
 pub(super) type Stuck = BTreeMap<String, Vec<Obstacle>>;
 
+/// `Planned::method` of a round.
+pub(super) const ROUND: &str = "sync.run";
+
 /// Result of a computation, ready to execute.
 pub(super) struct Planned {
     pub inverse: Option<crate::v2::contract::RepoChangeset>,
     pub method: &'static str,
+    /// A round that puts nothing off.
+    pub whole: bool,
     pub loaded: Option<NodeState>,
     pub ledger: Ledger,
     pub from: Option<String>,
@@ -122,6 +127,8 @@ pub(super) struct Planned {
     pub given_back: BTreeSet<String>,
     /// Landings left alone because nobody applied them or took them over here yet.
     pub not_started: BTreeSet<String>,
+    /// Landings left alone because an earlier tool writes there again.
+    pub written_back: BTreeSet<String>,
     /// Every landing is in `given_back`, because the takeover record that would tell is gone.
     pub lost: bool,
     /// Landings an undo brings back to this machine; asked for as a layout change.
@@ -2070,20 +2077,24 @@ impl Engine<'_> {
         // Given back by the person: not rendered, and nothing of theirs is anyone's to remove.
         // Never applied here: not rendered either, but nothing there is recorded as its own, so
         // it holds no other landing back.
+        // Not while an earlier tool writes there either: the same as given back for as long.
         let (mut given_back, mut not_started) = (BTreeSet::new(), BTreeSet::new());
-        let mut lost = false;
+        let (mut written_back, mut lost) = (BTreeSet::new(), false);
         for (instance, id) in (l.landings.iter().map(|(id, a)| (&a.instance, id)))
             .chain(pairs.iter().map(|(i, t)| (i, &t.id)))
         {
             match self.hooks.standing(&l, id, instance) {
                 Standing::Open => {}
-                at @ (Standing::GivenBack | Standing::Lost) => {
+                at @ (Standing::GivenBack | Standing::Lost | Standing::WrittenBack) => {
                     lost |= at == Standing::Lost;
                     absent.insert(id.clone(), Some(instance.home.clone()));
-                    given_back.insert(id.clone());
+                    match at {
+                        Standing::WrittenBack => written_back.insert(id.clone()),
+                        _ => given_back.insert(id.clone()),
+                    };
                     not_started.remove(id);
                 }
-                Standing::NotStarted if given_back.contains(id) => {}
+                Standing::NotStarted if given_back.contains(id) || written_back.contains(id) => {}
                 Standing::NotStarted => {
                     absent.entry(id.clone()).or_default();
                     not_started.insert(id.clone());
@@ -2094,9 +2105,11 @@ impl Engine<'_> {
             (true, _) if lost => Standing::Lost,
             (true, _) => Standing::GivenBack,
             (_, true) => Standing::NotStarted,
+            _ if written_back.contains(id) => Standing::WrittenBack,
             _ => Standing::Open,
         };
-        let by_hand: BTreeSet<String> = given_back.union(&not_started).cloned().collect();
+        let mut by_hand: BTreeSet<String> = given_back.union(&not_started).cloned().collect();
+        by_hand.extend(written_back.iter().cloned());
         let confidential = Confidential::load(self.staging);
         // Targets whose agent has no version Continuo writes for now: they wait, and what is on
         // record about them stays (a version nobody writes for would outlive the moment).
@@ -2199,7 +2212,7 @@ impl Engine<'_> {
                 fetched_at,
                 later,
             } => {
-                method = "sync.run";
+                method = ROUND;
                 left_alone.clone_from(later);
                 let mut keys: BTreeSet<EntryKey> = approved.keys().cloned().collect();
                 keys.extend(desired.keys().chain(unreadable.keys()).cloned());
@@ -2393,7 +2406,8 @@ impl Engine<'_> {
                         .ok_or_else(|| Code::NotFound.err("这一条没有在等决定"))?;
                     let runs = (approved.get(k))
                         .is_some_and(|a| a.reads(self.worktree, self.home()).is_some());
-                    if !(runs && given_back.contains(&k.target)) {
+                    let left = given_back.contains(&k.target) || written_back.contains(&k.target);
+                    if !(runs && left) {
                         standing(&k.target).check(&k.target)?;
                     }
                     if let Some(stopped) = stopped.get(&k.target) {
@@ -3647,6 +3661,7 @@ impl Engine<'_> {
         Ok(Planned {
             inverse,
             method,
+            whole: matches!(request, Request::Round { later, .. } if later.is_empty()),
             loaded: node,
             ledger: next,
             from: head,
@@ -3670,6 +3685,7 @@ impl Engine<'_> {
             held: held_list,
             given_back,
             not_started,
+            written_back,
             unreachable: places,
             readers,
             lost,

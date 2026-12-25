@@ -156,6 +156,13 @@ pub(super) fn lapsed(batch: &Batch, ledger: &Ledger) -> Result<Vec<Lapsed>> {
         let was = ledger.was(route)?;
         let now = batch.basis(route)?;
         let ids: BTreeSet<&String> = route.asks.slots.iter().map(|s| &s.id).collect();
+        let how = match readers.iter().any(|id| batch.written_back.contains(*id)) {
+            true => Err(alone(
+                "written_back",
+                "旧工具又写了这个文件，先停掉它，删掉它写的内容",
+            )),
+            false => judge(live, route, was, &now, &ledger.came(route)?)?,
+        };
         out.push(Lapsed {
             index: Some(index),
             target: target.clone(),
@@ -166,14 +173,14 @@ pub(super) fn lapsed(batch: &Batch, ledger: &Ledger) -> Result<Vec<Lapsed>> {
                 .collect(),
             entry: route.server.clone(),
             ids: ids.into_iter().cloned().collect(),
-            how: judge(live, route, was, &now, &ledger.came(route)?)?,
+            how,
             same: was.is_some_and(|was| was.secrets == now.secrets),
             new: None,
         });
     }
     // What cannot be released now cannot be released with others either.
     // One that is not to be written yet has nothing there.
-    let awake = |s: &&Stopped| !s.unsettled && !batch.asleep.contains(&s.target);
+    let awake = |s: &&place::Stopped| !s.unsettled && !batch.asleep.contains(&s.target);
     for s in batch.stopped.iter().filter(awake) {
         let details = s.error.details.as_ref();
         let shared = details.and_then(|d| serde_json::from_value(d["targets"].clone()).ok());

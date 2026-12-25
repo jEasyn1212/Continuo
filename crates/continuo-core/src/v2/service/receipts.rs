@@ -19,7 +19,7 @@ use crate::{
         adapter::transforms::{self, marked},
         contract::{
             api::Change, error::Code, receipt::tightened, FileOp, Fragment, Receipt, ReceiptEntry,
-            TxLock,
+            StructFormat, TxLock,
         },
         diff::format_of,
         effective::{standing::Standing, Ledger, Loaded, Record},
@@ -324,7 +324,8 @@ fn region(path: &Path, locator: &str) -> Result<FileOp> {
         });
     }
     Ok(FileOp::StructKey {
-        format: format_of(&path),
+        // Without an extension it is read as YAML.
+        format: format_of(&path).unwrap_or(StructFormat::Yaml),
         path,
         pointer: locator.to_owned(),
         value: None,

@@ -144,7 +144,8 @@ const PAUSED: State = {
   rank: 0,
   mark: "⚠",
   text: "旧工具写回，已暂停",
-  about: "旧工具又改了这里的文件，Continuo 先停下，不和它来回覆盖。",
+  about:
+    "旧工具又写了这里的文件，Continuo 先不自动写，免得和它来回覆盖。停掉旧工具，删掉它写的内容，再同步一次就继续；是哪个工具、怎么停，写在最上面。",
 };
 const GIVEN_BACK: State = {
   rank: 8,

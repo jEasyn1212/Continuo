@@ -31,7 +31,7 @@ pub mod verify;
 
 pub use aside::Unwritable;
 pub use legacy::{
-    default_manual_entries, LegacyBlock, LegacyController, LegacyEntry, LegacyEntryKind,
+    default_manual_entries, tool_of, LegacyBlock, LegacyController, LegacyEntry, LegacyEntryKind,
     LegacyEntryState, ManualOnlyLegacy, MY_HUB_END, MY_HUB_SKILL_MARKERS, MY_HUB_START,
     MY_SKILLS_END, MY_SKILLS_START,
 };
@@ -1331,9 +1331,14 @@ impl Takeover<'_> {
             let mut sync_status = Status::load(self.paths)?;
             let shown = sync_status.paused.as_deref();
             let notice = (!alerts.is_empty()).then(|| {
+                let tools: BTreeSet<_> = alerts
+                    .iter()
+                    .map(|a| legacy::tool_of(&a.marker).0)
+                    .collect();
                 format!(
-                    "{NOTICE}，已报警并暂停相关落点：{}",
-                    paused_targets.join(", ")
+                    "{NOTICE}，先不写这些落点：{}。停掉旧工具（{}），删掉它写的内容，就会自己恢复",
+                    paused_targets.join("、"),
+                    Vec::from_iter(tools).join("、"),
                 )
             });
             // Another reason to pause is left alone when the last marker is gone.
@@ -1366,18 +1371,19 @@ impl Takeover<'_> {
             if alerts.iter().any(same) {
                 return;
             }
-            let known = state.writeback_alerts.iter().find(|a| same(a)).cloned();
-            alerts.push(known.unwrap_or_else(|| WritebackAlert {
+            let known = state.writeback_alerts.iter().find(|a| same(a));
+            alerts.push(WritebackAlert {
                 batch_id: batch_id.clone(),
                 path: path.to_path_buf(),
                 targets: targets.to_vec(),
                 marker,
-                observed_digest: digest,
-                detected_at: self.now,
-            }));
+                observed_digest: known.map_or(digest, |a| a.observed_digest.clone()),
+                detected_at: known.map_or(self.now, |a| a.detected_at),
+            });
         };
         let mut checked_skill_parents = BTreeSet::new();
         let managed = verify::managed(&backup.nodes);
+        let owned = self.writer.ownership()?;
         for node in &backup.nodes {
             // Defense in depth: never read auto-memory paths.
             if node.path.components().any(|c| {
@@ -1397,9 +1403,14 @@ impl Takeover<'_> {
             };
             let observed_digest = node_sha256(&current);
             match &current {
-                Some(NodeState::File { content, .. }) => {
+                Some(current @ NodeState::File { content, .. }) => {
                     if let Ok(text) = std::str::from_utf8(content) {
-                        for marker in legacy::scan_legacy_markers(text) {
+                        let mut markers = legacy::scan_legacy_markers(text);
+                        if !markers.is_empty() {
+                            let theirs = legacy::beside_ours(&owned, &node.path, current, text);
+                            markers = legacy::scan_legacy_markers(&theirs);
+                        }
+                        for marker in markers {
                             alert(&node.path, &node.targets, &marker, observed_digest.clone());
                         }
                     }
@@ -1407,7 +1418,7 @@ impl Takeover<'_> {
                 Some(NodeState::Symlink { target }) => {
                     if let Some(orig) = backup.original_links.get(&node.path) {
                         if target == orig && observed_digest != node.after_sha256 {
-                            let marker = format!("legacy-symlink-restored:{}", orig.display());
+                            let marker = format!("{}{}", legacy::RELINKED, orig.display());
                             alert(&node.path, &node.targets, &marker, observed_digest);
                         }
                     }
@@ -1425,6 +1436,21 @@ impl Takeover<'_> {
                 }
                 _ => {}
             }
+        }
+        if alerts.is_empty() {
+            return Ok(alerts);
+        }
+        // Whoever has something in the same place by now stops with it.
+        for a in &mut alerts {
+            let folder = MY_HUB_SKILL_MARKERS.contains(&a.marker.as_str());
+            let folder = a.path.parent().filter(|_| folder);
+            let there = |path: &Path| path == a.path || folder.is_some() && path.parent() == folder;
+            let nodes = backup.nodes.iter().filter(|n| there(&n.path));
+            let mut all: BTreeSet<String> = nodes.flat_map(|n| n.targets.clone()).collect();
+            let now = owned.iter().filter(|(path, _)| there(path));
+            all.extend(now.flat_map(|(_, f)| f.iter().flat_map(|f| f.readers.clone())));
+            all.extend(a.targets.drain(..));
+            a.targets = all.into_iter().collect();
         }
         Ok(alerts)
     }

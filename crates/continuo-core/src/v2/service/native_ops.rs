@@ -19,7 +19,7 @@ use super::{
     repo_ops::{downcast, text},
     shared::{self, Kept, Settled},
     state::{active, trusted_staging},
-    targets, Ctx, Prepared, ServiceEnv, Tx,
+    takeover_ops, targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -1042,9 +1042,11 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     if standing == Standing::Lost {
         standing.check(&resolved.target.id)?;
     }
+    // Where an earlier tool writes again nothing is written by itself; the person may.
+    let open = matches!(standing, Standing::Open | Standing::WrittenBack);
     let started = ledger.started(&resolved.target.id, &resolved.instance);
     resolved.keep(&ledger, given_back);
-    if held_back && standing != Standing::Open {
+    if held_back && !open {
         let waiting = targets::Live::load(env)?.map(|live| live.back.refusal(env));
         return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("情况变了，请重新预览")));
     }
@@ -1055,7 +1057,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     }
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
     // render from `main` would overwrite them.
-    if !held_back && standing == Standing::Open {
+    if !held_back && open {
         refuse_waiting(ctx, &ledger, &resolved.target.id)?;
     }
     let (shown, bound, copies) = match source.live {
@@ -1110,7 +1112,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         ..
     } = m;
     let mut due = match standing {
-        Standing::Open => None,
+        Standing::Open | Standing::WrittenBack => None,
         _ => handlers::due(env, &BTreeSet::from([resolved.target.id.clone()]))?,
     };
     if let Some(due) = &mut due {
@@ -1161,6 +1163,13 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
                 "第一次写进落点 {}：这次应用成功以后，知识库里的文字改动会自动写进去",
                 target.id
             ),
+        );
+    }
+    for (path, tool, stop) in takeover_ops::written_back(ctx, &target.id)? {
+        effects.push(
+            EffectKind::LayoutChange,
+            Some(path.display().to_string()),
+            format!("旧工具（{tool}）又写了这里，会和 Continuo 来回覆盖。先停掉它：{stop}。它写的内容还在时，这个落点只在你点「应用」时才写"),
         );
     }
     for own in &claimed {

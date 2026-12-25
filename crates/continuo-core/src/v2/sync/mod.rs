@@ -226,6 +226,9 @@ pub struct Report {
     /// Landings this round left alone because nobody applied them or took them over here yet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_started: Vec<String>,
+    /// Landings this round left alone because an earlier tool writes there again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub written_back: Vec<String>,
     /// Landings that wait as a whole because one of their places cannot be read or written.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unreachable: Vec<Unreachable>,

@@ -68,6 +68,7 @@ pub use ledger::{rollback_plan, rollback_plan_except, undone};
 use place::Route;
 pub use publication::{Publication, PublicationState};
 use resolve::Batch;
+pub(crate) use resolve::When;
 
 const WAIT: &str = "待配置";
 /// The folder of the library is not as it was published.
@@ -384,7 +385,11 @@ impl State {
 
 /// Unlike `inspect` it never writes.
 pub(crate) fn released(env: &ServiceEnv) -> Result<State> {
-    let batch = match Batch::read(env, host(env)?) {
+    released_when(env, When::Now)
+}
+
+pub(crate) fn released_when(env: &ServiceEnv, when: When) -> Result<State> {
+    let batch = match Batch::read_when(env, host(env)?, when) {
         Ok(batch) => batch,
         Err(e) => {
             return Ok(State {
@@ -485,6 +490,10 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let takeover = load_state(ctx.env.paths()).map_err(|_| reason("takeover_state"))?;
     if takeover.lost {
         Standing::Lost.check(target)?;
+    }
+    // Nor is one written while an earlier tool writes there again.
+    if batch.written_back.contains(target) {
+        Standing::WrittenBack.check(target)?;
     }
     let found = batch.find(target, id, params["entry"].as_str());
     let index = found.map_err(|e| said(e, target, id))?;

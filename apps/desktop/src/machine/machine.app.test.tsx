@@ -292,7 +292,10 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   );
   await click(/Frozen/);
   expect((await region_("Frozen")).textContent).toContain("rules");
-  expect(calls("local.plan")).toHaveLength(0);
+  // The first one can be written by the person; what waits is decided elsewhere.
+  expect(calls("local.plan").map((s) => s.params)).toEqual([
+    { target: "old-tool" },
+  ]);
   await click("去同步页决定");
   expect(openPage).toHaveBeenCalledWith("sync", "waiting", "frozen:note:rules");
 });
@@ -2206,7 +2209,17 @@ test("An old tool writing again is said once per file", async () => {
     path: `${HOME}/.codex/AGENTS.md`,
     targets: ["codex"],
     marker: "<!-- my-hub:identity:start -->",
+    tool: "me sync",
+    stop: "不要再运行 me sync，也不要点 my-hub 里的「同步」",
   };
+  landings = [landing("codex")];
+  status.targets = [
+    {
+      target: "codex",
+      agent: "codex",
+      regions: [region("AGENTS.md", "update")],
+    },
+  ];
   status.takeover = {
     ...ACTIVE,
     alerts: [
@@ -2218,10 +2231,15 @@ test("An old tool writing again is said once per file", async () => {
   };
   await open();
   const notice = await screen.findByRole("alert", { name: "旧工具写回" });
-  expect(within(notice).getAllByRole("listitem")).toHaveLength(1);
-  expect(notice.textContent).toContain("又出现了 my-hub:identity先停掉");
-  expect(notice.textContent).toContain("已经暂停写入：codex");
+  const said = within(notice).getAllByRole("listitem");
+  expect(said.map((row) => row.textContent)).toEqual([
+    expect.stringMatching(/又出现了 my-hub:identity$/),
+    "写它的是 me sync：不要再运行 me sync，也不要点 my-hub 里的「同步」。",
+  ]);
+  expect(notice.textContent).toContain("先不自动写：Codex。别的落点照常");
   expect(notice.textContent).toContain("先停掉写它的旧工具");
+  // Nothing writes there by itself; the person still may.
+  expect(screen.getByRole("button", { name: "写入到这个 agent" })).toBeTruthy();
 });
 
 const variable = (name: string, more: object = {}) => ({
