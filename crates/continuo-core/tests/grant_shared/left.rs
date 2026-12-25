@@ -72,12 +72,14 @@ fn stays_behind(file: &str, target: &str, named: &str, gone: &[&str]) {
         assert_eq!(with.unwrap().len() + 1, all.len(), "{held:#}");
     }
     desk.accept_all();
-    // Nobody can do anything about it now, and it is said.
+    // Where the directory is, the value is: that is said, and nothing is settled.
     let (state, said) = row(&desk, target, "press");
     assert_eq!(state, "unknown");
     says(&said, &["「press」", "现在读不到", "可能还有放行过的密钥"]);
     let e = revoke(&desk, target).0.unwrap_err();
-    says(&e.message, &["现在读不到"]);
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let there = format!("aside/{name}，{}还有密钥", at(&whole, PRIVATE).trim_end());
+    says(&e.message, &["那个文件现在是", &there]);
     fs::rename(&aside, &root).unwrap();
     assert_eq!(desk.text(file), whole);
 

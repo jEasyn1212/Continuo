@@ -125,7 +125,7 @@ impl<'a> Released<'a> {
                     .released_secrets
                     .iter()
                     .flatten()
-                    .map(|(at, _)| at),
+                    .map(|trace| &trace.at),
             )
             .collect();
         for path in files {

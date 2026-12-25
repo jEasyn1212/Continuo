@@ -18,9 +18,8 @@ use crate::v2::{
         host::{self, stuck},
         onlookers::alters,
     },
-    contract::paths::physical_path,
     effective::{held, Loaded},
-    secrets::sealed::Confidential,
+    secrets::{grants, sealed::Confidential},
     sync::graded,
     writer::{refused_node, Found},
 };
@@ -657,17 +656,22 @@ impl Takeover<'_> {
         if receipt.is_some() {
             let Loaded { ledger, node: now } = Ledger::load(self.paths, self.writer)?;
             let mut after = self.earlier_ledger(backup)?;
-            // What was released into a file that stays as it is may still be there. The others
-            // are what they were before Continuo wrote them.
+            // What was released since stays on record, but for what this writes away itself.
             let mut then = Ledger::parse(&after)?;
             let was = then.released_secrets.clone();
-            crate::v2::secrets::grants::carry(&mut then, &ledger, |path| {
-                let same = |c: &&FileChange| c.path == path || physical_path(&c.path) == path;
-                changes
-                    .iter()
-                    .find(same)
-                    .is_some_and(|c| !left.contains(&c.path))
-            });
+            grants::carry(&mut then, &ledger);
+            let written = Changeset {
+                changes: changes.clone(),
+                reverts: None,
+                links: Vec::new(),
+            };
+            grants::settle(
+                &mut then,
+                self.host,
+                self.paths,
+                self.staging.env(),
+                &written,
+            );
             if then.released_secrets.iter().flatten().next().is_some()
                 && then.released_secrets != was
             {

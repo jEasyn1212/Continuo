@@ -129,6 +129,8 @@ enum How {
     Left,
     /// The file cannot be read now.
     Unread,
+    /// Its directory is not there.
+    Away,
 }
 
 impl Unsure {
@@ -248,6 +250,12 @@ impl Unsure {
             How::Left => "已经没有落点用它，但还留在文件里",
             How::Unread => {
                 return format!("{place}，现在读不到这个文件，里面{there}。等能读到了再试一次");
+            }
+            How::Away => {
+                return format!(
+                    "{place}，它的目录现在不在，现在读不到这个文件，里面{there}。目录放回来以后再试一次；不会再回来了，就收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {}），由你确认里面的密钥已经处理掉",
+                    self.target, self.server
+                );
             }
         };
         if self.unknown {
@@ -474,7 +482,11 @@ impl Released<'_> {
                 return Found::Nothing(Apart::default())
             }
             // Of a directory that is not there nobody can say what is in it.
-            _ => {
+            Ok(None) => {
+                unsure.how = How::Away;
+                return Found::Unsure(unsure);
+            }
+            Err(_) => {
                 unsure.how = How::Unread;
                 return Found::Unsure(unsure);
             }

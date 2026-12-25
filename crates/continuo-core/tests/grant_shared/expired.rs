@@ -472,7 +472,7 @@ fn rewrite(desk: &Desk, change: impl Fn(&mut Option<Traces>)) {
 /// The record names a secret the library never had, as after its history was written anew.
 fn unnamed(desk: &Desk) {
     rewrite(desk, |all| {
-        for trace in all.iter_mut().flat_map(|all| all.values_mut()) {
+        for trace in all.iter_mut().flat_map(|all| all.iter_mut()) {
             assert!(trace.secrets.remove(&desk.press), "{trace:?}");
             trace.secrets.insert("no-such-secret".into());
         }
@@ -484,7 +484,7 @@ fn traced(desk: &Desk) -> BTreeSet<String> {
     let paths = desk.d.svc.env().paths();
     let now = Ledger::load(paths, &Writer::new(paths)).unwrap().ledger;
     let all = now.released_secrets.expect("there is a record");
-    all.into_values().flat_map(|t| t.secrets).collect()
+    all.into_iter().flat_map(|t| t.secrets).collect()
 }
 
 /// The copies that say what the person had before the release are gone, and one that is there
@@ -617,11 +617,15 @@ fn a_released_secret_is_looked_for_when_its_directory_has_another_name() {
         desk.d.timed().unwrap();
         desk.accept_all();
         assert!(!fs::read_to_string(&file).unwrap().contains(PRIVATE));
-        assert_eq!(
-            traced(&desk),
-            BTreeSet::new(),
-            "nothing is left to look for"
-        );
+        // It stays on record until the person says so, by the new name of the directory.
+        assert_eq!(traced(&desk), BTreeSet::from([desk.press.clone()]));
+        desk.asked();
+        let params = json!({"target": TARGET, "id": desk.press, "entry": "press"});
+        desk.ok("secret.revoke", params);
+        let asked = desk.asked().pop().unwrap().summary.join("\n");
+        println!("{asked}");
+        says(&asked, &[".codex-new/config.toml", &desk.press]);
+        assert_eq!(traced(&desk), BTreeSet::new());
     }
 }
 
@@ -699,6 +703,8 @@ fn a_value_that_is_off_the_record_is_no_plain_text() {
     desk.d.timed().unwrap();
     // The library has another value for it by now.
     renew(&desk, "press", NEW);
+    // The value stands there, whoever wrote it: only a person takes it off the record.
+    assert_eq!(traced(&desk), BTreeSet::from([desk.press.clone()]));
     desk.ok(
         "secret.revoke",
         json!({"target": TARGET, "id": desk.press, "entry": "press"}),
@@ -752,4 +758,186 @@ fn a_value_that_is_off_the_record_is_no_plain_text() {
 
     desk.after(30);
     assert_eq!(released(), BTreeSet::new());
+}
+
+/// `press` takes another secret now, which is released; the one from before stands elsewhere.
+fn second() -> Desk {
+    let desk = switched();
+    desk.ok("secret.grant", json!({"target": TARGET, "id": SECOND}));
+    assert_eq!(traced(&desk), both(&desk));
+    desk
+}
+
+fn both(desk: &Desk) -> BTreeSet<String> {
+    BTreeSet::from([desk.press.clone(), SECOND.into()])
+}
+
+/// A month later, without the copies, somebody new comes to read the file.
+fn comes_late(desk: &Desk) -> Result<Value> {
+    desk.after(30);
+    lose_copies(&desk.d.home);
+    desk.spare();
+    desk.call("local.apply", json!({ "target": "codex/spare" }))
+}
+
+/// The way out: the person deletes the old value, takes the release back, and nothing is left on
+/// record for the file.
+fn settled(desk: &Desk, file: &str) {
+    let path = desk.d.home.join(file);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace(PRIVATE, "mine")).unwrap();
+    assert_eq!(traced(desk), both(desk), "a person's edit settles nothing");
+    let params = json!({"target": TARGET, "id": SECOND, "entry": "press"});
+    desk.ok("secret.revoke", params);
+    desk.ok("local.apply", json!({ "target": "codex/spare" }));
+}
+
+/// A second takeover is given back, and another file stays as it is: what was released into the
+/// file that is put back stays on record.
+#[test]
+fn a_takeover_given_back_keeps_what_was_released_before_it() {
+    for keep in [false, true] {
+        let desk = second();
+        desk.release("claude-code-work", "fold");
+        let again = desk.ok("local.takeover_preview", json!({}));
+        let done = desk.ok("local.takeover", json!({"plan": again["plan"]}));
+        let mut params = json!({"batch": done["batch_id"]});
+        if keep {
+            let account = desk.d.home.join(ACCOUNT);
+            let text = desk.text(ACCOUNT).replace("\"paper\"", "\"card\"");
+            fs::write(&account, text).unwrap();
+            params["keep"] = json!([account]);
+        }
+        let shown = desk.ok("local.takeover_revert_preview", params.clone());
+        params["plan"] = shown["plan"].clone();
+        if shown["plan"].is_null() {
+            params.as_object_mut().unwrap().remove("plan");
+        }
+        desk.ok("local.takeover_revert", params);
+        assert!(traced(&desk).is_superset(&both(&desk)), "keep: {keep}");
+        desk.d.timed().unwrap();
+        let e = comes_late(&desk).expect_err("reads the old value");
+        assert_eq!(e.code, "blocked", "{e}");
+        let line = at(&desk.text(CONFIG), PRIVATE);
+        says(&e.message, &["codex/spare", &line]);
+    }
+}
+
+/// The file is away for a round, or another one without the value is in its place, and it comes
+/// back as it was.
+#[test]
+fn a_file_that_was_away_for_a_while_is_as_it_was() {
+    for clean in [false, true] {
+        let desk = second();
+        let (path, text) = (desk.d.home.join(CONFIG), desk.text(CONFIG));
+        let away = desk.d.home.join(".codex/away");
+        fs::rename(&path, &away).unwrap();
+        if clean {
+            fs::write(&path, text.replace(PRIVATE, "mine")).unwrap();
+        }
+        let _ = desk.d.timed();
+        assert_eq!(traced(&desk), both(&desk), "clean: {clean}");
+        fs::rename(&away, &path).unwrap();
+        desk.d.timed().unwrap();
+        let e = comes_late(&desk).expect_err("reads the old value");
+        assert_eq!(e.code, "blocked", "{e}");
+        says(&e.message, &["codex/spare", &at(&text, PRIVATE)]);
+        settled(&desk, CONFIG);
+        assert_eq!(traced(&desk), BTreeSet::new());
+    }
+}
+
+/// A file that is gone for good: the person says so once.
+#[test]
+fn a_file_that_is_gone_is_settled_by_the_person() {
+    for all in [false, true] {
+        let desk = second();
+        let path = desk.d.home.join(CONFIG);
+        match all {
+            true => fs::remove_dir_all(path.parent().unwrap()).unwrap(),
+            false => fs::remove_file(&path).unwrap(),
+        }
+        let _ = desk.d.timed();
+        assert_eq!(traced(&desk), both(&desk), "the directory: {all}");
+        if all {
+            let (_, said) = row(&desk, TARGET, "press");
+            says(&said, &["目录现在不在", "secret.revoke"]);
+        }
+        desk.asked();
+        let params = json!({"target": TARGET, "id": SECOND, "entry": "press"});
+        desk.ok("secret.revoke", params);
+        let asked = desk.asked().pop().unwrap().summary.join("\n");
+        println!("{asked}");
+        says(&asked, &["config.toml", &desk.press, "确认"]);
+        assert_eq!(traced(&desk), BTreeSet::new());
+        assert!(!path.exists());
+    }
+}
+
+/// The directory got another name and the agent made a new one with the old: the record is about
+/// the one it was written into, however clean the other is, and the person is told which.
+#[test]
+fn a_directory_made_anew_does_not_stand_for_the_one_it_was_written_into() {
+    let desk = second();
+    let (old, new) = (desk.d.home.join(".codex"), desk.d.home.join(".codex-new"));
+    fs::rename(&old, &new).unwrap();
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("config.toml"), "model = \"paper\"\n").unwrap();
+    for _ in 0..2 {
+        let _ = desk.d.timed();
+        assert_eq!(traced(&desk), both(&desk));
+    }
+    desk.after(30);
+    lose_copies(&desk.d.home);
+    desk.layout(|text| text.replace("\"~/.codex\"", "\"~/.codex-new\""));
+    desk.d
+        .put(".codex-new/spare.config.toml", "model = \"foil\"\n", 0o644);
+    desk.layout(|text| profile(text, "spare", true));
+    let file = ".codex-new/config.toml";
+    let line = |part: &str| {
+        let text = desk.text(file);
+        text.lines().position(|l| l.contains(part)).unwrap() + 1
+    };
+    let mut lines = [line(PRIVATE), line(NEW)];
+    lines.sort();
+    let lines = format!("第 {}、{} 行", lines[0], lines[1]);
+    let comes = || desk.call("local.apply", json!({ "target": "codex/spare" }));
+    let revoke = || {
+        let params = json!({"target": TARGET, "id": SECOND, "entry": "press"});
+        desk.call("secret.revoke", params)
+    };
+    says(&comes().unwrap_err().message, &["codex/spare", &lines]);
+    let e = revoke().expect_err("both are still there");
+    println!("{e}");
+    says(&e.message, &[".codex-new/config.toml", &lines]);
+    assert_eq!(traced(&desk), both(&desk));
+    assert!(comes().is_err());
+
+    let start = Kept::of(&desk);
+    for gone in [false, true] {
+        start.back(&desk);
+        let text = desk.text(file);
+        let clean = text.replace(PRIVATE, "mine").replace(NEW, "mine");
+        match gone {
+            // Where it went nobody can find.
+            true => {
+                fs::create_dir(desk.d.home.join("away")).unwrap();
+                fs::rename(&new, desk.d.home.join("away/codex")).unwrap();
+            }
+            false => fs::write(desk.d.home.join(file), clean).unwrap(),
+        }
+        desk.asked();
+        revoke().unwrap();
+        let asked = desk.asked().pop().unwrap().summary.join("\n");
+        println!("{asked}");
+        let named = match gone {
+            true => "没找到",
+            false => ".codex-new/config.toml",
+        };
+        says(&asked, &[named, "原来的", &desk.press, SECOND]);
+        assert_eq!(traced(&desk), BTreeSet::new());
+        if !gone {
+            comes().unwrap();
+        }
+    }
 }

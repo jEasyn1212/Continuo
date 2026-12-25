@@ -3,6 +3,7 @@
 //! released: the library is moving, a program was replaced, the device is not set up.
 use super::found::{holds, numbers, quoted};
 use super::keep::{released_as, remains, CLOSED};
+use super::traces::Moved;
 use super::*;
 use crate::v2::takeover::verify;
 
@@ -79,11 +80,81 @@ struct Revoke {
     pointer: String,
     /// The releases that are over.
     over: BTreeSet<String>,
-    /// The secrets that are not in the file any more.
-    gone: BTreeSet<String>,
+    /// What is off the record, by the file it was released into.
+    gone: Vec<(traces::Trace, BTreeSet<String>)>,
     /// The landings that have the connection.
     users: BTreeSet<String>,
     notice: Option<String>,
+}
+
+/// What became of the files of records that are not where they were written.
+#[derive(Default)]
+struct Elsewhere {
+    /// What the person confirms.
+    words: Vec<String>,
+    /// Something of it is still there: that record stays.
+    stays: Vec<(PathBuf, BTreeSet<usize>, String)>,
+    gone: Vec<(traces::Trace, BTreeSet<String>)>,
+}
+
+/// A file made anew where another one was says nothing about that one: it is looked for itself.
+fn elsewhere(
+    guard: &crate::v2::contract::paths::PathGuard,
+    released: &Released,
+    path: &Path,
+    records: &[(traces::Trace, Option<Moved>)],
+) -> Elsewhere {
+    let mut out = Elsewhere::default();
+    for (trace, moved) in records {
+        let (at, names) = (trace.at.display(), quoted(&trace.secrets));
+        let was = format!("以前放行过的密钥{names}写在原来的 {at} 里");
+        let words = match moved {
+            None => continue,
+            Some(Moved::Lost) => {
+                let other = match trace.at.exists() {
+                    true => format!("，现在的 {at} 不是它"),
+                    false => String::new(),
+                };
+                format!(
+                    "{was}。那个目录改了名、挪走了或者删了，这台电脑上没找到{other}。确认你已经处理掉原来那个文件里的密钥，以后不再提醒"
+                )
+            }
+            Some(Moved::To(to)) => {
+                let now = format!("{was}，那个文件现在是 {}", to.display());
+                match verify::read_node(guard, to) {
+                    Ok(None) => format!(
+                        "{now}，但是那里没有这个文件了。确认你已经处理掉它里面的密钥，以后不再提醒"
+                    ),
+                    Ok(node) => {
+                        let has = released.has_any(path, trace, node.as_ref());
+                        let lines: BTreeSet<usize> = has.values().flatten().copied().collect();
+                        if !lines.is_empty() {
+                            let words = format!(
+                                "{now}，第 {} 行还有密钥。先打开它，把那几行里的密钥删掉，再收回一次",
+                                numbers(&lines)
+                            );
+                            out.stays.push((to.clone(), lines, words));
+                            continue;
+                        }
+                        match trace.secrets.iter().all(|id| has.contains_key(id)) {
+                            true => format!("{now}，查过了，里面已经没有"),
+                            false => format!(
+                                "{now}，本机查不了里面还有没有。请自己打开它，确认已经删干净，以后不再提醒"
+                            ),
+                        }
+                    }
+                    Err(_) => {
+                        let words = format!("{now}，现在读不到。等能读到了再收回一次");
+                        out.stays.push((to.clone(), BTreeSet::new(), words));
+                        continue;
+                    }
+                }
+            }
+        };
+        out.words.push(words);
+        out.gone.push((trace.clone(), trace.secrets.clone()));
+    }
+    out
 }
 
 const BACKUPS: &str = "Continuo 的备份里还有旧的密钥，只有这个账户能读，满 30 天清掉；接管时留的备份不会自动删。要彻底作废，得去服务那边换一个新密钥";
@@ -162,13 +233,22 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         (before, found)
     };
     // Of two files with it, one no landing uses goes first, then one that still has the value.
-    // One nobody can do anything about now is in nobody's way.
-    let rank = |(path, f, _): &&(&PathBuf, &Fragment, String)| match look(path, f).1 {
-        Found::Unsure(it) if it.left() && it.named().is_some() => 0,
-        Found::Standing(_) => 1,
-        Found::Unsure(it) if it.named().is_some() || it.asks().is_some() => 1,
-        Found::Unsure(_) => 2,
-        Found::Nothing(_) => 3,
+    // One nobody can do anything about now is in nobody's way. Where nothing is left, the one
+    // that still has something on record is what there is to settle.
+    let rank = |(path, f, _): &&(&PathBuf, &Fragment, String)| {
+        let none = released.records(path).is_empty();
+        let first = match look(path, f) {
+            // It went, and what was written into it is on record somewhere else.
+            (Ok(None), _) if none => 4,
+            (_, found) => match found {
+                Found::Unsure(it) if it.left() && it.named().is_some() => 0,
+                Found::Standing(_) => 1,
+                Found::Unsure(it) if it.named().is_some() || it.asks().is_some() => 1,
+                Found::Unsure(_) => 2,
+                Found::Nothing(_) => 3,
+            },
+        };
+        (first, none)
     };
     let Some((path, f, name)) = all.iter().min_by_key(rank).cloned() else {
         return Err(Code::NotFound.err("这个密钥没有放行给这个落点"));
@@ -180,6 +260,11 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let written = path.display();
     let (before, found) = look(path, f);
     let evidence = released.has(path, f);
+    let records = match evidence {
+        true => released.records(path),
+        false => Vec::new(),
+    };
+    let missing = matches!(before, Ok(None));
     let node = before.as_ref().ok().and_then(Option::as_ref);
     let was = released.op(path, f).and_then(|op| {
         let raw = transforms::fragment_sha256(&op.op, node).ok()?;
@@ -222,6 +307,11 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 named,
                 format!("修改 {written}：换回密钥的名字，{rest}"),
             )
+        }
+        // It may only be away for now: that it is not there says nothing.
+        (None, _) if evidence && missing => {
+            let said = format!("现在没有 {written} 这个文件，只取消放行记录");
+            (None, None, said)
         }
         (None, Found::Unsure(unsure)) => match (unsure.asks(), unsure.named()) {
             (Some(asks), _) => (None, None, asks),
@@ -317,27 +407,46 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if closed {
         summary.push(format!("{CLOSED}。请自己打开这个文件看一遍"));
     }
-    // The file has none of them now, or the person is asked to look: that settles it.
+    // Only a person settles it: which secrets, and in which file.
     let strays = released.strays(path);
-    if closed || asked {
-        let names = quoted(&strays);
-        if !names.is_empty() {
-            summary.push(format!(
-                "以前放行进这个文件的密钥{names}也说不准还在不在里面。确认以后就当作已经没有，以后不再提醒"
-            ));
-        }
+    let here: Vec<&traces::Trace> = (records.iter())
+        .filter(|(_, moved)| moved.is_none())
+        .map(|(trace, _)| trace)
+        .collect();
+    let old = here.iter().flat_map(|t| &t.secrets);
+    let old: BTreeSet<String> = old.filter(|id| strays.contains(*id)).cloned().collect();
+    let names = quoted(&old);
+    if missing && !here.is_empty() {
+        let all = quoted(&here.iter().flat_map(|t| t.secrets.clone()).collect());
+        summary.push(format!(
+            "以前放行过的密钥{all}写在 {written} 里，这个文件现在不在。它要是只是挪开了，先放回来再收回；确认已经处理掉它里面的密钥，以后不再提醒"
+        ));
+    } else if (closed || asked) && !names.is_empty() {
+        summary.push(format!(
+            "以前放行进这个文件的密钥{names}也说不准还在不在里面。确认以后就当作已经没有，以后不再提醒"
+        ));
+    } else if !names.is_empty() {
+        summary.push(format!(
+            "以前放行进这个文件的密钥{names}，{written} 里也查过了，以后不再找"
+        ));
     }
-    let gone: BTreeSet<String> = match evidence {
-        true => {
-            let others = places
-                .iter()
-                .filter(|(p, g)| p == path && g.locator != f.locator);
-            let used: BTreeSet<String> = others.flat_map(|(_, g)| released.uses(g)).collect();
-            let mine = released.uses(f).into_iter().chain(strays);
-            mine.filter(|id| !used.contains(id)).collect()
-        }
-        false => BTreeSet::new(),
-    };
+    let elsewhere = elsewhere(ctx.env.guard(), &released, path, &records);
+    if let (true, Some((to, lines, words))) = (change.is_none(), elsewhere.stays.first()) {
+        let details = json!({"reason": "value_remains", "path": to, "entry": name, "lines": lines});
+        return Err(Code::Blocked.err(words.clone()).details(details));
+    }
+    summary.extend(elsewhere.words.iter().cloned());
+    summary.extend(elsewhere.stays.iter().map(|(.., words)| words.clone()));
+    let mut gone = elsewhere.gone;
+    if evidence {
+        let others = places
+            .iter()
+            .filter(|(p, g)| p == path && g.locator != f.locator);
+        let used: BTreeSet<String> = others.flat_map(|(_, g)| released.uses(g)).collect();
+        let mine = released.uses(f).into_iter().chain(strays);
+        let mine: BTreeSet<String> = mine.filter(|id| !used.contains(id)).collect();
+        gone.extend(here.into_iter().map(|t| (t.clone(), mine.clone())));
+    }
     if takes(&name) && !behind {
         summary.push(format!(
             "重新放行以前，这几个落点用不了这个连接：{}",
@@ -350,6 +459,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let unseen = closed.then(|| format!("{written}：{CLOSED}。请自己打开这个文件看一遍"));
     let notice: Vec<String> = (stays.into_iter())
         .chain(unseen)
+        .chain(elsewhere.stays.into_iter().map(|(.., words)| words))
         .chain(written_once.then(|| BACKUPS.to_owned()))
         .collect();
     let notice = (!notice.is_empty()).then(|| notice.join("。"));
@@ -370,7 +480,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             &fragments,
         ))?,
         "",
-        digest_json(&(path, &pointer, &named, &readers, &over, &gone, &said))?,
+        digest_json(&(path, &pointer, &named, &readers, &over, &gone, &summary))?,
     );
     let details = vec![format!("在配置里的位置 {pointer}")];
     let (path, change) = (path.clone(), change);
@@ -436,7 +546,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
     let mut next = effective.ledger.clone();
     next.released.retain(|key, _| !over.contains(key));
     if !gone.is_empty() {
-        traces::looked(&mut next, ctx.env.paths(), &path, |id| !gone.contains(id))?;
+        traces::looked(&mut next, ctx.env.paths(), &gone)?;
     }
     if next != effective.ledger {
         let change = next.change(ctx.env.paths(), &effective.node)?;

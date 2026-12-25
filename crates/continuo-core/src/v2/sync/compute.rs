@@ -3558,16 +3558,12 @@ impl Engine<'_> {
                 || released.lingers(key, &owned, &rendered.native, &read)
         });
         grants::follow(&mut next, &l, self.host);
-        let written = |path: &Path| match rendered.native.changes.iter().find(|c| c.path == path) {
-            Some(c) => Ok(c.after.clone()),
-            None => read(path),
-        };
         grants::settle(
             &mut next,
             self.host,
             self.lock.paths(),
             self.staging.env(),
-            &written,
+            &rendered.native,
         );
         let mut moved = Vec::new();
         for (k, target) in &moving {

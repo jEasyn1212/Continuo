@@ -334,11 +334,7 @@ fn recorded(
         }
     }
     grants::follow(&mut next, &loaded.ledger, &host);
-    let then = |path: &Path| match m.changes.changes.iter().find(|c| c.path == path) {
-        Some(c) => Ok(c.after.clone()),
-        None => read(path),
-    };
-    grants::settle(&mut next, &host, paths, Some(ctx.env), &then);
+    grants::settle(&mut next, &host, paths, Some(ctx.env), &m.changes);
     // Something of a landing that leaves or moves with this may stay where it was.
     let moves = |id: &String, l: &effective::Landing| {
         replaced.contains(id) || id == &resolved.target.id && l.moved_to(&resolved.instance)
@@ -1961,12 +1957,9 @@ pub(super) fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
         .collect();
     let mut next = after.clone();
     code_as_it_is(&mut next, &now.ledger);
-    grants::carry(&mut next, &now.ledger, |_| false);
-    let then = |path: &Path| match settled.changes.changes.iter().find(|c| c.path == path) {
-        Some(c) => Ok(c.after.clone()),
-        None => read(path),
-    };
-    grants::settle(&mut next, &host, ctx.env.paths(), Some(ctx.env), &then);
+    grants::carry(&mut next, &now.ledger);
+    let (env, written) = (Some(ctx.env), &settled.changes);
+    grants::settle(&mut next, &host, ctx.env.paths(), env, written);
     let recorded = left::after(&owned, &settled.changes);
     left::keep(&mut next, gone, &recorded, &ctx.env.adapters());
     let left = (settled.changes.changes.iter())
