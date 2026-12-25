@@ -465,9 +465,10 @@ impl Ledger {
     }
     pub fn approve(&mut self, r: &Route, n: usize) -> Result<()> {
         let at = place(r)?;
-        // What was confirmed for other readers does not count for these.
+        // What was confirmed for other readers does not count for these. A release that ended
+        // only says what it was: who reads the place is what was confirmed this time.
         let mut record = match self.grants.remove(&at) {
-            Some(record) if record.counts(r) => record,
+            Some(record) if !record.grants.is_empty() && record.counts(r) => record,
             other => Record::new(r, other.and_then(|record| record.was))?,
         };
         record.grants.insert(r.key(n)?, r.current.clone());

@@ -2,6 +2,7 @@
 //! released together too, but only the places the person names: each of them is told in full,
 //! and nothing comes along by itself.
 use super::{known::renew, taken_back::says, *};
+use std::os::unix::fs::symlink;
 
 /// The ten places of the seven landings, in the order they are written.
 const PLACES: [(&str, &str); 10] = [
@@ -285,6 +286,69 @@ fn a_change_meanwhile_stops_the_first_ones_too() {
         fs::write(&path, was).unwrap();
         assert_eq!(desk.files(), files);
         assert_eq!(names(&first(&desk)), PLACES);
+    }
+}
+
+const CLAUDE: &str = "claude-code-work";
+const HERMES: &str = ".hermes/config.yaml";
+
+/// Who was confirmed for a release that ended is no part of the next one: an agent that reads
+/// the file through a link of its own is asked about when the link is back.
+#[test]
+fn who_read_along_with_an_ended_release_is_not_part_of_the_next() {
+    let desk = Desk::new();
+    let link = desk.d.home.join(HERMES);
+    let account = desk.d.home.join(ACCOUNT);
+    let leads = || {
+        let own = fs::read(&link).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&account, &link).unwrap();
+        own
+    };
+    let apart = |own: Vec<u8>| {
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, own).unwrap();
+    };
+    let press = || {
+        let all = desk.ok("secret.list", json!({}))["uses"].clone();
+        let mut all = all.as_array().unwrap().iter();
+        let row = all.find(|r| r["target"] == CLAUDE && r["entry"] == "press");
+        row.unwrap().clone()
+    };
+    let asked = |release: &dyn Fn()| {
+        desk.asked();
+        release();
+        desk.asked().pop().unwrap().summary.join("\n")
+    };
+    let alone = || _ = desk.release(CLAUDE, "press");
+    let named = || {
+        granted(&sorted(
+            desk.ok("secret.grant_again", items(&[(CLAUDE, "press")]))["results"]
+                .as_array()
+                .unwrap()
+                .clone(),
+        ))
+    };
+    let own = leads();
+    says(&asked(&alone), &["Hermes"]);
+    apart(own);
+    for (reverted, release) in [(true, &named as &dyn Fn()), (false, &alone)] {
+        // Either way others can read the file when it is released again.
+        match reverted {
+            true => _ = over_again(&desk, &desk.batch),
+            false => fs::set_permissions(&account, fs::Permissions::from_mode(0o644)).unwrap(),
+        }
+        let shown = asked(release);
+        assert!(!shown.contains("Hermes"), "{shown}");
+        assert_eq!(press()["status"], "granted");
+
+        let own = leads();
+        let row = press();
+        assert_eq!(row["status"], "lapsed", "{reverted} {row:#}");
+        says(&row["newcomers"].to_string(), &["Hermes"]);
+        says(&asked(&alone), &["Hermes"]);
+        assert_eq!(press()["status"], "granted");
+        apart(own);
     }
 }
 
