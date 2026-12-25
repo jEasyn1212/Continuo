@@ -1,8 +1,9 @@
-//! What a fetched commit holds, from Git's own list and the isolated checkout: which folders are
-//! skills and, for each, what a person wants to know before it is stored. Nothing of it runs and
-//! nothing is trusted here; `prepare_import` checks every byte again. What cannot be stored is
-//! said in words a person can act on, instead of the first check that fails.
-use super::*;
+//! What a fetched commit holds: which folders are skills and, for each, what a person wants to
+//! know before it is stored. Names, sizes and links come from Git's own list, and only the
+//! folders that pass on those are written out and read. Nothing of it runs and nothing is trusted
+//! here; `prepare_import` checks every byte again. What cannot be stored is said in words a
+//! person can act on, instead of the first check that fails.
+use super::{fetch::MOST, *};
 use crate::v2::contract::{display::bounded, display_safe};
 
 /// The largest skill taken from a link. An import that knows the folder has no such limit; a
@@ -12,10 +13,15 @@ pub(crate) const ADD_LIMIT: u64 = TOTAL_WARNING;
 const SKILLS: usize = 200;
 /// Characters of a description, a license or a dependency that are shown.
 const SHOWN: usize = 600;
+/// The longest path a link may name, and the most links in a row, as a system has them.
+const PATH: u64 = 4096;
+const HOPS: usize = 40;
 
-/// One entry of `git ls-tree -r -l`.
+/// One entry of `git ls-tree -l`.
+#[derive(Clone)]
 struct Entry {
     mode: String,
+    oid: String,
     path: String,
     size: u64,
 }
@@ -68,14 +74,13 @@ pub(crate) struct Skill {
 /// inside a skill belongs to it; only a repository that is one as a whole may still hold others.
 pub(crate) fn skills(
     guard: &PathGuard,
-    checkout: &Path,
-    commit: &str,
+    source: &Isolated,
     under: &str,
 ) -> Result<(Vec<Skill>, usize)> {
     if under != "." && !relative(under) {
         return Ok((Vec::new(), 0));
     }
-    let entries = tree(checkout, commit, under)?;
+    let entries = tree(source, under)?;
     let mut found: Vec<String> = entries
         .iter()
         .filter(|e| e.path == "SKILL.md" || e.path.ends_with("/SKILL.md"))
@@ -98,18 +103,64 @@ pub(crate) fn skills(
     found.truncate(SKILLS);
     let shared = match found.is_empty() {
         true => None,
-        false => license_file(checkout, &top(checkout, commit)?, ""),
+        false => license_file(source, &list(source, &[source.commit()])?)?,
     };
-    let skills = found
-        .into_iter()
-        .map(|dir| inspect(guard, checkout, &entries, dir, shared.as_ref()))
-        .collect::<Result<_>>()?;
+    let mut room = (ADD_LIMIT, ScopedView::MAX_ENTRIES);
+    let mut looked = Vec::new();
+    for path in found {
+        let own = own(&entries, &path);
+        let mut skill = Skill {
+            path,
+            ..Skill::default()
+        };
+        skill.problem = layout(&own, &targets(source, &own)?, ADD_LIMIT, &mut skill).err();
+        if skill.problem.is_none() {
+            let size = room.0.checked_sub(skill.size);
+            match size.zip(room.1.checked_sub(skill.files.len())) {
+                Some(left) => room = left,
+                None => {
+                    let why =
+                        "这个仓库里的技能加起来太大，一次看不完。单独贴这个技能文件夹的地址再看";
+                    skill.problem = Some(why.into());
+                }
+            }
+        }
+        looked.push((skill, own));
+    }
+    let fine = looked.iter().filter(|(skill, _)| skill.problem.is_none());
+    let fine: Vec<&str> = fine.map(|(skill, _)| skill.path.as_str()).collect();
+    source.write(&fine)?;
+    let mut skills = Vec::new();
+    for (mut skill, own) in looked {
+        inspect(guard, source, &own, &mut skill, shared.as_ref())?;
+        skills.push(skill);
+    }
     Ok((skills, more))
 }
 
+/// Write out the folder of a stored skill for an update, once its names and sizes are known.
+/// `false`: the source has no skill there any more.
+pub(crate) fn unpack(source: &Isolated, dir: &str) -> Result<bool> {
+    let own = own(&tree(source, dir)?, dir);
+    if !own.iter().any(|e| e.path == "SKILL.md") {
+        return Ok(false);
+    }
+    let mut skill = Skill::default();
+    skill.path = dir.to_owned();
+    if let Err(why) = layout(&own, &targets(source, &own)?, MOST, &mut skill) {
+        return Err(told(
+            Code::Blocked,
+            format!("来源的新版本不能存：{why}"),
+            "已经存好的那一份照常能用。等作者改好再更新",
+        ));
+    }
+    source.write(&[dir])?;
+    Ok(true)
+}
+
 /// The day the commit was made, as its author's clock said it.
-pub(crate) fn committed(checkout: &Path) -> Result<String> {
-    let out = git(checkout, &["show", "-s", "--format=%cs", "HEAD"])?;
+pub(crate) fn committed(source: &Isolated) -> Result<String> {
+    let out = source.local(&["show", "-s", "--format=%cs", "HEAD"])?;
     Ok(display_safe(String::from_utf8_lossy(&out).trim()))
 }
 
@@ -118,30 +169,22 @@ fn ancestors(dir: &str) -> impl Iterator<Item = &str> {
     dir.match_indices('/').map(|(at, _)| &dir[..at])
 }
 
-fn tree(checkout: &Path, commit: &str, under: &str) -> Result<Vec<Entry>> {
-    listed(git(
-        checkout,
-        &[
-            "ls-tree",
-            "-r",
-            "-l",
-            "-z",
-            "--full-tree",
-            commit,
-            "--",
-            under,
-        ],
-    )?)
+fn tree(source: &Isolated, under: &str) -> Result<Vec<Entry>> {
+    list(source, &["-r", source.commit(), "--", under])
 }
 
-fn top(checkout: &Path, commit: &str) -> Result<Vec<Entry>> {
-    listed(git(
-        checkout,
-        &["ls-tree", "-l", "-z", "--full-tree", commit],
-    )?)
-}
-
-fn listed(out: Vec<u8>) -> Result<Vec<Entry>> {
+fn list(source: &Isolated, what: &[&str]) -> Result<Vec<Entry>> {
+    let args = ["--literal-pathspecs", "ls-tree", "-l", "-z", "--full-tree"];
+    let out = source.local(&[&args[..], what].concat()).map_err(|e| {
+        match e.details.as_ref().is_some_and(|d| d["limit"].is_u64()) {
+            true => told(
+                Code::TooLarge,
+                "这个仓库里的文件太多，列不完",
+                "贴里面某一个技能文件夹的地址，只看那一个",
+            ),
+            false => e,
+        }
+    })?;
     out.split(|&b| b == 0)
         .filter(|record| !record.is_empty())
         .map(|record| {
@@ -149,11 +192,12 @@ fn listed(out: Vec<u8>) -> Result<Vec<Entry>> {
             let text = String::from_utf8_lossy(record);
             let (head, path) = text.split_once('\t').ok_or_else(dirty)?;
             let fields: Vec<&str> = head.split_ascii_whitespace().collect();
-            let [mode, _, _, size] = fields.as_slice() else {
+            let [mode, _, oid, size] = fields.as_slice() else {
                 return Err(dirty());
             };
             Ok(Entry {
                 mode: (*mode).to_owned(),
+                oid: (*oid).to_owned(),
                 path: path.to_owned(),
                 size: size.parse().unwrap_or_default(),
             })
@@ -161,39 +205,63 @@ fn listed(out: Vec<u8>) -> Result<Vec<Entry>> {
         .collect()
 }
 
-fn inspect(
-    guard: &PathGuard,
-    checkout: &Path,
-    entries: &[Entry],
-    dir: String,
-    shared: Option<&License>,
-) -> Result<Skill> {
-    let prefix = match dir.as_str() {
+/// The entries of the folder `dir`, named from there.
+fn own(entries: &[Entry], dir: &str) -> Vec<Entry> {
+    let prefix = match dir {
         "." => String::new(),
         dir => format!("{dir}/"),
     };
-    let base = checkout.join(&dir);
-    guard.verify(&base)?;
-    let own: Vec<Entry> = entries
-        .iter()
-        .filter_map(|e| {
-            Some(Entry {
-                mode: e.mode.clone(),
-                path: e.path.strip_prefix(&prefix)?.to_owned(),
-                size: e.size,
-            })
+    let inside = entries.iter().filter_map(|e| {
+        Some(Entry {
+            path: e.path.strip_prefix(&prefix)?.to_owned(),
+            ..e.clone()
         })
-        .collect();
-    let mut skill = Skill {
-        path: dir,
-        ..Skill::default()
-    };
+    });
+    inside.collect()
+}
+
+/// Where the links among `own` lead. `None`: out of the skill, or nowhere a link can.
+fn targets(source: &Isolated, own: &[Entry]) -> Result<Map<Option<String>>> {
+    let links: Vec<&Entry> = own.iter().filter(|e| e.mode == "120000").collect();
+    // More than a skill may have files: refused for that, without a look at one of them.
+    if links.is_empty() || links.len() > ScopedView::MAX_ENTRIES {
+        return Ok(Map::new());
+    }
+    let oids: Vec<&str> = links.iter().map(|e| e.oid.as_str()).collect();
+    let said = read_blobs(&Git::default(), &source.path(), &oids, PATH)?;
+    let leads = links.into_iter().map(|e| {
+        let to = said.get(&e.oid).and_then(|to| std::str::from_utf8(to).ok());
+        let to = to.and_then(|to| link_target(&e.path, Path::new(to)).ok());
+        (e.path.clone(), to)
+    });
+    Ok(leads.collect())
+}
+
+/// The text of a file as Git keeps it. `None`: more than anybody writes.
+fn text(source: &Isolated, file: &Entry) -> Result<Option<String>> {
+    let limit = ScopedView::DEFAULT_LIMIT;
+    let found = read_blobs(&Git::default(), &source.path(), &[&file.oid], limit)?;
+    Ok(found.get(&file.oid).map(|bytes| header(bytes).to_owned()))
+}
+
+fn inspect(
+    guard: &PathGuard,
+    source: &Isolated,
+    own: &[Entry],
+    skill: &mut Skill,
+    shared: Option<&License>,
+) -> Result<()> {
+    let root = source.path();
+    let base = root.join(&skill.path);
     let roots = [
         guard.home().to_str().unwrap_or_default().to_owned(),
-        checkout.to_str().unwrap_or_default().to_owned(),
+        root.to_str().unwrap_or_default().to_owned(),
     ];
-    skill.problem = layout(&base, &own, &mut skill).err();
-    let head = text_of(&base, "SKILL.md");
+    let head = own.iter().find(|e| e.path == "SKILL.md" && file(e));
+    let head = match head {
+        Some(file) => text(source, file)?,
+        None => None,
+    };
     if let Some(text) = &head {
         match head::read(text) {
             Ok((name, description)) => {
@@ -207,7 +275,8 @@ fn inspect(
         skill.needs = needs(text);
     }
     if skill.problem.is_none() {
-        skill.problem = contents(&base, &roots, &mut skill).err();
+        guard.verify(&base)?;
+        skill.problem = contents(&base, &roots, skill).err();
     }
     let lists: Vec<Need> = skill
         .files
@@ -219,12 +288,13 @@ fn inspect(
         })
         .collect();
     skill.needs.extend(lists);
-    skill.license = license(
-        head.as_deref(),
-        license_file(checkout, &own, &prefix).as_ref(),
-        shared,
-    );
-    Ok(skill)
+    let own = license_file(source, own)?;
+    skill.license = license(head.as_deref(), own.as_ref(), shared);
+    Ok(())
+}
+
+fn file(e: &Entry) -> bool {
+    matches!(e.mode.as_str(), "100644" | "100755")
 }
 
 /// Where a program's own requirements are written down.
@@ -248,11 +318,23 @@ pub(super) fn left_out(path: &str, mode: &str) -> bool {
     ) && matches!(mode, "100644" | "100755")
 }
 
-/// The names of a skill, before any of its content is read.
-fn layout(base: &Path, own: &[Entry], skill: &mut Skill) -> std::result::Result<(), String> {
+/// The names, sizes and links of a skill, before any of its content is read.
+fn layout(
+    own: &[Entry],
+    targets: &Map<Option<String>>,
+    limit: u64,
+    skill: &mut Skill,
+) -> std::result::Result<(), String> {
+    let mut kept = Map::new();
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     let mut dirs: BTreeMap<String, &str> = BTreeMap::new();
     let mut problem = None;
+    let plain =
+        |path: &str| relative(path) && display_safe(path) == path && format_v1::nfc(path) == path;
+    if skill.path != "." && !plain(&skill.path) {
+        let shown = display_safe(&skill.path);
+        problem = Some(format!("文件夹「{shown}」的名字里有不能用的或看不见的字符"));
+    }
     for e in own {
         let shown = display_safe(&e.path);
         let mut refuse = |why: String| problem = problem.take().or(Some(why));
@@ -266,6 +348,7 @@ fn layout(base: &Path, own: &[Entry], skill: &mut Skill) -> std::result::Result<
             ));
             continue;
         }
+        kept.insert(e.path.clone(), e);
         skill.size = skill.size.saturating_add(e.size);
         skill.files.push(FileRow {
             path: shown.clone(),
@@ -318,39 +401,45 @@ fn layout(base: &Path, own: &[Entry], skill: &mut Skill) -> std::result::Result<
             ScopedView::MAX_ENTRIES
         ));
     }
-    if skill.size > ADD_LIMIT {
+    links(&kept, targets)?;
+    // Stored are files alone, each as often as a link leads to it.
+    let names = expand_links(&kept, |e| targets.get(&e.path)?.as_deref());
+    let names = names.map_err(|e| match Code::TooLarge.is(&e) {
+        true => format!(
+            "里面的链接展开以后，文件太多了（最多 {} 个）",
+            ScopedView::MAX_ENTRIES
+        ),
+        false => "里面的链接展开以后绕成了圈，或者有文件重名".to_owned(),
+    })?;
+    let sizes = names.values().map(|from| kept[from].size);
+    skill.size = sizes.fold(0, u64::saturating_add);
+    if skill.size > limit {
         return Err(format!(
             "里面的文件一共 {} MB，太大了（最多 {} MB）",
             skill.size / 1_000_000,
-            ADD_LIMIT / 1_000_000
+            limit / 1_000_000
         ));
     }
-    links(base, own)
+    Ok(())
 }
 
 /// Every link stays inside the skill and leads to something there.
-fn links(base: &Path, own: &[Entry]) -> std::result::Result<(), String> {
-    let mut targets = Map::new();
-    for e in own.iter().filter(|e| e.mode == "120000") {
-        let target = fs::read_link(base.join(&e.path))
-            .ok()
-            .and_then(|to| link_target(&e.path, &to).ok())
-            .ok_or_else(|| format!("「{}」是一个链接，指到了技能文件夹外面", e.path))?;
-        targets.insert(e.path.clone(), target);
-    }
-    for (from, first) in &targets {
-        let mut at = first;
-        let mut steps = 0;
-        while let Some(next) = targets.get(at) {
+fn links(own: &Map<&Entry>, targets: &Map<Option<String>>) -> std::result::Result<(), String> {
+    for (from, to) in targets {
+        let mut at = to
+            .as_ref()
+            .ok_or_else(|| format!("「{from}」是一个链接，指到了技能文件夹外面"))?;
+        let mut hops = 0;
+        while let Some(Some(next)) = targets.get(at) {
             at = next;
-            steps += 1;
-            if steps > targets.len() {
+            hops += 1;
+            if hops > HOPS {
                 return Err(format!("「{from}」是一个链接，绕了一圈又指回自己"));
             }
         }
         let inside = format!("{at}/");
-        let there = |e: &Entry| e.path == *at || e.path.starts_with(&inside);
-        if !own.iter().any(there) {
+        let mut below = own.range(inside.clone()..).take(1);
+        if !own.contains_key(at) && !below.any(|(path, _)| path.starts_with(&inside)) {
             return Err(format!("「{from}」是一个链接，它指的东西不在这个技能里"));
         }
     }
@@ -477,16 +566,6 @@ fn program(path: &str) -> bool {
     })
 }
 
-/// A text file of the checkout, never through a link.
-fn text_of(base: &Path, path: &str) -> Option<String> {
-    let (file, _, len) = open(base, path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(len.min(ScopedView::DEFAULT_LIMIT))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(header(&bytes).to_owned())
-}
-
 fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -538,22 +617,24 @@ struct License {
     known: Option<&'static str>,
 }
 
-/// The license file next to `entries`, whose folder is `prefix` in the checkout.
-fn license_file(checkout: &Path, entries: &[Entry], prefix: &str) -> Option<License> {
+/// The license file among `entries`.
+fn license_file(source: &Isolated, entries: &[Entry]) -> Result<Option<License>> {
     let named = |path: &str| {
         let name = path.to_ascii_uppercase();
         ["LICENSE", "LICENCE", "COPYING", "UNLICENSE"]
             .iter()
             .any(|word| name.starts_with(word))
     };
-    let file = entries
+    let mut named = entries
         .iter()
-        .find(|e| e.mode.starts_with("100") && !e.path.contains('/') && named(&e.path))?;
-    let text = text_of(&checkout.join(prefix), &file.path)?;
-    Some(License {
+        .filter(|e| file(e) && !e.path.contains('/') && named(&e.path));
+    let Some(file) = named.next() else {
+        return Ok(None);
+    };
+    Ok(text(source, file)?.map(|text| License {
         path: display_safe(&file.path),
         known: known(&flat(&text)),
-    })
+    }))
 }
 
 /// The license a text is, by the words that name it.

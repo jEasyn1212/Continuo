@@ -776,23 +776,24 @@ fn what_cannot_be_stored_is_said_and_the_rest_can_still_be_added() {
     assert!(!hooked(&desk.home));
 
     // A folder called `.git` in the source is not even written down.
+    let text = object(&desk, "blob", skill("bad", "Fold flat.").as_bytes());
     let inner = format!("100644 blob {blob}\tconfig\n");
     let inner = fed(&desk.author, &["mktree"], Some(inner.as_bytes()));
-    let mut raw = b"40000 .git\0".to_vec();
-    raw.extend(
-        (0..40)
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&inner[i..i + 2], 16).unwrap()),
-    );
+    let mut raw = Vec::new();
+    for (name, oid) in [("40000 .git", &inner), ("100644 SKILL.md", &text)] {
+        raw.extend(name.bytes().chain([0]));
+        let bytes = (0..40).step_by(2);
+        raw.extend(bytes.map(|i| u8::from_str_radix(&oid[i..i + 2], 16).unwrap()));
+    }
     let put = ["hash-object", "-w", "--literally", "-t", "tree", "--stdin"];
     let tree = fed(&desk.author, &put, Some(&raw));
     let bad = git(&desk.author, &["commit-tree", "-m", "bad", &tree]);
     let to = desk.source.to_str().unwrap();
     let head = format!("{bad}:refs/heads/bad");
     git(&desk.author, &["push", "--quiet", to, &head]);
-    let link = json!({"link": format!("{PAGE}/tree/bad")});
-    let said = desk.told("vendor.preview_add", link, "git_failed");
-    assert_eq!(said, "来源里有不能放进文件夹的文件名，已经停下");
+    let seen = desk.look(&format!("{PAGE}/tree/bad"));
+    let said = row(&seen, ".")["problem"].as_str().unwrap();
+    assert_eq!(said, "「.git/config」是 git 自己的文件，不能放进知识库");
 }
 
 fn hooked(dir: &Path) -> bool {
@@ -1124,6 +1125,152 @@ fn a_version_the_source_does_not_give_out_is_said() {
         let said = desk.told(method, params, "not_found");
         assert!(said.starts_with("来源给不出这一版"), "{method}: {said}");
     }
+}
+
+/// How much is on disk for the looks at its worst while `call` runs: bytes and files.
+fn worst<T>(desk: &Desk, call: impl FnOnce() -> T) -> (T, u64, usize) {
+    fn count(dir: &Path) -> (u64, usize) {
+        let (mut bytes, mut files) = (0, 0);
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            let more = match meta.is_dir() {
+                true => count(&entry.path()),
+                false => (meta.len(), 1),
+            };
+            bytes += more.0;
+            files += more.1;
+        }
+        (bytes, files)
+    }
+    let cache = desk.home.join(".config/continuo/cache/vendor");
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        let watch = s.spawn(|| {
+            let mut most = (0, 0);
+            loop {
+                let last = done.load(Ordering::SeqCst);
+                let now = count(&cache);
+                most = (most.0.max(now.0), most.1.max(now.1));
+                if last {
+                    return most;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let out = call();
+        done.store(true, Ordering::SeqCst);
+        let (bytes, files) = watch.join().unwrap();
+        (out, bytes, files)
+    })
+}
+
+/// The object `text` in the author's repository.
+fn object(desk: &Desk, kind: &str, text: &[u8]) -> String {
+    let args = ["hash-object", "-w", "-t", kind, "--stdin"];
+    fed(&desk.author, &args, Some(text))
+}
+
+fn index(desk: &Desk, entries: &str) {
+    let args = ["update-index", "--index-info"];
+    fed(&desk.author, &args, Some(entries.as_bytes()));
+}
+
+#[test]
+fn names_and_sizes_are_looked_up_before_anything_is_written() {
+    let desk = Desk::new();
+    for name in ["ok", "bomb", "many", "echo"] {
+        desk.put(
+            &format!("skills/{name}/SKILL.md"),
+            skill(name, "Fold flat."),
+        );
+    }
+    // One picture under a hundred other names: a few bytes each until they are followed.
+    desk.put("skills/echo/one/sheet.bin", vec![0u8; 3_000_000]);
+    for n in 0..100 {
+        symlink("one", desk.author.join(format!("skills/echo/s{n:02}"))).unwrap();
+    }
+    git(&desk.author, &["add", "--all", "--force", "--", "."]);
+    let sheet = object(&desk, "blob", &vec![0u8; 1_000_000]);
+    let dot = object(&desk, "blob", b"x");
+    let mut entries: String = (0..210)
+        .map(|n| format!("100644 {sheet}\tskills/bomb/f{n:03}.bin\n"))
+        .collect();
+    entries.extend(
+        (0..10_050).map(|n| format!("100644 {dot}\tskills/many/d{:02}/f{n:05}.txt\n", n / 500)),
+    );
+    index(&desk, &entries);
+    let commit = desk.published("main");
+
+    let (seen, bytes, files) = worst(&desk, || desk.look(PAGE));
+    assert_eq!(row(&seen, "skills/ok")["problem"], Value::Null);
+    for (name, why) in [
+        ("bomb", "一共 210 MB，太大了"),
+        ("many", "太多了（最多 10000 个）"),
+        ("echo", "一共 303 MB，太大了"),
+    ] {
+        let row = row(&seen, &format!("skills/{name}"));
+        let said = row["problem"].as_str().unwrap_or_default();
+        assert!(said.contains(why), "{name}: {said}");
+    }
+    assert!(bytes < 1_000_000, "{bytes} bytes were written");
+    assert!(files < 200, "{files} files were written");
+
+    // Of the ones that can be stored only the chosen one is written.
+    let (seen, bytes, files) = worst(&desk, || desk.look(&format!("{PAGE}/tree/main/skills/ok")));
+    assert_eq!(paths(&seen), ["skills/ok"]);
+    assert!(bytes < 1_000_000 && files < 200, "{bytes} {files}");
+    let bomb = json!({"link": REPO, "commit": commit, "skills": [{"path": "skills/bomb"}]});
+    let (said, bytes, _) = worst(&desk, || desk.told("vendor.add", bomb, "blocked"));
+    assert!(said.contains("太大了"), "{said}");
+    assert!(bytes < 1_000_000, "{bytes}");
+
+    // The same for a new version of a stored one.
+    let ok = json!({"link": REPO, "commit": commit, "skills": [{"path": "skills/ok"}]});
+    desk.ok("vendor.add", ok);
+    index(
+        &desk,
+        &(0..10_050)
+            .map(|n| format!("100644 {dot}\tskills/ok/f{n:05}.txt\n"))
+            .collect::<String>(),
+    );
+    desk.published("main");
+    let ((e, _), _, files) = worst(&desk, || {
+        desk.asked("vendor.preview_update", json!({"id": "ok"}))
+    });
+    let e = e.unwrap_err();
+    assert!(e.message.contains("太多了（最多 10000 个）"), "{e}");
+    assert!(files < 200, "{files}");
+}
+
+#[test]
+fn a_repository_too_large_to_list_says_so_and_a_folder_of_it_still_works() {
+    let desk = Desk::new();
+    desk.put("skills/ok/SKILL.md", skill("ok", "Fold flat."));
+    git(&desk.author, &["add", "--all", "--force", "--", "."]);
+    let ok = fed(&desk.author, &["write-tree"], None);
+    // The same thousand long names in thirty folders.
+    let dot = object(&desk, "blob", b"x");
+    let many: String = (0..1000)
+        .map(|n| format!("100644 blob {dot}\t{n:0240}\n"))
+        .collect();
+    let many = fed(&desk.author, &["mktree"], Some(many.as_bytes()));
+    let mut all: String = (0..30)
+        .map(|n| format!("040000 tree {many}\td{n:02}\n"))
+        .collect();
+    let skills = git(&desk.author, &["rev-parse", &format!("{ok}:skills")]);
+    all.push_str(&format!("040000 tree {skills}\tskills\n"));
+    let all = fed(&desk.author, &["mktree"], Some(all.as_bytes()));
+    let commit = git(&desk.author, &["commit-tree", "-m", "many", &all]);
+    let to = desk.source.to_str().unwrap();
+    let head = format!("{commit}:refs/heads/main");
+    git(&desk.author, &["push", "--quiet", to, &head]);
+
+    let said = desk.told("vendor.preview_add", json!({"link": PAGE}), "too_large");
+    assert_eq!(said, "这个仓库里的文件太多，列不完");
+    let seen = desk.look(&format!("{PAGE}/tree/main/skills/ok"));
+    assert_eq!(paths(&seen), ["skills/ok"]);
 }
 
 /// A repository that is one skill, with all that lies around in a repository.

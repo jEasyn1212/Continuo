@@ -33,6 +33,9 @@ const SOURCE: &str = "source";
 /// The longest a source may take, and the most text Git may answer with.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(300);
 const OUTPUT: usize = 8 * 1024 * 1024;
+/// The largest download, and the largest a stored skill may become by an update: one imported
+/// from this machine can be larger than what a link brings.
+pub(crate) const MOST: u64 = 1_000_000_000;
 /// The user's own SSH keys and credential helper work, a prompt never appears: not Git's, and
 /// not the window of a helper that would like to sign somebody in.
 const TRANSPORT: [(&str, &str); 5] = [
@@ -135,7 +138,8 @@ fn run(git: &Git, dir: &Path, args: &[&str], env: &[(String, OsString)]) -> Resu
     git.run_env(dir, args, None, &env)
 }
 
-/// One commit of a source, in a folder of its own that is removed with this value.
+/// One commit of a source, in a folder of its own that is removed with this value. Git has all of
+/// it; its files are on disk only where [`Isolated::write`] put them.
 pub(crate) struct Isolated {
     dir: PathBuf,
     repo: String,
@@ -181,6 +185,13 @@ impl Isolated {
         let root = self.path();
         let refspec = format!("+{from}:{REF}");
         let args = [
+            // One pack, whose size has a limit, and no housekeeping that outlives the look.
+            "-c",
+            "fetch.unpackLimit=1",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
             "fetch",
             "--quiet",
             "--depth=1",
@@ -198,7 +209,7 @@ impl Isolated {
             .local(&["rev-parse", "--verify", "--quiet", &name])
             .map_err(|_| Code::NotFound.err("the source has no commit"))?;
         self.commit = String::from_utf8_lossy(&commit).trim().to_owned();
-        self.local(&["checkout", "--quiet", "--force", "--detach", &self.commit])?;
+        self.local(&["update-ref", "--no-deref", "HEAD", &self.commit])?;
         Ok(())
     }
 
@@ -216,9 +227,32 @@ impl Isolated {
     }
 
     /// Git without the settings of this machine, in the checkout.
-    fn local(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let plain = PLAIN.map(|(key, value)| (key.to_owned(), value.into()));
-        run(&Git::new(PATIENCE, OUTPUT), &self.path(), args, &plain)
+    pub(super) fn local(&self, args: &[&str]) -> Result<Vec<u8>> {
+        self.fed(args, None)
+    }
+
+    fn fed(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+        let plain = PLAIN.map(|(key, value)| (key, value.as_ref()));
+        Git::new(PATIENCE, OUTPUT).run_env(&self.path(), args, input, &plain)
+    }
+
+    /// Write out the files of `folders` as Git keeps them.
+    pub(super) fn write(&self, folders: &[&str]) -> Result<()> {
+        if folders.is_empty() {
+            return Ok(());
+        }
+        let args = [
+            "--literal-pathspecs",
+            "checkout",
+            "--quiet",
+            "--force",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+            &self.commit,
+        ];
+        let folders = folders.join("\0");
+        self.fed(&args, Some(folders.as_bytes())).map_err(full)?;
+        Ok(())
     }
 }
 
@@ -309,7 +343,8 @@ pub(crate) fn fetch(
     };
     let bring = || {
         let mut source = Isolated::new(guard, paths, repo)?;
-        source.download(&Git::new(patience, OUTPUT), url, &from)?;
+        let git = Git::new(patience, OUTPUT).with_largest_file(MOST);
+        source.download(&git, url, &from)?;
         match want {
             Want::Commit(commit) if *commit != source.commit => Err(withheld()),
             _ => Ok(source),
@@ -336,6 +371,13 @@ fn unfetched(e: Error, want: &Want<'_>) -> Error {
     let refused = said.contains("not our ref") || said.contains("unadvertised object");
     if refused && matches!(want, Want::Commit(_)) {
         return withheld();
+    }
+    if said.contains("File too large") {
+        return told(
+            Code::TooLarge,
+            "来源太大，已经停下",
+            "换一个小一点的仓库，或者请作者把技能单独放一个仓库。什么都没有存",
+        );
     }
     Code::GitFailed
         .err(
@@ -408,6 +450,38 @@ mod tests {
         assert_eq!(folders(&paths), [second.dir.clone()]);
         assert!(second.path().is_dir());
         drop(second);
+        assert!(folders(&paths).is_empty());
+    }
+
+    #[test]
+    fn a_download_that_is_too_large_ends_and_leaves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let author = home.join("author");
+        fs::create_dir(&author).unwrap();
+        // Two megabytes nobody can make smaller, and the picture of a crane.
+        let mut noise = vec![0u8; 2_000_000];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut noise);
+        fs::write(author.join("noise"), noise).unwrap();
+        for args in [
+            &["init", "--quiet", "--template="][..],
+            &["add", "--", "."],
+            &["commit", "--quiet", "-m", "first"],
+        ] {
+            Git::default().run(&author, args, None).unwrap();
+        }
+        let (guard, paths) = look(&home);
+        let mut source = Isolated::new(&guard, &paths, "https://source.invalid/a/b.git").unwrap();
+        let url = author.to_str().unwrap();
+        let git = Git::default().with_largest_file(1_000_000);
+        let e = source.download(&git, url, "HEAD").unwrap_err();
+        assert_eq!(unfetched(e, &Want::Latest).message, "来源太大，已经停下");
+        let git = Git::default().with_largest_file(4_000_000);
+        source.download(&git, url, "HEAD").unwrap();
+        assert!(!source.path().join("noise").exists());
+        source.write(&["noise"]).unwrap();
+        assert!(source.path().join("noise").exists());
+        drop(source);
         assert!(folders(&paths).is_empty());
     }
 

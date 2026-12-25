@@ -416,7 +416,7 @@ pub(super) fn upstream(
     let guard = ctx.env.guard();
     let mut out = Vec::new();
     for pin in pins {
-        if !checkout.join(&pin.subdir).join("SKILL.md").exists() {
+        if !vendor::unpack(source, &pin.subdir)? {
             return Err(Code::NotFound
                 .err(format!(
                     "the source has no skill at {} any more; the stored snapshot keeps working",

@@ -201,6 +201,10 @@ struct Fetched<'a> {
 }
 
 impl Fetched<'_> {
+    fn skills(&self, ctx: &Ctx, under: &str) -> Result<(Vec<Skill>, usize)> {
+        vendor::skills(ctx.env.guard(), self.source, under).map_err(|e| unreached(e, &self.repo))
+    }
+
     fn view(&self) -> Value {
         let (host, owner) = whose(&self.repo);
         json!({
@@ -210,7 +214,7 @@ impl Fetched<'_> {
             "branch": self.branch,
             "tag": self.tag,
             "commit": self.source.commit(),
-            "date": vendor::committed(&self.source.path()).ok(),
+            "date": vendor::committed(self.source).ok(),
             "folder": self.under,
         })
     }
@@ -429,12 +433,7 @@ pub(super) fn look(ctx: &Ctx, params: &Value) -> Result<Value> {
     // A machine without a library has nowhere to put them; said before anything is fetched.
     let taken = with_main(ctx, false, |main| taken(main.view))?;
     let from = fetched(ctx, params, false)?;
-    let (skills, more) = vendor::skills(
-        ctx.env.guard(),
-        &from.source.path(),
-        from.source.commit(),
-        &from.under,
-    )?;
+    let (skills, more) = from.skills(ctx, &from.under)?;
     if skills.is_empty() {
         return Err(told(
             Code::NotFound,
@@ -482,10 +481,10 @@ pub(super) fn adding<'a>(ctx: &Ctx<'a>, params: &Value, stored: bool) -> Result<
     let guard = ctx.env.guard();
     let mut ids = BTreeSet::new();
     let mut skills = Vec::new();
+    let mut room = ADD_LIMIT;
     for chosen in params["skills"].as_array().into_iter().flatten() {
         let path = text(chosen, "path").unwrap_or_default();
-        let (mut found, _) =
-            vendor::skills(guard, &from.source.path(), from.source.commit(), path)?;
+        let (mut found, _) = from.skills(ctx, path)?;
         found.retain(|skill| skill.path == path);
         let Some(skill) = found.pop() else {
             return Err(told(
@@ -512,6 +511,7 @@ pub(super) fn adding<'a>(ctx: &Ctx<'a>, params: &Value, stored: bool) -> Result<
                 "给其中一个换个编号",
             ));
         }
+        room = room.checked_sub(skill.size).ok_or_else(crowded)?;
         let mut checkout = Checkout {
             checkout: from.source.path(),
             variant: vendor_ops::DEFAULT.to_owned(),
@@ -535,6 +535,14 @@ pub(super) fn adding<'a>(ctx: &Ctx<'a>, params: &Value, stored: bool) -> Result<
         set,
         only,
     })
+}
+
+fn crowded() -> Error {
+    told(
+        Code::TooLarge,
+        format!("选中的技能加起来超过 {} MB，太大了", ADD_LIMIT / 1_000_000),
+        "少选几个，分几次添加。什么都没有存",
+    )
 }
 
 fn strings(list: &Value) -> Vec<String> {
@@ -586,11 +594,7 @@ impl Adding<'_> {
             let sources = std::slice::from_ref(checkout);
             let import = vendor::prepare_import(guard, view, head, id, sources, room)?;
             let Import::Ready { plan, .. } = import else {
-                return Err(told(
-                    Code::TooLarge,
-                    format!("选中的技能加起来超过 {} MB，太大了", ADD_LIMIT / 1_000_000),
-                    "少选几个，分几次添加。什么都没有存",
-                ));
+                return Err(crowded());
             };
             room = room.saturating_sub(skill.size);
             all.changes.extend(plan.changes);

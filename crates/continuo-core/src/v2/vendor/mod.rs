@@ -10,7 +10,7 @@ mod fetch;
 mod look;
 
 pub(crate) use fetch::{branches, fetch, named_host, Isolated, Named, Want, PATIENCE};
-pub(crate) use look::{committed, skills, FileKind, Skill, ADD_LIMIT};
+pub(crate) use look::{committed, skills, unpack, FileKind, Skill, ADD_LIMIT};
 
 use crate::{
     format_v1::{self, is_id, SnapshotFile, SnapshotVerifier},
@@ -20,7 +20,7 @@ use crate::{
             FileChange, LocalPaths, NodeKind, NodeState, PathGuard, PathScope, ReadOnlyView,
             RepoBlob, RepoChangeset, RepoFileChange, ScopedView,
         },
-        git::control::Git,
+        git::control::{read_blobs, Git},
         library::{head, Reviewed},
         programs,
     },
@@ -699,7 +699,7 @@ pub struct Checkout {
 pub(crate) fn binaries(guard: &PathGuard, c: &Checkout) -> Result<Map<String>> {
     let mut found = Map::new();
     let entries = capture(c, guard, u64::MAX, Some(&mut found))?;
-    Ok(expand_links(&entries)?
+    Ok(expand_links(&entries, Source::link)?
         .into_iter()
         .filter_map(|(name, source)| Some((name, found.get(&source)?.clone())))
         .collect())
@@ -877,7 +877,21 @@ fn link_target(path: &str, link: &Path) -> Result<String> {
     Ok(target.into())
 }
 
-fn expand_links(entries: &Map<Source>) -> Result<Map<String>> {
+impl Source {
+    fn link(&self) -> Option<&str> {
+        match self {
+            Self::File(..) => None,
+            Self::Link(target) => Some(target),
+        }
+    }
+}
+
+/// Every file as it is stored, by name, and the entry it is: where there is a link, what `link`
+/// says it leads to.
+fn expand_links<'a, T>(
+    entries: &'a Map<T>,
+    link: impl Fn(&'a T) -> Option<&'a str>,
+) -> Result<Map<String>> {
     let mut out = Map::new();
     let mut stack: Vec<_> = entries
         .keys()
@@ -887,13 +901,13 @@ fn expand_links(entries: &Map<Source>) -> Result<Map<String>> {
         if !seen.insert(src.clone()) {
             return Err(bad("cyclic snapshot link"));
         }
-        match entries.get(&src) {
-            Some(Source::File(..)) => {
+        match entries.get(&src).map(&link) {
+            Some(None) => {
                 if out.insert(name, src).is_some() {
                     return Err(bad("duplicate expanded file"));
                 }
             }
-            Some(Source::Link(target)) => stack.push((name, target.clone(), seen)),
+            Some(Some(target)) => stack.push((name, target.to_owned(), seen)),
             None => {
                 let prefix = format!("{src}/");
                 let mut found = false;
@@ -1111,7 +1125,7 @@ fn build(
         return Err(bad("invalid snapshot source"));
     }
     let mut entries = capture(c, guard, capacity, None)?;
-    let expanded = expand_links(&entries)?;
+    let expanded = expand_links(&entries, Source::link)?;
     if !expanded.contains_key("SKILL.md") {
         return Err(bad("missing SKILL.md"));
     }
