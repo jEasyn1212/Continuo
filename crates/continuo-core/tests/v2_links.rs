@@ -328,6 +328,24 @@ fn from_a_pasted_link_to_an_agent_that_uses_it_and_later_a_new_version() {
     assert_eq!(reached.len(), 1, "{preview:#}");
     assert_eq!(reached[0]["target"], "claude-code");
     assert_eq!(preview["skills"][1]["id"], "paper-cut");
+    // The library and the agent have the same files: each effect is said once.
+    let told: Vec<_> = preview["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap(),
+                e["path"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    let scripts = |kind| {
+        told.iter()
+            .filter(move |t| **t == (kind, "fold/scripts/fold.sh"))
+    };
+    assert_eq!(scripts("executable_content").count(), 1, "{told:?}");
+    assert!(!told.iter().any(|t| t.1.contains("default/")), "{told:?}");
     let names: Vec<&str> = preview["changes"]
         .as_array()
         .unwrap()

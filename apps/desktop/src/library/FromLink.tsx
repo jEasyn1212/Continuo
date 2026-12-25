@@ -114,7 +114,10 @@ export function FromLink({
             autoCapitalize="off"
             autoCorrect="off"
             placeholder="例如 https://github.com/作者/仓库"
-            onChange={(e) => setLink(e.target.value)}
+            onChange={(e) => {
+              setLink(e.target.value);
+              setError(undefined);
+            }}
           />
         </label>
         {asking ? (

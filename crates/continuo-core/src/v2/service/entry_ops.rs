@@ -744,16 +744,26 @@ fn written_effects(
             fx::note_effects(id, text(before)?.as_deref(), text(after)?.as_deref())
         }
         EntryKind::Skill => {
-            let old = before.package(id);
-            let dir = match after.contains(&format!("vendor/{id}/lock.toml")) {
-                true => "vendor",
-                false => "skills",
+            let (mut old, mut new) = (before.package(id), after.package(id));
+            let mut dir = match after.contains(&format!("vendor/{id}/lock.toml")) {
+                true => format!("vendor/{id}/"),
+                false => format!("skills/{id}/"),
             };
+            // A snapshot every agent shares is named as they have it. The landings that use it
+            // say the same then, and it is said once.
+            let shared = format!("{}/", vendor_ops::DEFAULT);
+            let mut files = old.iter().chain(&new);
+            if dir.starts_with("vendor/") && files.all(|f| f.path.starts_with(&shared)) {
+                for f in old.iter_mut().chain(&mut new) {
+                    f.path.drain(..shared.len());
+                }
+                dir.push_str(&shared);
+            }
             fx::skill_effects(
                 id,
                 (!old.is_empty()).then_some(old.as_slice()),
-                Some(&after.package(id)),
-                &mut |side, path| read(side, &format!("{dir}/{id}/{path}")),
+                Some(&new),
+                &mut |side, path| read(side, &format!("{dir}{path}")),
             )?
         }
         EntryKind::Mcp => fx::mcp_effects(
