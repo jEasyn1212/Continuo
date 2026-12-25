@@ -177,3 +177,25 @@ fn an_agent_shares_with_itself_only_what_both_places_declare() {
     assert!(onlooker.meets(&rules, &own).is_some());
     assert!(onlooker.meets(&rules, &other).is_some());
 }
+
+/// It is counted as a reader, and nothing is said of a link nobody has seen.
+#[test]
+fn one_with_too_much_to_look_at_may_read_the_library() {
+    let disk = Disk::new();
+    let reads = Reads {
+        unsure: Some(disk.at("cx/skills")),
+        ..Reads::default()
+    };
+    let known = [Onlooker::new("codex", &disk.at("cx"), Vec::new(), reads)];
+    let found = straight(&known, &disk.at("library"), ["skills/crane/run.sh"]);
+    let [(_, _, seen)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(seen.how, How::Unsure);
+    let said = effect_straight("Codex", seen, Ahead::Then).detail;
+    assert!(
+        said.contains("说不准") && said.contains("cx/skills"),
+        "{said}"
+    );
+    assert!(!said.contains("经链接指到"), "{said}");
+}

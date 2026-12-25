@@ -22,8 +22,11 @@ use super::{
 use crate::{
     format_v1::nfc,
     v2::{
-        adapter::host::Obstacle,
-        contract::{view, Changeset, Code, Fragment, NodeState, Ownership, PlanOp, ReceiptEntry},
+        adapter::{host::Obstacle, onlookers::straight},
+        contract::{
+            paths::physical_path, view, Changeset, Code, Fragment, NodeState, Ownership, PlanOp,
+            ReceiptEntry,
+        },
         effective::{slot_key, Item, Ledger, Pin},
         effects::{EntryKey, Slot},
         git::publish::Staging,
@@ -395,8 +398,8 @@ impl Engine<'_> {
     }
 
     /// Whether the checkout may simply go to `to`: nothing this machine approved reads something
-    /// else there, neither a connection nor a link to a skill or a note, and no link that stayed
-    /// where nobody writes any more.
+    /// else there, neither a connection nor a link to a skill or a note, no link that stayed
+    /// where nobody writes any more, and no agent through a link of the person's.
     pub fn may_follow(&self, to: &str) -> Result<bool> {
         let l = Ledger::load(self.lock.paths(), self.writer)?.ledger;
         let owned = self.writer.ownership()?;
@@ -412,10 +415,18 @@ impl Engine<'_> {
         });
         let mut linked = linked.filter_map(|path| path.strip_prefix(self.worktree).ok());
         let changed = self.staging.changed(&from, to)?;
-        Ok(
-            !linked.any(|rel| changed.iter().any(|path| Path::new(path).starts_with(rel)))
-                && links_into(self.worktree, &changed, &owned, self.home()).is_empty(),
-        )
+        if linked.any(|rel| changed.iter().any(|path| Path::new(path).starts_with(rel)))
+            || !links_into(self.worktree, &changed, &owned, self.home()).is_empty()
+        {
+            return Ok(false);
+        }
+        // Without a landing there is no entry to ask about.
+        if changed.is_empty() || l.landings.is_empty() {
+            return Ok(true);
+        }
+        let looking = self.hooks.onlookers(Some(to), &l, &owned)?;
+        let files = changed.iter().map(String::as_str);
+        Ok(straight(&looking, &physical_path(self.worktree), files).is_empty())
     }
 
     /// The library code that `v`, a connection, would load at `to`, as [`Pin::code`] keeps it.
@@ -539,14 +550,14 @@ impl Engine<'_> {
     }
 
     /// Where the checkout may go, the best first and where it is last: to `commit`; to where the
-    /// connections were approved, when it is somewhere else; and for an undo to where they were
-    /// before. `after` is what becomes of the entries that change.
-    pub(super) fn ways<'v>(
+    /// connections of `then` were approved, when it is somewhere else; and for an undo to where
+    /// they were before. The same for `back`, entries of `then` that others read from there.
+    pub(super) fn ways(
         &self,
         commit: &Option<String>,
         head: &Option<String>,
-        approved: &Entries,
-        after: impl Iterator<Item = (&'v EntryKey, Option<&'v Versioned>)>,
+        then: &Entries,
+        back: &BTreeSet<EntryKey>,
         undo: bool,
         holding: &mut Vec<Holding>,
     ) -> Result<VecDeque<Option<String>>> {
@@ -555,22 +566,16 @@ impl Engine<'_> {
             ways.push_back(commit.clone());
         }
         if let Some(head) = head {
-            let mut then = approved.clone();
-            for (key, v) in after.filter(|_| undo) {
-                match v {
-                    Some(v) => then.insert(key.clone(), v.clone()),
-                    None => then.remove(key),
-                };
-            }
-            for key in self.unlike(&then, head)? {
-                let to = Some(then[&key].commit.clone());
+            let connections = self.unlike(then, head)?;
+            for key in connections.union(back) {
+                let to = Some(then[key].commit.clone());
                 if ways.contains(&to) {
                     continue;
                 }
                 match to.as_deref().is_some_and(|to| self.may_return(to)) {
                     true => ways.push_back(to),
                     false => holding.push(Holding::item(
-                        &key,
+                        key,
                         "它要用的那一版知识库，这台电脑上已经换不回去了",
                     )),
                 }

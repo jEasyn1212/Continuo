@@ -30,6 +30,7 @@ mod native;
 mod noticed;
 mod order;
 pub mod readers;
+mod straight;
 mod together;
 pub use together::{OneChange, With};
 
@@ -524,6 +525,7 @@ impl Engine<'_> {
             keys: keys.iter().cloned().collect(),
         };
         self.prepare(request, Confirm::Always)
+            .map_err(|e| self.way_out(keys, e))
     }
 
     /// Undo one apply on this machine only (`sync.undo_apply`). The entries are pinned.
