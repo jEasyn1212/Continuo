@@ -7,11 +7,11 @@ import {
   ReadsAlong,
   type Released,
   releaseItems,
+  BeforeReleases,
   ReleaseMany,
   type ReleaseRow,
   Said,
   secretName,
-  SyncFirst,
   useAgents,
   useConnection,
   useNames,
@@ -666,7 +666,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
         </p>
       )}
       <Outcome of={change} />
-      {list.sync_first && <SyncFirst busy={change.busy} sync={sync} />}
+      <BeforeReleases list={list} busy={change.busy} sync={sync} />
       <ReleaseMany
         list={list}
         busy={change.busy}

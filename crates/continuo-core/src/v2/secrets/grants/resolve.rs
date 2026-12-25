@@ -274,8 +274,12 @@ impl Batch {
         {
             return Err(device_error());
         }
-        if head != anchor.commit || staging.worktree_head(&root)?.as_ref() != Some(&head) {
+        if head != anchor.commit {
             return Err(Code::PlanChanged.err(WAIT));
+        }
+        if staging.worktree_head(&root)?.as_ref() != Some(&head) {
+            let e = Code::PlanChanged.err(WAIT);
+            return Err(e.details(json!({ "reason": BEHIND })));
         }
         let (mut entries, mut laid_out) = (BTreeMap::new(), BTreeSet::new());
         let git = Git::default();

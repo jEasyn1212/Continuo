@@ -4,12 +4,12 @@ import {
   call,
   LandingLabel,
   Listed,
+  BeforeReleases,
   type Releasable,
   type Released,
   releaseItems,
   ReleaseMany,
   type ReleaseRow,
-  SyncFirst,
   useLocalAction,
   useNames,
   useReleased,
@@ -148,15 +148,14 @@ export function Connections({
         这些连接要用密钥。核对去向再放行，密钥才会写进那个 agent
         的配置；没放行之前，连接不能用。
       </p>
-      {list.sync_first && (
-        <SyncFirst
-          busy={change.busy}
-          sync={() => {
-            setEnded(undefined);
-            void change.go(() => run<SyncRun>("sync.run"));
-          }}
-        />
-      )}
+      <BeforeReleases
+        list={list}
+        busy={change.busy}
+        sync={() => {
+          setEnded(undefined);
+          void change.go(() => run<SyncRun>("sync.run"));
+        }}
+      />
       <ReleaseMany
         list={list}
         busy={change.busy}
@@ -186,7 +185,7 @@ export function Connections({
                   use.entry === d.connection &&
                   use.target === d.target,
               )}
-              wait={!!list.sync_first}
+              wait={!!(list.sync_first || list.held_back)}
               update={update}
             />
           ))}
@@ -225,7 +224,7 @@ function Release({
 }: {
   dependent: Dependent;
   granted: boolean;
-  /** Nothing can be released before the next sync. */
+  /** Nothing can be released yet: `BeforeReleases` says why. */
   wait: boolean;
   /** Its row in `secret.list`. */
   use?: Use;

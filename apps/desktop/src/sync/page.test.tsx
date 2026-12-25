@@ -2447,6 +2447,64 @@ test("While something is not synced yet, the secrets offer to do that first", as
   expect(screen.queryByRole("button", { name: "先同步" })).toBeNull();
 });
 
+test("A library that stays at an earlier version says why nothing can be released, not to sync", async () => {
+  const item = "codex:mcp:crane";
+  const list = {
+    ...{ published: ["github-token"], local_only: [], drafts: [] },
+    ...{ paused: false, again: [], alone: [], first: [], uses: [] },
+    sync_first: false,
+  };
+  const reasons: [string, string][] = [
+    [
+      "`items` 里有一个连接跑的是知识库文件夹里的代码，新代码在等你决定：在同步页接受或者不要（sync.held、sync.decide）",
+      "新代码在等你决定",
+    ],
+    [
+      "你不要或者撤回过知识库文件夹里的新代码：在同步页「等你处理」的「还在用旧代码」里点「重新决定」（sync.held 的 `declined`、sync.unpin）",
+      "点「重新决定」",
+    ],
+  ];
+  for (const [next, words] of reasons) {
+    answers["secret.list"] = { ...list, held_back: { items: [item], next } };
+    await open();
+    await tab(/^设备与密钥/);
+    const why = screen.getByRole("region", {
+      name: "知识库文件夹停在旧的一版",
+    });
+    expect(why.textContent).toContain(words);
+    expect(screen.queryByRole("status", { name: "先同步再放行" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /同步一次|先同步/ }),
+    ).toBeNull();
+    fireEvent.click(
+      within(why).getByRole("button", { name: "去「等你处理」" }),
+    );
+    await screen.findByRole("tab", { name: /^等你处理/, selected: true });
+    cleanup();
+  }
+
+  // Something to put right outside: only then a sync goes on from there.
+  const link = {
+    path: "/Users/ann/.agents/tool",
+    reason: "它经过一个你自己建的链接",
+    next: "把这个链接换成普通文件夹",
+  };
+  const next = "`links` 里的链接还指着知识库文件夹";
+  answers["secret.list"] = {
+    ...list,
+    held_back: { items: [], next, links: [link] },
+  };
+  answers["sync.run"] = REPORT;
+  await open();
+  await tab(/^设备与密钥/);
+  const links = screen.getByRole("region", { name: "挡着更新的链接" });
+  expect(links.textContent).toContain(link.next);
+  answers["secret.list"] = list;
+  await click("处理好了，再同步一次");
+  expect(made("sync.run")).toHaveLength(1);
+  expect(screen.queryByRole("region", { name: "挡着更新的链接" })).toBeNull();
+});
+
 const LINKED =
   "Codex（Continuo 也在写它；它读的 /Users/ann/.codex/config.toml 经链接指到这里）";
 test("A release that no longer holds is told apart, and can be renewed or taken back", async () => {

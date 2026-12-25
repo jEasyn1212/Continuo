@@ -379,6 +379,77 @@ fn who_read_along_with_an_ended_release_is_not_part_of_the_next() {
     }
 }
 
+/// New code of the library that waits for a decision, or was refused, keeps its folder where it
+/// is. No sync changes that, so the list says what does, and it leads to the releases.
+#[test]
+fn a_library_that_stays_back_says_what_lets_it_go_on() {
+    let desk = Desk::new();
+    let list = || desk.ok("secret.list", json!({}));
+    let sync = || desk.ok("sync.run", json!({}));
+    let code = |of: &str| desk.ok("sync.held", json!({}))[of][0]["items"].clone();
+    let decide = |decision: &str| {
+        let items = code("code_changes");
+        desk.ok("sync.decide", json!({"items": items, "decision": decision}));
+    };
+    let skill = "---\nname: tool\ndescription: Tool\n---\nRun.\n";
+    let runner =
+        "transport = \"stdio\"\ncommand = \"python3\"\nargs = [\"skills/tool/server.py\"]\n";
+    let common = fs::read_to_string(desk.d.root().join("sets/common.toml")).unwrap();
+    for (path, text) in [
+        ("skills/tool/SKILL.md", skill),
+        ("skills/tool/server.py", "n = 1\n"),
+        ("mcp/runner.toml", runner),
+        (
+            "sets/common.toml",
+            &common.replace("mcp = [", "mcp = [\"runner\", "),
+        ),
+    ] {
+        desk.d.reviewed(path, text);
+    }
+    desk.d.timed().unwrap();
+    while !code("code_changes").is_null() {
+        decide("accept");
+    }
+    desk.accept_all();
+    sync();
+    let rows = first(&desk);
+    assert_eq!(names(&rows), PLACES);
+
+    // Not in the private repository yet: a sync is what is missing.
+    desk.d.reviewed("skills/tool/server.py", "n = 2\n");
+    let now = list();
+    assert_eq!(
+        (&now["sync_first"], &now["held_back"]),
+        (&json!(true), &Value::Null)
+    );
+    for (refuse, words) in [(false, "新代码在等你决定"), (true, "重新决定")] {
+        if refuse {
+            decide("revoke");
+        }
+        sync();
+        let now = list();
+        assert_eq!(now["sync_first"], json!(false), "{now:#}");
+        assert_eq!(now["first"], json!([]));
+        says(
+            now["held_back"]["next"].as_str().unwrap(),
+            &[words, "同步页", "放行"],
+        );
+        assert_ne!(now["held_back"]["items"], json!([]));
+    }
+
+    // What it says is a way out.
+    desk.ok("sync.unpin", json!({"items": code("declined")}));
+    decide("accept");
+    sync();
+    let now = list();
+    assert_eq!(
+        (&now["sync_first"], &now["held_back"]),
+        (&json!(false), &Value::Null)
+    );
+    assert_eq!(names(&first(&desk)), PLACES);
+    granted(&together(&desk, &PLACES[..2]).0);
+}
+
 /// What waits, was edited by hand, or cannot be written does not come along.
 #[test]
 fn what_cannot_be_released_stays_behind() {

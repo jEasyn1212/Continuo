@@ -40,6 +40,8 @@ pub(super) struct Releases {
     edited: Option<String>,
     lapsed: Vec<grants::again::Lapsed>,
     sync_first: bool,
+    /// See [`grants::State::behind`].
+    library_behind: bool,
 }
 
 /// What a person does about a write that was cut off.
@@ -198,6 +200,7 @@ impl Releases {
             edited,
             lapsed: state.lapsed,
             sync_first: state.sync_first,
+            library_behind: state.behind,
         })
     }
 
@@ -275,6 +278,11 @@ impl Releases {
     /// Nothing can be told before the next sync, and nothing else is in the way.
     pub fn sync_first(&self) -> bool {
         self.sync_first && self.unfinished.is_none()
+    }
+
+    /// Nothing can be told before the folder of the library is at the published version.
+    pub fn library_behind(&self) -> bool {
+        self.library_behind && self.unfinished.is_none()
     }
 
     /// What was released for a landing that left or gave the connection up, until it is gone.

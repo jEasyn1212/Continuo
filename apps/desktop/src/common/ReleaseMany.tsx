@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useNames, useTitle } from "./agents";
 import { useConnection } from "./connection";
+import { LinksInTheWay, StaysBack } from "./held";
 import { Said, secretName } from "./plain";
+import type { LocalStatus } from "./saveStates";
+import { useShell } from "./shell";
 import { oneLine } from "./visible";
 
 /** One connection in the file it is written to; `target` and `entry` are what
@@ -36,6 +39,9 @@ export interface Releasable {
   first?: (ReleaseRow & { before: boolean })[];
   /** Nothing can be told before the next sync. */
   sync_first?: boolean;
+  /** Nothing can be told while the library's folder stays at an earlier version, and a sync by
+   * itself does not move it: as in `local.status`. */
+  held_back?: LocalStatus["held_back"];
 }
 /** `secret.grant_again`: one row for each place, and only those that say so were written. */
 export interface Released {
@@ -78,9 +84,47 @@ export function useReleased() {
   };
 }
 
-/** Nothing about a release can be told while the library here is not the published one. */
-export function SyncFirst({ busy, sync }: { busy: boolean; sync: () => void }) {
+/**
+ * Nothing about a release can be told while the library here is not the published one: why it is
+ * not, and the step that changes that.
+ */
+export function BeforeReleases({
+  list: { sync_first, held_back },
+  busy,
+  sync,
+}: {
+  list: Releasable;
+  busy: boolean;
+  sync: () => void;
+}) {
   const { can } = useConnection();
+  const { openPage } = useShell();
+  if (held_back) {
+    const again = can("sync.run") === "ready" && (
+      <button type="button" disabled={busy} onClick={sync}>
+        处理好了，再同步一次
+      </button>
+    );
+    const [item] = held_back.items;
+    return (
+      <>
+        <StaysBack back={held_back}>
+          {item ? (
+            <button
+              type="button"
+              onClick={() => openPage("sync", "waiting", item)}
+            >
+              去「等你处理」
+            </button>
+          ) : (
+            again
+          )}
+        </StaysBack>
+        <LinksInTheWay status={{ held_back, targets: [] }} action={again} />
+      </>
+    );
+  }
+  if (!sync_first) return null;
   return (
     <div className="notice" role="status" aria-label="先同步再放行">
       <p>

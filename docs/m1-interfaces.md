@@ -1769,7 +1769,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - `again` 还有 `new_value`：`true` 是密钥换了新值，`false` 是和文件里的一样，`null` 是说不准（这次没有解开，或者解不开）。列表不专门为它解密：找手写的值时已经解开了才比，确认框里一定是比过的。
 - `alone` 另有 `reason`：`by_hand`（文件里是手写的新值）、`no_record`（记录是旧版本写的，或者丢过，说不出哪里变了；单独放行一次以后就有了）、`device`（这台机器的钥匙、设备名或远端换过）、`connection`（命令、地址或别的设置不一样）、`program`（程序或脚本换过）、`written_back`（旧工具又写了这个文件，§12.16）、`reader`（有落点从没放行过，或者放行以后多了经自己的链接也读得到这个文件的 agent）、`not_there`（文件里不是上次放行写的那一份）、`not_now`（现在还放行不了，例如共用的落点要的不一样）。
 
-**`secret.list`** 的 `sync_first`：`true` 是这台电脑的知识库和已发布的不一样（例如有改动还没推送），所以一条放行都说不准，先 `sync.run` 一次就行。上一次写入中途停了、或者知识库目录里有没经过确认的改动时是 `false`，那时怎么办写在 `manual_steps` 里。
+**`secret.list`** 的 `sync_first`：`true` 是这台电脑的知识库和已发布的不一样（例如有改动还没推送），所以一条放行都说不准，先 `sync.run` 一次就行。上一次写入中途停了、或者知识库目录里有没经过确认的改动时是 `false`，那时怎么办写在 `manual_steps` 里。知识库目录停在旧的一版时也是 `false`，因为再同步也不会动：知识库里的新代码在等决定，或者选了不要、撤回过，或者有链接、位置挡着。这时另有 `held_back`，和 `local.status` 的一样，`next` 写明原因和怎么办；处理好、目录跟上以后，`first` 等三项才会再列出来。
 
 **`secret.grant_again`**（一起放行）：参数 `{items?: [{target, entry}]}`，不传就是 `again` 里的全部，`first` 里的只有点了名才收。人去掉几条时传留下的那些，`target` 可以是 `with` 里的。需要机主验证，和 `secret.grant` 同一档，整批只验证一次；MCP、网页、后台和批处理只得到 `needs_local_confirmation`。
 

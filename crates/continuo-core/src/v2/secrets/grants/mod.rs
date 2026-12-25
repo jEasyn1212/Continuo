@@ -73,6 +73,8 @@ pub(crate) use resolve::When;
 const WAIT: &str = "待配置";
 /// The folder of the library is not as it was published.
 const DIRTY: &str = "worktree_dirty";
+/// That folder is still at an earlier version than what is published.
+const BEHIND: &str = "worktree_behind";
 fn pending() -> crate::Error {
     reason("unsafe_destination")
 }
@@ -368,8 +370,10 @@ pub(crate) struct State {
     pub lapsed: Vec<again::Lapsed>,
     /// It is the folder of the library that keeps anything from being told.
     pub dirty: bool,
-    /// The library here is ahead of the published one, or behind it: a sync settles that.
+    /// The library here is ahead of the published one: a sync settles that.
     pub sync_first: bool,
+    /// Its folder is behind: a sync settles that too, unless something keeps it there.
+    pub behind: bool,
     batch: Option<Batch>,
 }
 impl State {
@@ -394,12 +398,13 @@ pub(crate) fn released_when(env: &ServiceEnv, when: When) -> Result<State> {
     let batch = match Batch::read_when(env, host(env)?, when) {
         Ok(batch) => batch,
         Err(e) => {
-            let dirty = why(&e) == DIRTY;
+            let (dirty, behind) = (why(&e) == DIRTY, why(&e) == BEHIND);
             return Ok(State {
                 // `inspect` drops every grant in any other state.
                 uses: unsettled(&e).then(Uses::default),
-                sync_first: Code::PlanChanged.is(&e) && !dirty,
+                sync_first: Code::PlanChanged.is(&e) && !dirty && !behind,
                 dirty,
+                behind,
                 ..State::default()
             });
         }

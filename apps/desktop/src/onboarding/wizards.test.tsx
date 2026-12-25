@@ -120,6 +120,8 @@ let world: {
   released?: boolean;
   /** Something here is not in the private repository yet. */
   unsynced?: boolean;
+  /** What keeps the library's folder at an earlier version. */
+  back?: Json;
 };
 let sent: { command: string; method: string; params: Json }[];
 /** Answers used once instead of the service's own, by `command method`. */
@@ -271,15 +273,17 @@ const service: Record<string, (params: Json) => Answer> = {
       // Shown and marked together, as landings that read one place are.
       uses: ["claude-code", "codex"].map((target, _, all) => ({
         ...{ id: "import-1", entry: "gallery", target },
-        status: world.unsynced
-          ? "unknown"
-          : world.released
-            ? "granted"
-            : "pending",
+        status:
+          world.unsynced || world.back
+            ? "unknown"
+            : world.released
+              ? "granted"
+              : "pending",
         with: all.filter((other) => other !== target),
       })),
       sync_first: !!world.unsynced,
-      first: world.unsynced || world.released ? [] : [GALLERY],
+      ...(world.back && { held_back: world.back }),
+      first: world.unsynced || world.back || world.released ? [] : [GALLERY],
     }),
   // Nothing in it yet, so 知识库 offers the import.
   "library.list": () =>
@@ -1560,6 +1564,26 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   await click("同步");
   await step("收尾");
   await screen.findByRole("region", { name: "要放行的连接" });
+
+  // New code of the library waits: no sync changes that, so the wizard leads to where it is.
+  const item = "codex:mcp:crane";
+  world.back = {
+    items: [item],
+    next: "新代码在等你决定：在同步页接受或者不要",
+  };
+  await reopen();
+  await step("收尾");
+  const back = await screen.findByRole("region", {
+    name: "知识库文件夹停在旧的一版",
+  });
+  expect(back.textContent).toContain("新代码在等你决定");
+  within(back).getByRole("button", { name: "去「等你处理」" });
+  expect(screen.queryByRole("button", { name: "先同步" })).toBeNull();
+  const single = screen.getAllByRole<HTMLButtonElement>("button", {
+    name: "放行",
+  });
+  expect(single.map((button) => button.disabled)).toEqual([true, true]);
+  world.back = undefined;
 
   // Something here is not in the private repository: nothing can be told before a sync.
   world.unsynced = true;
