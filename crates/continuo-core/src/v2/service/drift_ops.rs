@@ -561,9 +561,11 @@ fn basis(ctx: &Ctx, inputs: &Inputs, ledger: &Ledger, params: &Value) -> Result<
     let path = expand_path(ctx.env, path)?;
     let owned = inputs.writer.ownership()?;
     let behind = left::left(ledger, &owned, &inputs.host).into_iter();
+    let locator = text(params, "locator");
+    let named = |of: &Option<String>| locator.is_none() || of.as_deref() == locator;
     let place = behind
         .filter(|l| l.place.target.id == target)
-        .find(|l| l.regions.iter().any(|(at, _)| *at == path));
+        .find(|l| (l.regions.iter()).any(|(at, of)| *at == path && named(of)));
     let place = match place {
         Some(left) => left.place,
         None if inputs.leaving(ledger, target) => {
