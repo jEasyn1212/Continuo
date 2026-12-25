@@ -61,12 +61,12 @@ use crate::{
             authorize, digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Caller,
             Changeset, Code, Confirm, Confirmation, ConfirmationBinding, Effect, EffectKind,
             Effects, FileChange, LocalPaths, NodeState, Ownership, PathGuard, Receipt, Recovery,
-            TxLock,
+            RecoveryReport, TxLock,
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,
         secrets::grants::Due,
-        writer::{Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
+        writer::{Found, Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
     },
     Result,
 };
@@ -509,6 +509,7 @@ impl Takeover<'_> {
             backup_ready: false,
             switch_id: None,
             keep: Vec::new(),
+            left: Vec::new(),
             given_back: Vec::new(),
         });
         store::save_state(lock, &state)?;
@@ -856,6 +857,8 @@ impl Takeover<'_> {
         pre_background_paused: bool,
         cause: crate::Error,
     ) -> Result<TakeoverReport> {
+        // What an earlier attempt to undo this left as somebody made it.
+        let mut left: BTreeSet<PathBuf> = noted(state);
         let mut mark_incomplete = |reason: String, paths: Vec<PathBuf>| -> Result<TakeoverReport> {
             let mut paths = paths;
             paths.sort();
@@ -902,7 +905,7 @@ impl Takeover<'_> {
 
         // 1. A3 transactional writer recovery first. What somebody else changed before it was
         // written stays as it is, and is not expected back.
-        let left: BTreeSet<PathBuf> = match self.writer.recover(lock) {
+        match self.recover_write(lock) {
             Ok(report) => {
                 if let Recovery::Blocked { paths } = report.action {
                     return mark_incomplete(
@@ -910,7 +913,7 @@ impl Takeover<'_> {
                         paths,
                     );
                 }
-                report.kept.into_iter().collect()
+                left.extend(report.kept);
             }
             Err(err) => {
                 return mark_incomplete(
@@ -918,7 +921,7 @@ impl Takeover<'_> {
                     named(&err),
                 );
             }
-        };
+        }
 
         // 2. C4 switch recovery: if the A3 native transaction had completed (receipt exists),
         // roll it back through A3 `rollback_plan` + `apply` so native files & ledger return to `before`.
@@ -1085,14 +1088,39 @@ impl Takeover<'_> {
         sync_status.save(lock)
     }
 
+    /// [`Writer::recover`], with the files it is to leave as somebody made them on record first:
+    /// it clears its journal, and after an interruption before the switch has its receipt nothing
+    /// else tells that they are not expected back.
+    fn recover_write(&self, lock: &TxLock) -> Result<RecoveryReport> {
+        let mut state = store::load_state(self.paths)?;
+        let halfway = match state.pending {
+            Some(_) => self.writer.unfinished(self.guard)?,
+            None => None,
+        };
+        // One that waits for the person is undone in the revert they confirm.
+        let halfway = halfway.filter(|h| h.unknown.is_empty());
+        if let (Some(journal), Some(halfway)) = (&mut state.pending, halfway) {
+            let left = halfway.nodes.into_iter();
+            let left = left
+                .filter(|(path, found)| *found == Found::Changed && !journal.left.contains(path));
+            let left: Vec<PathBuf> = left.map(|(path, _)| path).collect();
+            if !left.is_empty() {
+                journal.left.extend(left);
+                store::save_state(lock, &state)?;
+            }
+        }
+        self.writer.recover(lock)
+    }
+
     /// Recover an interrupted takeover or revert journal after a crash/restart, reusing A3
     /// `Writer::recover` and C4 `Switch` recovery.
     pub fn recover(&self, lock: &TxLock) -> Result<Option<RecoveryOutcome>> {
         check_lock(self.paths, self.guard, lock)?;
-        let report = self.writer.recover(lock)?;
-        // Changed by somebody else before it was written: it stays, and is not expected back.
-        let left: BTreeSet<PathBuf> = report.kept.into_iter().collect();
+        let report = self.recover_write(lock)?;
         let mut state = store::load_state(self.paths)?;
+        // Changed by somebody else before it was written: it stays, and is not expected back.
+        let mut left = noted(&state);
+        left.extend(report.kept);
         let mut sync_status = Status::load(self.paths)?;
 
         if let Recovery::Blocked { paths } = report.action {
@@ -1454,6 +1482,12 @@ impl Takeover<'_> {
         }
         Ok(alerts)
     }
+}
+
+/// What was left as somebody made it when the attempt on record was undone before.
+fn noted(state: &TakeoverState) -> BTreeSet<PathBuf> {
+    let journal = state.pending.iter();
+    journal.flat_map(|j| j.left.iter().cloned()).collect()
 }
 
 /// Where the landings `targets` of a takeover are.
