@@ -17,7 +17,7 @@ pub use filter_view::{HostView, MemNode};
 pub use materialize::MaterializeView;
 pub use probes::Probes;
 pub(in crate::v2) use reach::{away, read_by, readers, stuck, twice, Obstacle, Readers, TWICE};
-pub use stopped::Stopped;
+pub use stopped::{Newer, Stopped};
 pub use version_probe::Answer;
 
 pub use crate::v2::programs::{Program, Programs};

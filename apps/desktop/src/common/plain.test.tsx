@@ -119,3 +119,11 @@ test("the path of an effect starts its own line", () => {
     screen.getByText("~/.codex/config.toml").closest("small"),
   ).not.toBeNull();
 });
+
+test("what was not seen in the real Codex is said without paths or profiles", () => {
+  const said = plainText(
+    "真实 Codex 进程加载 ~/.agents/skills 与 profile 配置需在目标机器手工复核。",
+  );
+  expect(said).toContain("没有在真实的 Codex 里看过");
+  expect(said).not.toContain("profile");
+});

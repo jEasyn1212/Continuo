@@ -40,6 +40,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+use version::Version;
 
 /// Adapter manifest API version implemented by this build.
 pub const ADAPTER_API: u32 = schema::API;
@@ -208,6 +209,15 @@ impl DeclarativeAdapter {
     /// True when the version is unknown/unsupported or selects a read-only variant.
     pub fn is_version_read_only(&self, version: Option<&str>) -> bool {
         self.effective(version).1
+    }
+
+    /// `version` is written for, and is newer than every one the agent was tried with.
+    pub(super) fn is_newer_than_tried(&self, version: &str) -> bool {
+        let tried = self.spec.tried_version.as_ref();
+        let newer = Version::parse(version)
+            .zip(tried)
+            .is_some_and(|(v, tried)| v > *tried);
+        newer && !self.is_version_read_only(Some(version))
     }
 
     /// Matching `[[variants]]` constraint string for `version`, if any.

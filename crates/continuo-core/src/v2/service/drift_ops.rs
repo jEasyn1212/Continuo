@@ -263,6 +263,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             row["stopped"] = json!(stopped);
         }
         if standing == Standing::Open {
+            if let Some(newer) = targets::newer(ctx.env, instance) {
+                row["newer"] = json!(newer);
+            }
             let look = |d: &Drift<'_>| Ok(own_places::rows(d, &ledger, (instance, target)));
             let own = inputs.with(ctx, lock, look)?;
             if !own.is_empty() {

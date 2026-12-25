@@ -26,7 +26,7 @@ use crate::{
     v2::{
         adapter::{
             self,
-            host::{AdapterHost, Answer, Stopped},
+            host::{AdapterHost, Answer, Newer, Stopped},
         },
         compose::{self, Composition, Unreadable},
         contract::{
@@ -515,6 +515,16 @@ pub(super) fn veiled(env: &ServiceEnv, receipt: &Receipt, e: crate::Error) -> cr
 /// recorded with; `None` when it may be written, and when its whole directory is gone: that is
 /// not about its version.
 pub(super) fn stopped(env: &ServiceEnv, instance: &Instance) -> Option<Stopped> {
+    env.adapters().stopped(&as_it_says(env, instance)?)
+}
+
+/// Its agent is written for, and is newer than what was tried.
+pub(super) fn newer(env: &ServiceEnv, instance: &Instance) -> Option<Newer> {
+    env.adapters().newer(&as_it_says(env, instance)?)
+}
+
+/// `instance` with the version its agent says now; `None` when its whole directory is gone.
+fn as_it_says(env: &ServiceEnv, instance: &Instance) -> Option<Instance> {
     let mut now = instance.clone();
     match env.probes().ask(&instance.agent, env.guard()) {
         None => {}
@@ -522,7 +532,7 @@ pub(super) fn stopped(env: &ServiceEnv, instance: &Instance) -> Option<Stopped> 
         Some(Answer::Unknown) if gone(&now.home) => return None,
         Some(Answer::Unknown | Answer::Silent(_)) => now.version = None,
     }
-    env.adapters().stopped(&now)
+    Some(now)
 }
 
 /// Nothing is at `home`, and that is certain: the folder it was in can be read. Where that one is

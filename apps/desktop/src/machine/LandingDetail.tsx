@@ -36,6 +36,7 @@ import {
   useNames,
   useShell,
   useTitle,
+  visible,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { History } from "./History";
@@ -140,6 +141,7 @@ export function LandingDetail({
             byHand={fresh || givenBack(status, id)}
           />
         )}
+        {row?.newer && <p className="muted">{visible(row.newer.what)}</p>}
         {landing.status.state === "blocked" && (
           <p className="muted">
             <Said text={landing.status.reason} />
