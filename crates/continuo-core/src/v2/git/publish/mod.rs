@@ -1047,12 +1047,15 @@ impl Staging {
         if !self.owns(worktree)? {
             return Ok(Vec::new());
         }
-        let dirty = self.dirty(worktree)?;
-        Ok(paths
-            .iter()
-            .filter(|p| dirty.contains(*p))
-            .cloned()
-            .collect())
+        let mut dirty = self.dirty(worktree)?;
+        // A file or a link where a folder of the edit is to be is in its way as well, and the
+        // other way round.
+        let within = |path: &str, dir: &str| {
+            path.strip_prefix(dir)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        dirty.retain(|d| paths.iter().any(|p| within(p, d) || within(d, p)));
+        Ok(dirty.into_iter().collect())
     }
 
     /// `local` must be a valid `local.toml` for the tree of `commit`, checked on an isolated

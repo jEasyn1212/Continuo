@@ -5,7 +5,7 @@ use crate::v2::{contract::api::Change, diff::Differ};
 use serde::Serialize;
 
 /// Largest text one file contributes to a response, on either side.
-pub(super) const TEXT_LIMIT: usize = 512 * 1024;
+pub(super) use crate::v2::library::TEXT_LIMIT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,9 +28,24 @@ pub(super) struct FileView {
     /// Why there is no diff, or not all of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<Unavailable>,
+    /// Whether the file can be run afterwards, when that changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
 }
 
 impl FileView {
+    /// A file whose text stays as it is.
+    pub fn same(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            change: Change::Modify,
+            diff: None,
+            truncated: false,
+            unavailable: None,
+            executable: None,
+        }
+    }
+
     /// Only that the file changes: its text is about to be encrypted.
     pub fn conceal(&mut self) {
         (self.diff, self.truncated) = (None, false);
@@ -85,6 +100,7 @@ pub(super) fn compared(
         diff: None,
         truncated: false,
         unavailable: None,
+        executable: None,
     };
     match (
         before.unwrap_or(Ok(String::new())),

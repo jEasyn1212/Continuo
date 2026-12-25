@@ -1484,7 +1484,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 - 写组合时可以不传 `content`，改传 `fields`：和 `library.read` 返回的 `fields` 同形，改完原样传回，服务端写成规范 TOML。两者只能传一个，`fields` 只用于 `kind: "set"`。改「给谁用」就是改 `fields.only`：`{"notes": {"<id>": ["codex"]}, "skills": {…}, "mcp": {…}}`，去掉键就是都给。条目从组合里移走时，它的键由服务端去掉；键指向这个组合没用到的条目，返回 `invalid_format_v1`。
 - 改 `only` 照样按真实落点算：从某家拿走算移除，给更多家按新增内容的效果分档，都在 `targets` 里列出。
-- 写：`content`；技能可加 `path`（默认 `SKILL.md`）和 `executable`。删除不用别的参数。改名加 `new_id`。
+- 写：`content`；技能可加 `path`（默认 `SKILL.md`）、`executable` 和 `from`。删除不用别的参数；技能加 `path` 就只删这一个文件。改名加 `new_id`。见下面「技能里的单个文件」。
 - `expected` 可以不传，按当前版本预览；传了就要对得上，否则 `plan_changed`。
 
 ```json
@@ -1503,6 +1503,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - `plan` 是这次预览的摘要，提交时原样传回。
 - `tier`、`assurance`：提交时要不要确认。`assurance` 是 `null`（不用）、`presence`（本机确认）、`owner`（macOS 验证机主）。
 - `changes` 是仓库里的文件。改名和删除会把引用它的组合、布局和删除标记一起列出来。不给 diff 时有 `unavailable`；diff 太长被截断时有 `truncated: true` 和 `unavailable: "too_large"`。
+- `changes[].executable`：这次改动会改变执行位时才有，是改完以后的值。只改执行位时没有 diff，`unchanged` 仍是 `false`。
 - `sets`、`layouts` 是改动前用到它的组合和布局，删除、改名前要显示给人看。
 - `targets` 只列本机会受影响的落点。`class` 是写入后怎样生效：`auto` 立即生效；`confirm` 冻结，等 `sync.decide`；`ask` 冻结，因为原生文件被手改过；`pause` 判断不了效果，不能接受。原因在 `reasons`。
 - `class` 和 `reasons` 已经算上写原生文件带来的效果（新建链接、共用内容多了读者），和写入后那一轮用的是同一段判断（§12.19）。一个落点里几条结果不同时，`class` 取最严的；轮次按条目处理，其中的纯文字仍会先生效。
@@ -1513,7 +1514,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - `items` 也会因为整个落点换了目录而为空：内容没变，`files` 里有新旧两处的路径。
 - `unresolved`：`[{target, title, agent, code, message, details}]`，现在算不出影响的落点和原因，例如缺变量、agent 不在。它们不影响 `targets` 里的其他落点。`targets` 为空而这里不为空时，页面写「暂时算不出影响」，不要写「没有影响」。自己停用的落点不列。确认正文里也有一行「暂时算不出影响的落点」。
 
-**`library.write`** `{kind, id, content | fields, path?, executable?, expected?, plan?}`；**`library.delete`** `{kind, id, expected, plan?}`；**`library.rename_id`** `{kind, id, new_id, expected?, plan?}`
+**`library.write`** `{kind, id, content | fields, path?, from?, executable?, expected?, plan?}`；**`library.delete`** `{kind, id, path?, expected, plan?}`；**`library.rename_id`** `{kind, id, new_id, expected?, plan?}`
 
 ```json
 {"kind": "note", "id": "guardrails", "commit": "2ca0…", "written": true, "version": "36c5…",
@@ -1531,12 +1532,32 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 |---|---|---|
 | `plan_changed` | `expected` 或 `plan` 过期，没有写入 | 重新读，让人再看一遍 |
 | `already_exists` | 没传 `expected` 而条目已存在，或这个 ID 被删除过 | 换 ID，或先读再改 |
-| `external_change` | 工作树里同一个文件有没提交的手改（`details.paths`） | 先处理手改 |
+| `external_change` | 工作树里同一个文件有没提交的手改，或者有别的文件、链接占着它要用的位置（`details.paths`） | 先处理手改 |
 | `blocked` | 加密条目、第三方快照、本机正在用的布局、公共集、还有别处依赖它、改完后某个落点无法渲染（`details.targets`） | 说明原因 |
 | `scan_rejected` | 内容像密钥 | 改用 `secret.*` |
 | `invalid_format_v1` | 格式不对，或引用了不存在的条目 | 显示说明；`details.field` 有值时标出那个字段（见下） |
-| `out_of_scope` | `path` 跑出技能目录 | 显示说明 |
+| `out_of_scope` 等，带 `details.reason: "skill_file"` | 技能里的单个文件：名字不能用、重名、不能这样改（见「技能里的单个文件」） | 直接显示 `message` 和 `details.next` |
 | `needs_local_confirmation` | 要确认；MCP、后台和浏览器不能自批 | `useLocalAction` 已处理 |
+
+**技能里的单个文件**（`library/files.rs`，用例 `tests/codex_landings/files.rs`、`apps/desktop/src/library/files.real.test.tsx`）
+
+| 要做的 | 怎么传 |
+|---|---|
+| 新增、改内容 | `library.write` `{kind: "skill", id, path, content, executable?, expected}`。不传 `executable` 时，已有的文件保持原样，新文件不能直接运行 |
+| 改名，可以同时改内容和执行位 | 同上，再加 `from`：原来的路径。`content` 是新文件的全部内容，内容没变也要传。两处在同一个提交里 |
+| 只改执行位 | 内容照原样传，加 `executable` |
+| 删除 | `library.delete` `{kind: "skill", id, path, expected}`。技能本身和它的编号都还在，不留删除标记 |
+
+- `expected` 是整个技能的版本。技能里别的文件在别处改过，也是 `plan_changed`，重新读一次再来。
+- `library.write` 会直接换掉已有的同名文件。页面做「新增」时要自己先对照 `files`，已经有就不发。
+- 自己的技能才能改。第三方快照、整份加密的技能返回 `blocked`。`SKILL.md` 只能改内容，不能删、不能改名。
+- 只能写不超过 512 KB 的文字。已有的二进制和更大的文件只能删，写和改名都返回 `blocked`。删掉二进制时，`skills.d/<ID>.toml` 里对应的 `binary_sha256` 一起去掉。
+- 名字不能用时返回 `out_of_scope`：跑出技能目录或没写完整（`..`、开头的 `/`、多余的 `/`）、反斜杠和冒号、控制字符和看不见的字符、Git 自己用的名字（`.git`、`.gitignore` 等，不分大小写）和 `.DS_Store`、不是 NFC 的写法。
+- 位置不能用时返回 `already_exists`：已经有这个文件、和现有的文件或文件夹只差大小写（只改大小写的改名也算）、要当文件夹用的是一个文件，或者反过来。
+- 上面这些的 `details` 都是 `{reason: "skill_file", next}`，`message` 和 `next` 是给人看的中文，可以直接显示。预览和写入给一样的结果。库里没有软链；知识库文件夹里有人放了链接、挡着新文件的位置时，是 `external_change`，不会顺着写出去。
+- 内容照旧先扫一遍，像密钥的、带本机路径的返回 `scan_rejected`。
+- **档位不变**：新增、改、删脚本等非 Markdown 文件和执行位的变化，存进库要机主验证，存好以后各落点先冻结，再到同步页逐个确认；新增、改 Markdown 照原来的规则，纯文字不用确认。删除和改名一定要本机确认：Markdown 是 `presence`，提交以后装成链接的落点马上生效，装成副本的落点要从 agent 目录里删文件，仍然先冻结，到同步页再确认一次。
+- 链接装的和装副本的落点都会更新；文件从库里删掉、在这台电脑上生效以后，agent 那边也没有了。副本里有手改的，照常先处理手改。
 
 **哪个字段不对**：`invalid_format_v1` 的 `details` 是 `{path, field?, line?}`，`message` 是中文说明，都不含填写的值。
 
@@ -1589,7 +1610,7 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 
 **还没有的**
 
-- 技能的 `skills.d` 元数据（依赖、互斥、变体）不能在这里改；技能里的单个文件只能加和改，不能删。
+- 技能的 `skills.d` 元数据（依赖、互斥、变体）不能在这里改；技能里的二进制文件只能删，不能加、不能换。
 - 加密条目不能在这里改正文，第三方快照只读。
 - 恢复被删除的 ID 没有入口；同一个 ID 不能重新使用。
 - 加密条目不能用 `library.delete`、`library.rename_id` 删除或改名（`blocked`）。先从组合里拿掉，本机的明文就会撤除（§12.21）。

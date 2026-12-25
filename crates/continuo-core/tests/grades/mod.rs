@@ -130,7 +130,11 @@ pub const TABLE: &[Row] = &[
     row("library.write mcp", &[("library.write", Owner)]),
     row("library.write script", &[("library.write", Owner)]),
     row("library.write layout", &[("library.write", Presence)]),
+    // One text file of a skill gets another name, or goes.
+    row("library.write rename", &[("library.write", Presence)]),
     row("library.delete", &[("library.delete", Presence)]),
+    row("library.delete file", &[("library.delete", Presence)]),
+    row("library.delete script", &[("library.delete", Owner)]),
     row("library.rename_id", &[("library.rename_id", Presence)]),
     // A third-party snapshot is replaced only when the person says so, even if only words change.
     row("vendor.update text", &[("vendor.update", Presence)]),
