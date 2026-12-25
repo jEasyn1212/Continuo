@@ -2658,9 +2658,8 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 - 分支变了一定进确认摘要，例如「以后看新版本，从跟来源的默认分支改成跟「next」分支」。提交没变、只改分支也要确认，只改锁这一个文件。
 - 分支名先按格式校验，不合格返回 `invalid_params`，不会交给 git。各变体记的分支不一样又没传 `branch` 时，返回 `invalid_params`，请人填一个。
 - 旧版 Continuo 读到带 `branch` 的锁会判整库无效，要先升级所有设备。界面在填分支和确认换分支的地方写了这句。
-- 隔离目录是 `~/.config/continuo/cache/vendor/<来源摘要>`，不是知识库的一部分，可以随时删。确认时用预览拉好的那份，不再联网；更新完就清掉。
-- 用你自己的 SSH 密钥和 git 凭据，不弹提示；不跟随 HTTP 跳转，不拉子模块和标签，不跑钩子和过滤器。
-- 拉不到上游返回 `git_failed`；那个提交或目录没了返回 `not_found`。这两种情况快照都没动，照常可用。
+- 怎么拉、放在哪、先查什么，和「从链接添加」是同一套（§12.50「拉取」「先查再落盘」）：每次用新的隔离目录，用完就删；确认时按预览看过的那个提交再拉一次，要联网。更新可以比新加的大，最多 1 GB。
+- 记下的来源地址是 IP、`localhost` 或 `.local` 的，返回 `blocked`，不去拉。拉不到上游返回 `git_failed`；来源给不出那个提交，或者目录没了，返回 `not_found`；新版本不能存（文件太多、链接指到外面等）返回 `blocked`，写明是哪里。这几种情况快照都没动，照常可用。
 - 提交后和 `library.write` 一样跑一轮 C4：纯文字按规则自动生效，其余冻结等 `sync.decide`。
 - 命令行：`continuo vendor update ID` 看差异，`continuo vendor update ID --commit OID` 更新；两种都可以加 `--branch NAME`，`--branch ""` 改回默认分支。
 
@@ -3715,7 +3714,7 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 | `vendor.preview_add` `{link, branch?, commit?, skills?, set?, only?}` | read + network + admin | 不需要 | 不带 `skills`：拉到隔离目录，列出里面的技能。带 `skills`：给出添加它们的差异和影响。都不写知识库 |
 | `vendor.add` `{link, commit, skills, branch?, set?, only?, plan?}` | write + network | **每次都要**，有脚本、二进制等高风险内容时验证机主 | 一次提交存下每个技能的快照和锁，选了组合就同时放进去 |
 
-**地址**　`https://主机/作者/仓库`、带 `.git` 的、`/tree/<分支、标签或完整提交>/<文件夹>`、`/blob/<…>/SKILL.md`、GitLab 的 `/-/tree/`、`git@主机:作者/仓库.git`，还有浏览器不显示 `https://` 时的 `github.com/…`。问号和井号后面的不要。分支名里可以有 `/`：先问来源有哪些分支和标签，取最长的那个。别的写法一律 `invalid_params`：本机路径、`file://`、`ext::`、`http://`、`ssh://`、带用户名或令牌的。
+**地址**　`https://主机/作者/仓库`、带 `.git` 的、`/tree/<分支、标签或完整提交>/<文件夹>`、`/blob/<…>/SKILL.md`、GitLab 的 `/-/tree/`、`git@主机:作者/仓库.git`，还有浏览器不显示 `https://` 时的 `github.com/…`。问号和井号后面的不要。分支名里可以有 `/`：先问来源有哪些分支和标签，取最长的那个。别的写法一律 `invalid_params`：本机路径、`file://`、`ext::`、`http://`、`ssh://`、带用户名或令牌的。主机要是一个名字：IP 不管怎么写（IPv6、十进制、八进制、十六进制）、`localhost`、`*.localhost`、`*.local` 都拒绝，一次也不去问。名字解析到哪里不查：公司自己的 GitLab 就在内网。
 
 **先看**（不带 `skills`）
 
@@ -3733,7 +3732,8 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 
 | 字段 | 说明 |
 |---|---|
-| `files[].kind` | `text`、`program`（有执行位，或者扩展名是脚本）、`binary`（不是文字）、`link` |
+| `files` | 存进知识库以后会有的文件。技能里的链接已经换成它指的东西，`size` 也按换过以后算；不能添加的技能列的是来源里原来的样子 |
+| `files[].kind` | `text`、`program`（有执行位，或者扩展名是脚本，链接看两头的名字）、`binary`（不是文字）；`link` 只在不能添加的技能里出现 |
 | `needs[].what` | `software`（头部的 `dependencies`、`requires`）、`environment`（`compatibility`）、`tools`（`allowed-tools`）、`file`（技能里的 `requirements.txt` 这类清单） |
 | `license` | 头部写的，其次技能文件夹里的、仓库根的许可文件；认不出是 `SEE LICENSE IN <文件>`，没有是 `UNKNOWN` |
 | `left_out` | `.gitignore`、`.gitattributes`：git 自己的设置，不存，不影响以后更新 |
@@ -3747,16 +3747,26 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 
 **再看影响、添加**　`link` 传回 `source.repo`（只认仓库，不能再带 `/tree/`），`branch` 传回 `source.branch`（`null` 时传空串或不传），`commit` 传回 `source.commit`。`skills` 是 `[{path, id?}]`，不传 `id` 用建议的编号。`set` 是放进哪个组合，不传就只存进知识库；`only` 是给哪些 agent，写进组合的 `only`，不传就是用这个组合的所有 agent。预览返回和 `library.preview` 一样的字段（§12.14），多 `source` 和 `skills`。把同样的参数加上 `plan` 传给 `vendor.add`；返回和 `library.write` 一样，多一个 `ids`。
 
-- 确认时用预览拉好的那份，不再联网；添加完就清掉。只看没添加的，一天后下次再贴别的地址时清掉。
+- 看过的不留在这台电脑上：确认时按 `commit` 再拉一次，提交号一样，内容就一样。这时来源拉不到是 `git_failed`，来源给不出这一版（作者强推后网站不再给单个提交）是 `not_found`，都什么也没存。拉的时候不占写锁，别的操作照常做。
 - 锁里记不记 `branch` 看地址：`/tree/<分支>` 记，以后更新跟它；仓库地址、标签、提交不记，以后跟默认分支。
 - 提交后和 `library.write` 一样跑一轮 C4。技能第一次放进 agent 的目录要新建链接，所以不管有没有程序都冻结，等人到同步页确认；以后更新时，纯文字的按规则自动生效，有程序的照样冻结。
 - 只有这台电脑前的人能给地址：MCP 和后台调用这两个操作只得到 `needs_local_confirmation`，什么都不拉。网页能看，添加时同样是 `needs_local_confirmation`。
 
-**拉取**　`-c http.followRedirects=false`，不带这台电脑给所有网站设的请求头（只给这个地址设的还带），不弹登录窗（`GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`、`GH_PROMPT_DISABLED=1`）。只取一层历史，不拉子模块和标签。检出时不读这台电脑的 git 配置，`.git/info/attributes` 关掉换行转换、编码、关键字和过滤器，所以拿到的就是来源存的字节。问分支最多 1 分钟，拉取最多 5 分钟，随时能取消。
+**拉取**　只许 `https` 和 `ssh` 两种协议；`file` 只在用例里有（特性 `test-mirror`，发布构建带上它就编不过）。
 
-**拒绝**　`problem` 里会说清楚的：链接指到技能外面、绕圈、指空；子模块；`.git`、`.gitmodules` 这类 git 自己的文件；文件名里有控制字符、看不见的字符、只差大小写；像密钥的内容或某台电脑上的位置；提示里藏着零宽、改变方向、标签类字符；超过 200 MB 或文件太多。整个仓库检不出来的（树里直接有 `.git`）返回 `git_failed`。
+- 带出去的只有登录：git 的凭据程序、ssh 密钥。这个人给所有网站、给这个网站设的请求头和 cookie 都不带，也不跟随跳转。设置是按这一个完整地址给的，压得过这台电脑上任何一条 `http.*`。
+- `git@` 用这个人自己的 ssh 命令（`GIT_SSH_COMMAND`、`core.sshCommand`、`GIT_SSH`），前面加上 `ForwardAgent=no`、`ForwardX11=no`、`ClearAllForwardings=yes`、`PermitLocalCommand=no`、`BatchMode=yes`。ssh 取先写的那个，所以他自己写的开不回来。命令不是以一个普通程序名开头的（带引号、先设变量），改用 `ssh`。
+- 不弹登录窗（`GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`、`GH_PROMPT_DISABLED=1`）。有密码的 ssh 密钥要先放进 ssh-agent。
+- 只取那一个提交，不拉别的历史、子模块和标签。来源不给单个提交就说给不出来，不退回去拉全部历史。
+- 问分支最多 1 分钟，拉取最多 5 分钟，下载最多 1 GB，随时能取消。
 
-人能自己处理的错误，`details` 是 `{"reason": "link", "next": "…"}`：`message` 是出了什么事，`next` 是怎么办，都是中文，页面照原样显示。错误码：`invalid_params` 地址不对，`not_found` 没有这个分支、文件夹或技能，`already_exists` 编号或来源已有，`blocked` 技能有问题，`too_large` 加起来太大，`git_failed` 拉不到。
+**隔离目录**　每次看、每次确认都新建 `~/.config/continuo/cache/vendor/look-*`，成功、失败、取消、超时、磁盘满都随这次调用删掉。用着的目录里有一个加了锁的 `mark`；没有锁的是被杀掉的程序留下的，下次看的时候一起删。所以留下的锁文件挡不住同一个仓库，两个人同时看同一个仓库也互不相干。
+
+**先查再落盘**　文件名、大小、链接指到哪，都从 git 的清单里查，不先写出来。能存的技能才把自己的文件夹写到磁盘上，别的文件夹不写。同一份内容被几个路径或链接用到，每个都算一次大小。一次看的技能加起来也不能超过 200 MB、10000 个文件，超出的写明单独贴它的地址。写出来时不读这台电脑的 git 配置，`.git/info/attributes` 关掉换行转换、编码、关键字和过滤器，所以拿到的就是来源存的字节。
+
+**拒绝**　`problem` 里会说清楚的：链接指到技能外面、绕圈、指空；子模块；`.git`、`.gitmodules` 这类 git 自己的文件；文件名里有控制字符、看不见的字符、只差大小写；像密钥的内容或某台电脑上的位置；提示里藏着零宽、改变方向、标签类字符；超过 200 MB 或 10000 个文件；`SKILL.md` 自己是链接，或者超过 8 MB、看不全。链接先换成它指的东西再查，两头的名字哪个像提示、像程序都算。仓库里的文件多到列不完的，返回 `too_large`，请人贴里面某个文件夹的地址。
+
+人能自己处理的错误，`details` 是 `{"reason": "link", "next": "…"}`：`message` 是出了什么事，`next` 是怎么办，都是中文，页面照原样显示。错误码：`invalid_params` 地址不对，`not_found` 没有这个分支、文件夹或技能，`already_exists` 编号或来源已有，`blocked` 技能有问题，`too_large` 加起来太大、来源太大或列不完，`git_failed` 拉不到，`io` 磁盘满了。
 
 - 命令行：`continuo vendor add 地址` 看有哪些技能，加 `--skill 文件夹[=编号]` 看影响；`continuo vendor add 仓库 --commit OID --skill 文件夹[=编号]… [--set 组合] [--only agent]…` 添加。
-- **用例**：`v2_links`（用本机裸仓当来源），`vendor::look`、`service::link_ops` 的单测。
+- **用例**：`v2_links`（用本机裸仓当来源），`vendor::{fetch,look}`、`service::link_ops` 的单测；命令行的 `v2_source` 用一个假的 `ssh` 看带出去了什么。
