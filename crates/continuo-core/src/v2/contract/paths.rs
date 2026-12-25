@@ -8,6 +8,7 @@
 use super::{
     cancel,
     error::Code,
+    limits::Limit,
     lock_line::{self, Place, Refused},
 };
 use crate::Result;
@@ -507,11 +508,12 @@ pub(crate) fn account_home() -> Option<PathBuf> {
     None
 }
 
-/// Largest local state file read in one piece.
-const STATE_LIMIT: u64 = 64 * 1024;
-
 /// A private state file as text, `None` when there is none. Never through a link.
-pub(crate) fn read_private(guard: &PathGuard, path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_private(
+    guard: &PathGuard,
+    path: &Path,
+    limit: &Limit,
+) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Err(Code::OutOfScope.err("a local state file is not a regular file")),
@@ -529,10 +531,11 @@ pub(crate) fn read_private(guard: &PathGuard, path: &Path) -> Result<Option<Stri
     let mut bytes = Vec::new();
     options
         .open(path)?
-        .take(STATE_LIMIT + 1)
+        .take(limit.most + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > STATE_LIMIT {
-        return Err(Code::TooLarge.err("a local state file is too large"));
+    if bytes.len() as u64 > limit.most {
+        let size = fs::symlink_metadata(path)?.len();
+        return Err(limit.unreadable(path, size));
     }
     String::from_utf8(bytes)
         .map(Some)
@@ -563,7 +566,9 @@ pub(crate) fn write_private(
     path: &Path,
     text: &str,
     unfinished: &str,
+    limit: &Limit,
 ) -> Result<()> {
+    limit.room(path, text.len())?;
     let dir = path
         .parent()
         .ok_or_else(|| Code::Internal.err("a state file needs a directory"))?;

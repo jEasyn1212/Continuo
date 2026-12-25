@@ -554,6 +554,8 @@ impl Engine<'_> {
         confirm: Confirm,
         planned: compute::Planned,
     ) -> Result<Prepared> {
+        // One that cannot be written is not offered.
+        (planned.ledger).change(self.lock.paths(), &planned.loaded)?;
         Ok(Prepared {
             method: planned.method,
             binding: planned.binding.digest()?,

@@ -35,6 +35,7 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod c4_limits;
 mod c4_swap;
 
 const RULES: &str = "---\ntitle: Rules\n---\n# Rules\n\nKeep labels short.\n\nUse archival ink.\n";

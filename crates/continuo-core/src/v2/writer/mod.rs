@@ -39,8 +39,8 @@ pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
     v2::contract::{
-        plan::Fragment, receipt::tightened, Changeset, Code, DirLink, FileChange, LocalPaths,
-        NodeState, Ownership, PathGuard, Receipt, ReceiptEntry, TxLock,
+        limits, plan::Fragment, receipt::tightened, Changeset, Code, DirLink, FileChange,
+        LocalPaths, NodeState, Ownership, PathGuard, Receipt, ReceiptEntry, TxLock,
     },
     Result,
 };
@@ -188,6 +188,7 @@ impl Writer {
                 return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
             }
             check_permissions(c)?;
+            limits::check(lock.paths(), c)?;
         }
         validate_tree(changes)?;
         crate::v2::effective::standing::guard(lock, self, changes)?;

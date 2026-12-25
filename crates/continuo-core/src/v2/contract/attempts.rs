@@ -22,6 +22,7 @@
 //! says to find it, not to pass its dialog.
 use super::{
     error::Code,
+    limits::SETTINGS,
     paths::{read_private, sweep, write_private, Held, LocalPaths, PathGuard},
 };
 use crate::{Error, Result};
@@ -257,7 +258,7 @@ impl Attempts {
 
     /// `None`: there is no record. `Some(None)`: there is one, but not one of ours.
     fn read(&self) -> Result<Option<Option<Record>>> {
-        match read_private(&self.guard, &self.file()) {
+        match read_private(&self.guard, &self.file(), &SETTINGS) {
             Ok(text) => Ok(text
                 .filter(|text| !serde_json::from_str::<Earlier>(text).is_ok_and(|e| e.format == 1))
                 .map(|text| serde_json::from_str(&text).ok())),
@@ -268,7 +269,7 @@ impl Attempts {
 
     fn write(&self, record: &Record) -> Result<()> {
         let text = serde_json::to_string(record)?;
-        write_private(&self.guard, &self.file(), &text, UNFINISHED)
+        write_private(&self.guard, &self.file(), &text, UNFINISHED, &SETTINGS)
     }
 
     /// One process at a time. What goes wrong with the files is a refusal that says which one.

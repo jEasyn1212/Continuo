@@ -365,7 +365,7 @@ sequenceDiagram
 | `invalid_format_v1` | 数据仓不合格式 v1（沿用 `format_v1` 的码） |
 | `repo_mismatch` | `repo_id` 和受信任的库不同 |
 | `out_of_scope` | 路径越出声明的范围、经未批准的软链、不是绝对路径或不是 UTF-8 |
-| `too_large` | 超读取或存储上限 |
+| `too_large` | 超读取或存储上限。Continuo 自己的记录太大时见 §12.45 |
 | `legacy_path_refused` | 路径是、包含或位于 0.7 数据目录（字面或按身份） |
 | `scan_rejected` | 提交前或推送前检查拦下，`details.findings` 只列路径和规则 |
 | `push_rejected` | 远端已前进或竞推，什么都没强推 |
@@ -3432,3 +3432,29 @@ agent 的目录随时可能换成软链、换成文件、没有权限，或者�
 - `sync::Hooks::unreachable`、`Report.unreachable`、`effective::status::{Unreachable, LastError}`。`last_error` 只描述上一轮，不算资料库有变化，不会让下一轮多查一遍。
 
 **用例**：`v2_c4_wiring` 的 `retire::alone`（每种情况各走一遍：来了新内容，别的落点更新，它不动；共用的一起停；修好后下一轮跟上；库里删掉的内容修好后也清掉；移出和换根时原来的位置读不了；扫描）、`v2_library_ops` 的 `codex_landings::halfway`（写到一半失败）、`v2_c5` 的 `c5_skills::a_file_with_another_name_stops_the_preview`（指令、连接、换掉的和移走的技能各一次，内容没有变化的一次；另存一份再放回去就能接管）和 `another_name_that_comes_later_stops_the_takeover_and_is_named`（复核时、写入时）、`v2_sealed` 的 `encrypting_an_entry_closes_the_files_that_hold_it::except_one_with_another_name_elsewhere`、`adapter::host::reach` 的单测。
+
+### 12.45 本机记录写之前先查大小（`m1-state-limits`）
+
+有几份本机记录只读到一个上限。以前写的时候不查：超过上限也写得进去，下一次就读不回来，之后什么都做不了。生效账本最容易碰到，它留着最近 30 天每次应用前后的全文。
+
+现在写之前先算大小，超过就返回 `too_large`，一个字节都不写。`message` 说是哪一份、会有多大、上限多少，`details` 是 `{path, size, most, next}`，`next` 是能做什么，CLI 和 App 都照样显示。
+
+| 文件 | 上限 | 说明 |
+|---|---|---|
+| `effective.json` 生效账本 | 32 MB | 预览时就拒绝，不会先确认再失败；同步、应用、接管、放行都一样 |
+| `grants.json` 放行记录，密钥身份的几份文件 | 50 MB | 只有摘要，正常到不了 |
+| `state/effective/status.json` 同步记录 | 4 MB | |
+| `state/takeover/state.json` | 16 MB | |
+| `state/takeover/<批次>/backup.json` | 64 MB | 写第一个原生文件之前就查，并留出写完以后补回执编号的位置 |
+| `state/import/pending.toml` 导入的进度 | 16 MB | 以前是 64 KB，大约 430 个文件的导入断在半路就接不上了 |
+| `local.toml`、`state/repo.toml` 等小文件 | 64 KB | |
+
+写入日志、回执和它们的备份、切换记录没有读取上限，不用查。
+
+**账本已经超过上限**　只可能是以前的版本写的。它的摘要和回执对得上，就照常读，所以查看、回滚都还能用；再写时只许变小，不许变大。摘要对不上的，仍然是「不是这台电脑上次写的」。
+
+**怎么变小**　不在最近 50 次里的记录满 30 天以后，下一轮同步会清掉，原来被拒绝的内容那时自动写进去。着急的话一次少改几条，或者回滚最近一次「应用到本机」。
+
+**改接口的地方**　上限和要说的话都在 `contract/limits.rs`。写入器对它写的每个文件查一次，`Ledger::change` 在算计划时先查一次；其余各份在自己的保存函数里查。新加一份有读取上限的记录，要在这里加一条。
+
+**用例**：`v2_c4` 的 `c4_limits`（超过上限的一个字节都不写、同步被拒后满 30 天自动写进去、已经太大的照常读并且能变小、不是本机写的仍然拒绝），`contract::limits` 和 `service::state` 的单测（其余各份）。

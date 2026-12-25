@@ -406,6 +406,13 @@ export function describeError(
       next: said,
       detail: detailOf(code, message, details),
     };
+  // One of Continuo's own records, not a file the person could split.
+  if (code === "too_large" && typeof details.most === "number")
+    return {
+      title: message,
+      next: `${said}。`,
+      detail: detailOf(code, message, details),
+    };
   if (details.reason === "owner_paused")
     return {
       title: details.damaged

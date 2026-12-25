@@ -111,6 +111,12 @@ impl Engine<'_> {
         }
         let mut revert = None;
         if let Some(inverse) = &p.inverse {
+            // The size is known before the commit is: it takes no more than this.
+            let mut full = p.ledger.clone();
+            if let Some(undo) = full.records.last_mut() {
+                undo.commit = Some("0".repeat(64));
+            }
+            full.change(paths, &p.loaded)?;
             let undo = p
                 .ledger
                 .records

@@ -4,7 +4,7 @@
 //! one-time `auto_apply` disclosure. Required local state, not a cache, but nothing here can
 //! make content live: only the ledger and the native bytes written with it can.
 use crate::{
-    v2::contract::{paths::physical_path, Code, LocalPaths, TxLock},
+    v2::contract::{limits::STATUS, paths::physical_path, Code, LocalPaths, TxLock},
     Result,
 };
 use serde::{Deserialize, Serialize};
@@ -173,7 +173,8 @@ impl Status {
         }
         let path = file(paths);
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() <= 4 * 1024 * 1024 => {}
+            Ok(meta) if meta.is_file() && meta.len() <= STATUS.most => {}
+            Ok(meta) if meta.is_file() => return Err(STATUS.unreadable(&path, meta.len())),
             Ok(_) => return Err(Code::Blocked.err("sync status is not a regular file")),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Status::default()),
             Err(e) => return Err(e.into()),
@@ -185,6 +186,8 @@ impl Status {
     /// Same-directory temp file, fsync, rename (owner-only).
     pub fn save(&self, lock: &TxLock) -> Result<()> {
         let paths = lock.paths();
+        let bytes = serde_json::to_vec(self)?;
+        STATUS.room(&file(paths), bytes.len())?;
         let dir = dir(paths);
         lock.guard().verify(&dir)?;
         let mut builder = fs::DirBuilder::new();
@@ -205,7 +208,7 @@ impl Status {
         }
         let result = (|| {
             let mut f = options.open(&tmp)?;
-            f.write_all(&serde_json::to_vec(self)?)?;
+            f.write_all(&bytes)?;
             f.sync_all()?;
             fs::rename(&tmp, file(paths))?;
             fs::File::open(&dir)?.sync_all()?;

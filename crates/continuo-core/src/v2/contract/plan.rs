@@ -291,6 +291,15 @@ impl NodeState {
     }
 }
 
+/// `NodeState::sha256()` of the file at `path` with `mode`, without holding it in memory.
+pub(crate) fn file_sha256(path: &std::path::Path, mode: u32) -> crate::Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(b"F");
+    digest.update(mode.to_be_bytes());
+    std::io::copy(&mut std::fs::File::open(path)?, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 /// `NodeState::sha256()` of an optional node; absent stays `None`.
 pub fn node_sha256(node: &Option<NodeState>) -> Option<String> {
     node.as_ref().map(NodeState::sha256)
