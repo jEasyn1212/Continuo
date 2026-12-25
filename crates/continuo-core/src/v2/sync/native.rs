@@ -114,7 +114,7 @@ fn content(node: Option<&NodeState>, path: &Path, at: &str) -> Result<Option<Val
     let Some(NodeState::File { content, .. }) = node else {
         return Ok(None);
     };
-    let unreadable = || Code::Blocked.err("the file cannot be read as text or settings");
+    let unreadable = || Code::Blocked.err("这个文件读不懂，不是正常的文字或配置");
     let text = std::str::from_utf8(content).map_err(|_| unreadable())?;
     if !at.starts_with('/') {
         return Ok(marked::extract(text, at, marked::END)?.map(Value::String));

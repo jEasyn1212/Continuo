@@ -4,7 +4,7 @@ use super::HostView;
 use crate::{
     v2::{
         adapter::transforms,
-        contract::{Code, FileOp, NodeKind, NodeState, ReadOnlyView},
+        contract::{paths::no_file, Code, FileOp, NodeKind, NodeState, ReadOnlyView, Stat},
     },
     Result,
 };
@@ -47,6 +47,10 @@ impl MaterializeView<'_> {
             .is_some_and(|s| s.kind == NodeKind::Symlink))
     }
 
+    pub(in crate::v2::adapter) fn stat(&self, path: &Path) -> Result<Option<Stat>> {
+        self.view.stat(path)
+    }
+
     /// The node at `path` itself, a directory with its permissions.
     pub(in crate::v2::adapter) fn node(&self, path: &Path) -> Result<Option<NodeState>> {
         match self.view.stat(path)? {
@@ -70,7 +74,11 @@ impl MaterializeView<'_> {
             return Ok(None);
         };
         if stat.kind != NodeKind::File {
-            return Err(Code::Blocked.err("structured key target is not a regular file"));
+            let node = transforms::current_node(self.view, path)?;
+            return Err(match node {
+                Some(node) => no_file(path, &node),
+                None => Code::ExternalChange.err("file vanished while reading"),
+            });
         }
         let (real, content) = host
             .read_raw(path)?

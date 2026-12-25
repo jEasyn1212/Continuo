@@ -9,6 +9,7 @@ use super::{
     cancel,
     error::Code,
     lock_line::{self, Place, Refused},
+    NodeState,
 };
 use crate::Result;
 use fs2::FileExt;
@@ -282,6 +283,82 @@ pub fn link_on_the_way(home: &Path, path: &Path) -> Option<PathBuf> {
     nodes.into_iter().find(link).map(Path::to_path_buf)
 }
 
+/// Why nothing is read or written at `path` as it is on the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InTheWay {
+    /// It, or a directory on the way, is a link.
+    Link,
+    /// The file has a second name.
+    HardLink,
+}
+
+impl InTheWay {
+    /// For `details.why`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::HardLink => "hard_link",
+        }
+    }
+
+    /// Which place it is, and what the person can do about it.
+    pub fn at(home: &Path, path: &Path) -> Option<(Self, String)> {
+        if let Some(link) = link_on_the_way(home, path) {
+            let to = fs::read_link(&link).ok();
+            let words = a_link(&link.display(), to.as_deref());
+            return Some((Self::Link, words));
+        }
+        let meta = fs::symlink_metadata(path).ok()?;
+        (meta.is_file() && names_of(&meta) > 1)
+            .then(|| (Self::HardLink, a_second_name(&path.display())))
+    }
+
+    /// The error for it, with what [`Self::at`] says; `e` when nothing is known.
+    pub(crate) fn told(home: &Path, path: &Path, mut e: crate::Error) -> crate::Error {
+        let Some((why, words)) = Self::at(home, path) else {
+            return e;
+        };
+        e.message = words;
+        e.details(json!({ "path": path, "why": why.code() }))
+    }
+}
+
+fn a_link(shown: &impl std::fmt::Display, to: Option<&Path>) -> String {
+    let to = to.map(|to| format!("，指到 {}", to.display()));
+    format!(
+        "{shown} 是一个链接{}。Continuo 不顺着链接读写：把它换成真的文件或文件夹，再试一次",
+        to.unwrap_or_default()
+    )
+}
+
+/// For a place where a file has to be and `node` is something else.
+pub(crate) fn no_file(path: &Path, node: &NodeState) -> crate::Error {
+    let shown = path.display();
+    match node {
+        NodeState::Symlink { target } => Code::Blocked
+            .err(a_link(&shown, Some(target)))
+            .details(json!({ "path": path, "why": InTheWay::Link.code() })),
+        _ => Code::Blocked
+            .err(format!("{shown} 不是一个文件。把它移走，再试一次"))
+            .details(json!({ "path": path })),
+    }
+}
+
+/// What a file with a second name is told by, wherever one is in the way.
+pub(crate) fn a_second_name(path: &impl std::fmt::Display) -> String {
+    format!("{path} 在别处还有一个硬链接，只改这里，那边会停在旧内容，所以 Continuo 不改。把它另存一份，再放回原处，就能继续")
+}
+
+#[cfg(unix)]
+pub(crate) fn names_of(meta: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::nlink(meta)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn names_of(_: &fs::Metadata) -> u64 {
+    1
+}
+
 /// The one gate for every v2 local path: configuration, state, staging, worktree and
 /// caller-supplied repository paths. `refuse` is lexical; `verify` and `create_dir_all` do I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -413,9 +490,9 @@ impl PathGuard {
                     Ok(rest) => format!("~/{}", rest.display()),
                     Err(_) => prefix.display().to_string(),
                 };
-                return Err(Code::OutOfScope
-                    .err("a directory on the way is a symbolic link; v2 does not follow unapproved links")
-                    .details(json!({ "path": shown, "reason": "它是一个链接，不顺着它读写" })));
+                return Err(Code::OutOfScope.err(a_link(&shown, fs::read_link(&prefix).ok().as_deref())).details(
+                    json!({ "path": shown, "reason": "它是一个链接，不顺着它读写", "why": "link" }),
+                ));
             }
             if let Ok(target) = fs::metadata(&prefix) {
                 if legacy.iter().any(|(_, id)| *id == identity(&target)) {
@@ -447,7 +524,7 @@ impl PathGuard {
             match fs::symlink_metadata(&prefix) {
                 // Links that exist were accepted by `verify` (at or above home, or system).
                 Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => continue,
-                Ok(_) => return Err(Code::OutOfScope.err("a path component is not a directory")),
+                Ok(_) => return Err(Code::OutOfScope.err("路径上有一级不是目录")),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
@@ -729,7 +806,7 @@ impl TxLock {
     /// runs out, `cancelled` as soon as the current call is.
     pub fn acquire_within(guard: &PathGuard, paths: &LocalPaths, wait: Duration) -> Result<Self> {
         let held = Held::take(guard, paths, &paths.lock_file(), wait, || {
-            Code::Busy.err("another Continuo operation holds the local lock")
+            Code::Busy.err("这台电脑上另一个 Continuo 操作还没做完，请稍后再试")
         })?;
         Ok(Self {
             _held: held,

@@ -16,7 +16,7 @@ export interface HeldEntry {
   base: string | null;
   /** The version that would replace it; `null`: it would be removed here. */
   candidate: string | null;
-  reasons: { reason: string; kind?: string }[];
+  reasons: { reason: string; kind?: string; stuck?: boolean }[];
   kept_packages?: KeptPackage[];
   /**
    * It waits for this place to be put right, not for a decision. `target` is the landing the place

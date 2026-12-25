@@ -21,6 +21,7 @@
 //!   services, and never claims to disable manual commands. If legacy markers reappear after
 //!   takeover, `detect_writeback` raises an alert and pauses the affected landings.
 //! * Hermes automatic memory (`memories/`) is strictly zero-read and zero-write.
+mod aside;
 pub mod legacy;
 pub mod plan;
 mod revert;
@@ -28,6 +29,7 @@ mod skills;
 pub mod store;
 pub mod verify;
 
+pub use aside::Unwritable;
 pub use legacy::{
     default_manual_entries, LegacyBlock, LegacyController, LegacyEntry, LegacyEntryKind,
     LegacyEntryState, ManualOnlyLegacy, MY_HUB_END, MY_HUB_SKILL_MARKERS, MY_HUB_START,
@@ -63,6 +65,7 @@ use crate::{
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,
+        secrets::grants::Due,
         writer::{Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
     },
     Result,
@@ -72,6 +75,19 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+
+/// Why a write failed: the place and what helps there, when it was just one, which `details` get
+/// too (`AdapterHost::placed`).
+fn because(cause: &crate::Error, details: &mut serde_json::Value) -> String {
+    let of = |name: &str| cause.details.as_ref()?.get(name)?.as_str();
+    let (Some(path), Some(reason)) = (of("path"), of("reason")) else {
+        return cause.message.clone();
+    };
+    details["target"] = serde_json::json!(of("target"));
+    details["path"] = serde_json::json!(path);
+    details["reason"] = serde_json::json!(reason);
+    format!("{path}：{reason}")
+}
 
 const REVERT_INCOMPLETE_LABEL: &str = "退回未完成";
 pub(in crate::v2) const NOT_YET: &str = "还不能接管，解决这些以后再重新预览";
@@ -136,6 +152,14 @@ pub trait Hooks {
     /// ([`EditedCopy`]): what the person chose for each.
     fn copies(&self) -> BTreeMap<PathBuf, CopyChoice> {
         BTreeMap::new()
+    }
+    /// What was released for landings nobody may write yet, for the takeover that opens them.
+    fn due(&self, _opening: &BTreeSet<String>) -> Result<Option<Due>> {
+        Ok(None)
+    }
+    /// The way back for a takeover that failed after everything was written.
+    fn undo(&self, writer: &Writer, receipt: &str) -> Result<Changeset> {
+        writer.rollback_plan(receipt)
     }
     /// Files a revert finds changed since the takeover that the person wants back as they were
     /// before it ([`RevertPreview::restorable`]); what they hold now is kept as a backup.
@@ -228,6 +252,11 @@ pub struct RevertPreview {
     /// overwritten unless the person asks for exactly that one. The revert is ready once each
     /// is put back or named in `keep` or `restore`.
     pub external_conflicts: Vec<PathBuf>,
+    /// Those of `external_conflicts` that nobody edited, or not only: they cannot be written now, or
+    /// are a directory that is not there.
+    /// Mending one is enough; a directory named in `keep` keeps what is below it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unwritable: Vec<Unwritable>,
     /// Those of `external_conflicts` that `restore` may name: files whose earlier content can
     /// take the place of what is there now.
     #[serde(default)]
@@ -259,6 +288,9 @@ pub struct RevertPreview {
     /// them or takes them over again.
     #[serde(default)]
     pub gives_back: Vec<String>,
+    /// Agents nothing is written for whose own file is a link to one that goes back, in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_along: Vec<String>,
     /// Links that led into the active worktree: put back leading to a held copy with the same
     /// content, since the worktree follows the library again.
     #[serde(default)]
@@ -443,8 +475,7 @@ impl Takeover<'_> {
                 })));
         }
         if state.pending.is_some() || self.writer.switch_pending()?.is_some() {
-            return Err(Code::JournalPending
-                .err("an earlier takeover or switch transaction is still pending; recover first"));
+            return Err(Code::JournalPending.err(crate::v2::writer::UNFINISHED));
         }
 
         // Capture pre-pause legacy states so re-verification compares against the previewed states
@@ -546,7 +577,8 @@ impl Takeover<'_> {
         }
 
         // Step 4: Under the shared TxLock, re-compute & re-verify the entire preview.
-        let computed = match self.compute(Some(lock), Some(&pre_pause_legacy), Some(&batch_id)) {
+        let mut computed = match self.compute(Some(lock), Some(&pre_pause_legacy), Some(&batch_id))
+        {
             Ok(c) => c,
             Err(err) => return abort_before_write(&mut state, &mut sync_status, err),
         };
@@ -575,12 +607,26 @@ impl Takeover<'_> {
             .next_ledger
             .as_ref()
             .ok_or_else(|| Code::Internal.err("ready takeover plan missing effective ledger"))?;
-        let ledger_change = next_ledger.change(self.paths, &computed.ledger_before_node)?;
+        let mut ledger_change = next_ledger.change(self.paths, &computed.ledger_before_node)?;
         let ledger_path = ledger_change.path.clone();
 
         let mut unified_changes = computed.held_copy_changes.clone();
         unified_changes.extend(computed.native_changeset.changes.clone());
         unified_changes.push(ledger_change.clone());
+        if let Some(due) = computed.due.take() {
+            if let Err(err) = due.fill(lock, &mut unified_changes) {
+                return abort_before_write(&mut state, &mut sync_status, err);
+            }
+            for c in &unified_changes {
+                if c.path == ledger_path {
+                    ledger_change = c.clone();
+                }
+                let mut nodes = computed.backed_nodes.iter_mut();
+                if let Some(node) = nodes.find(|n| n.path == c.path) {
+                    node.after_sha256 = node_sha256(&c.after);
+                }
+            }
+        }
         let unified = Changeset {
             changes: unified_changes,
             reverts: None,
@@ -878,7 +924,7 @@ impl Takeover<'_> {
         // roll it back through A3 `rollback_plan` + `apply` so native files & ledger return to `before`.
         if let Some(pending_sw) = self.writer.switch_pending()? {
             if let Some(receipt) = self.standing(&pending_sw)? {
-                match self.writer.rollback_plan(&receipt.id) {
+                match self.hooks.undo(self.writer, &receipt.id) {
                     Ok(rollback) => {
                         let _by_hand = lock.by_hand();
                         if let Err(err) = self.writer.apply(lock, &rollback) {
@@ -979,17 +1025,7 @@ impl Takeover<'_> {
         if !left.is_empty() {
             details["kept"] = serde_json::json!(left);
         }
-        // Which place it was, and what helps there, when it was just one.
-        let of = |name: &str| cause.details.as_ref()?.get(name)?.as_str();
-        let why = match (of("path"), of("reason")) {
-            (Some(path), Some(reason)) => {
-                details["target"] = serde_json::json!(of("target"));
-                details["path"] = serde_json::json!(path);
-                details["reason"] = serde_json::json!(reason);
-                format!("{path}：{reason}")
-            }
-            _ => cause.message.clone(),
-        };
+        let why = because(&cause, &mut details);
         Err(Code::Io
             .err(format!(
                 "接管写入失败，已整批恢复并复验字节、模式、所有权、链接与驱动，旧入口已恢复（未撤回导入提交）：{}",

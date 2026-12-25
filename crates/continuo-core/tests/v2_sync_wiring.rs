@@ -589,6 +589,59 @@ fn local_only_never_uses_a_file_or_publishes_a_partial_batch_and_discard_omits_t
     }
 }
 
+/// Types a secret, and counts how often.
+#[derive(Clone, Default)]
+struct Types(Arc<Mutex<Vec<String>>>);
+impl LocalConfirmer for Types {
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        continuo_core::v2::contract::owner::testing::approve(r)
+    }
+    fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+        Some(Arc::new(self.clone()))
+    }
+}
+impl LocalInput for Types {
+    fn retype(&self, _: &SecretString) -> Result<SecretString> {
+        unreachable!()
+    }
+    fn passphrase(&self) -> Result<SecretString> {
+        unreachable!()
+    }
+    fn value(&self, id: &str) -> Result<Secret> {
+        self.0.lock().unwrap().push(id.to_owned());
+        Yes.value(id)
+    }
+}
+
+/// An import leaves a placeholder for the place of the key, and the first use of the key puts
+/// the place there. That is no reason to have the first secret typed again.
+#[test]
+fn the_first_secret_after_an_import_is_typed_once() {
+    let a = Device::new();
+    a.publish();
+    setup_device(&a);
+    a.call("import.batch_commit", private_batch(&a)).unwrap();
+    let settings = || fs::read_to_string(a.svc.env().paths().local_toml()).unwrap();
+    let imported = settings();
+    assert!(imported.contains("key = \"keychain:continuo\""));
+    let person = Types::default();
+    for (n, id) in ["paper-token", "ink-token"].into_iter().enumerate() {
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(person.clone()));
+        let done = a.svc.call(&caller, "secret.set", json!({ "id": id }));
+        done.unwrap();
+        assert_eq!(person.0.lock().unwrap().len(), n + 1);
+        assert_eq!(*person.0.lock().unwrap().last().unwrap(), id);
+    }
+    // Only the place of the key is another one.
+    let now = settings();
+    assert_eq!(now.lines().count(), imported.lines().count());
+    let other = |(was, is): &(&str, &str)| was != is;
+    let changed: Vec<_> = imported.lines().zip(now.lines()).filter(other).collect();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(changed[0].1.contains("keys/device.key"), "{changed:?}");
+    a.call("secret.publish", json!({})).unwrap();
+}
+
 const PAPER: &str = "notes/claude-code-instructions.md";
 const RULES: &str = "# Paper\n\nStart with a pencil.\n";
 const UPDATED: &str = "# Paper\n\nStart with ink.\n";
@@ -1676,7 +1729,12 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
         "sync.decide",
         "{blocked:?}"
     );
-    let uses = |status: &str| json!([{"id":"paper-token","target":"claude-code","entry":"paper","status":status,"with":[],"manual_steps":[]}]);
+    let uses = |status: &str| {
+        // Who reads along is not known either while the connection is not.
+        let along = (status != "unknown").then(Vec::<String>::new);
+        json!([{"id":"paper-token","target":"claude-code","entry":"paper","status":status,
+            "with":[],"beside":along,"newcomers":along,"why":null,"manual_steps":[]}])
+    };
     let secrets = || a.call("secret.list", json!({})).unwrap()["uses"].clone();
     assert_eq!(secrets(), uses("pending"));
     a.call("sync.decide", decision.clone()).unwrap();
@@ -1802,10 +1860,10 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
         .contains("manual.example.invalid"));
 }
 
-/// Neither waits for the other: a landing nobody applied, or that was given back, is applied
-/// first, without the release; then the secret is released.
+/// Neither waits for the other: a landing nobody applied, or that was given back, can be applied
+/// first and get the secret later, or the release is recorded and the apply writes it.
 #[test]
-fn a_secret_is_released_after_the_landing_is_applied() {
+fn a_secret_is_released_before_or_after_the_landing_is_applied() {
     let a = Device::new();
     a.publish();
     fs::create_dir(a.home.join(".claude")).unwrap();
@@ -1829,18 +1887,24 @@ fn a_secret_is_released_after_the_landing_is_applied() {
     let native = a.home.join(".claude.json");
     let connections = || fs::read_to_string(&native).unwrap_or_default();
     let grant = json!({"target":"claude-code","id":"paper-token"});
-    let refused = || {
+    let status = || a.call("secret.list", json!({})).unwrap()["uses"][0]["status"].clone();
+    let recorded = |from: &str| {
         let (rules, before) = (a.instructions(), connections());
-        let e = a.call("secret.grant", grant.clone()).unwrap_err();
-        assert_eq!(e.code, "blocked", "{e:?}");
-        assert_eq!(
-            e.details.as_ref().unwrap()["reason"],
-            "not_applied",
-            "{e:?}"
-        );
-        assert!(e.message.contains("先应用或接管这个落点"), "{e}");
-        assert_eq!((a.instructions(), connections()), (rules, before));
+        assert_eq!(status(), from);
+        let done = a.call("secret.grant", grant.clone()).unwrap();
+        assert_eq!(done["status"], "已记下", "{done}");
         a.timed().unwrap();
+        assert_eq!((a.instructions(), connections()), (rules, before));
+        assert_eq!(status(), "recorded");
+    };
+    let applied = || {
+        a.call("local.apply", json!({})).unwrap();
+        assert!(a.instructions().contains("continuo:start"));
+        assert!(connections().contains(PRIVATE), "{}", connections());
+        a.timed().unwrap();
+        assert!(connections().contains(PRIVATE));
+        assert_eq!(status(), "granted");
+        assert_eq!(a.call("sync.held", json!({})).unwrap()["held"], json!([]));
     };
     let releases = || {
         assert!(a.instructions().contains("continuo:start"));
@@ -1851,8 +1915,12 @@ fn a_secret_is_released_after_the_landing_is_applied() {
         assert_eq!(a.call("sync.held", json!({})).unwrap()["held"], json!([]));
     };
 
-    // Nobody applied it.
-    refused();
+    // Nobody applied it. Its first apply writes both, and taking that back leaves neither.
+    recorded("pending");
+    applied();
+    a.call("local.rollback", json!({})).unwrap();
+    assert!(!connections().contains(PRIVATE), "{}", connections());
+    assert_eq!(status(), "pending");
     a.call("local.apply", json!({})).unwrap();
     assert!(
         !connections().contains(PRIVATE),
@@ -1869,9 +1937,9 @@ fn a_secret_is_released_after_the_landing_is_applied() {
     let batch = json!({"batch":taken["batch_id"]});
     a.call("local.takeover_revert", batch).unwrap();
     a.timed().unwrap();
-    refused();
-    a.call("local.apply", json!({})).unwrap();
-    releases();
+    assert!(connections().contains(PRIVATE));
+    recorded("lapsed");
+    applied();
 }
 
 const DECOMPOSED: &str = "skills/tidy/cafe\u{301}.md";

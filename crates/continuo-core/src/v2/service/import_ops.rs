@@ -98,7 +98,7 @@ pub(super) fn instance_at(
     instances_at(env, adapter, root)?
         .into_iter()
         .find(|i| &i.home == root)
-        .ok_or_else(|| Code::NotFound.err("no configuration of this agent at that root"))
+        .ok_or_else(|| Code::NotFound.err("这个目录里没有这个 agent 的配置"))
 }
 
 /// Every instance (default and named native profiles) of `adapter` detected at `root`, with

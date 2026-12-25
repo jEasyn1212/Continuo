@@ -169,9 +169,9 @@ impl Drift<'_> {
             return Err(stale());
         }
         let original = std::str::from_utf8(&bytes).map_err(|_| stale())?;
-        let (_, body) = format_v1::split_note(&path, &edit.id, original)?;
+        let (_, body) = format_v1::split_note(&edit.id, original)?;
         let updated = original[..original.len() - body.len()].to_owned() + &edit.body;
-        if format_v1::split_note(&path, &edit.id, &updated)?.1 != edit.body || original == updated {
+        if format_v1::split_note(&edit.id, &updated)?.1 != edit.body || original == updated {
             return Err(stale());
         }
         self.check_portable(&updated)?;

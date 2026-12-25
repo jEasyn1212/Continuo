@@ -10,7 +10,7 @@
 
 ## 本机存储和同步
 
-首次选择密钥库可在本机执行 `continuo device setup --backend file` 或 `--backend keychain`。服务操作 `device.setup` 要求在本机交互确认。已有设备不允许自动换库。默认使用 macOS Keychain，先禁用交互，锁定或不可访问时暂停。明确选 `identity::Backend::File` 后，文件为当前配置根下的 `keys/device.key`，权限 0600。首次生成设备钥匙时会通过 A3 将 A6 的 `keychain:continuo` 占位符换成实际引用，保留其他配置。尚无布局时不创建残缺的 local.toml。A6 以后首次写入 local.toml 时可沿用已选后端的 `reference()`。
+首次选择密钥库可在本机执行 `continuo device setup --backend file` 或 `--backend keychain`。服务操作 `device.setup` 要求在本机交互确认。已有设备不允许自动换库。默认使用 macOS Keychain，先禁用交互，锁定或不可访问时暂停。明确选 `identity::Backend::File` 后，文件为当前配置根下的 `keys/device.key`，权限 0600。首次生成设备钥匙时会通过 A3 将 A6 的 `keychain:continuo` 占位符换成实际引用，保留其他配置。导入先写占位、以后才换的，换掉它不算计划变了（`Vault::settings`）：导入后第一次填密钥只输一次。尚无布局时不创建残缺的 local.toml。A6 以后首次写入 local.toml 时可沿用已选后端的 `reference()`。
 
 首次加入库，C1 接收和整合时可传 `&|r| publish::review_join(&staging, r)`。这个回调只准许校验隔离的初始树，不会批准名单。仍须通过 C1 的远端确认和首次检出审批。平常同步在事务锁下打开 `Vault`，将 `&|r| vault.check(&lock, r)` 传给 C1 的 `fetch_incoming`、`integrate` 和普通 `push_checked`。暂停后重新打开 Vault，`device.list` 的 `review` 显示待审名单。核对批准设备和指纹后本机调用 `device.confirm_recipient`，再重新拉取。相同代数但名单不同、名单倒退或本机已被移除时禁止确认。遇到普通内容冲突，先处理名单，再回到 C1 的逐项冲突处理。
 

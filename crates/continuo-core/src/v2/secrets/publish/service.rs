@@ -188,7 +188,9 @@ pub(crate) fn list(ctx: &Ctx, _: &Value) -> Result<Value> {
             "this_device": this_device,
         }));
     }
-    let manifest = v.manifest(&head)?;
+    // What a publication nobody finished has put on `main` is not published yet.
+    let known = v.unsettled().filter(|open| open.holds(&head));
+    let manifest = v.manifest(known.map_or(&head, |open| &open.parent))?;
     let ids: Vec<_> = manifest
         .files
         .iter()
@@ -426,7 +428,7 @@ pub(crate) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     } else {
         Some(v.remote()?)
     };
-    let before = digest_json(&(&head, &v.repo.repo, &v.original, &v.config, &remote))?;
+    let before = digest_json(&(&head, &v.repo.repo, &v.original, &v.settings()?, &remote))?;
     let operations = digest_json(&(
         params, &scope, &source, &effects, &target, &summary, &details, &cleanup, &tighten,
     ))?;
@@ -461,8 +463,9 @@ pub(super) enum Typed {
 /// Ask for the value or passphrase the confirmed plan needs. The lock is held only to check
 /// first, before anybody types, that the plan still stands (for a recovery passphrase with a
 /// fetch, so that nobody writes down one that cannot be used), never while the person types.
-/// That fetch excludes a sync round like the transaction does. Nothing is written. `commit`
-/// checks everything again.
+/// That fetch excludes a sync round like the transaction does. Nothing is written but where the
+/// key is, when `local.toml` does not say it yet ([`Vault::settings`]). `commit` checks
+/// everything again.
 fn ask(ctx: &Ctx, prepared: &Prepared) -> Result<Box<dyn Any>> {
     let plan: &Plan = prepared.state.downcast_ref().ok_or_else(invalid)?;
     let input = input()?;
@@ -470,9 +473,7 @@ fn ask(ctx: &Ctx, prepared: &Prepared) -> Result<Box<dyn Any>> {
         let lock = ctx.env.lock_for(ctx.op)?;
         let v = Vault::open(ctx.env)?;
         if !v.unchanged(plan, &prepared.binding)? {
-            return Err(
-                Code::PlanChanged.err("the plan changed after it was confirmed; preview again")
-            );
+            return Err(Code::PlanChanged.err("确认以后情况又变了，请重新看一遍再确认"));
         }
         if plan.method == "secret.set" {
             v.drafting(&lock)?;
@@ -509,7 +510,7 @@ impl Vault<'_> {
             &plan.head,
             &self.repo.repo,
             &self.original,
-            &self.config,
+            &self.settings()?,
             &remote,
         ))?;
         Ok(self.head()? == plan.head && self.idle().is_ok() && binding.before == now)

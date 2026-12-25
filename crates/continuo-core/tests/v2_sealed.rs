@@ -1529,6 +1529,46 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
         }
     }
 
+    /// The files of an agent cannot be written: that one waits, and nothing else does.
+    #[test]
+    fn and_an_agent_that_cannot_be_written_to_waits_alone() {
+        let a = explained();
+        codex(&a, "0.99.0");
+        with_news(&a);
+        codex(&a, "0.177.4");
+        a.chmod(".codex/AGENTS.md", 0o600);
+        a.chmod(".codex", 0o555);
+        encrypted(&a);
+        a.chmod(".codex", 0o755);
+        assert_eq!(news(&a), NATIVES.map(|file| !file.starts_with(".codex/")));
+        a.timed();
+        assert_eq!(news(&a), [true; 3]);
+    }
+
+    /// What this machine has to do cannot be worked out: the entry is encrypted all the same, and
+    /// it is said when the plain text in the library goes.
+    #[test]
+    fn and_a_round_that_fails_says_when_the_plain_text_goes() {
+        let a = explained();
+        codex(&a, "0.99.0");
+        with_news(&a);
+        codex(&a, "0.177.4");
+        a.write(".config/continuo/programs.toml", "[programs.codex\n", 0o600);
+        let done = a.call("library.encrypt", encrypt()).unwrap();
+        fs::remove_file(a.home.join(".config/continuo/programs.toml")).unwrap();
+        let why = done["apply"]["error"]["message"].as_str();
+        let why = why.unwrap_or_else(|| panic!("{done:#}"));
+        let end = format!(
+            "这次没清掉：更新这台电脑上的文件时出错，下一次同步成功后才没有。出错的原因：{why}"
+        );
+        let notice = done["notice"].as_str().unwrap();
+        assert!(notice.ends_with(&end), "{notice}");
+        assert!(a.root().join("notes/codex.md").exists());
+        a.timed();
+        assert!(!a.root().join("notes/codex.md").exists());
+        assert_eq!(news(&a), [true; 3]);
+    }
+
     #[test]
     fn and_what_asks_goes_on_waiting_for_an_answer() {
         let a = explained();

@@ -30,6 +30,14 @@ impl Reader {
         })
     }
 
+    /// The new values this device keeps until they are published, still encrypted; nothing is
+    /// opened. By secret.
+    pub fn drafts(env: &ServiceEnv) -> Result<BTreeMap<String, Vec<u8>>> {
+        let (_, state) = record::load(env)?;
+        let all = state.drafts.into_iter();
+        Ok(all.map(|(id, draft)| (id, draft.cipher)).collect())
+    }
+
     pub fn decrypt(&self, cipher: &[u8]) -> Result<Secret> {
         envelope::decrypt(cipher, &self.key)
     }
@@ -37,5 +45,11 @@ impl Reader {
     /// Whether a recipient list names this device with this key.
     pub fn listed(&self, list: &[u8]) -> bool {
         parse::<List>(list).is_ok_and(|l| l.member(&self.device, &self.public))
+    }
+
+    /// Whether a recipient list names this device, with whichever key; `None` when it is none.
+    pub fn names(&self, list: &[u8]) -> Option<bool> {
+        let list = parse::<List>(list).ok()?;
+        Some(list.devices.iter().any(|d| d.id == self.device))
     }
 }

@@ -23,6 +23,7 @@ import {
   useConnection,
   useLinkChoice,
   useLoad,
+  useReopen,
   useTitle,
   type EditedCopy,
 } from "../common";
@@ -89,8 +90,8 @@ export function Takeover({
 }) {
   const { can } = useConnection();
   const title = useTitle();
-  const change = useChange(reread);
   const takeover = status?.takeover;
+  const change = useChange(reread, status && [takeover]);
   const incomplete = takeover?.revert_incomplete;
   const active = takeover?.active;
   // The record stays after a batch was taken back: only a batch in force means taken over.
@@ -342,6 +343,7 @@ function Preview({
 }
 
 function TakenOverReceipt({ done }: { done: TakenOver }) {
+  const reopen = useReopen();
   return (
     <>
       <strong>接管完成，写了 {done.written_paths.length} 个文件</strong>
@@ -349,7 +351,7 @@ function TakenOverReceipt({ done }: { done: TakenOver }) {
         原来的文件备份在 <PathText path={done.backup_path} />
       </p>
       <Listed title="接下来要你自己做" items={done.manual_steps} />
-      <Listed title="要重新加载" items={done.reload_required} />
+      <Listed title="要重新加载" items={done.reload_required.map(reopen)} />
       <Fold title="接管编号">
         <code>{done.batch_id}</code>
       </Fold>
@@ -606,6 +608,11 @@ function Revert({
               先不自动写，知识库照常同步。重新应用或者重新接管以后才恢复。
             </p>
           )}
+          {data.read_along?.map((said) => (
+            <p key={said} className="warn-text">
+              <Said text={said} />
+            </p>
+          ))}
           {!!data.fixed_links?.length && (
             <>
               <h3>会改为指向一份固定副本的链接</h3>

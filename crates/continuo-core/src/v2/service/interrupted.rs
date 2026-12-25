@@ -6,7 +6,7 @@
 //! what somebody else changed; a file left that way is a hand edit like any other. A takeover or
 //! its revert is decided with its batch, in `local.takeover_revert`, which does the same first.
 use super::{
-    recover,
+    below_home, recover,
     repo_ops::{downcast, text},
     state::RepoState,
     takeover_ops, Ctx, Git, Prepared, ServiceEnv, Tx,
@@ -20,13 +20,16 @@ use crate::{
         },
         git::publish::Staging,
         sync::note_stop,
-        takeover::{store::load_state, JournalKind},
+        takeover::{
+            store::{load_state, state_file},
+            JournalKind,
+        },
         writer::{Found, Unfinished, Writer},
     },
-    Result,
+    Error, Result,
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 /// The interrupted write of this machine.
 struct Interrupted {
@@ -59,10 +62,7 @@ fn look(env: &ServiceEnv, lock: &TxLock) -> Result<Look> {
     let reverts = halfway.as_ref().is_some_and(|h| h.reverts.is_some());
     let method = match (switch, pending) {
         (Some(switch), _) => switch.kind,
-        (None, Some(journal)) => match journal.kind {
-            JournalKind::Takeover => "local.takeover".into(),
-            JournalKind::Revert => "local.takeover_revert".into(),
-        },
+        (None, Some(journal)) => method_of(journal.kind).into(),
         (None, None) if reverts => "local.rollback".into(),
         (None, None) => "local.apply".into(),
     };
@@ -70,6 +70,13 @@ fn look(env: &ServiceEnv, lock: &TxLock) -> Result<Look> {
         method,
         halfway: halfway.unwrap_or(nothing_written),
     }))
+}
+
+fn method_of(kind: JournalKind) -> &'static str {
+    match kind {
+        JournalKind::Takeover => "local.takeover",
+        JournalKind::Revert => "local.takeover_revert",
+    }
 }
 
 /// The service's lock, or a short one of its own; a machine without a library has no write to
@@ -122,12 +129,71 @@ pub(super) fn settle(ctx: &Ctx, params: &Value, lock: &TxLock) -> Result<Recover
 /// `local.status` says that there is one, and what it was.
 pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
     Ok(match look(env, lock)? {
-        Look::Write(write) => Some(json!({
-            "method": write.method,
-            "changed": write.halfway.unknown.len(),
-        })),
+        Look::Write(write) => Some(row(&write.method, write.halfway.unknown.len())),
         _ => None,
     })
+}
+
+/// The same for `sync.status`, as fields of its answer. That is given even when the records of
+/// the write cannot be read: then it says which file it is, and what a person does about it.
+pub(super) fn overview(env: &ServiceEnv, out: &mut Value) {
+    match seen(env) {
+        Ok(None) => {}
+        Ok(Some(write)) => out["interrupted"] = write,
+        Err(e) => out["damaged"] = unreadable(env, &e),
+    }
+}
+
+fn unreadable(env: &ServiceEnv, e: &Error) -> Value {
+    let named = |file: &PathBuf| below_home(env.home(), file);
+    if load_state(env.paths()).is_err() {
+        let file = named(&state_file(env.paths()));
+        return json!({
+            "message": format!("这台电脑的接管记录读不了：{file}。它读得了以前，不会再往 agent 的文件里写新内容"),
+            "file": file,
+            "next": "先看它的权限，应该只有你自己能读写（chmod 600）。内容坏了的，从备份放回这个文件。没有备份，就把它移到别的文件夹，再重新接管一次",
+        });
+    }
+    let Some(file) = Writer::new(env.paths()).damaged() else {
+        return json!({
+            "message": format!("上一次写入停在半路，现在看不出写到了哪里：{}", e.message),
+            "file": null,
+            "next": "照上面说的处理好，再同步一次",
+        });
+    };
+    let file = named(&file);
+    json!({
+        "message": format!("上一次写入停在半路，它的记录读不了：{file}。它读得了以前，不会再往 agent 的文件里写新内容"),
+        "file": file,
+        "next": "从备份放回这个文件，再同步一次。没有备份就先留着它，不要删：写到一半的文件原来是什么样，记在它和同一个文件夹的备份里",
+    })
+}
+
+/// This one waits for nobody: whoever has the lock may be writing just now, and that write is no
+/// interrupted one. A takeover or a revert that is not through is in here as well;
+/// `local.status` has more about it (`takeover.revert_incomplete`).
+fn seen(env: &ServiceEnv) -> Result<Option<Value>> {
+    let state = load_state(env.paths())?;
+    if Writer::new(env.paths()).settled().is_ok()
+        && state.pending.is_none()
+        && state.revert_incomplete.is_none()
+    {
+        return Ok(None);
+    }
+    let lock = match TxLock::acquire_within(env.guard(), env.paths(), Duration::ZERO) {
+        Err(e) if e.code == Code::Busy.as_str() => return Ok(None),
+        lock => lock?,
+    };
+    if let Some(open) = takeover_ops::cut_off(env, &lock)? {
+        let pending = load_state(env.paths())?.pending;
+        let method = method_of(pending.map_or(JournalKind::Revert, |p| p.kind));
+        return Ok(Some(row(method, open.paths.len())));
+    }
+    status(env, &lock)
+}
+
+fn row(method: &str, changed: usize) -> Value {
+    json!({ "method": method, "changed": changed })
 }
 
 /// Files in plan order, without what is below one that stays and without Continuo's own records.

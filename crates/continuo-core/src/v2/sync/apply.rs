@@ -30,7 +30,7 @@ use crate::{
 
 fn paused(detail: &str) -> crate::Error {
     Code::ExternalChange
-        .err("an interrupted apply could not be completed or rolled back; it is paused and nothing was overwritten")
+        .err("上一次写到一半停了，现在接不上也退不回去，所以先停着，没有覆盖任何内容")
         .details(serde_json::json!({ "detail": detail }))
 }
 
@@ -272,7 +272,7 @@ impl Engine<'_> {
         let report = self.writer.recover(self.lock)?;
         if let Recovery::Blocked { paths } = &report.action {
             return Err(Code::ExternalChange
-                .err("an interrupted apply met files changed by someone else; they were kept and the apply is paused")
+                .err("上一次写到一半停了，之后有文件被改过；改过的内容都留着，写入先停在这里")
                 .details(serde_json::json!({ "paths": paths })));
         }
         let Some(sw) = self.writer.switch_pending()? else {
@@ -290,7 +290,7 @@ impl Engine<'_> {
         let ledger_now = self.writer.node_digest(&sw.ledger.path)?;
         if let Some(receipt) = done {
             if ledger_now != sw.ledger.after {
-                return Err(paused("the effective ledger changed after the apply"));
+                return Err(paused("写完以后，生效记录又变了"));
             }
             let from = sw.from.as_deref();
             let moved = |commit: &str, other: Option<&str>| {
@@ -300,13 +300,13 @@ impl Engine<'_> {
             if followed.is_some_and(|moved| moved.is_err()) {
                 // The worktree cannot follow: return the native half, but for what somebody
                 // changed since.
-                let edited = |e| paused_by("native files changed after the apply", None, &e);
+                let edited = |e| paused_by("写完以后，agent 的文件又变了", None, &e);
                 let rollback = self.writer.rollback_plan_keeping(&receipt.id);
                 let rollback = rollback.map_err(edited)?;
                 self.writer.apply(self.lock, &rollback).map_err(edited)?;
                 if let Some(from) = from {
                     moved(from, sw.to.as_deref()).map_err(|e| {
-                        paused_by("the worktree cannot return", Some(&sw.worktree), &e)
+                        paused_by("知识库目录换不回原来的版本", Some(&sw.worktree), &e)
                     })?;
                 }
                 self.writer
@@ -323,7 +323,7 @@ impl Engine<'_> {
                     .as_deref()
                     .and_then(|id| ledger.record(id))
                     .filter(|r| r.kind == RecordKind::Undo)
-                    .ok_or_else(|| paused("missing receipt-backed undo record"))?;
+                    .ok_or_else(|| paused("找不到这次撤销的记录"))?;
                 if let Some(commit) = &undo.commit {
                     self.staging.finish_inverse(self.lock, commit)?;
                 }
@@ -335,13 +335,13 @@ impl Engine<'_> {
             return Ok(Some(SwitchOutcome::Completed));
         }
         if ledger_now != sw.ledger.before {
-            return Err(paused("the effective ledger is not at its old bytes"));
+            return Err(paused("生效记录不是写之前的样子"));
         }
         if let Some(from) = &sw.from {
             self.staging
                 .resume(self.lock, &sw.worktree, from, sw.to.as_deref())
                 .map_err(|e| {
-                    let detail = "the worktree cannot return to the approved commit";
+                    let detail = "知识库目录换不回确认过的版本";
                     paused_by(detail, Some(&sw.worktree), &e)
                 })?;
         }

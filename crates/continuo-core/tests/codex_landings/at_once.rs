@@ -188,7 +188,7 @@ fn one_answer_for_every_connection_and_landing() {
     assert_eq!(shown.len(), 1);
     let everywhere = format!("落点 7 个：{}", landings.join("、"));
     let entry = |id: &str, runs: &str| {
-        let first = format!("更新 MCP 连接「{id}」，{everywhere}");
+        let first = format!("重新写入 MCP 连接「{id}」，{everywhere}");
         [first, format!("「{id}」的命令（不变）：{runs}")]
     };
     let mut lines = vec![
@@ -405,7 +405,7 @@ fn two_changes_are_two_questions() {
         let details = e.details.unwrap();
         assert_eq!(details["code_changes"], both, "{method}");
         let next = details["next"].as_str().unwrap();
-        assert!(next.contains("sync.decide") && next.contains("at once"));
+        assert!(next.contains("sync.decide") && next.contains("一次接受"));
         let two = ["claude-desk:skill:fold", "claude-desk:skill:wave"];
         assert_eq!(details["items"], json!(two));
     }

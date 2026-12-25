@@ -370,3 +370,93 @@ fn a_new_script_and_a_shared_text_go_for_all_that_read_them() {
     assert!(!list.keys().any(|k| k.starts_with("codex")), "{list:?}");
     lab.sentinel_intact();
 }
+
+/// Two Codex installations have an `AGENTS.md` each and one skill directory. Another note is a
+/// file in that directory, which both read; a text for their own files is still accepted at one
+/// of them alone. A new note that goes into the directory is accepted for both.
+#[test]
+fn only_what_goes_to_one_place_is_accepted_together() {
+    let lab = Lab::new();
+    let version = r#"{"name": "@openai/codex", "version": "0.177.4"}"#;
+    for (path, text) in [
+        (
+            ".local/lib/node_modules/@openai/codex/package.json",
+            version,
+        ),
+        (".codex/config.toml", "model = \"paper\"\n"),
+        (".codex-b/config.toml", "model = \"card\"\n"),
+    ] {
+        let path = lab.home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    lab.ok(
+        "repo.init",
+        json!({"repo": "~/library", "device": "paper-desk"}),
+    );
+    let target = |id: &str, home: &str| {
+        format!("\n[[targets]]\nid = \"{id}\"\nagent = \"codex\"\nhome = \"{home}\"\n")
+    };
+    let layout = ["title = \"Two\"\n".to_owned()]
+        .into_iter()
+        .chain([target("one", "~/.codex"), target("two", "~/.codex-b")])
+        .collect::<String>();
+    let set = |always: &str, on_demand: &[&str]| {
+        let read = |id: &&str| format!("\n[[on_demand]]\nnote = \"{id}\"\nwhen = \"packing\"\n");
+        let read: String = on_demand.iter().map(read).collect();
+        format!("title = \"Shared\"\nalways = [{always}]\n{read}")
+    };
+    let text = |title: &str| note(title, "Extra line.\n\nRead @~/elsewhere.md first.\n");
+    let (guide, extra) = (note("Guide", "Pack it flat.\n"), text("Extra"));
+    lab.reviewed(&[
+        ("notes/guide.md", guide.as_bytes(), false),
+        ("sets/common.toml", set("", &["guide"]).as_bytes(), false),
+        ("layouts/default.toml", layout.as_bytes(), false),
+    ]);
+    let preview = lab.ok("layout.preview_switch", json!({"layout": "default"}));
+    let select = json!({"layout": "default", "plan": preview["digest"]});
+    done(lab.confirmed("layout.select", select));
+    for target in ["one", "two"] {
+        apply(&lab, target);
+    }
+    lab.reviewed(&[
+        ("notes/extra.md", extra.as_bytes(), false),
+        (
+            "sets/common.toml",
+            set("\"extra\"", &["guide"]).as_bytes(),
+            false,
+        ),
+    ]);
+    round(&lab);
+    let (one, two) = ("one:always:extra", "two:always:extra");
+    let list = waiting(&lab);
+    assert_eq!((&list[one], &list[two]), (&vec![], &vec![]), "{list:?}");
+    let (accepted, shown) = decide(&lab, one, "accept");
+    accepted.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let summary = shown[0].summary.join("\n");
+    assert!(!summary.contains("一起接受"), "{summary}");
+    let has = |home: &str| {
+        let text = fs::read_to_string(lab.home.join(home).join("AGENTS.md"));
+        text.is_ok_and(|text| text.contains("Extra line."))
+    };
+    assert_eq!((has(".codex"), has(".codex-b")), (true, false));
+    assert_eq!(waiting(&lab).keys().collect::<Vec<_>>(), [two]);
+    done(decide(&lab, two, "accept"));
+    assert!(has(".codex-b"));
+
+    let more = text("More");
+    lab.reviewed(&[
+        ("notes/more.md", more.as_bytes(), false),
+        (
+            "sets/common.toml",
+            set("\"extra\"", &["guide", "more"]).as_bytes(),
+            false,
+        ),
+    ]);
+    round(&lab);
+    let list = waiting(&lab);
+    assert_eq!(list["one:on_demand:more"], ["two:on_demand:more"]);
+    done(decide(&lab, "one:on_demand:more", "accept"));
+    assert_eq!(waiting(&lab).len(), 0);
+    lab.sentinel_intact();
+}

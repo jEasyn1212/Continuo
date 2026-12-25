@@ -167,7 +167,7 @@ const REMOTE: Record<string, [title: string, next: string]> = {
   ],
   remote_empty: [
     "私有仓里什么都没有，不能往里推",
-    "这台电脑记着以前那个私有仓的收件人名单，要对得上才能推。到「同步」页点「更换私有仓…」，换回原来那个，或者换成它的一份完整副本，再同步一次。",
+    "这台电脑记着以前那个私有仓的收件人名单，要对得上才能推。到「同步」页点「更换私有仓…」，换回原来那个，或者换成它的一份完整副本，再同步一次；再填一次这个空的没有用。原来那个没了、也没有副本的话，这一版还不能在空仓里重新开始，本机的内容都还在。",
   ],
   local_git: [
     "这台电脑上保存的知识库历史读不出来，可能少了文件或文件坏了",
@@ -191,14 +191,16 @@ interface Other {
 }
 const STATE = {
   waiting: "，它自己也在等你决定",
-  kept: "，因为你在这台电脑上没要新版本",
+  kept: "，因为你在这台电脑上选过不要这次改动",
   unchanged: "",
 };
 function otherText({ target, state, wants }: Other, title: Title) {
   const what = !wants
     ? "要什么现在还判断不了"
     : wants.removed
-      ? "要移除这一项"
+      ? state === "kept"
+        ? "没有这一项"
+        : "要移除这一项"
       : [
           wants.install && (wants.install === "copy" ? "要副本" : "要软链"),
           !wants.same_content && "要的内容是另一个版本",
@@ -275,10 +277,6 @@ export const besideStep = (beside: Beside[]): Part | "overview" | null => {
 
 /** Why nothing is written into a landing, or released for it (`details.reason`). */
 const CLOSED: Record<string, [title: string, next: string]> = {
-  not_applied: [
-    "还没有写进这个 agent，所以没有放行",
-    "先到本机应用页应用这个落点，或者接管，再回来放行。应用不用等放行：没放行的连接先待配置，其他内容照常写。",
-  ],
   takeover_record: [
     "这是接管写进去的，没有撤回",
     "接管动过的文件只能整批退回：到本机应用页的「接管」里点「预览整批退回」。",
@@ -338,6 +336,47 @@ const STOPS: Record<string, string> = {
 const IN_FILE = ["duplicate_key", "unusual_format", "value_remains"];
 
 type Title = (landing: string) => string;
+
+/** Why a secret is not released for one landing (`details.for`), and what comes first. */
+function notReleased(
+  { reason, why, entry, path, says }: ServiceError["details"],
+  landing: string,
+): [title: string, next: string] {
+  const connection = entry ? `连接「${String(entry)}」` : "连接";
+  const file = path ? ` ${place(String(path))} 里` : "";
+  if (reason === "no_route")
+    return why === "not_here"
+      ? [
+          `${landing} 不在这台电脑现在用的布局里，或者在这里停用了，没有放行`,
+          "它现在没有要放行的连接。要用它，先把它放回布局，或者重新启用。",
+        ]
+      : [
+          `${landing} 没有用到这个密钥的${connection}，不用放行`,
+          "刷新以后，看列出来的是哪些连接。",
+        ];
+  if (reason === "native_mode")
+    return [
+      `${landing} 的${connection}没有放行：它的配置文件现在不能写`,
+      says
+        ? `${plainText(String(says))}。`
+        : "先看看这个文件在不在、是不是你自己的，再放行。",
+    ];
+  if (why === "own")
+    return [
+      `${landing} 的${connection}没有放行：已经有一条同名的，不是 Continuo 写的`,
+      `它在${file || "它自己的配置里"}。先到「本机应用」页接管这个 agent，把它交给 Continuo，再回来放行。`,
+    ];
+  if (why === "not_applied")
+    return [
+      `${landing} 的${connection}没有放行：还没有对它应用过这条连接`,
+      "先到「本机应用」页应用这个落点，再回来放行。",
+    ];
+  return [
+    `${landing} 的${connection}没有放行：文件里这一条被手改过`,
+    `先到「本机应用」页看清${file}改了什么，选好留哪一份，再回来放行。`,
+  ];
+}
+
 export function describeError(
   error: unknown,
   title: Title = (landing) => landing,
@@ -354,6 +393,12 @@ export function describeError(
     return {
       title: "能从私有仓取回，但推不上去",
       next: `${mergedText(details)}本机的改动都还在。检查这台电脑用的账号有没有这个仓库的推送权限，有了权限再同步一次；不想等，可以到「同步」页放弃这次操作。`,
+      detail: detailOf(code, message, details),
+    };
+  if (details.reason === "publication_unfinished")
+    return {
+      title: "已经推上去了，但收尾前没能再问一次私有仓",
+      next: "本机还没有收尾，原来的内容都还在。联网后再同步一次，会接着收尾，不会再推一遍。",
       detail: detailOf(code, message, details),
     };
   if (details.publication === "unknown")
@@ -374,9 +419,14 @@ export function describeError(
       next: "没有做任何改动。联网后到「同步」页点「立即同步」，核对完再来；不想做了，也可以在那里放弃这次操作。",
     };
   }
+  if (details.reason === "publication_unasked")
+    return {
+      title: "现在连不上私有仓，还不能决定",
+      next: "这次操作推上去过，看不出它还在不在，所以没有做任何改动。联网后到「同步」页点「立即同步」：还在就会收尾，不在了再来决定。",
+    };
   if (details.reason === "publication_arrived")
     return {
-      title: "这次操作已经推上去过，放弃不了",
+      title: "这次操作已经推上去了，放弃不了",
       next: `先到「同步」页点「立即同步」把它收尾。${String(details.undo ?? "要撤销，另外做一次相反的操作")}。`,
     };
   if (details.reason === "record_damaged")
@@ -527,6 +577,26 @@ export function describeError(
       next: `先去掉 ${String(details.path)} 的特殊权限位，或者允许自己写入它（例如在终端运行 chmod u-s,g-s,-t,u+rwX），再试一次。`,
       detail: detailOf(code, message, details),
     };
+  if (details.reason === "note_head")
+    return {
+      title: "有一篇笔记的开头读不了，没有做任何改动",
+      next: `${plainText(message)}。改好以后再试一次。`,
+      detail: detailOf(code, message, details),
+    };
+  if (typeof details.for === "string") {
+    const [why, next] = notReleased(details, title(details.for));
+    return {
+      title: why,
+      next,
+      detail: detailOf(code, message, details),
+    };
+  }
+  if (["link", "hard_link"].includes(String(details.why)))
+    return {
+      title: "要读写的地方有一个链接，没有做任何改动",
+      next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
   if (details.reason === "native_changed")
     return {
       title: "这条连接在文件里被手改过，没有动它",
@@ -661,7 +731,11 @@ export function describeError(
     return {
       title: "几个落点共用这个位置，要的不一样，没有做任何改动",
       next: others?.length
-        ? `${others.map((o) => otherText(o, title)).join("；")}。让它们用同一个版本、同一种装法，或者先决定它们在等的改动，再来接受这一项。`
+        ? `${others.map((o) => otherText(o, title)).join("；")}。${
+            others.some((o) => o.state === "kept")
+              ? "要接受，先到同步页的「记录」里对它点「恢复跟随」，同步一次，再来接受这一项。"
+              : "让它们用同一个版本、同一种装法，或者先决定它们在等的改动，再来接受这一项。"
+          }`
         : `${mode!.targets!.map(title).join("、")} 读的是同一个位置，要用同一种装法。把它们改成一样的，再试一次。`,
       detail: detailOf(code, message, details),
     };

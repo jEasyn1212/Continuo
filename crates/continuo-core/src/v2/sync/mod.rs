@@ -35,7 +35,7 @@ pub use together::{OneChange, With};
 
 pub(crate) use apply::note_stop;
 pub(crate) use checkout::{declined, not_as_approved, Holding};
-pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
+pub(crate) use compute::{between, fresh_effects, item_effects, left_as_own, links_into, Back};
 pub(crate) use native::{graded, joined, standing};
 pub(crate) use noticed::noticed;
 
@@ -64,7 +64,7 @@ use crate::{
         secrets::sealed::Confidential,
         writer::{refused_node, SwitchOutcome, Writer},
     },
-    Result,
+    Error, Result,
 };
 use serde::Serialize;
 use std::{
@@ -100,6 +100,11 @@ pub trait Hooks {
     /// theirs: leaving them out is never a request to delete.
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
+    }
+    /// Landings the layout of `commit` dropped whose agent has no version Continuo writes for
+    /// now, with why. Taking them away waits for the version like writing would.
+    fn dropped(&self, _commit: &str) -> Result<BTreeMap<String, Stopped>> {
+        Ok(BTreeMap::new())
     }
     /// Skills left out of `landings(commit)` one by one because their `SKILL.md` cannot be read.
     /// Never taken for removed: the version this machine approved stays, everything else goes on.
@@ -458,7 +463,7 @@ impl Engine<'_> {
                     // Something that goes there without any of them, like a secret to take out.
                     if !again {
                         let target = ids.first().map_or("", String::as_str);
-                        return Err(self.host.barred(target, &o));
+                        return Err(self.host.barred(target, "", &o));
                     }
                 }
             }
@@ -474,6 +479,16 @@ impl Engine<'_> {
         };
         self.recover()?;
         Ok((Obstacle::failed(path, &e), ids.clone()))
+    }
+
+    /// What a round to `commit` fails on now, without writing anything.
+    pub fn stopped_by(&self, commit: &str) -> Option<Error> {
+        let request = Request::Round {
+            commit: commit.to_owned(),
+            fetched_at: None,
+            later: BTreeSet::new(),
+        };
+        self.compute(&request, false, compute::Stuck::new()).err()
     }
 
     /// A round that leaves the agents' files alone: it records what waits for a decision. What
@@ -586,13 +601,13 @@ impl Engine<'_> {
         let again = self.compute(&prepared.request, true, compute::Stuck::new())?;
         if again.binding.digest()? != prepared.binding {
             return Err(Code::ConfirmationStale
-                .err("the change was confirmed against an older state; preview again")
+                .err("确认以后情况又变了，请重新看一遍再确认")
                 .details(serde_json::json!({ "binding": prepared.binding })));
         }
         let needs = prepared.confirm == Confirm::Always || !again.effects.is_empty();
         if needs && proof.map(Confirmation::binding) != Some(prepared.binding.as_str()) {
             return Err(Code::NeedsLocalConfirmation
-                .err("confirm this change in the Continuo App or an interactive CLI")
+                .err("这个改动要在 Continuo App 或者命令行里当面确认")
                 .details(serde_json::json!({
                     "method": prepared.method,
                     "binding": prepared.binding,
@@ -616,7 +631,7 @@ impl Engine<'_> {
             let held = l
                 .held(key)
                 .cloned()
-                .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                .ok_or_else(|| Code::NotFound.err("这一条没有在等决定"))?;
             // Refusing what else a connection waits for leaves its code as it was refused.
             let before = l.pin(key).and_then(|p| p.code.clone());
             l.held.retain(|h| &h.key != key);
@@ -637,7 +652,7 @@ impl Engine<'_> {
         let loaded = Ledger::load(self.lock.paths(), self.writer)?;
         let mut l = loaded.ledger.clone();
         if keys.iter().any(|key| l.pin(key).is_none()) {
-            return Err(Code::NotFound.err("this entry is not pinned"));
+            return Err(Code::NotFound.err("这一条没有停在旧版本"));
         }
         l.pins.retain(|p| !keys.contains(&p.key));
         self.write_ledger(&l, &loaded.node)

@@ -7,6 +7,7 @@ import type {
   KeptPackage,
   LegacyEntry,
   LocalStatus,
+  Stopped,
 } from "../common";
 
 /** `local.plan`. `binding` is the `plan` of `local.apply`. */
@@ -134,6 +135,8 @@ export interface LeftBehind {
   regions: Region[];
   kept_packages?: KeptPackage[];
   manual_steps: string[];
+  /** Only while `state` is `waiting`: it waits for the version of its agent, not for a decision. */
+  stopped?: Stopped;
   /** Only while its agent cannot be judged. */
   error?: { code: string; message: string };
 }
@@ -190,6 +193,8 @@ export interface RevertPreview {
   legacy_entries_to_restore: LegacyEntry[];
   /** Landings nothing is written to by itself afterwards. */
   gives_back?: string[];
+  /** Agents nothing is written for that read one of these files through a link, in words. */
+  read_along?: string[];
   /** Links into the library's checkout that are put back leading to a copy of their own. */
   fixed_links?: string[];
   /** Such copies somebody edited since: each link needs a choice. */

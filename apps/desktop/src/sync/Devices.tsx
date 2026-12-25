@@ -4,6 +4,7 @@ import {
   type Loaded,
   oneLine,
   Panel,
+  ReadsAlong,
   Said,
   secretName,
   useAgents,
@@ -74,7 +75,7 @@ export function Devices({
 
 /** A recipient list that arrived from the repository and nobody checked here yet. */
 function Review({ list, reread }: { list: DeviceList; reread: () => void }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list);
   const { review, recipients } = list;
   if (!review) return <Outcome of={change} />;
   const known = new Map(recipients?.devices.map((d) => [d.id, d.public_key]));
@@ -150,7 +151,7 @@ function Review({ list, reread }: { list: DeviceList; reread: () => void }) {
 }
 
 function Pending({ list, reread }: { list: DeviceList; reread: () => void }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list);
   const [name, setName] = useState("");
   const approve = async (device: string) => {
     const outcome = await change.change(
@@ -238,7 +239,7 @@ function Members({
   secrets?: SecretList;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list);
   const [asking, setAsking] = useState<string | null>(null);
   const nameOf = useNames();
   const named = (id: string) => secretName(id, secrets?.uses, nameOf);
@@ -347,7 +348,7 @@ function ThisDevice({
   list: DeviceList;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list);
   const [code, setCode] = useState<string | null>(null);
   const me = list.this_device;
   const started = list.recipients !== null;
@@ -487,6 +488,11 @@ function ThisDevice({
 }
 
 type Use = NonNullable<SecretList["uses"]>[number];
+interface Granted {
+  targets?: string[];
+  /** What core calls the state after it. */
+  status?: string;
+}
 const sameConnection = (use: Use) => (other: Use) =>
   other.id === use.id && other.entry === use.entry;
 
@@ -525,6 +531,10 @@ function Release({
         {readers.length > 0 && (
           <small>{readers.map(title).join("、")} 也读得到这个文件</small>
         )}
+        {status === "recorded" && (
+          <small>还没写进文件，应用或接管这个落点时一起写</small>
+        )}
+        <ReadsAlong use={use} />
         {status === "unknown" && !steps.length && (
           <small>
             这条连接有改动在等决定，或者还没推送。文件里可能还留着以前放行的密钥
@@ -538,6 +548,7 @@ function Release({
       </span>
       <span className="actions">
         {status === "granted" && <span className="tag done">已放行</span>}
+        {status === "recorded" && <span className="tag done">已记下</span>}
         {status === "lapsed" && <span className="tag warn">放行已失效</span>}
         {status === "unknown" &&
           (stands ? (
@@ -565,7 +576,7 @@ function Release({
 }
 
 function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list);
   const { layout } = useAgents();
   const title = useTitle();
   const nameOf = useNames();
@@ -596,13 +607,19 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const grant = (use: { id: string; target: string; entry?: string }) =>
     void change.change(
       () =>
-        change.run<{ targets?: string[] } | null>("secret.grant", {
+        change.run<Granted | null>("secret.grant", {
           id: use.id,
           target: use.target,
           ...(use.entry && { entry: use.entry }),
         }),
-      (done) =>
-        `${named(use.id)} 可以在这台电脑上给 ${users(use, done?.targets)}${use.entry ? ` 的 ${nameOf("mcp", use.entry)} ` : " "}用了，已经写进配置文件。在 agent 里开一个新会话就能用。`,
+      (done) => {
+        const who = `${users(use, done?.targets)}${use.entry ? ` 的 ${nameOf("mcp", use.entry)} ` : " "}`;
+        if (done?.status === "已记下")
+          return `记下了，现在没有改文件。应用或接管 ${who.trim()} 时，${named(use.id)} 会一起写进去，那时的确认里会列出来。`;
+        if (done?.status === "待配置")
+          return `${named(use.id)} 放行了。${who.trim()} 还要用别的密钥，都放行以后才写进配置文件。`;
+        return `${named(use.id)} 可以在这台电脑上给 ${who}用了，已经写进配置文件。在 agent 里开一个新会话就能用。`;
+      },
     );
   const revoke = (use: Use) =>
     void change.change(
@@ -616,7 +633,9 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
           },
         ),
       (done) =>
-        `收回了，配置文件里不再有它的密钥。${users(use, done?.targets)} 用不了${use.entry ? ` ${nameOf("mcp", use.entry)} ` : "这条连接"}了，要再用就重新放行。${done?.notice ? `${done.notice}。` : ""}`,
+        use.status === "recorded"
+          ? `不再记着这次放行了，没有改文件。${users(use, done?.targets)} 应用或接管以后，要用就再放行。`
+          : `收回了，配置文件里不再有它的密钥。${users(use, done?.targets)} 用不了${use.entry ? ` ${nameOf("mcp", use.entry)} ` : "这条连接"}了，要再用就重新放行。${done?.notice ? `${done.notice}。` : ""}`,
     );
   return (
     <Panel title="密钥" aside={<span className="muted">{ids.length} 个</span>}>

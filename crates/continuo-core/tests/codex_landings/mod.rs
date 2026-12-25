@@ -5,6 +5,7 @@
 use super::*;
 
 mod at_once;
+mod away;
 mod copies;
 mod decide;
 mod doors;
@@ -12,6 +13,8 @@ mod halfway;
 mod heads;
 mod hints;
 mod install;
+mod leaves;
+mod listing;
 mod loads;
 mod one_code;
 mod permissions;
@@ -332,7 +335,7 @@ fn a_skill_that_reaches_another_profile_asks() {
             .effects
             .0
             .iter()
-            .any(|e| e.detail == "会有更多落点读到这一处"),
+            .any(|e| e.detail == "会有更多落点读到这一处：codex/personal"),
         "{shown:?}"
     );
 }

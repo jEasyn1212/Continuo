@@ -7,7 +7,7 @@
 use super::{
     adapter_ops, batch_ops, drift_ops, effective_ops, entry_ops,
     history_view::connection,
-    import_ops, interrupted, library_ops, native_ops,
+    import_ops, interrupted, library_ops, native_ops, receipts,
     releases::Releases,
     repo_ops, round_ops,
     state::{active, trusted_staging},
@@ -19,6 +19,7 @@ use crate::{
             api::{Describe, OperationView, Version, API_VERSION},
             sha256_hex, Confirmation,
         },
+        effective::Ledger,
         effects::{self as fx, Slot},
         secrets::{grants, publish},
         writer::Writer,
@@ -103,7 +104,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: native_ops::apply_prepare,
             commit: native_ops::apply_commit,
         },
-        "local.receipts" => Handler::LockedRead(native_ops::receipts),
+        "local.receipts" => Handler::Read(receipts::receipts),
         "local.rollback_preview" => Handler::LockedRead(native_ops::rollback_preview),
         "local.rollback" => Handler::Mutate {
             prepare: native_ops::rollback_prepare,
@@ -156,8 +157,8 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         },
         "adapter.list" => Handler::LockedRead(adapter_ops::list),
         "compose.preview" => Handler::LockedRead(library_ops::compose_preview),
-        "layout.list" => Handler::Read(library_ops::layout_list),
-        "layout.vars" => Handler::Read(vars_ops::list),
+        "layout.list" => Handler::LockedRead(library_ops::layout_list),
+        "layout.vars" => Handler::LockedRead(vars_ops::list),
         "layout.preview_vars" => Handler::LockedRead(vars_ops::preview),
         "layout.set_vars" => Handler::Mutate {
             prepare: vars_ops::set_prepare,
@@ -239,6 +240,14 @@ pub(super) fn with_grant_host<T>(
     Ok(grants::with_host_from(move || grant_host(&env), call))
 }
 
+/// What applying the landings `opening` writes of the secrets that were released for them.
+pub(super) fn due(env: &ServiceEnv, opening: &BTreeSet<String>) -> Result<Option<grants::Due>> {
+    match grants::waits(env, opening) {
+        true => with_grant_host(env, "secret.grant", || grants::due(env, opening))?,
+        false => Ok(None),
+    }
+}
+
 fn grant_host(env: &ServiceEnv) -> Result<Rc<grants::Host>> {
     let mut host = grants::Host::new(env.adapters());
     (host.programs, host.variables, host.mapping) = local_programs(env)?;
@@ -307,12 +316,19 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 /// `secret.list` with `uses`: which connection of which target takes which secret, from what is
 /// live or frozen on this machine, `with` which other landings read the same place (one release
 /// is for all of them), and `manual_steps` what to do where a release does not count any more.
-/// IDs and paths only.
+/// `beside`: agents that read it too through a link of their own, in words, and `newcomers`
+/// those the release does not count for. `why`: what to do about the file before anything can be
+/// released into it. IDs, paths and line numbers only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
-    // A write that was cut off may have left the ledger half done: that is what is wrong then.
-    let ledger = effective_ops::ledger(ctx.env)
-        .map_err(|e| Writer::new(ctx.env.paths()).settled().err().unwrap_or(e))?;
+    // A write that was cut off may have left the ledger half done: every use says so then.
+    let ledger = match effective_ops::ledger(ctx.env) {
+        Err(e) => match Writer::new(ctx.env.paths()).settled() {
+            Err(cut) => Ledger::unfinished(ctx.env.paths()).map_err(|_| cut)?,
+            Ok(()) => return Err(e),
+        },
+        ledger => ledger?,
+    };
     let mut uses = BTreeMap::new();
     for (target, landing) in &ledger.landings {
         for m in &landing.target.mcp {
@@ -334,7 +350,10 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
-    if uses.is_empty() {
+    let published = out["published"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty());
+    if uses.is_empty() && ledger.released.is_empty() && !published {
         out["uses"] = json!([]);
         return Ok(out);
     }
@@ -356,12 +375,27 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         }
     }
     let releases = Releases::load(ctx.env, &ledger)?;
-    let rows = uses.iter().map(|(key, frozen)| {
+    // What such a landing has on record is from before: the library says what it takes.
+    uses.retain(|(target, _, _), frozen| *frozen || !releases.asleep(target));
+    uses.extend(releases.ahead().map(|key| (key.clone(), false)));
+    for key in releases.over() {
+        uses.entry(key.clone()).or_insert(false);
+    }
+    let rows = uses.iter().filter(|(key, _)| !releases.gone(key));
+    let rows = rows.map(|(key, frozen)| {
         let (target, entry, id) = key;
         let (status, steps) = releases.status(key, *frozen);
+        let about = releases.about(key, *frozen);
+        let ahead = about.as_ref().and_then(|s| s.with.clone());
+        let beside = |of: fn(&grants::Use) -> &BTreeSet<String>| about.as_ref().map(of);
         json!({
             "id": id,
-            "with": with.get(&(target, entry.as_str())).cloned().unwrap_or_default(),
+            "with": ahead.unwrap_or_else(|| {
+                with.get(&(target, entry.as_str())).cloned().unwrap_or_default()
+            }),
+            "beside": beside(|s| &s.beside),
+            "newcomers": beside(|s| &s.newcomers),
+            "why": about.as_ref().and_then(|s| s.why.as_ref()),
             "target": target,
             "entry": entry,
             "status": status,
