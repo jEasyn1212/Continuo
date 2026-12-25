@@ -659,8 +659,18 @@ export function describeError(
       next: "到同步页的「等你处理」里，先决定还在等的改动；选过不要的代码，要点「重新决定」再接受。然后再试一次。",
       detail: detailOf(code, message, details),
     };
-  // Only the commit is named: a sync or an import stopped between it and the library folder.
-  if (code === "blocked" && Object.keys(details).join() === "commit")
+  // The library went on and its folder here did not: a sync or an import stopped in between. The
+  // service names the place where it can.
+  if (code === "blocked" && details.reason === "behind" && details.cause)
+    return {
+      title: "知识库的新内容还没写到这台电脑上，没有做任何改动",
+      next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
+  if (
+    code === "blocked" &&
+    (details.reason === "behind" || Object.keys(details).join() === "commit")
+  )
     return {
       title: "上一次同步或导入还没有做完，没有做任何改动",
       next: "到「同步」页点「立即同步」，会接着做完。上次停在导入的话，照原来的选择再导入一次。",

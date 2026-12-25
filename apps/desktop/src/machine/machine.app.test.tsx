@@ -2205,7 +2205,8 @@ test("A sync cut short is settled here though the layouts cannot be read, and sa
       interrupted: { method: "sync.run", changed: 0 },
     });
   // The library folder is still at the commit before.
-  answers["layout.list"] = () => no("blocked", { commit: "c1" });
+  answers["layout.list"] = () =>
+    no("blocked", { commit: "c1", reason: "behind" });
   answers["local.recover_preview"] = () =>
     ok({
       ...{ method: "sync.run", complete: false, files: [file] },
