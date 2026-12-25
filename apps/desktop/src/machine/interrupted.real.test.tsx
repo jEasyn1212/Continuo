@@ -1,7 +1,7 @@
 // A sync whose process ends halfway, settled in the App against the real service (see
 // `real.testing.tsx`): the library folder is still at the commit before, so the layouts are not
 // readable either until it is settled and synced again.
-import { cleanup, screen } from "@testing-library/react";
+import { cleanup, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { Lab, ownerDouble } from "../common/lab.testing";
 import {
@@ -62,6 +62,16 @@ test.runIf(ownerDouble())(
     expect(page()).toContain("有一份记录读不了，先不写新内容");
     expect(page()).not.toContain("写到一半停了");
     lab.put(journal, record);
+    // What the page before still reads may hold the lock, and `interrupted` is left out then.
+    cleanup();
+    await waitFor(
+      async () =>
+        expect((await ask("sync.status", {})).data).toHaveProperty(
+          "interrupted.method",
+          "sync.run",
+        ),
+      LONG,
+    );
 
     await machine();
     // The overview says it first, and leads here.
