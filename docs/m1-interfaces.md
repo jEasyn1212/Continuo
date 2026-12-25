@@ -3081,7 +3081,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 | `why` | 意思 | 怎么走通 |
 |---|---|---|
 | `waiting` | 它有改动在等决定 | `sync.decide` 接受 |
-| `kept` | 人选过保持不变 | `sync.unpin`，`sync.run`，在 `sync.held` 里就接受 |
+| `kept` | 人选过保持不变 | `sync.unpin`，`sync.run`，在 `sync.held` 里就接受。`next` 带着能照抄的命令 |
 | `behind` | 它还没跟上知识库 | `sync.run`，在 `sync.held` 里就接受 |
 | `layout` | 布局本来就给两边不同的内容 | 布局里改成一样，或停用一个，再 `sync.run` |
 
@@ -3172,7 +3172,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 | `state` | 意思 | 怎么走通 |
 |---|---|---|
 | `waiting` | 在 `sync.held` 里等决定 | `sync.decide` |
-| `declined` | 人选了留着 agent 那份 | 不用做什么；想换时 `local.apply`，或者 `sync.unpin` 以后同步一次再决定 |
+| `declined` | 人选了留着 agent 那份 | 不用做什么；想换时 `local.apply`，或者 `sync.unpin` 以后同步一次再决定。`next` 带着能照抄的命令 |
 | `found` | 上次同步以后才出现，还没有列进等决定 | `sync.run`，或者 `local.apply` |
 
 **三种选择**
@@ -3275,6 +3275,7 @@ MCP、后台、批处理不能替人接受，只得到 `needs_local_confirmation
 | `native_mode` | `hard_link` | `path` 在别处还有一个硬链接 | 另存一份再放回原处 |
 | | `link` | `path` 或上面的文件夹是链接。它读的是那边的文件，那里有密钥它就读得到 | 换成真的文件或文件夹 |
 | | `mode`、`owner` | 权限像程序，或者是别的账户的文件 | 改权限，或者换成自己的 |
+| | `not_a_file` | `path` 是文件夹或别的东西，不是文件 | 移走 |
 | `no_route` | `not_here` | 落点不在这台电脑现在用的布局里，或者停用了 | 不用放行 |
 | | 没有 | 落点没有用到这个密钥 | 不用放行 |
 

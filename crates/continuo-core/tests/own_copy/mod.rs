@@ -431,7 +431,15 @@ fn a_connection_of_the_same_name_waits() {
     assert_eq!(house.read(file), native);
     house.goes_on("After the undo.");
     assert_eq!(house.read(file), native);
-    assert_eq!(house.own_places("claude-code")[0]["state"], "declined");
+    let own = &house.own_places("claude-code")[0];
+    assert_eq!(own["state"], "declined");
+    let next = own["next"].as_str().unwrap();
+    for command in [
+        "continuo apply --target claude-code".to_owned(),
+        format!("continuo unpin --item {item}；continuo sync"),
+    ] {
+        assert!(next.contains(&command), "{next}");
+    }
 }
 
 const KITE: &str = "---\nname: kite\ndescription: Kite\n---\n\nFly.\n";

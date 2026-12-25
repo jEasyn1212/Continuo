@@ -42,24 +42,34 @@ pub(super) struct Row {
     returned: bool,
     state: State,
     why: String,
-    next: &'static str,
+    next: String,
 }
 
 impl Row {
-    fn new(place: Place, returned: bool, why: String, state: State) -> Self {
+    fn new(
+        place: Place,
+        returned: bool,
+        why: String,
+        state: State,
+        target: &str,
+        items: BTreeSet<String>,
+    ) -> Self {
         let next = match state {
             State::Waiting => "sync.decide with accept puts the library's version there, with revoke leaves it to the agent",
-            State::Declined => "local.apply puts the library's version there after a confirmation; sync.unpin has the next sync.run ask again",
+            State::Declined => &format!(
+                "你选过留着 agent 自己的那份。想换成知识库的，在「本机应用」里应用这个落点，或者在终端里运行 continuo apply --target {target}，会先请你确认。想让 Continuo 再问一次，就恢复跟随，同步一次：{}",
+                sync::follow_again(&items)
+            ),
             State::Found => "sync.run lists it in sync.held; local.apply puts the library's version there after a confirmation",
         };
         Self {
             path: place.0,
             locator: place.1,
-            items: BTreeSet::new(),
+            items,
             returned,
             state,
             why,
-            next,
+            next: next.to_owned(),
         }
     }
 }
@@ -87,7 +97,14 @@ pub(super) fn rows(
             let said = said.find(|e| e.kind == EffectKind::Takeover && e.path.as_deref() == at);
             let why = said.map(|e| e.detail.clone()).unwrap_or_default();
             let place = (path.clone(), locator.clone());
-            let row = Row::new(place.clone(), *returned, why, State::Waiting);
+            let row = Row::new(
+                place.clone(),
+                *returned,
+                why,
+                State::Waiting,
+                &target.id,
+                BTreeSet::new(),
+            );
             let row = out.entry(place).or_insert(row);
             row.items.insert(h.key.to_string());
         }
@@ -102,8 +119,15 @@ pub(super) fn rows(
         } else {
             State::Found
         };
-        let mut row = Row::new(own.place.clone(), own.returned, own.words(), state);
-        row.items = keys.iter().map(ToString::to_string).collect();
+        let items = keys.iter().map(ToString::to_string).collect();
+        let row = Row::new(
+            own.place.clone(),
+            own.returned,
+            own.words(),
+            state,
+            &target.id,
+            items,
+        );
         out.insert(own.place, row);
     }
     out.into_values().collect()

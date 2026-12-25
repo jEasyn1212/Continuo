@@ -30,7 +30,9 @@ mod noticed;
 pub mod readers;
 mod together;
 
-pub(crate) use compute::{between, declined, fresh_effects, item_effects, links_into};
+pub(crate) use compute::{
+    between, declined, follow_again, fresh_effects, item_effects, links_into,
+};
 pub(crate) use native::{graded, joined};
 pub(crate) use noticed::noticed;
 

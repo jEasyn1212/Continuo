@@ -206,6 +206,14 @@ fn key_of(target: &str, slot: Slot, id: &str) -> EntryKey {
     EntryKey::new(target, slot, id)
 }
 
+/// How the person lets `items` follow the library again, in the App and to copy to a terminal.
+pub(crate) fn follow_again<T: std::fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
+    let each = items.into_iter();
+    let each = each.map(|item| format!("continuo unpin --item {item}；"));
+    let each: String = each.collect();
+    format!("在 App 里是同步页的「记录」；在终端里依次运行：{each}continuo sync")
+}
+
 /// Entries the person said no to on this machine that are the same version already: what they
 /// said no to is the place they go to.
 pub fn declined(l: &Ledger) -> Result<BTreeSet<EntryKey>> {
@@ -2472,14 +2480,11 @@ impl Engine<'_> {
                             let kept = others.iter().filter(|o| o["state"] == "kept");
                             let kept: Vec<_> = kept.filter_map(|o| o["item"].as_str()).collect();
                             if !kept.is_empty() {
-                                let back = kept.iter();
-                                let back = back.map(|item| format!("continuo unpin --item {item}"));
-                                let back = back.collect::<Vec<_>>().join("；");
+                                let back = follow_again(&kept);
                                 let kept = kept.join("、");
                                 said = format!("你在这台电脑上选过不要 {kept} 的改动，它和这一项用同一个位置，只能一起换。什么都没写");
-                                next = format!(
-                                    "先对 {kept} 恢复跟随，同步一次，再接受这一项。在 App 里是同步页的「记录」；在终端里依次运行：{back}；continuo sync"
-                                );
+                                next =
+                                    format!("先对 {kept} 恢复跟随，同步一次，再接受这一项。{back}");
                             }
                             details["others"] = serde_json::json!(others);
                             details["next"] = next.into();

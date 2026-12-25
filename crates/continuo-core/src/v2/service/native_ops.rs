@@ -56,7 +56,7 @@ use crate::{
             grants,
             sealed::{Confidential, Reach},
         },
-        sync::{between, fresh_effects, graded, noticed, Engine},
+        sync::{between, follow_again, fresh_effects, graded, noticed, Engine},
         takeover::{
             agent_name,
             legacy::{places, too_short},
@@ -243,8 +243,11 @@ fn refuse_waiting(ledger: &Ledger, target: &str) -> Result<()> {
         .details(json!({
             "items": waiting,
             "next": match only_kept {
-                true => "these are kept as they are on this machine: let each follow the library again with sync.unpin, then apply",
-                false => "list them with sync.held and accept or revoke each with sync.decide",
+                true => format!(
+                    "这几条你在这台电脑上选过保持不变。先恢复跟随，同步一次，再应用；同步以后又列在「等你处理」里的，先接受。{}",
+                    follow_again(&waiting)
+                ),
+                false => "list them with sync.held and accept or revoke each with sync.decide".into(),
             },
         })))
 }

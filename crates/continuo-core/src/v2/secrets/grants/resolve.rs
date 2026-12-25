@@ -1,7 +1,7 @@
 use super::*;
 use crate::v2::{
     adapter::host::{filter::filter_structured_file, SecretLedger},
-    contract::paths::InTheWay,
+    contract::paths::{not_a_file, InTheWay},
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
     service::onlookers,
@@ -60,6 +60,21 @@ struct Item {
     path: String,
     generation: u64,
     sha256: String,
+}
+
+/// Why nothing is planned for `instance`: what is in the way of the file with its connections,
+/// where it is that.
+fn unplanned(env: &ServiceEnv, host: &Host, instance: &Instance, codec: &McpCodec) -> crate::Error {
+    let scope = host.adapters.scope(instance).unwrap_or_default();
+    let table = format!("/{}/", codec.table);
+    let mut files = scope
+        .fields
+        .iter()
+        .filter(|f| f.format == codec.format && f.portable.iter().any(|at| at.starts_with(&table)));
+    let found = files.find_map(|f| native(env, &f.path).err());
+    found
+        .filter(|e| why(e) == "native_mode")
+        .unwrap_or_else(|| reason("plan_blocked"))
 }
 
 pub(super) struct Batch {
@@ -131,6 +146,9 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
         };
         return Err(unfit(path, why.code(), words));
     }
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(unfit(path, "not_a_file", not_a_file(&path.display())));
+    }
     let Some(bytes) = identity::read(env.guard(), path, false)? else {
         return Ok(None);
     };
@@ -140,7 +158,7 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
         let meta = std::fs::symlink_metadata(path)?;
         let shown = path.display();
         if !meta.is_file() {
-            return Err(reason("native_mode"));
+            return Err(unfit(path, "not_a_file", not_a_file(&shown)));
         }
         if meta.uid() != unsafe { libc::geteuid() } {
             let words = format!("{shown} 是别的账户的文件。先把它换成你自己的，再放行");
@@ -556,9 +574,9 @@ impl Batch {
         let rendered = host
             .adapters
             .render(instance, target)
-            .map_err(|_| reason("plan_blocked"))?;
+            .map_err(|_| unplanned(env, host, instance, codec))?;
         if rendered.plan.blocked() || !rendered.secrets.is_empty() || rendered.instance.read_only {
-            return Err(reason("plan_blocked"));
+            return Err(unplanned(env, host, instance, codec));
         }
         let member = codec.server_pointer(&m.id);
         let mut ops = rendered
