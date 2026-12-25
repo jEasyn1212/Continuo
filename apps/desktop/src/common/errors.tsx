@@ -139,6 +139,12 @@ const OWNER: Record<string, [title: string, next: string]> = {
 const minutes = (seconds: number) =>
   seconds < 60 ? `${seconds} 秒` : `${Math.ceil(seconds / 60)} 分钟`;
 
+/** Why nothing was released; what to do about it is in the service's own words. */
+const RELEASES: Record<string, string> = {
+  none_together: "没有能一起重新放行的",
+  not_lapsed: "有一条现在不用重新放行，请刷新再看",
+  secret_too_common: "这个密钥和文件里别的文字分不清，不能放行",
+};
 /** Nobody can tell which of the two it is. */
 export const AWAY =
   "移走了的，放回来就行；还没装过的，先装好这个 agent 并运行一次。";
@@ -586,6 +592,13 @@ export function describeError(
     return {
       title: `连接「${String(details.entry)}」在文件里可能还有放行过的密钥，没有写入`,
       next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
+  const refused = RELEASES[String(details.reason)];
+  if (refused && code === "blocked")
+    return {
+      title: `${refused}，没有做任何改动`,
+      next: `${plainText(message).replace(/。$/, "")}。`,
       detail: detailOf(code, message, details),
     };
   if (details.reason === "special_permissions")

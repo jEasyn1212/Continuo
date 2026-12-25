@@ -347,6 +347,16 @@ test("A shared connection that cannot be released says what differs or what is m
   expect(missing.next).toContain("codex/work");
 });
 
+test("Why nothing could be released is told in the service's words", () => {
+  for (const reason of ["none_together", "not_lapsed", "secret_too_common"]) {
+    const own = "密钥「press」太短，放行以后分不清哪里是它。换一个再放行。";
+    const said = describeError(new ServiceError("blocked", own, { reason }));
+    expect(said.title).toMatch(/，没有做任何改动$/);
+    expect(said.title).not.toBe(ERRORS.blocked[0]);
+    expect(said.next).toBe(own);
+  }
+});
+
 test("What stands in the way of a release or of taking it back is told in plain words", () => {
   const said = (code: string, message: string, details: object) =>
     describeError(

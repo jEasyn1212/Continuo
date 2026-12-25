@@ -2298,6 +2298,64 @@ test("A secret still in the file of a landing that left is listed until it is ta
   expect(screen.queryByText("never-set")).toBeNull();
 });
 
+test("Lapsed releases are renewed with one confirmation, and each that failed says why", async () => {
+  const row = (entry: string, more: object = {}) => ({
+    ...{ target: "codex", with: ["codex/work"], entry, ids: ["github-token"] },
+    ...{ because: ["device_list"], new_value: false, message: "设备名单变了" },
+    ...more,
+  });
+  answers["secret.list"] = {
+    published: ["github-token"],
+    local_only: [],
+    drafts: [],
+    paused: false,
+    uses: [],
+    again: [row("press"), row("mirror", { new_value: null }), row("kite")],
+    alone: [
+      row("post", { ids: ["one", "two"], message: "它的命令变了，要单独核对" }),
+    ],
+  };
+  answers["secret.grant_again"] = new Ask({
+    results: [
+      { ...row("press"), targets: ["codex", "codex/work"], status: "已放行" },
+      {
+        ...{ ...row("mirror"), targets: ["codex"], status: "待配置" },
+        message: "这个文件上了锁",
+      },
+    ],
+  });
+  answers["secret.grant"] = new Ask({ targets: ["codex"] });
+  await open();
+  await tab(/^设备与密钥/);
+  const part = () => screen.getByRole("region", { name: "放行已失效的连接" });
+  expect(part().textContent).toContain("有 4 条连接的放行失效了");
+  expect(part().textContent).toContain("设备名单变了");
+  // The list cannot tell whether the value is a new one, and does not say that it is not.
+  expect(part().textContent!.split("换没换新值还没比过")).toHaveLength(2);
+  const boxes = within(part()).getAllByRole<HTMLInputElement>("checkbox");
+  expect(boxes.map((box) => box.checked)).toEqual([true, true, true]);
+  await act(async () => fireEvent.click(boxes[2]));
+  await click("重新放行这 2 条");
+  await click("去确认");
+  expect(confirmed("secret.grant_again")).toHaveLength(1);
+  expect(confirmed("secret.grant_again")[0].params).toEqual({
+    items: ["press", "mirror"].map((entry) => ({ target: "codex", entry })),
+  });
+  expect(panel()).toContain("重新放行了 1 条，已经写进配置文件");
+  expect(
+    screen.getByRole("region", { name: "这些没有做成" }).textContent,
+  ).toMatch(/的 mirror：这个文件上了锁/);
+
+  // What has to be looked at by itself is released with the ordinary operation, one secret each.
+  expect(part().textContent).toContain("它的命令变了，要单独核对");
+  await click("重新放行 two");
+  await click("去确认");
+  expect(confirmed("secret.grant")[0].params).toEqual({
+    ...{ id: "two", target: "codex", entry: "post" },
+  });
+  expect(screen.queryByRole("region", { name: "这些没有做成" })).toBeNull();
+});
+
 const LINKED =
   "Codex（Continuo 也在写它；它读的 /Users/ann/.codex/config.toml 经链接指到这里）";
 test("A release that no longer holds is told apart, and can be renewed or taken back", async () => {

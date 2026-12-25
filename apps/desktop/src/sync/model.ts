@@ -200,11 +200,27 @@ export interface Recipients {
     approved_by?: string;
   }[];
 }
+/** One connection where it is written: `target` and `entry` are what `secret.grant_again` takes. */
+export interface LapsedRelease {
+  target: string;
+  /** Other landings that read the same place. */
+  with: string[];
+  entry: string;
+  /** The secrets the connection uses. */
+  ids: string[];
+  /** Why it no longer holds, or has to be released by itself. */
+  message: string;
+}
 export interface SecretList {
   published: string[];
   local_only: string[];
   drafts: string[];
   paused: boolean;
+  /** Releases that no longer hold and can be renewed with one confirmation. `new_value`: `null`
+   * where nobody compared the values yet; the confirmation does. */
+  again?: (LapsedRelease & { new_value: boolean | null })[];
+  /** Those that can only be renewed one by one. */
+  alone?: LapsedRelease[];
   uses?: {
     id: string;
     target: string;
@@ -224,6 +240,17 @@ export interface SecretList {
     newcomers?: string[];
     /** What to do about the file before anything can be released into it. */
     why?: string;
+  }[];
+}
+
+/** `secret.grant_again`: one row for each place, and only those that say so were written. */
+export interface GrantedAgain {
+  results: {
+    target: string;
+    entry: string;
+    targets?: string[];
+    status: "已放行" | "待配置";
+    message?: string;
   }[];
 }
 

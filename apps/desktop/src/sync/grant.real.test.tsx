@@ -147,21 +147,57 @@ test.runIf(ownerDouble())(
   },
 );
 
+/** A second connection with the same secret, and how often the file has its value. */
+async function two() {
+  await desk();
+  lab.reviewed({
+    "mcp/crane.toml": lab.read("library/mcp/fold.toml"),
+    "sets/work.toml": lab
+      .read("library/sets/work.toml")
+      .replace(/^mcp = \[[^\]]*\]/m, 'mcp = ["crane", "fold"]'),
+  });
+  lab.cli("sync");
+  lab.confirm("apply", "--target", "codex/work");
+  const held = () => lab.read(CONFIG).split(VALUE).length - 1;
+  expect(lab.read(CONFIG)).toContain("mcp_servers.crane");
+  expect(held()).toBe(0);
+  return held;
+}
+
+test.runIf(ownerDouble())(
+  "What a new recovery passphrase ended is released again in one go",
+  async () => {
+    const held = await two();
+    for (const name of ["crane", "fold"]) {
+      await click("放行", await row(name));
+      await answer("去确认");
+      await says(new RegExp(`给 .*work.* 的 ${name} 用了`));
+    }
+    lab.recovery();
+
+    await row();
+    const lapsed = await region("放行已失效的连接");
+    expect(lapsed.textContent).toContain("有 2 条连接的放行失效了");
+    const crane = within(lapsed).getByRole("checkbox", { name: /crane/ });
+    await act(async () => fireEvent.click(crane));
+    within(lapsed).getByRole("button", { name: "重新放行这 1 条" });
+    await act(async () => fireEvent.click(crane));
+    await click("重新放行这 2 条", lapsed);
+    await answer("去确认");
+    await says(/重新放行了 2 条，已经写进配置文件/);
+    expect(held()).toBe(2);
+    for (const name of ["crane", "fold"])
+      within(await row(name)).getByText("已放行");
+    expect(
+      screen.queryByRole("region", { name: "放行已失效的连接" }),
+    ).toBeNull();
+  },
+);
+
 test.runIf(ownerDouble())(
   "One secret of two connections is released and taken back for each by itself",
   async () => {
-    await desk();
-    lab.reviewed({
-      "mcp/crane.toml": lab.read("library/mcp/fold.toml"),
-      "sets/work.toml": lab
-        .read("library/sets/work.toml")
-        .replace(/^mcp = \[[^\]]*\]/m, 'mcp = ["crane", "fold"]'),
-    });
-    lab.cli("sync");
-    lab.confirm("apply", "--target", "codex/work");
-    const held = () => lab.read(CONFIG).split(VALUE).length - 1;
-    expect(lab.read(CONFIG)).toContain("mcp_servers.crane");
-    expect(held()).toBe(0);
+    const held = await two();
 
     await click("放行", await row("crane"));
     await answer("去确认");
