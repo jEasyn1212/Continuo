@@ -114,6 +114,10 @@ pub(super) fn check_commit_identity(
     Ok(())
 }
 
+/// `reason` of a refusal because the last round, or an import, did not finish: what stops it is
+/// named by [`super::effective_ops::named`].
+pub(super) const BEHIND: &str = "behind";
+
 /// The commit `main` points at, after checking it is the trusted library and that the active
 /// worktree is checked out at it (an import that stopped between commit and checkout, or a
 /// worktree moved by hand, is `blocked` until it is consistent again).
@@ -133,8 +137,8 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
             return Err(refusal);
         }
         return Err(Code::Blocked
-            .err("知识库目录还没到最新的版本；再同步一次，或者把停下的导入再做一次，就会接上")
-            .details(json!({"commit": head})));
+            .err("知识库的新内容还没写到这台电脑上。先同步一次，或者把停下的导入再做一次；还是没写成时，同步的结果会写明卡在哪里")
+            .details(json!({"commit": head, "reason": BEHIND})));
     }
     Ok(head)
 }

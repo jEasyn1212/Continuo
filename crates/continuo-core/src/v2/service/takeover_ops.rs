@@ -11,7 +11,7 @@
 //! claims to disable an earlier tool. Confirmation goes through the service pipeline with the
 //! preview's own binding; C5 checks the proof again under the lock before anything moves.
 use super::{
-    import_ops, onlookers,
+    effective_ops, handlers, import_ops, onlookers,
     repo_ops::{downcast, text},
     state::{active, expand_path, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -19,10 +19,13 @@ use super::{
 use crate::{
     v2::{
         adapter::onlookers::Onlooker,
-        contract::{caller::Origin, error::Code, Confirmation, Instance, Ownership, TxLock},
+        contract::{
+            caller::Origin, error::Code, Changeset, Confirmation, Instance, Ownership, TxLock,
+        },
         effective::{exec, standing::Standing, Ledger},
         import::batch,
         layout::single::Selection,
+        secrets::grants,
         takeover::store::load_state,
         takeover::{
             self, store::RevertIncomplete, Blocker, BlockerKind, CopyChoice, LandingReadiness,
@@ -265,6 +268,16 @@ impl takeover::Hooks for ServiceHooks<'_> {
         self.chosen.copies.clone()
     }
 
+    fn due(&self, opening: &BTreeSet<String>) -> Result<Option<grants::Due>> {
+        handlers::due(self.env, opening)
+    }
+
+    fn undo(&self, writer: &Writer, receipt: &str) -> Result<Changeset> {
+        let mut plan = writer.rollback_plan(receipt)?;
+        grants::undone(self.env, receipt, &mut plan)?;
+        Ok(plan)
+    }
+
     fn restore(&self) -> BTreeSet<PathBuf> {
         self.chosen.restore.clone()
     }
@@ -370,6 +383,7 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             Ok(serde_json::to_value(t.preview()?)?)
         })
     })
+    .map_err(|e| effective_ops::named(ctx, e))
 }
 
 /// The plan the person previewed; `execute` checks it against the proof again under the lock.
@@ -382,7 +396,8 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let chosen = chosen(ctx, params)?;
     let preview = locked(ctx, |lock| {
         with_choices(ctx.env, lock, chosen.clone(), |t| t.preview())
-    })?;
+    })
+    .map_err(|e| effective_ops::named(ctx, e))?;
     if !preview.ready {
         let silent = |b: &Blocker| b.kind == BlockerKind::AgentSilent;
         if preview.blockers.iter().any(silent) {

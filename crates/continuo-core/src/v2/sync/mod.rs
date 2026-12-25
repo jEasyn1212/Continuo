@@ -35,7 +35,7 @@ pub use together::{OneChange, With};
 
 pub(crate) use apply::note_stop;
 pub(crate) use checkout::{declined, not_as_approved, Holding};
-pub(crate) use compute::{between, fresh_effects, item_effects, links_into, Back};
+pub(crate) use compute::{between, fresh_effects, item_effects, left_as_own, links_into, Back};
 pub(crate) use native::{graded, joined, standing};
 pub(crate) use noticed::noticed;
 
@@ -64,7 +64,7 @@ use crate::{
         secrets::sealed::Confidential,
         writer::{refused_node, SwitchOutcome, Writer},
     },
-    Result,
+    Error, Result,
 };
 use serde::Serialize;
 use std::{
@@ -479,6 +479,16 @@ impl Engine<'_> {
         };
         self.recover()?;
         Ok((Obstacle::failed(path, &e), ids.clone()))
+    }
+
+    /// What a round to `commit` fails on now, without writing anything.
+    pub fn stopped_by(&self, commit: &str) -> Option<Error> {
+        let request = Request::Round {
+            commit: commit.to_owned(),
+            fetched_at: None,
+            later: BTreeSet::new(),
+        };
+        self.compute(&request, false, compute::Stuck::new()).err()
     }
 
     /// A round that leaves the agents' files alone: it records what waits for a decision. What

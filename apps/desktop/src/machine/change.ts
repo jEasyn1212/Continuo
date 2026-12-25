@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { useLocalAction, type Method } from "../common";
+import { useLocalAction, useSettled, type Method } from "../common";
 
 /** What stays on the page after a change: its receipt, or why there is none. */
 export type Result =
@@ -21,12 +21,14 @@ export interface Change {
 /**
  * One change at a time, from a preview the person has just seen. `reread` runs whenever the
  * page may be out of date afterwards: done, failed (a step may have been kept, or the answer
- * was lost) and stale, where the preview on screen is no longer the one to confirm.
+ * was lost) and stale, where the preview on screen is no longer the one to confirm. `about` is
+ * what the page shows of the thing that is changed (`useSettled`).
  */
-export function useChange(reread: () => void): Change {
+export function useChange(reread: () => void, about?: unknown): Change {
   const action = useLocalAction();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<Result | null>(null);
+  useSettled(result?.kind === "elsewhere", about, () => setResult(null));
   return {
     busy,
     result,

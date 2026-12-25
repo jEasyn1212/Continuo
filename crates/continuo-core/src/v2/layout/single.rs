@@ -140,7 +140,7 @@ pub fn resolve(
                 .err("a note looks like it contains a credential; it is not rendered")
                 .details(serde_json::json!({"note": id, "rule": found.rule})));
         }
-        let (meta, body) = format_v1::split_note(&format!("notes/{id}.md"), id, &text)?;
+        let (meta, body) = format_v1::split_note(id, &text)?;
         always.push(ResolvedNote {
             id: id.clone(),
             layer: Layer::Common,

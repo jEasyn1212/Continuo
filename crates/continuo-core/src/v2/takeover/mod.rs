@@ -65,6 +65,7 @@ use crate::{
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,
+        secrets::grants::Due,
         writer::{Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
     },
     Result,
@@ -151,6 +152,14 @@ pub trait Hooks {
     /// ([`EditedCopy`]): what the person chose for each.
     fn copies(&self) -> BTreeMap<PathBuf, CopyChoice> {
         BTreeMap::new()
+    }
+    /// What was released for landings nobody may write yet, for the takeover that opens them.
+    fn due(&self, _opening: &BTreeSet<String>) -> Result<Option<Due>> {
+        Ok(None)
+    }
+    /// The way back for a takeover that failed after everything was written.
+    fn undo(&self, writer: &Writer, receipt: &str) -> Result<Changeset> {
+        writer.rollback_plan(receipt)
     }
     /// Files a revert finds changed since the takeover that the person wants back as they were
     /// before it ([`RevertPreview::restorable`]); what they hold now is kept as a backup.
@@ -279,6 +288,9 @@ pub struct RevertPreview {
     /// them or takes them over again.
     #[serde(default)]
     pub gives_back: Vec<String>,
+    /// Agents nothing is written for whose own file is a link to one that goes back, in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_along: Vec<String>,
     /// Links that led into the active worktree: put back leading to a held copy with the same
     /// content, since the worktree follows the library again.
     #[serde(default)]
@@ -565,7 +577,8 @@ impl Takeover<'_> {
         }
 
         // Step 4: Under the shared TxLock, re-compute & re-verify the entire preview.
-        let computed = match self.compute(Some(lock), Some(&pre_pause_legacy), Some(&batch_id)) {
+        let mut computed = match self.compute(Some(lock), Some(&pre_pause_legacy), Some(&batch_id))
+        {
             Ok(c) => c,
             Err(err) => return abort_before_write(&mut state, &mut sync_status, err),
         };
@@ -594,12 +607,26 @@ impl Takeover<'_> {
             .next_ledger
             .as_ref()
             .ok_or_else(|| Code::Internal.err("ready takeover plan missing effective ledger"))?;
-        let ledger_change = next_ledger.change(self.paths, &computed.ledger_before_node)?;
+        let mut ledger_change = next_ledger.change(self.paths, &computed.ledger_before_node)?;
         let ledger_path = ledger_change.path.clone();
 
         let mut unified_changes = computed.held_copy_changes.clone();
         unified_changes.extend(computed.native_changeset.changes.clone());
         unified_changes.push(ledger_change.clone());
+        if let Some(due) = computed.due.take() {
+            if let Err(err) = due.fill(lock, &mut unified_changes) {
+                return abort_before_write(&mut state, &mut sync_status, err);
+            }
+            for c in &unified_changes {
+                if c.path == ledger_path {
+                    ledger_change = c.clone();
+                }
+                let mut nodes = computed.backed_nodes.iter_mut();
+                if let Some(node) = nodes.find(|n| n.path == c.path) {
+                    node.after_sha256 = node_sha256(&c.after);
+                }
+            }
+        }
         let unified = Changeset {
             changes: unified_changes,
             reverts: None,
@@ -897,7 +924,7 @@ impl Takeover<'_> {
         // roll it back through A3 `rollback_plan` + `apply` so native files & ledger return to `before`.
         if let Some(pending_sw) = self.writer.switch_pending()? {
             if let Some(receipt) = self.standing(&pending_sw)? {
-                match self.writer.rollback_plan(&receipt.id) {
+                match self.hooks.undo(self.writer, &receipt.id) {
                     Ok(rollback) => {
                         let _by_hand = lock.by_hand();
                         if let Err(err) = self.writer.apply(lock, &rollback) {

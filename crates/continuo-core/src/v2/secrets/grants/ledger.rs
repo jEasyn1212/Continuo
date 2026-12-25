@@ -13,16 +13,37 @@ struct Record {
     /// Landing → how it was bound. One that leaves is forgotten: it is confirmed anew when it
     /// comes back.
     readers: BTreeMap<String, String>,
+    /// Those who read the file through a link of their own (`Route::beside`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    beside: BTreeSet<String>,
     /// Slot fingerprint → the entry that was there.
     grants: BTreeMap<String, String>,
     /// The receipt whose rollback left this record alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kept: Option<String>,
+    /// Nothing is written yet: which connection it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ahead: Option<Ahead>,
+}
+/// A recorded release that waits for its landings to be applied ([`super::ahead`]).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ahead {
+    place: String,
+    entry: String,
+    secrets: BTreeSet<String>,
 }
 type Records = BTreeMap<String, Record>;
 
 fn place(r: &Route) -> Result<String> {
-    at(&r.path, &r.pointer)
+    match r.ahead {
+        // What was recorded for another content is another record.
+        true => digest_json(&("ahead", &r.path, &r.pointer, &r.fingerprint)),
+        false => at(&r.path, &r.pointer),
+    }
+}
+pub(super) fn hashed(id: &str) -> String {
+    sha256_hex(id.as_bytes())
 }
 fn at(path: &Path, pointer: &str) -> Result<String> {
     digest_json(&(path, pointer))
@@ -47,24 +68,45 @@ impl Record {
                 Some(Some(bound)) => bound.clone(),
                 _ => digest_json(&"reads the file")?,
             };
-            readers.insert(sha256_hex(id.as_bytes()), bound);
+            readers.insert(hashed(id), bound);
         }
+        let ahead = match r.ahead {
+            true => Some(Ahead {
+                place: at(&r.path, &r.pointer)?,
+                entry: hashed(&r.server),
+                secrets: r.asks.slots.iter().map(|s| hashed(&s.id)).collect(),
+            }),
+            false => None,
+        };
         Ok(Self {
             readers,
+            beside: r.beside.keys().cloned().collect(),
+            ahead,
             ..Self::default()
         })
     }
 
-    /// Everybody who reads the place now was confirmed, as it is bound now. One that is switched
-    /// off or leaves asks for nothing, so having been confirmed is enough.
+    /// Who reads the file through a link now and was not there when this was confirmed: nothing
+    /// here counts until the person says so again, or the link is gone.
+    fn newcomers<'a>(&self, r: &'a Route) -> Vec<&'a str> {
+        let all = r.beside.iter().filter(|(id, _)| !self.beside.contains(*id));
+        all.map(|(_, words)| words.as_str()).collect()
+    }
+
+    /// Every landing that reads the place now was confirmed, as it is bound now. One that is
+    /// switched off or leaves asks for nothing, so having been confirmed is enough.
     fn knows(&self, r: &Route) -> bool {
         r.readers().into_iter().all(|id| {
-            let confirmed = self.readers.get(&sha256_hex(id.as_bytes()));
+            let confirmed = self.readers.get(&hashed(id));
             match r.takers.get(id) {
                 Some(Some(bound)) => confirmed == Some(bound),
                 _ => confirmed.is_some(),
             }
         })
+    }
+
+    fn counts(&self, r: &Route) -> bool {
+        self.knows(r) && self.newcomers(r).is_empty()
     }
 }
 pub(super) struct Ledger {
@@ -174,8 +216,85 @@ impl Ledger {
     pub fn has(&self, path: &Path, pointer: &str) -> bool {
         at(path, pointer).is_ok_and(|at| self.grants.contains_key(&at))
     }
+    /// Also what is recorded for landings that are not written there yet.
     pub fn forget(&mut self, path: &Path, pointer: &str) -> Result<()> {
-        self.grants.remove(&at(path, pointer)?);
+        let at = at(path, pointer)?;
+        self.grants.remove(&at);
+        self.grants
+            .retain(|_, r| r.ahead.as_ref().is_none_or(|a| a.place != at));
+        Ok(())
+    }
+
+    /// The recorded releases one of whose landings is `target`.
+    fn waiting<'a>(
+        &'a self,
+        target: &str,
+    ) -> impl Iterator<Item = (&'a String, &'a Record, &'a Ahead)> {
+        let target = hashed(target);
+        let all = self.grants.iter();
+        all.filter(move |(_, r)| r.readers.contains_key(&target))
+            .filter_map(|(at, r)| Some((at, r, r.ahead.as_ref()?)))
+    }
+    pub fn is_recorded(&self, target: &str) -> bool {
+        self.waiting(target).next().is_some()
+    }
+    pub fn recorded(&self, target: &str, server: &str) -> bool {
+        let entry = hashed(server);
+        self.waiting(target).any(|(_, _, a)| a.entry == entry)
+    }
+    /// Those of `target` that have secret `id`, for `entry` or for any connection: where each is
+    /// on record, for how many landings, and the connection ([`hashed`]).
+    pub fn recorded_with(
+        &self,
+        target: &str,
+        id: &str,
+        entry: Option<&str>,
+    ) -> Vec<(String, usize, String)> {
+        let (id, entry) = (hashed(id), entry.map(hashed));
+        self.waiting(target)
+            .filter(|(_, _, a)| a.secrets.contains(&id))
+            .filter(|(_, _, a)| entry.as_ref().is_none_or(|e| e == &a.entry))
+            .map(|(at, r, a)| (at.clone(), r.readers.len(), a.entry.clone()))
+            .collect()
+    }
+    pub fn drop_recorded(&mut self, at: &str) {
+        self.grants.remove(at);
+    }
+
+    /// Whether `readers` are among those who were confirmed to read `r`.
+    pub fn confirmed(&self, r: &Route, readers: &BTreeSet<String>) -> Result<bool> {
+        let record = self
+            .grants
+            .get(&place(r)?)
+            .filter(|record| record.counts(r));
+        Ok(record.is_some_and(|record| {
+            let mut all = readers.iter();
+            all.all(|id| record.readers.contains_key(&hashed(id)))
+        }))
+    }
+
+    /// What was recorded for `r` is written: `readers` read it from now on. It stays on record
+    /// for landings of `asleep` that are not among `opened`.
+    pub fn written(
+        &mut self,
+        r: &Route,
+        readers: &BTreeSet<String>,
+        opened: &BTreeSet<String>,
+        asleep: &BTreeSet<String>,
+        installed: &str,
+    ) -> Result<()> {
+        let key = place(r)?;
+        let mut record = self.grants.get(&key).cloned().ok_or_else(pending)?;
+        if !(r.takers.keys()).any(|id| asleep.contains(id) && !opened.contains(id)) {
+            self.grants.remove(&key);
+        }
+        let readers: BTreeSet<String> = readers.iter().map(|id| hashed(id)).collect();
+        record.readers.retain(|id, _| readers.contains(id));
+        record.ahead = None;
+        for n in 0..r.asks.slots.len() {
+            record.grants.insert(r.key(n)?, installed.to_owned());
+        }
+        self.grants.insert(at(&r.path, &r.pointer)?, record);
         Ok(())
     }
     /// Without the places receipt `id` released something in. What was released elsewhere, and
@@ -215,7 +334,7 @@ impl Ledger {
     }
     pub fn retain(&mut self, batch: &Batch) -> Result<()> {
         let mut live = Records::new();
-        for r in &batch.routes {
+        for r in batch.routes.iter().chain(&batch.ahead) {
             let at = place(r)?;
             let private = r.before.as_ref().and_then(NodeState::mode);
             let Some(mut record) = self.grants.remove(&at).filter(|record| {
@@ -223,12 +342,9 @@ impl Ledger {
             }) else {
                 continue;
             };
-            let readers: BTreeSet<String> = r
-                .readers()
-                .into_iter()
-                .map(|id| sha256_hex(id.as_bytes()))
-                .collect();
+            let readers: BTreeSet<String> = r.readers().into_iter().map(hashed).collect();
             record.readers.retain(|id, _| readers.contains(id));
+            record.beside.retain(|id| r.beside.contains_key(id));
             let keys = (0..r.asks.slots.len())
                 .map(|n| r.key(n))
                 .collect::<Result<BTreeSet<_>>>()?;
@@ -241,7 +357,7 @@ impl Ledger {
         }
         // A place that says nothing right now loses nothing.
         for s in batch.stopped.iter().filter(|s| s.unsettled) {
-            let reader = sha256_hex(s.target.as_bytes());
+            let reader = hashed(&s.target);
             let mut rest = Records::new();
             for (at, record) in std::mem::take(&mut self.grants) {
                 match record.readers.contains_key(&reader) {
@@ -257,7 +373,7 @@ impl Ledger {
     pub fn approve(&mut self, r: &Route, n: usize) -> Result<()> {
         let at = place(r)?;
         // What was confirmed for other readers does not count for these.
-        let mut record = match self.grants.remove(&at).filter(|record| record.knows(r)) {
+        let mut record = match self.grants.remove(&at).filter(|record| record.counts(r)) {
             Some(record) => record,
             None => Record::new(r)?,
         };
@@ -266,9 +382,17 @@ impl Ledger {
         Ok(())
     }
     pub fn approved(&self, r: &Route, n: usize) -> Result<bool> {
-        let record = self.grants.get(&place(r)?).filter(|record| record.knows(r));
+        let record = self
+            .grants
+            .get(&place(r)?)
+            .filter(|record| record.counts(r));
         let key = r.key(n)?;
         Ok(record.is_some_and(|record| record.grants.get(&key) == Some(&r.current)))
+    }
+    /// In words, who has come to read `r` through a link since it was released.
+    pub fn newcomers<'a>(&self, r: &'a Route) -> Result<Vec<&'a str>> {
+        let record = self.grants.get(&place(r)?).filter(|record| record.knows(r));
+        Ok(record.map_or_else(Vec::new, |record| record.newcomers(r)))
     }
     pub fn ready(&self, r: &Route) -> Result<bool> {
         for n in 0..r.asks.slots.len() {
@@ -295,7 +419,6 @@ impl Ledger {
         if lock.paths().config_dir() != env.paths().config_dir() {
             return Err(pending());
         }
-        let changes = &mut writes.0.changes;
         if let Some(aside) = self.aside() {
             let there = read_node(env.guard(), &aside)?;
             let kept = self.before.as_ref().and_then(|node| match node {
@@ -305,7 +428,7 @@ impl Ledger {
                 _ => None,
             });
             if there != kept {
-                changes.push(FileChange {
+                writes.0.changes.push(FileChange {
                     path: aside,
                     before: there,
                     after: kept,
@@ -313,28 +436,46 @@ impl Ledger {
                 });
             }
         }
-        if self.afresh || self.before.is_some() || !self.grants.is_empty() {
-            let after = Some(NodeState::file_mode(
-                serde_json::to_vec(&self.grants)?,
-                0o600,
-            ));
-            if after != self.before {
-                changes.insert(
-                    0,
-                    FileChange {
-                        path: self.path,
-                        before: self.before,
-                        after,
-                        fragments: vec![],
-                    },
-                );
-            }
+        if let Some(change) = self.change()? {
+            writes.0.changes.insert(0, change);
         }
-        if changes.is_empty() {
+        if writes.0.changes.is_empty() {
             return Ok(None);
         }
         install(&Writer::new(lock.paths()), lock, &writes.0)
     }
+    pub fn change(self) -> Result<Option<FileChange>> {
+        if !self.afresh && self.before.is_none() && self.grants.is_empty() {
+            return Ok(None);
+        }
+        let after = Some(NodeState::file_mode(
+            serde_json::to_vec(&self.grants)?,
+            0o600,
+        ));
+        Ok((after != self.before).then_some(FileChange {
+            path: self.path,
+            before: self.before,
+            after,
+            fragments: vec![],
+        }))
+    }
+}
+
+/// `plan` takes back a takeover that failed, receipt `id`, before anything else happened: what
+/// was released before it counts as it did.
+pub fn undone(env: &ServiceEnv, id: &str, plan: &mut Changeset) -> Result<()> {
+    let path = path(env);
+    for c in plan.changes.iter_mut().filter(|c| c.path == path) {
+        if c.after.is_none() {
+            continue;
+        }
+        let mut records = parse(&c.after);
+        for record in records.values_mut() {
+            record.kept = Some(id.to_owned());
+        }
+        c.after = Some(NodeState::file_mode(serde_json::to_vec(&records)?, 0o600));
+    }
+    Ok(())
 }
 
 pub(super) fn install(
@@ -469,4 +610,59 @@ fn failed_release_reverts_both_ledgers_and_native_file_before_returning() {
     assert_eq!(RENAMES.load(Ordering::SeqCst), 2);
     assert!(changes.changes.iter().all(|c| !c.path.exists()));
     assert!(writer.receipts().unwrap().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn a_takeover_that_fails_leaves_every_release_as_it_was() {
+    use crate::v2::contract::LegacyDirs;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+    let lock = env.lock().unwrap();
+    let writer = Writer::new(env.paths());
+    let records = |ids: &[&str]| {
+        let record = |id: &&str| {
+            let one = BTreeMap::from([(hashed(id), hashed("x"))]);
+            let ahead = Some(Ahead {
+                place: hashed("place"),
+                entry: hashed("press"),
+                secrets: BTreeSet::new(),
+            });
+            let record = Record {
+                readers: one.clone(),
+                beside: BTreeSet::new(),
+                grants: one,
+                kept: None,
+                ahead: ahead.filter(|_| id.starts_with("waits")),
+            };
+            (hashed(id), record)
+        };
+        let all: Records = ids.iter().map(record).collect();
+        NodeState::file_mode(serde_json::to_vec(&all).unwrap(), 0o600)
+    };
+    let (before, after) = (records(&["has", "waits"]), records(&["has", "written"]));
+    let mut last = None;
+    let mut receipt = String::new();
+    for node in [before, after] {
+        let changes = Changeset {
+            changes: vec![FileChange {
+                path: path(&env),
+                before: last.replace(node.clone()),
+                after: Some(node),
+                fragments: vec![],
+            }],
+            ..Default::default()
+        };
+        receipt = writer.apply(&lock, &changes).unwrap().unwrap().id;
+    }
+    let mut back = writer.rollback_plan(&receipt).unwrap();
+    undone(&env, &receipt, &mut back).unwrap();
+    writer.apply(&lock, &back).unwrap();
+    let now = Ledger::load(&env).unwrap();
+    let all: Vec<&String> = now.grants.keys().collect();
+    let mut wanted = [hashed("has"), hashed("waits")];
+    wanted.sort();
+    assert_eq!(all, wanted.iter().collect::<Vec<_>>());
+    assert!(now.recorded("waits", "press") && !now.is_recorded("has"));
 }

@@ -240,10 +240,10 @@ function SetEdit({
   onDone: (done: Done) => void;
   children: (busy: boolean) => ReactNode;
 }) {
-  const acting = useActing(reread);
   const read = useKept<Entry>(`set/${set}`, when, () =>
     call<Entry>("library.read", { kind: "set", id: set }),
   );
+  const acting = useActing(reread, read.data?.version);
   const fields = read.data && edit(read.data.fields as SetFields);
   const write = fields && {
     kind: "set",

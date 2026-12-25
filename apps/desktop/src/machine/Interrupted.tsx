@@ -43,8 +43,8 @@ export function Interrupted({
   round: number;
   reread: () => void;
 }) {
-  const change = useChange(reread);
   const stopped = status?.interrupted;
+  const change = useChange(reread, status && [stopped]);
   if (!stopped && !change.busy && !change.result) return null;
   return (
     <Panel

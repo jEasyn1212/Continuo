@@ -15,7 +15,9 @@
 //! - `SkillInstall::Copy` ops are expanded from approved `ResolvedSkill::source` copies after
 //!   verifying every file's length and SHA-256 against `ResolvedSkill::files`.
 pub mod beside;
+pub mod own;
 pub mod retire;
+pub mod stuck;
 
 use crate::{
     v2::{

@@ -285,6 +285,11 @@ impl Kept {
         all.into_iter().collect()
     }
 
+    /// What was taken out of these members is put back with this change.
+    pub fn refilled(&mut self, places: &BTreeSet<(PathBuf, String)>) {
+        self.taken_back.retain(|at, _| !places.contains(at));
+    }
+
     /// For a change that cannot go on without the files it does not write.
     pub fn all_written(&self) -> Result<()> {
         self.left.first().map_or(Ok(()), |l| Err(l.error.clone()))

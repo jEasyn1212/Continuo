@@ -1,6 +1,6 @@
-//! What moves, held against the agents that only look on (`adapter::onlookers`): they read some
-//! of the places written here through a link of their own, so an entry that moves there reaches
-//! more than the landings it is for.
+//! What moves, held against the agents that look on (`adapter::onlookers`): they read some of the
+//! places written here through a link of their own, so an entry that moves there reaches more than
+//! the landings it is for.
 use super::compute::reached;
 use crate::v2::{
     adapter::onlookers::{alters, effect, effect_straight, Ahead, Onlooker, Told},
@@ -17,6 +17,20 @@ use std::{
 pub(crate) struct Noticed {
     pub effect: Effect,
     pub told: Told,
+    /// [`Onlooker::written`].
+    written: bool,
+}
+
+impl Noticed {
+    /// The person is asked about it by itself.
+    pub fn asks(&self, known: &BTreeSet<Told>) -> bool {
+        !self.written && !known.contains(&self.told)
+    }
+
+    /// What the person is told of from now on, so as not to be asked again.
+    pub fn tells(&self) -> Option<Told> {
+        (!self.written).then(|| self.told.clone())
+    }
 }
 
 /// Per entry that moves, who else reads it from now on. `agent_of` names the agent of a landing.
@@ -72,6 +86,7 @@ pub(crate) fn noticed(
                     false => effect(&c.path, &name, &seen, None),
                 },
                 told: o.told(seen),
+                written: o.written,
             };
             for k in &keys {
                 let list = out.entry(k.clone()).or_default();

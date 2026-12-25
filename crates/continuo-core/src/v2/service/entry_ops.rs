@@ -1405,17 +1405,20 @@ impl Impact<'_> {
                 // Whatever moves, a round leaves this landing alone.
                 reasons = left_alone.into_iter().collect();
                 also.clear();
-                Ok((Vec::new(), Effects::none()))
+                Ok((Vec::new(), Effects::none(), Effects::none()))
             }
-            None => self.leaving(&r.id).map(|files| (files, Effects::none())),
+            None => (self.leaving(&r.id)).map(|files| (files, Effects::none(), Effects::none())),
             Some(after) => self.landed(r, after, &mut also),
         };
         let (files, error) = match files {
-            Ok((files, derived)) => {
+            Ok((files, derived, along)) => {
                 // An entry that waits for another reason is held before anything is rendered.
                 if class_of(&reasons) == Class::Auto {
                     reasons.extend(derived.0.iter().map(|e| Reason::Effect { kind: e.kind }));
                     effects.extend(derived);
+                }
+                if class_of(&reasons) != Class::Auto {
+                    effects.extend(along);
                 }
                 (files, None)
             }
@@ -1466,16 +1469,20 @@ impl Impact<'_> {
 
     /// The native files of a landing, and what writing them adds to the effects of the edit. As
     /// in a round, an entry whose native change turns out to need a decision is left out and
-    /// the rest is rendered again.
+    /// the rest is rendered again. Last, who else reads what the edit writes there.
     fn landed(
         &self,
         r: &Reached,
         after: &Resolved,
         also: &mut BTreeMap<(Slot, String), BTreeSet<Reason>>,
-    ) -> Result<(Vec<FileSummary>, Effects)> {
+    ) -> Result<(Vec<FileSummary>, Effects, Effects)> {
         loop {
-            let (files, derived) = self.files(r, after, also)?;
-            let mut effects = Effects::none();
+            let native_ops::Impact {
+                files,
+                effects: derived,
+                along: known,
+            } = self.files(r, after, also)?;
+            let (mut effects, mut along) = (Effects::none(), Effects::none());
             let mut held = false;
             for (key, found) in derived {
                 match also.get_mut(&(key.slot, key.id)) {
@@ -1487,8 +1494,13 @@ impl Impact<'_> {
                     None => effects.extend(found),
                 }
             }
+            for (key, found) in known {
+                if !also.contains_key(&(key.slot, key.id)) {
+                    along.extend(found);
+                }
+            }
             if !held {
-                return Ok((files, effects));
+                return Ok((files, effects, along));
             }
         }
     }
@@ -1501,7 +1513,7 @@ impl Impact<'_> {
         r: &Reached,
         after: &Resolved,
         also: &BTreeMap<(Slot, String), BTreeSet<Reason>>,
-    ) -> Result<(Vec<FileSummary>, BTreeMap<EntryKey, Effects>)> {
+    ) -> Result<native_ops::Impact> {
         let paths = self.ctx.env.paths();
         let live = match self.known(r)? {
             true => self

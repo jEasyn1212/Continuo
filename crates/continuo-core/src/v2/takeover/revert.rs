@@ -14,7 +14,10 @@
 //! from then on only the person writes there again.
 use super::*;
 use crate::v2::{
-    adapter::host::{self, stuck},
+    adapter::{
+        host::{self, stuck},
+        onlookers::alters,
+    },
     effective::held,
     secrets::sealed::Confidential,
     sync::graded,
@@ -743,7 +746,57 @@ impl Takeover<'_> {
                 .err(why)
                 .details(serde_json::json!({"reason": reason})));
         }
+        // A later takeover backed up what this one had written, so they go back in turn: this
+        // one alone would take that one's files along without its backup.
+        let after = state.batches.iter().skip_while(|b| b.batch_id != batch_id);
+        let after = after.skip(1).filter(|b| b.status == BatchStatus::Active);
+        if let Some(last) = after.last() {
+            return Err(Code::Blocked
+                .err("这次接管之后又接管过，要从最后一次开始退回。先退回后来那次，再退回这次")
+                .details(serde_json::json!({
+                    "batch_id": batch_id,
+                    "later": last.batch_id,
+                    "next": "local.takeover_revert the batch `later` first",
+                })));
+        }
         Ok(())
+    }
+
+    /// Who reads one of the files that go back without being one of `gives_back`, in words: its
+    /// own file is a link to that one.
+    fn read_along(
+        &self,
+        gives_back: &[String],
+        plan: &Changeset,
+        owned: &Ownership,
+    ) -> Result<Vec<String>> {
+        let at = Ledger::path(self.paths);
+        let changed = plan.effective().filter(|c| alters(c) && c.path != at);
+        let changed: Vec<&FileChange> = changed.collect();
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ledger = Ledger::load(self.paths, self.writer)?.ledger;
+        let agent_of = |id: &String| Some(ledger.landings.get(id)?.instance.agent.as_str());
+        let given = gives_back.iter().cloned().collect();
+        // Two landings of one agent may read the same file: it is told once.
+        let (mut said, mut out) = (BTreeSet::new(), Vec::new());
+        for o in self.hooks.onlookers(&given, &ledger, owned)? {
+            let name = agent_name(&o.agent);
+            for c in &changed {
+                let records = owned.get(&c.path).into_iter().flatten();
+                let readers = records.chain(&c.fragments).flat_map(|f| &f.readers);
+                let writers = readers.filter_map(agent_of).collect();
+                let Some(seen) = o.meets(&c.path, &writers) else {
+                    continue;
+                };
+                if said.insert(o.told(seen.clone())) {
+                    let (path, how) = (c.path.display(), seen.words());
+                    out.push(format!("{path} 退回以后，{name} 读到的也跟着变：{how}"));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn revert_binding(
@@ -752,7 +805,9 @@ impl Takeover<'_> {
         fixed: &[Fixed],
         plan: &RevertPlan,
         gives_back: &[String],
-    ) -> Result<ConfirmationBinding> {
+    ) -> Result<(ConfirmationBinding, Vec<String>)> {
+        let owned = self.writer.ownership()?;
+        let along = self.read_along(gives_back, &plan.changes, &owned)?;
         let ledger = Ledger::path(self.paths);
         let paths: BTreeSet<&PathBuf> = backup
             .nodes
@@ -778,16 +833,17 @@ impl Takeover<'_> {
                 .iter()
                 .map(|c| (&c.path, node_sha256(&c.before)))
                 .collect::<Vec<_>>(),
-            self.writer.ownership()?,
+            &owned,
             &plan.from,
         ))?;
-        Ok(ConfirmationBinding::new(
+        let binding = ConfirmationBinding::new(
             "local.takeover_revert",
             scope,
             before,
             backup.batch_id.clone(),
-            digest_json(&(plan.changes.digest()?, &plan.left, &plan.to))?,
-        ))
+            digest_json(&(plan.changes.digest()?, &plan.left, &plan.to, &along))?,
+        );
+        Ok((binding, along))
     }
 
     /// Read-only preview of giving a takeover batch back (`local.takeover_revert`), also after an
@@ -858,6 +914,7 @@ impl Takeover<'_> {
             legacy_entries_to_restore: paused,
             legacy_entries_manual: manual,
             gives_back,
+            read_along: Vec::new(),
             fixed_links,
             edited_copies,
             backup_path: store::backup_file(self.paths, batch_id)?,
@@ -921,7 +978,7 @@ impl Takeover<'_> {
             None,
             "这些 agent 配置交还给原来的工具",
         );
-        let binding = self.revert_binding(&backup, &fixed, &plan, &preview.gives_back)?;
+        let (binding, along) = self.revert_binding(&backup, &fixed, &plan, &preview.gives_back)?;
         preview.ready = true;
         preview.plan = binding.digest()?;
         preview.binding = Some(binding);
@@ -958,6 +1015,8 @@ impl Takeover<'_> {
                 preview.gives_back.join("、")
             ));
         }
+        preview.summary.extend(along.iter().cloned());
+        preview.read_along = along;
         preview.summary.extend(preview.fixed_links.iter().map(|p| {
             format!(
                 "原来的链接指向知识库检出，改为指向一份固定副本，内容和接管前一样，以后同步不会改变它：{}",
@@ -1091,7 +1150,7 @@ impl Takeover<'_> {
             )?);
         }
         let undecided = |f: &Fixed| f.undecided() && !plan.left.contains(&f.link);
-        let binding = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
+        let (binding, _) = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
         if fixed.iter().any(undecided) || binding.digest()? != proof.binding() {
             return Err(Code::ConfirmationStale.err("确认以后情况又变了，请重新预览"));
         }
@@ -1112,7 +1171,7 @@ impl Takeover<'_> {
                 self.writer.recover_keeping(lock)?;
                 let (backup, fixed) = self.to_restore(batch_id)?;
                 let plan = self.plan_revert(&backup, &fixed, keep)?;
-                let now = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
+                let (now, _) = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
                 if now.digest()? != proof.binding() {
                     return Err(Code::ConfirmationStale.err("确认以后情况又变了，请重新预览"));
                 }

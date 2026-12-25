@@ -6,6 +6,7 @@ import {
   ServiceError,
   Unknown,
   useLocalAction,
+  useSettled,
   useShell,
   PathText,
   Said,
@@ -32,12 +33,14 @@ export interface Acting {
 /**
  * One change at a time, from a preview the person has just seen. `reread` runs whenever what
  * is on screen may be out of date afterwards: done, failed (a step may have been kept, or the
- * answer was lost) and stale.
+ * answer was lost) and stale. `about` is what the page shows of the thing that is changed
+ * (`useSettled`).
  */
-export function useActing(reread: () => void): Acting {
+export function useActing(reread: () => void, about?: unknown): Acting {
   const action = useLocalAction();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<Result | null>(null);
+  useSettled(result?.kind === "elsewhere", about, () => setResult(null));
   return {
     busy,
     result,

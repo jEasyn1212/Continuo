@@ -5,8 +5,11 @@ use super::{
 };
 use crate::v2::{
     adapter::host::{filter::filter_structured_file, SecretLedger},
+    contract::paths::InTheWay,
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
+    service::onlookers,
+    takeover::agent_name,
 };
 use place::{bound, differences, recorded, Asks, At, Layouts, Stopped, Taker};
 use program::Program;
@@ -66,6 +69,14 @@ struct Item {
 pub(super) struct Batch {
     pub routes: Vec<Route>,
     pub stopped: Vec<Stopped>,
+    /// Landings that are not to be written: nobody applied them, or they were given back. They
+    /// have no say in what is released to the others.
+    pub asleep: BTreeSet<String>,
+    /// The landings of the layout that work on this machine.
+    pub here: BTreeSet<String>,
+    /// Where a secret goes once such a landing is applied ([`super::ahead`]), for everybody who
+    /// takes the same there.
+    pub ahead: Vec<Route>,
     pub effective: effective::Loaded,
     pub head: String,
     pub generation: u64,
@@ -83,6 +94,11 @@ fn read(env: &ServiceEnv, path: &Path) -> Result<Vec<u8>> {
     Ok(identity::read(env.guard(), path, true)?
         .ok_or_else(pending)?
         .to_vec())
+}
+/// The folder of the library.
+pub(super) fn library(env: &ServiceEnv) -> Result<PathBuf> {
+    let repo: Repo = super::super::parse(&read(env, &env.paths().repo_state())?)?;
+    Ok(repo.repo)
 }
 fn local_inputs(env: &ServiceEnv) -> Result<[Vec<u8>; 4]> {
     let paths = env.paths();
@@ -102,9 +118,22 @@ fn options(agent: &str, raw: &toml::Table) -> Result<serde_json::Map<String, Val
         .adapters
         .validate_target_extension(agent, map)
 }
+/// A file no secret is put into as it is: `words` say which and what to do.
+fn unfit(path: &Path, why: &str, words: String) -> crate::Error {
+    let details = json!({"reason": "native_mode", "path": path, "why": why, "says": words});
+    Code::Blocked.err(WAIT).details(details)
+}
 fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
     if !path.starts_with(env.home()) || path.starts_with(env.paths().config_dir()) {
         return Err(pending());
+    }
+    if let Some((why, words)) = InTheWay::at(env.home(), path) {
+        let words = match why {
+            // Its agent reads that file, whatever is released to whom.
+            InTheWay::Link => format!("{words}。它读的就是那边的文件，那里有密钥，它就读得到"),
+            InTheWay::HardLink => words,
+        };
+        return Err(unfit(path, why.code(), words));
     }
     let Some(bytes) = identity::read(env.guard(), path, false)? else {
         return Ok(None);
@@ -113,9 +142,18 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
     {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(path)?;
-        if !meta.is_file() || meta.mode() & 0o7111 != 0 || meta.uid() != unsafe { libc::geteuid() }
-        {
+        let shown = path.display();
+        if !meta.is_file() {
             return Err(reason("native_mode"));
+        }
+        if meta.uid() != unsafe { libc::geteuid() } {
+            let words = format!("{shown} 是别的账户的文件。先把它换成你自己的，再放行");
+            return Err(unfit(path, "owner", words));
+        }
+        if meta.mode() & 0o7111 != 0 {
+            let mode = meta.mode() & 0o7777;
+            let words = format!("{shown} 的权限是 {mode:04o}，像程序，不像配置文件。先把权限改成 0600（终端里 chmod 600 {shown}），再放行");
+            return Err(unfit(path, "mode", words));
         }
         Ok(Some(NodeState::file_mode(bytes.to_vec(), meta.mode())))
     }
@@ -123,6 +161,17 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
     {
         let _ = bytes;
         Err(pending())
+    }
+}
+fn instance(host: &Host, target: &ResolvedTarget) -> Instance {
+    Instance {
+        agent: target.agent.clone(),
+        home: target.home.clone(),
+        native_profile: target.native_profile.clone(),
+        version: host.versions.get(&target.id).cloned(),
+        read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     }
 }
 /// (connection, secret ID) of every secret `m` asks for.
@@ -226,6 +275,9 @@ impl Batch {
         let mut result = Self {
             routes: vec![],
             stopped: vec![],
+            asleep: BTreeSet::new(),
+            here: BTreeSet::new(),
+            ahead: vec![],
             effective: effective::Ledger::load(env.paths(), &Writer::new(env.paths()))
                 .map_err(|_| reason("effective_ledger"))?,
             staging,
@@ -263,6 +315,19 @@ impl Batch {
             &approval.public,
             device.backend,
         ))?;
+        let takeover = load_state(env.paths()).map_err(|_| reason("takeover_state"))?;
+        let mut everywhere = BTreeMap::new();
+        for target in expansion.ready().filter_map(|l| l.ready()) {
+            let at = instance(&host, target);
+            let live = &result.effective.ledger;
+            if let Standing::GivenBack | Standing::NotStarted =
+                Standing::of(live, &takeover, &target.id, &at)
+            {
+                result.asleep.insert(target.id.clone());
+            }
+            result.here.insert(target.id.clone());
+            everywhere.insert(target.id.clone(), at);
+        }
         // Each landing says what it wants where. What cannot be judged stops there.
         let mut places: BTreeMap<At, Vec<Taker>> = BTreeMap::new();
         let mut stopped = Vec::new();
@@ -302,7 +367,74 @@ impl Batch {
         let dir = result.staging.dir().to_path_buf();
         let commit = result.head.clone();
         let mut layouts = Layouts::new(&dir, &commit);
+        // Whoever reads the files once every landing is applied.
+        let live = result.effective.ledger.landings.iter();
+        let live = live.map(|(id, l)| (id, &l.instance));
+        let open = |(id, _): &(&String, &Instance)| !result.asleep.contains(*id);
+        let open = everywhere.iter().filter(open);
+        let open = open.map(|(id, at)| (id.clone(), at.clone())).collect();
+        let onlookers = match places.is_empty() {
+            true => vec![],
+            false => {
+                let live = &result.effective.ledger;
+                onlookers::besides(env, &expansion, live, &open, &owned)?
+            }
+        };
+        let agent_of = |id: &String| {
+            let live = result.effective.ledger.landings.get(id);
+            let at = everywhere.get(id).or(live.map(|l| &l.instance))?;
+            Some(at.agent.clone())
+        };
+        let beside = |path: &Path, readers: &BTreeSet<String>| {
+            let agents: BTreeSet<String> = readers.iter().filter_map(agent_of).collect();
+            let agents = agents.iter().map(String::as_str).collect();
+            // Of one agent's profiles that read the same file those that are written come last, and
+            // say so.
+            let all = onlookers.iter().rev();
+            all.filter_map(|o| {
+                let seen = o.meets(path, &agents)?;
+                let state = match o.written {
+                    true => "Continuo 也在写它",
+                    false => "Continuo 现在不写它",
+                };
+                let words = format!("{}（{state}；{}）", agent_name(&o.agent), seen.words());
+                Some(digest_json(&o.told(seen)).map(|id| (id, words)))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()
+        };
+        let everywhere = Readers::new(&host.adapters, live.chain(&everywhere));
         for ((path, pointer), takers) in places {
+            let (asleep, takers): (Vec<_>, Vec<_>) = takers
+                .into_iter()
+                .partition(|t| result.asleep.contains(&t.target.id));
+            let mut groups: BTreeMap<String, Vec<Taker>> = BTreeMap::new();
+            for t in asleep {
+                groups.entry(digest_json(&t.asks)?).or_default().push(t);
+            }
+            for group in groups.into_values() {
+                let ids: Vec<_> = (group.iter())
+                    .map(|t| (t.target.id.clone(), uses(&t.asks.mcp)))
+                    .collect();
+                let server = group[0].asks.mcp.id.clone();
+                let at = (path.clone(), pointer.clone());
+                let others = everywhere.of(&path, None);
+                let beside = beside(&path, &others)?;
+                let open: Vec<&Taker> = takers.iter().filter(|t| t.active).collect();
+                let others = (others, beside);
+                match result.ahead(&local_binding, &mut layouts, at, group, &open, others) {
+                    Ok(route) => result.ahead.push(route),
+                    Err(e) => stopped.extend(ids.into_iter().map(|(target, uses)| Stopped {
+                        target,
+                        server: Some(server.clone()),
+                        uses,
+                        unsettled: false,
+                        error: diagnostic(e.clone()),
+                    })),
+                }
+            }
+            if takers.is_empty() {
+                continue;
+            }
             let owners = owned.get(&path).cloned().unwrap_or_default();
             let others = readers.of(&path, recorded(&owners, &pointer));
             let server = takers[0].asks.mcp.id.clone();
@@ -313,13 +445,16 @@ impl Batch {
                 .collect();
             // One that reads the file and cannot be judged may want something else there.
             let blocked = stopped.iter().find(|s| {
-                everybody.contains(&s.target) && s.server.as_ref().is_none_or(|id| id == &server)
+                everybody.contains(&s.target)
+                    && !result.asleep.contains(&s.target)
+                    && s.server.as_ref().is_none_or(|id| id == &server)
             });
             let wanted: Vec<_> = takers
                 .iter()
                 .map(|t| (t.target.id.clone(), uses(&t.asks.mcp)))
                 .collect();
             let waits = blocked.is_some_and(|s| s.unsettled);
+            let beside = beside(&path, &everybody)?;
             let route = match blocked {
                 Some(s) => Err(about(s.error.clone(), "target", json!(s.target))),
                 None => result.route(
@@ -329,7 +464,7 @@ impl Batch {
                     &mut layouts,
                     (path, pointer),
                     takers,
-                    others,
+                    (others, beside),
                     owners,
                 ),
             };
@@ -386,15 +521,7 @@ impl Batch {
         let AdapterStatus::Available(adapter) = host.adapters.resolve(&resolved.agent) else {
             return Ok(vec![]);
         };
-        let instance = Instance {
-            agent: resolved.agent.clone(),
-            home: resolved.home.clone(),
-            native_profile: resolved.native_profile.clone(),
-            version: host.versions.get(&resolved.id).cloned(),
-            read_only: false,
-            skills_home: None,
-            skills_with: Vec::new(),
-        };
+        let instance = instance(host, &resolved);
         // Where a secret goes depends on the version; one slow answer must not cost a release.
         if host.adapters.silent(&instance) {
             return Err(Code::ProbeFailed
@@ -518,6 +645,8 @@ impl Batch {
         let key = EntryKey::new(&target.id, EntrySlot::Mcp, &m.id);
         let live = &self.effective.ledger;
         let active = match live.landings.get(&target.id) {
+            // What it has on record is from before.
+            Some(_) if self.asleep.contains(&target.id) => false,
             Some(landing) => {
                 live.state(&key) == effective::State::Effective
                     && effective::identity(&landing.instance, &landing.target)?
@@ -555,7 +684,7 @@ impl Batch {
         layouts: &mut Layouts,
         (path, pointer): At,
         takers: Vec<Taker>,
-        mut others: BTreeSet<String>,
+        (mut others, beside): (BTreeSet<String>, BTreeMap<String, String>),
         owners: Vec<Fragment>,
     ) -> Result<Route> {
         let mut bindings = BTreeMap::new();
@@ -568,7 +697,10 @@ impl Batch {
             return Err(about(reason("readers_differ"), "differs", json!(differs)));
         }
         let active = !live.is_empty();
-        let before = native(env, &path).map_err(|_| reason("native_mode"))?;
+        let before = native(env, &path).map_err(|e| match why(&e) {
+            "native_mode" => e,
+            _ => reason("native_mode"),
+        })?;
         // Landings whose live version is another one have no say in what is there.
         let index = takers.iter().position(|t| t.active).unwrap_or(0);
         let Taker { display, asks, .. } = takers.into_iter().nth(index).ok_or_else(pending)?;
@@ -578,28 +710,108 @@ impl Batch {
         let owner = owners.iter().find(|f| f.locator.as_ref() == Some(&pointer));
         others.retain(|id| !bindings.get(id).is_some_and(Option::is_some));
         let known = recorded(&owners, &pointer);
-        let mut intact = owner.and_then(|f| f.sha256.as_ref()) == current.as_ref();
-        let (mut by_hand, mut beside, mut draft) = (Vec::new(), Vec::new(), false);
+        let written = owner.and_then(|f| f.sha256.as_ref());
+        let mut intact = written == current.as_ref();
+        let (mut by_hand, mut elsewhere, mut draft) = (Vec::new(), Vec::new(), false);
         // The person was faster and wrote another value of the secret there, and changed nothing
         // else: a release writes this member anyway.
         if let Some(f) = known.filter(|_| !intact && active) {
             if let Found::Unsure(unsure) = released.found(&path, f, &Ok(before.clone())) {
                 if unsure.again() {
                     intact = true;
-                    (by_hand, beside) = unsure.split();
+                    (by_hand, elsewhere) = unsure.split();
                     draft = unsure.draft();
                 }
             }
         }
-        if !intact
-            || known.is_some_and(|f| {
-                bindings
-                    .iter()
-                    .any(|(id, how)| how.is_some() && !f.readers.contains(id))
+        let why = if !intact {
+            Some(match written {
+                None => "own",
+                Some(_) => "edited",
             })
-        {
-            return Err(reason("native_changed"));
+        } else {
+            let here = |f: &Fragment| {
+                let mut all = bindings.iter().filter(|(_, how)| how.is_some());
+                all.all(|(id, _)| f.readers.contains(id))
+            };
+            known.is_some_and(|f| !here(f)).then_some("not_applied")
+        };
+        if let Some(why) = why {
+            let e = about(reason("native_changed"), "path", json!(path));
+            return Err(about(e, "why", json!(why)));
         }
+        let fingerprint = self.fingerprint(local_binding, &path, &pointer, &asks)?;
+        Ok(Route {
+            server: asks.mcp.id.clone(),
+            takers: bindings,
+            others,
+            beside,
+            path,
+            pointer,
+            asks,
+            display,
+            fingerprint,
+            before,
+            by_hand,
+            draft,
+            elsewhere,
+            owners,
+            current: digest_json(&current)?,
+            ahead: false,
+        })
+    }
+
+    /// The place as it is once the landings of `group`, which all want the same, are applied
+    /// where `open` have it already. Whatever is in the file now: the person sees what becomes
+    /// of that when they apply.
+    fn ahead(
+        &self,
+        local_binding: &str,
+        layouts: &mut Layouts,
+        (path, pointer): At,
+        group: Vec<Taker>,
+        open: &[&Taker],
+        (mut others, beside): (BTreeSet<String>, BTreeMap<String, String>),
+    ) -> Result<Route> {
+        let all: Vec<&Taker> = group.iter().chain(open.iter().copied()).collect();
+        if let Some(differs) = differences(&all)? {
+            return Err(about(reason("readers_differ"), "differs", json!(differs)));
+        }
+        let mut takers = BTreeMap::new();
+        for t in &all {
+            takers.insert(t.target.id.clone(), Some(bound(&t.target, layouts)?));
+        }
+        others.retain(|id| !takers.contains_key(id));
+        let first = group.into_iter().next().ok_or_else(pending)?;
+        let Taker { display, asks, .. } = first;
+        Ok(Route {
+            server: asks.mcp.id.clone(),
+            fingerprint: self.fingerprint(local_binding, &path, &pointer, &asks)?,
+            takers,
+            others,
+            beside,
+            path,
+            pointer,
+            asks,
+            display,
+            before: None,
+            by_hand: vec![],
+            draft: false,
+            elsewhere: vec![],
+            owners: vec![],
+            current: digest_json(&"ahead")?,
+            ahead: true,
+        })
+    }
+
+    /// Everything a release is about: another one of any of it needs a new release.
+    fn fingerprint(
+        &self,
+        local_binding: &str,
+        path: &Path,
+        pointer: &str,
+        asks: &Asks,
+    ) -> Result<String> {
         let keys = asks
             .slots
             .iter()
@@ -632,33 +844,27 @@ impl Batch {
             .map_err(|_| pending())?
             .lines()
             .collect();
-        let fingerprint = digest_json(&(local_binding, &path, &pointer, &asks, keys, touch))?;
-        Ok(Route {
-            server: asks.mcp.id.clone(),
-            takers: bindings,
-            others,
-            path,
-            pointer,
-            asks,
-            display,
-            fingerprint,
-            before,
-            by_hand,
-            draft,
-            beside,
-            owners,
-            current: digest_json(&current)?,
-        })
+        digest_json(&(local_binding, path, pointer, asks, keys, touch))
     }
 
-    /// The connection of `target` that takes secret `id`: `entry`, or the only one there is.
+    /// Where the secrets of `target` go, now or once it is applied.
+    pub fn of(&self, target: &str) -> &[Route] {
+        match self.asleep.contains(target) {
+            true => &self.ahead,
+            false => &self.routes,
+        }
+    }
+
+    /// The connection of `target` that takes secret `id`, among [`Self::of`]: `entry`, or the
+    /// only one there is.
     pub fn find(&self, target: &str, id: &str, entry: Option<&str>) -> Result<usize> {
         let asked = |server: &str| entry.is_none_or(|e| e == server);
         let taken = |r: &Route| {
             let mut slots = r.asks.slots.iter();
             asked(&r.server) && r.takers.contains_key(target) && slots.any(|s| s.id == id)
         };
-        let found = self.routes.iter().position(taken);
+        let routes = self.of(target);
+        let found = routes.iter().position(taken);
         // What cannot be judged now takes it too.
         let mine = |s: &&Stopped| s.target == target;
         let stopped = self.stopped.iter().filter(mine).flat_map(|s| {
@@ -667,15 +873,22 @@ impl Batch {
         });
         let stopped: Vec<_> = stopped.collect();
         let mut servers: BTreeSet<&String> = stopped.iter().map(|(server, _)| *server).collect();
-        servers.extend(self.routes.iter().filter(|r| taken(r)).map(|r| &r.server));
+        servers.extend(routes.iter().filter(|r| taken(r)).map(|r| &r.server));
         if servers.len() > 1 {
             return Err(ambiguous(servers));
         }
         let Some(i) = found else {
-            let why = stopped.first().map(|(_, e)| (*e).clone());
-            return Err(why.unwrap_or_else(|| reason("no_route")));
+            let why = stopped.first();
+            let why = why.map(|(server, e)| about((*e).clone(), "entry", json!(server)));
+            return Err(why.unwrap_or_else(|| {
+                let e = about(reason("no_route"), "entry", json!(entry));
+                match self.here.contains(target) {
+                    true => e,
+                    false => about(e, "why", json!("not_here")),
+                }
+            }));
         };
-        let route = &self.routes[i];
+        let route = &routes[i];
         if route.takers[target].is_none() {
             let key = EntryKey::new(target, EntrySlot::Mcp, &route.server);
             let (code, next) = if self.effective.ledger.held(&key).is_some() {
@@ -712,6 +925,34 @@ impl Batch {
         route: &Route,
         writes: &mut private::Writes,
     ) -> Result<String> {
+        let (after, digest) = self.filled(lock, route, &route.before)?;
+        let installed = digest_json(&digest)?;
+        let mut fragments = route.owners.clone();
+        fragments.retain(|f| f.locator.as_ref() != Some(&route.pointer));
+        fragments.push(Fragment {
+            locator: Some(route.pointer.clone()),
+            sources: route.asks.op.sources.clone(),
+            readers: route.recorded(),
+            sha256: digest,
+            mode: None,
+        });
+        writes.0.changes.push(FileChange {
+            path: route.path.clone(),
+            before: route.before.clone(),
+            after: Some(after),
+            fragments,
+        });
+        Ok(installed)
+    }
+
+    /// `node` with the connection of `route` and the secrets in it, and the digest of that
+    /// member.
+    pub fn filled(
+        &self,
+        lock: &TxLock,
+        route: &Route,
+        node: &Option<NodeState>,
+    ) -> Result<(NodeState, Option<String>)> {
         let mut op = private::Op(route.asks.op.op.clone());
         let FileOp::StructKey { value, .. } = &mut op.0 else {
             return Err(pending());
@@ -742,15 +983,8 @@ impl Batch {
         if !mcp_codec::find_secret_handles(entry).is_empty() {
             return Err(pending());
         }
-        writes.0.changes.push(FileChange {
-            path: op.0.path().to_owned(),
-            before: route.before.clone(),
-            after: transforms::materialize(&op.0, route.before.as_ref())?,
-            fragments: vec![],
-        });
-        let change = writes.0.changes.last_mut().ok_or_else(pending)?;
-        let after = &mut change.after;
-        let Some(NodeState::File { mode, content }) = after else {
+        let mut after = private::Node(transforms::materialize(&op.0, node.as_ref())?);
+        let Some(NodeState::File { mode, content }) = &mut after.0 else {
             return Err(pending());
         };
         *mode = 0o600;
@@ -766,7 +1000,7 @@ impl Batch {
             });
             filtered.map_err(|e| match lost {
                 true => too_common(route),
-                false => in_plain_sight(route, &ledger).unwrap_or(e),
+                false => in_plain_sight(route, node, &ledger).unwrap_or(e),
             })?;
             let prefix = format!("{}/", route.pointer);
             for record in ledger
@@ -782,19 +1016,8 @@ impl Batch {
                 return Err(if lost { too_common(route) } else { pending() });
             }
         }
-        let digest = transforms::fragment_sha256(&op.0, after.as_ref())?;
-        let installed = digest_json(&digest)?;
-        let mut fragments = route.owners.clone();
-        fragments.retain(|f| f.locator.as_ref() != Some(&route.pointer));
-        fragments.push(Fragment {
-            locator: Some(route.pointer.clone()),
-            sources: route.asks.op.sources.clone(),
-            readers: route.recorded(),
-            sha256: digest,
-            mode: None,
-        });
-        change.fragments = fragments;
-        Ok(installed)
+        let digest = transforms::fragment_sha256(&op.0, after.0.as_ref())?;
+        Ok((after.0.take().ok_or_else(pending)?, digest))
     }
 }
 
@@ -823,8 +1046,12 @@ fn too_common(route: &Route) -> crate::Error {
 
 /// The value of a secret stands in the file where nothing says it is one, as the text of
 /// another connection: once released it could not be told from what the person wrote there.
-fn in_plain_sight(route: &Route, ledger: &SecretLedger) -> Option<crate::Error> {
-    let Some(NodeState::File { content, .. }) = &route.before else {
+fn in_plain_sight(
+    route: &Route,
+    node: &Option<NodeState>,
+    ledger: &SecretLedger,
+) -> Option<crate::Error> {
+    let Some(NodeState::File { content, .. }) = node else {
         return None;
     };
     let text = std::str::from_utf8(content).ok()?;

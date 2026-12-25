@@ -1355,6 +1355,23 @@ fn host_derives_effects_from_the_final_diff() {
         .0
         .iter()
         .all(|e| e.path.as_deref() != Some("/h/CLAUDE.md")));
+    // What the person had there is on record for nobody: the one it is taken over for is not
+    // told as one more reader, two are.
+    let wider = |readers: &[&str]| {
+        let (mut had, mut set) = (now.clone(), set.clone());
+        let c = &mut set.changes[3];
+        for f in had.get_mut(&c.path).unwrap() {
+            f.readers.clear();
+        }
+        for f in &mut c.fragments {
+            f.readers = readers.iter().map(|r| r.to_string()).collect();
+        }
+        let path = c.path.to_str().map(str::to_owned);
+        let effects = transforms::derive_effects(&set, &had).0;
+        effects.iter().any(|e| e.path == path)
+    };
+    assert!(!wider(&["work"]));
+    assert!(wider(&["personal", "work"]));
     // Effects are required on the wire: a plan or item without them does not decode.
     let mut wire = serde_json::to_value(plan(
         Path::new("/h"),
