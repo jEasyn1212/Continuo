@@ -8,8 +8,9 @@
 //! * Several landings can read one place (a skill directory, a shared text). It holds one
 //!   thing, so an entry there is accepted for all of them that wait for the same version of
 //!   it, also when none of them has it yet and it joins a text they all read. What else those
-//!   landings wait for goes on waiting. One that wants something else
-//!   there is not taken along, and the plan is refused.
+//!   landings wait for goes on waiting, unless the layout dropped them and their directory is
+//!   not there: nothing is written for them, and with something left they could not be judged.
+//!   One that wants something else there is not taken along, and the plan is refused.
 //!
 //! One change of library code can stop many entries that have nothing to do with each other: a
 //! script the skills with it, and every connection that may load it, in each landing. As far
@@ -44,7 +45,8 @@ pub(super) struct Together<'a> {
     held: &'a [Held],
     /// Landings on both sides of the same files.
     handed: BTreeSet<(&'a str, &'a str)>,
-    /// Landings that change their directory: only accepted whole.
+    /// Landings that change their directory, or that the layout dropped while theirs is not
+    /// there: only accepted whole.
     elsewhere: BTreeSet<&'a str>,
     /// Entries at a place others read too, with those that wait for the same version there.
     shared: BTreeMap<&'a EntryKey, BTreeSet<&'a EntryKey>>,
@@ -149,10 +151,20 @@ impl<'a> Together<'a> {
                 }
             }
         }
+        let gone = held
+            .iter()
+            .filter(|h| layout(h) && h.candidate.is_none())
+            .map(|h| h.key.target.as_str())
+            .filter(|id| !pairs.iter().any(|(_, t)| t.id == *id))
+            .filter(|id| {
+                let landing = ledger.landings.get(*id);
+                landing.is_some_and(|l| host.root_away(&l.instance.home).is_some())
+            });
         let elsewhere = pairs
             .iter()
             .filter(|(i, t)| ledger.landings.get(&t.id).is_some_and(|l| l.moved_to(i)))
             .map(|(_, t)| t.id.as_str())
+            .chain(gone)
             .collect();
         Ok(Self {
             held,

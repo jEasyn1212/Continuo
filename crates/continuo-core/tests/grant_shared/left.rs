@@ -55,7 +55,8 @@ fn listed(desk: &Desk, target: &str) -> bool {
 }
 
 /// `gone` leave the layout while the directory of `file` is not there. It comes back as it was.
-fn stays_behind(file: &str, target: &str, gone: &[&str]) {
+/// `named` is the one of those that had the connection there that the person is told to name.
+fn stays_behind(file: &str, target: &str, named: &str, gone: &[&str]) {
     let desk = Desk::new();
     let path = desk.d.home.join(file);
     let root = path.parent().unwrap().to_owned();
@@ -64,6 +65,12 @@ fn stays_behind(file: &str, target: &str, gone: &[&str]) {
     let whole = desk.text(file);
     fs::rename(&root, &aside).unwrap();
     without(&desk, gone);
+    if named != target {
+        // They share a text, and with only that gone nobody could tell how the rest is.
+        let held = desk.ok("sync.held", json!({}))["held"].clone();
+        let (all, with) = (held.as_array().unwrap(), held[0]["with"].as_array());
+        assert_eq!(with.unwrap().len() + 1, all.len(), "{held:#}");
+    }
     desk.accept_all();
     // Nobody can do anything about it now, and it is said.
     let (state, said) = row(&desk, target, "press");
@@ -80,8 +87,8 @@ fn stays_behind(file: &str, target: &str, gone: &[&str]) {
         at(&whole, PRIVATE),
         "已经没有落点用它".to_owned(),
         "可以直接收回放行".to_owned(),
-        format!("secret.revoke，target 填 {target}，entry 填 press"),
-        format!("对落点 {target} 再写入一次"),
+        format!("secret.revoke，target 填 {named}，entry 填 press"),
+        format!("对落点 {named} 再写入一次"),
     ];
     let way: Vec<&str> = way.iter().map(String::as_str).collect();
     let (state, said) = row(&desk, target, "press");
@@ -123,18 +130,18 @@ fn stays_behind(file: &str, target: &str, gone: &[&str]) {
 
 #[test]
 fn a_value_left_in_json_is_taken_back() {
-    stays_behind(FILES[1], PERSONAL, &[PERSONAL]);
+    stays_behind(FILES[1], PERSONAL, PERSONAL, &[PERSONAL]);
 }
 
 #[test]
 fn a_value_left_in_toml_is_taken_back() {
-    stays_behind(CONFIG, "codex/work", &["codex"]);
+    stays_behind(CONFIG, "codex/work", "codex", &["codex"]);
 }
 
 #[test]
 fn a_value_left_in_yaml_is_taken_back() {
     let both = ["hermes-work", "hermes-personal"];
-    stays_behind(FILES[3], both[0], &both);
+    stays_behind(FILES[3], both[0], both[0], &both);
 }
 
 /// `claude-code-personal` goes to another directory while its old one, with a value in it, is
@@ -253,12 +260,24 @@ fn a_write_that_dies_at_the_directory_before_is_no_edit() {
     }));
     assert!(died.is_err());
     assert!(!desk.text(FILES[1]).contains(PRIVATE));
-    let said = left(&desk)[PERSONAL].clone();
+    let e = desk.call("local.status", json!({})).unwrap_err();
+    assert_eq!(e.code, "journal_pending", "{e}");
+    let said = format!("{} {}", e.message, e.details.unwrap());
     says(&said, &["中途停了", "运行一次同步"]);
     assert!(!said.contains("手改") && !said.contains("手工"), "{said}");
     says(&row(&desk, PERSONAL, "press").1, &["中途停了"]);
     desk.d.timed().unwrap();
-    assert!(!left(&desk)[PERSONAL].contains("中途停了"));
+    // The value is back with that, nobody forgot about it, and it can be taken back again.
+    assert!(desk.text(FILES[1]).contains(PRIVATE));
+    let said = left(&desk)[PERSONAL].clone();
+    assert!(!said.contains("中途停了"), "{said}");
+    says(
+        &said,
+        &["「press」", "已经没有落点用它", "可以直接收回放行"],
+    );
+    revoke(&desk, PERSONAL).0.unwrap();
+    assert!(!desk.text(FILES[1]).contains(PRIVATE));
+    assert!(!left(&desk)[PERSONAL].contains("密钥"));
 }
 
 /// Another landing comes to use the directory while the value is there: it is told to those who
