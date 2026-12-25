@@ -258,7 +258,12 @@ const ELSEWHERE: [(&str, &[&str]); 4] = [
     ),
     (
         "writes credentials, never entries (`v2_c3`, `grant_shared`)",
-        &["secret.grant", "secret.revoke", "secret.forget"],
+        &[
+            "secret.grant",
+            "secret.grant_again",
+            "secret.revoke",
+            "secret.forget",
+        ],
     ),
     (
         "writes no agent's files",
