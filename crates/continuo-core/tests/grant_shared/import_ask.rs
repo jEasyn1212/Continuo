@@ -1,0 +1,774 @@
+use super::{taken_back::solo, *};
+use continuo_core::v2::git::control::Git;
+
+const SECRET_HDR: &str = "fictional-unrecognized-hdr-99887766";
+const SECRET_ENV: &str = "fictional-unrecognized-env-88776655";
+const SECRET_URL: &str = "fictional-unrecognized-url-77665544";
+
+fn git_all_objects(repo: &Path) -> Vec<u8> {
+    Git::default()
+        .run(repo, &["cat-file", "--batch-all-objects", "--batch"], None)
+        .unwrap()
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn assert_absent_in_tree(root: &Path, needle: &[u8], label: &str) {
+    if !root.exists() {
+        return;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let bytes = fs::read(&path).unwrap();
+                assert!(
+                    !contains_bytes(&bytes, needle),
+                    "{label}: leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+fn find_item<'a>(found: &'a Value, id: &str) -> &'a Value {
+    found["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("missing item {id} in {found:#}"))
+}
+
+/// Repro case converted into assertions, covering all four vectors:
+/// HTTP headers (`X-Other`), env vars (`CUSTOM_VAR`), URL query params (`?x=`), and CLI args
+/// (`--api-key`, `--other=...`, `--flag val`, positional).
+/// Preview lists names without values and warns "会明文进库"; missing choices refuse to write.
+#[test]
+fn unrecognized_header_env_url_and_args_require_choice_and_never_leak_values() {
+    let desk = solo();
+    let path = desk.d.home.join(CONFIG);
+    let positional = "fictional-positional-value-445566";
+    let own = format!(
+        "{}\n\
+         [mcp_servers.kept-hdr]\n\
+         url = \"https://kept.paper.invalid/mcp\"\n\
+         [mcp_servers.kept-hdr.http_headers]\n\
+         X-Other = \"{PRIVATE}\"\n\n\
+         [mcp_servers.kept-env]\n\
+         command = \"fold-mcp\"\n\
+         args = [\"--even\"]\n\
+         [mcp_servers.kept-env.env]\n\
+         CUSTOM_VAR = \"{PRIVATE}\"\n\n\
+         [mcp_servers.kept-url]\n\
+         url = \"https://kept.paper.invalid/mcp?x={PRIVATE}\"\n\n\
+         [mcp_servers.kept-args-secret]\n\
+         command = \"fold-mcp\"\n\
+         args = [\"--api-key\", \"{PRIVATE}\"]\n\n\
+         [mcp_servers.kept-args]\n\
+         command = \"fold-mcp\"\n\
+         args = [\"--other={PRIVATE}\", \"--flag\", \"{PRIVATE}\", \"{positional}\"]\n",
+        desk.text(CONFIG)
+    );
+    fs::write(&path, &own).unwrap();
+
+    let params = json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] });
+    let found = desk.ok("import.batch_preview", params.clone());
+    let serialized = serde_json::to_string(&found).unwrap();
+    assert!(!serialized.contains(PRIVATE), "{serialized}");
+    assert!(!serialized.contains(positional), "{serialized}");
+
+    let hdr = find_item(&found, "kept-hdr");
+    assert_eq!(hdr["secrets"].as_array().unwrap().len(), 1);
+    assert_eq!(hdr["secrets"][0]["field"], "/http_headers/X-Other");
+    assert_eq!(hdr["secrets"][0]["uncertain"], true);
+    assert!(hdr["secrets"][0]["notice"]
+        .as_str()
+        .unwrap()
+        .contains("会明文进库"));
+    assert!(hdr["secrets"][0]["options"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("plain")));
+
+    let env = find_item(&found, "kept-env");
+    assert_eq!(env["secrets"].as_array().unwrap().len(), 1);
+    assert_eq!(env["secrets"][0]["field"], "/env/CUSTOM_VAR");
+    assert_eq!(env["secrets"][0]["uncertain"], true);
+    assert!(env["secrets"][0]["notice"]
+        .as_str()
+        .unwrap()
+        .contains("会明文进库"));
+
+    let url = find_item(&found, "kept-url");
+    assert_eq!(url["secrets"].as_array().unwrap().len(), 1);
+    assert_eq!(url["secrets"][0]["field"], "/url?x");
+    assert_eq!(url["secrets"][0]["uncertain"], true);
+    assert!(url["secrets"][0]["notice"]
+        .as_str()
+        .unwrap()
+        .contains("会明文进库"));
+
+    // A detected secret in CLI args (--api-key) is blocked outright because format_v1 forbids
+    // `${secret:...}` in argv and never allows silent plaintext leak.
+    let args_secret = find_item(&found, "kept-args-secret");
+    assert_eq!(args_secret["selectable"], false, "{args_secret:#}");
+    let secret_arg_fields = args_secret["secrets"].as_array().unwrap();
+    assert_eq!(secret_arg_fields.len(), 1, "{secret_arg_fields:#?}");
+    assert_eq!(secret_arg_fields[0]["field"], "/args/1 (api-key)");
+    assert!(secret_arg_fields[0].get("uncertain").is_none());
+    assert_eq!(secret_arg_fields[0]["options"], json!([]));
+
+    // Unrecognized CLI args are listed with name + "会明文进库" + env guidance, and allow only
+    // explicit `plain` confirmation (never silent import, never `${secret:...}` in args).
+    let args = find_item(&found, "kept-args");
+    assert_eq!(args["selectable"], true, "{args:#}");
+    let arg_fields = args["secrets"].as_array().unwrap();
+    assert_eq!(arg_fields.len(), 3, "{arg_fields:#?}");
+    assert_eq!(arg_fields[0]["field"], "/args/0 (other)");
+    assert_eq!(arg_fields[0]["uncertain"], true);
+    assert_eq!(arg_fields[0]["options"], json!(["plain"]));
+    assert!(arg_fields[0]["notice"]
+        .as_str()
+        .unwrap()
+        .contains("会明文进库"));
+    assert_eq!(arg_fields[1]["field"], "/args/2 (flag)");
+    assert_eq!(arg_fields[1]["uncertain"], true);
+    assert_eq!(arg_fields[2]["field"], "/args/3");
+    assert_eq!(arg_fields[2]["uncertain"], true);
+
+    // Without choices, preview refuses and nothing enters the library or remote.
+    let head_before = desk.ok("sync.status", json!({}))["head"].clone();
+    for id in ["kept-hdr", "kept-env", "kept-url", "kept-args"] {
+        let row = find_item(&found, id);
+        let mut p = params.clone();
+        p["choices"] = json!({
+            row["key"].as_str().unwrap(): {
+                "id": id,
+                "set": "solo",
+                "encrypt": false,
+                "secrets": {}
+            }
+        });
+        let err = desk.call("import.batch_preview", p).unwrap_err();
+        assert_eq!(err.code, "invalid_params", "{id}: {err}");
+        assert!(err.message.contains("不会写入知识库"), "{id}: {err}");
+        assert!(!err.message.contains(PRIVATE), "{id}: {err}");
+        assert!(!desk.d.root().join(format!("mcp/{id}.toml")).exists());
+    }
+    // Choosing kept-args-secret (selectable == false) is refused even with plain or encrypt_all.
+    for choice in [
+        json!({ "id": "kept-args-secret", "set": "solo", "encrypt": false, "encrypt_all_secrets": true, "secrets": {} }),
+        json!({
+            "id": "kept-args-secret",
+            "set": "solo",
+            "encrypt": false,
+            "secrets": { secret_arg_fields[0]["key"].as_str().unwrap(): "plain" }
+        }),
+    ] {
+        let mut p = params.clone();
+        p["choices"] = json!({ args_secret["key"].as_str().unwrap(): choice });
+        let err = desk.call("import.batch_preview", p).unwrap_err();
+        assert_eq!(err.code, "invalid_params", "{err}");
+    }
+    // encrypt_all_secrets on kept-args is cleanly blocked (never silently writes plain or breaks format_v1).
+    let mut enc_args = params.clone();
+    enc_args["choices"] = json!({
+        args["key"].as_str().unwrap(): {
+            "id": "kept-args",
+            "set": "solo",
+            "encrypt": false,
+            "encrypt_all_secrets": true,
+            "secrets": {}
+        }
+    });
+    let err = desk.call("import.batch_preview", enc_args).unwrap_err();
+    assert_eq!(err.code, "blocked", "{err}");
+    assert!(err.message.contains("args"), "{err}");
+    assert_eq!(desk.ok("sync.status", json!({}))["head"], head_before);
+}
+
+/// `encrypt_all_secrets: true` encrypts every secret and unrecognized field at once.
+/// Zero occurrences of the encrypted value appear in Git objects (staging & remote), active
+/// worktree, backups/state, preview JSON, confirmation prompts, or RPC outputs.
+#[test]
+fn encrypt_all_secrets_leaves_zero_plaintext_in_repo_backups_preview_and_prompts() {
+    let desk = solo();
+    let path = desk.d.home.join(CONFIG);
+    let own = format!(
+        "{}\n\
+         [mcp_servers.kept-hdr]\n\
+         url = \"https://kept.paper.invalid/mcp\"\n\
+         [mcp_servers.kept-hdr.http_headers]\n\
+         X-Other = \"{SECRET_HDR}\"\n\n\
+         [mcp_servers.kept-env]\n\
+         command = \"fold-mcp\"\n\
+         args = [\"--even\"]\n\
+         [mcp_servers.kept-env.env]\n\
+         CUSTOM_VAR = \"{SECRET_ENV}\"\n\n\
+         [mcp_servers.kept-url]\n\
+         url = \"https://kept.paper.invalid/mcp?x={SECRET_URL}\"\n",
+        desk.text(CONFIG)
+    );
+    fs::write(&path, &own).unwrap();
+
+    let all_secrets = [SECRET_HDR, SECRET_ENV, SECRET_URL];
+    let mut params = json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] });
+    let found = desk.ok("import.batch_preview", params.clone());
+    for s in all_secrets {
+        assert!(!serde_json::to_string(&found).unwrap().contains(s));
+    }
+
+    let mut choices = json!({});
+    for id in ["kept-hdr", "kept-env", "kept-url"] {
+        let row = find_item(&found, id);
+        choices[row["key"].as_str().unwrap()] = json!({
+            "id": id,
+            "set": "solo",
+            "encrypt": false,
+            "encrypt_all_secrets": true,
+            "secrets": {}
+        });
+    }
+    params["choices"] = choices;
+    let preview = desk.ok("import.batch_preview", params.clone());
+    for s in all_secrets {
+        assert!(!serde_json::to_string(&preview).unwrap().contains(s));
+    }
+
+    params["preview"] = preview["digest"].clone();
+    desk.asked();
+    let done = desk.ok("import.batch_commit", params);
+    assert_eq!(done["published"], true, "{done}");
+    for s in all_secrets {
+        assert!(!serde_json::to_string(&done).unwrap().contains(s));
+    }
+
+    let asked = desk.asked();
+    assert_eq!(asked.len(), 1);
+    let summary = asked[0].summary.join("\n");
+    for s in all_secrets {
+        assert!(!format!("{asked:?}").contains(s), "{asked:?}");
+    }
+    for expected in [
+        "kept-hdr",
+        "/http_headers/X-Other",
+        "kept-env",
+        "/env/CUSTOM_VAR",
+        "kept-url",
+        "/url?x",
+        "不加密会明文进库",
+        "已选加密",
+    ] {
+        assert!(summary.contains(expected), "missing {expected} in {summary}");
+    }
+
+    // Active worktree entries contain handles, never raw values.
+    for id in ["kept-hdr", "kept-env", "kept-url"] {
+        let entry = fs::read_to_string(desk.d.root().join(format!("mcp/{id}.toml"))).unwrap();
+        for s in all_secrets {
+            assert!(!entry.contains(s), "{id}: {entry}");
+        }
+        assert!(entry.contains("${secret:import-"), "{id}: {entry}");
+    }
+
+    // Zero occurrences across ALL Git objects (staging & remote), active worktree, and local
+    // Continuo config/state/backups/journals/logs.
+    let paths = desk.d.svc.env().paths();
+    let staging_objs = git_all_objects(&paths.staging());
+    let remote_objs = git_all_objects(&desk.d.remote());
+    for s in all_secrets {
+        let needle = s.as_bytes();
+        assert!(
+            !contains_bytes(&staging_objs, needle),
+            "leaked {s} in staging git objects"
+        );
+        assert!(
+            !contains_bytes(&remote_objs, needle),
+            "leaked {s} in remote git objects"
+        );
+        assert_absent_in_tree(&desk.d.root(), needle, "active worktree");
+        assert_absent_in_tree(paths.config_dir(), needle, "local config, state & backups");
+    }
+
+    // Re-importing the exact same native file recognizes all 3 as existing and does not re-ask.
+    let again = desk.ok(
+        "import.batch_preview",
+        json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] }),
+    );
+    for id in ["kept-hdr", "kept-env", "kept-url"] {
+        assert!(
+            !again["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == id),
+            "{id} re-asked after encrypted import: {again:#}"
+        );
+        let held = again["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from existing: {again:#}"));
+        assert_eq!(held["compared"], "except_secrets", "{held:#}");
+    }
+
+    // Encrypted unrecognized header, env, and URL query params are published and can be released
+    // cleanly via `secret.grant`.
+    desk.d.timed().unwrap();
+    let list = desk.ok("secret.list", json!({}));
+    fs::write(
+        &path,
+        desk.text(CONFIG)
+            .split("[mcp_servers.kept-hdr]")
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    desk.accept_all();
+    desk.ok("local.apply", json!({ "target": "codex/work" }));
+    for (id, expected_fragment) in [
+        ("kept-hdr", format!("X-Other = \"{SECRET_HDR}\"")),
+        ("kept-env", format!("CUSTOM_VAR = \"{SECRET_ENV}\"")),
+        ("kept-url", format!("?x={SECRET_URL}")),
+    ] {
+        let secret_id = list["uses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["entry"] == id && u["target"] == "codex/work")
+            .unwrap_or_else(|| panic!("no secret use for {id}: {list:#}"))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            list["published"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(secret_id)),
+            "{id} secret not published"
+        );
+        let granted = desk.ok(
+            "secret.grant",
+            json!({ "target": "codex/work", "id": secret_id }),
+        );
+        assert_eq!(granted["status"], "已放行", "{id}: {granted}");
+        assert!(
+            desk.text(CONFIG).contains(&expected_fragment),
+            "{id} missing {expected_fragment} in {}",
+            desk.text(CONFIG)
+        );
+    }
+}
+
+/// Choosing `"plain"` explicitly confirms with "会明文进库" (still hiding values), stores the
+/// plain values, and a second import of the exact same content does NOT re-ask.
+#[test]
+fn plain_choice_confirms_and_second_import_does_not_reask() {
+    let desk = solo();
+    let path = desk.d.home.join(CONFIG);
+    let hdr_val = "fictional-plain-hdr-1122";
+    let env_val = "fictional-plain-env-3344";
+    let url_val = "fictional-plain-url-5566";
+    let arg_val = "fictional-plain-arg-7788";
+    let own = format!(
+        "{}\n\
+         [mcp_servers.kept-hdr]\n\
+         url = \"https://kept.paper.invalid/mcp\"\n\
+         [mcp_servers.kept-hdr.http_headers]\n\
+         X-Other = \"{hdr_val}\"\n\n\
+         [mcp_servers.kept-env]\n\
+         command = \"fold-mcp\"\n\
+         args = [\"--even\"]\n\
+         [mcp_servers.kept-env.env]\n\
+         CUSTOM_VAR = \"{env_val}\"\n\n\
+         [mcp_servers.kept-url]\n\
+         url = \"https://kept.paper.invalid/mcp?x={url_val}\"\n\n\
+         [mcp_servers.kept-args]\n\
+         command = \"fold-mcp\"\n\
+         args = [\"--other={arg_val}\"]\n",
+        desk.text(CONFIG)
+    );
+    fs::write(&path, &own).unwrap();
+
+    let mut params = json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] });
+    let found = desk.ok("import.batch_preview", params.clone());
+    let mut choices = json!({});
+    for id in ["kept-hdr", "kept-env", "kept-url", "kept-args"] {
+        let row = find_item(&found, id);
+        let mut secrets = json!({});
+        for f in row["secrets"].as_array().unwrap() {
+            assert_eq!(f["uncertain"], true);
+            secrets[f["key"].as_str().unwrap()] = json!("plain");
+        }
+        choices[row["key"].as_str().unwrap()] = json!({
+            "id": id,
+            "set": "solo",
+            "encrypt": false,
+            "secrets": secrets
+        });
+    }
+    params["choices"] = choices;
+    let preview = desk.ok("import.batch_preview", params.clone());
+    let preview_str = serde_json::to_string(&preview).unwrap();
+    for val in [hdr_val, env_val, url_val, arg_val] {
+        assert!(!preview_str.contains(val), "leaked {val} into preview");
+    }
+
+    params["preview"] = preview["digest"].clone();
+    desk.asked();
+    let done = desk.ok("import.batch_commit", params);
+    assert_eq!(done["published"], true, "{done}");
+
+    let asked = desk.asked();
+    assert_eq!(asked.len(), 1);
+    let summary = asked[0].summary.join("\n");
+    for val in [hdr_val, env_val, url_val, arg_val] {
+        assert!(!summary.contains(val), "leaked {val} into confirmation");
+    }
+    for expected in [
+        "kept-hdr",
+        "/http_headers/X-Other",
+        "kept-env",
+        "/env/CUSTOM_VAR",
+        "kept-url",
+        "/url?x",
+        "kept-args",
+        "/args/0 (other)",
+        "已选照旧明文，会明文进库",
+    ] {
+        assert!(summary.contains(expected), "missing {expected} in {summary}");
+    }
+
+    assert!(fs::read_to_string(desk.d.root().join("mcp/kept-hdr.toml"))
+        .unwrap()
+        .contains(hdr_val));
+    assert!(fs::read_to_string(desk.d.root().join("mcp/kept-env.toml"))
+        .unwrap()
+        .contains(env_val));
+    assert!(fs::read_to_string(desk.d.root().join("mcp/kept-url.toml"))
+        .unwrap()
+        .contains(url_val));
+    assert!(fs::read_to_string(desk.d.root().join("mcp/kept-args.toml"))
+        .unwrap()
+        .contains(arg_val));
+
+    // Second import of identical native content: none re-asked, all in `existing` as `same`.
+    let again = desk.ok(
+        "import.batch_preview",
+        json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] }),
+    );
+    for id in ["kept-hdr", "kept-env", "kept-url", "kept-args"] {
+        assert!(
+            !again["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == id),
+            "{id} re-asked on second import: {again:#}"
+        );
+        let held = again["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from existing: {again:#}"));
+        assert_eq!(held["compared"], "same", "{held:#}");
+    }
+
+    // Editing one plain header value in native config makes only that connection reappear.
+    fs::write(&path, own.replace(hdr_val, "fictional-plain-hdr-edited")).unwrap();
+    let changed = desk.ok(
+        "import.batch_preview",
+        json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] }),
+    );
+    assert!(changed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == "kept-hdr"));
+    for id in ["kept-env", "kept-url", "kept-args"] {
+        assert!(changed["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == id));
+    }
+}
+
+/// Mixing encrypted and plain on the same connection works, blocks reusing an encrypted value
+/// in plain text on the same connection, and does not re-ask on second import.
+#[test]
+fn mixed_encrypted_and_plain_fields_work_and_do_not_reask() {
+    let desk = solo();
+    let path = desk.d.home.join(CONFIG);
+    let enc_val = "fictional-mix-encrypted-11223344";
+    let plain_val = "fictional-mix-plain-55667788";
+    let own = format!(
+        "{}\n\
+         [mcp_servers.mixed]\n\
+         url = \"https://mixed.paper.invalid/mcp?x={enc_val}&y={plain_val}\"\n\
+         [mcp_servers.mixed.http_headers]\n\
+         Authorization = \"Bearer {PRIVATE}\"\n\
+         X-Enc = \"{enc_val}\"\n\
+         X-Plain = \"{plain_val}\"\n",
+        desk.text(CONFIG)
+    );
+    fs::write(&path, &own).unwrap();
+
+    let mut params = json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] });
+    let found = desk.ok("import.batch_preview", params.clone());
+    let row = find_item(&found, "mixed");
+    let fields = row["secrets"].as_array().unwrap();
+    assert_eq!(fields.len(), 5, "{fields:#?}");
+    let key_of = |name: &str| {
+        fields
+            .iter()
+            .find(|f| f["field"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in {fields:#?}"))["key"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Contradictory choice: encrypting X-Enc while keeping ?x (same value!) plain is blocked.
+    let mut conflict = params.clone();
+    conflict["choices"] = json!({
+        row["key"].as_str().unwrap(): {
+            "id": "mixed",
+            "set": "solo",
+            "encrypt": false,
+            "secrets": {
+                key_of("/http_headers/Authorization"): "encrypted",
+                key_of("/http_headers/X-Enc"): "encrypted",
+                key_of("/http_headers/X-Plain"): "plain",
+                key_of("/url?x"): "plain",
+                key_of("/url?y"): "plain",
+            }
+        }
+    });
+    let err = desk.call("import.batch_preview", conflict).unwrap_err();
+    assert_eq!(err.code, "blocked", "{err}");
+
+    // Consistent mix: Authorization, X-Enc, ?x encrypted; X-Plain, ?y plain.
+    params["choices"] = json!({
+        row["key"].as_str().unwrap(): {
+            "id": "mixed",
+            "set": "solo",
+            "encrypt": false,
+            "secrets": {
+                key_of("/http_headers/Authorization"): "encrypted",
+                key_of("/http_headers/X-Enc"): "encrypted",
+                key_of("/http_headers/X-Plain"): "plain",
+                key_of("/url?x"): "encrypted",
+                key_of("/url?y"): "plain",
+            }
+        }
+    });
+    let preview = desk.ok("import.batch_preview", params.clone());
+    params["preview"] = preview["digest"].clone();
+    let done = desk.ok("import.batch_commit", params);
+    assert_eq!(done["published"], true, "{done}");
+
+    let entry = fs::read_to_string(desk.d.root().join("mcp/mixed.toml")).unwrap();
+    assert!(entry.contains(plain_val), "{entry}");
+    assert!(!entry.contains(enc_val), "{entry}");
+    assert!(!entry.contains(PRIVATE), "{entry}");
+
+    let paths = desk.d.svc.env().paths();
+    assert!(!contains_bytes(
+        &git_all_objects(&paths.staging()),
+        enc_val.as_bytes()
+    ));
+    assert!(!contains_bytes(
+        &git_all_objects(&desk.d.remote()),
+        enc_val.as_bytes()
+    ));
+    assert_absent_in_tree(paths.config_dir(), enc_val.as_bytes(), "local config & state");
+
+    // Second import does not re-ask.
+    let again = desk.ok(
+        "import.batch_preview",
+        json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] }),
+    );
+    assert!(!again["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == "mixed"));
+    assert!(again["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "mixed" && e["compared"] == "except_secrets"));
+}
+
+/// Connections already stored in the library with plain custom headers/env/query/args are
+/// rendered and applied normally without error or re-asking.
+#[test]
+fn existing_library_connection_with_plain_fields_is_unaffected() {
+    let desk = solo();
+    let conn = "\
+transport = \"http\"\n\
+url = \"https://already.paper.invalid/mcp?x=kept-plain\"\n\
+\n\
+[headers]\n\
+X-Custom = \"already-in-library\"\n";
+    desk.d.reviewed("mcp/already.toml", conn);
+    desk.d
+        .reviewed("sets/solo.toml", "title = \"Solo\"\nmcp = [\"press\", \"already\"]\n");
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    let applied = desk.ok("local.apply", json!({ "target": "codex/work" }));
+    assert!(applied["writes"].as_u64().unwrap_or(0) >= 1, "{applied}");
+    let config = desk.text(CONFIG);
+    assert!(config.contains("X-Custom = \"already-in-library\""), "{config}");
+    assert!(config.contains("?x=kept-plain"), "{config}");
+    desk.settled(&CODEX);
+
+    // Second import preview sees nothing new to ask about `already`.
+    let again = desk.ok(
+        "import.batch_preview",
+        json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] }),
+    );
+    assert!(!again["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == "already"));
+}
+
+/// Short hardcoded allowlist items are not asked; known secret patterns inside allowlisted names
+/// are still caught as mandatory secrets.
+#[test]
+fn harmless_allowlist_is_not_asked_but_suspect_values_are_still_caught() {
+    let desk = solo();
+    let path = desk.d.home.join(CONFIG);
+    let fake_gh = "ghp_0123456789abcdef0123456789abcdef0123";
+    let own = format!(
+        "{}\n\
+         [mcp_servers.harmless-http]\n\
+         url = \"https://safe.paper.invalid/mcp?format=json&lang=zh&locale=zh_CN&version=2\"\n\
+         [mcp_servers.harmless-http.http_headers]\n\
+         Accept = \"application/json\"\n\
+         Accept-Encoding = \"gzip\"\n\
+         Accept-Language = \"zh-CN\"\n\
+         Content-Type = \"application/json\"\n\
+         User-Agent = \"paper-client/1.0\"\n\n\
+         [mcp_servers.harmless-cli]\n\
+         command = \"fold-mcp\"\n\
+         args = [\"-y\", \"demo-mcp\", \"--mode\", \"readonly\", \"--port=3000\", \"--even\"]\n\
+         [mcp_servers.harmless-cli.env]\n\
+         LANG = \"en_US.UTF-8\"\n\
+         LC_ALL = \"en_US.UTF-8\"\n\
+         LOG_LEVEL = \"info\"\n\
+         NO_COLOR = \"1\"\n\
+         NODE_ENV = \"production\"\n\
+         RUST_LOG = \"warn\"\n\
+         TZ = \"UTC\"\n\n\
+         [mcp_servers.disguised]\n\
+         url = \"https://safe.paper.invalid/mcp?format={fake_gh}\"\n\
+         [mcp_servers.disguised.http_headers]\n\
+         User-Agent = \"{fake_gh}\"\n",
+        desk.text(CONFIG)
+    );
+    fs::write(&path, &own).unwrap();
+
+    let mut params = json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] });
+    let found = desk.ok("import.batch_preview", params.clone());
+    assert!(!serde_json::to_string(&found).unwrap().contains(fake_gh));
+
+    let http = find_item(&found, "harmless-http");
+    assert_eq!(http["secrets"], json!([]), "{http:#}");
+    let cli = find_item(&found, "harmless-cli");
+    assert_eq!(cli["secrets"], json!([]), "{cli:#}");
+
+    let disguised = find_item(&found, "disguised");
+    let d_fields = disguised["secrets"].as_array().unwrap();
+    assert_eq!(d_fields.len(), 2, "{d_fields:#?}");
+    for f in d_fields {
+        assert!(f.get("uncertain").is_none(), "{f:#}");
+        assert!(!f["options"].as_array().unwrap().contains(&json!("plain")));
+    }
+
+    // Both harmless connections import cleanly with empty `secrets`.
+    params["choices"] = json!({
+        http["key"].as_str().unwrap(): {
+            "id": "harmless-http", "set": "solo", "encrypt": false, "secrets": {}
+        },
+        cli["key"].as_str().unwrap(): {
+            "id": "harmless-cli", "set": "solo", "encrypt": false, "secrets": {}
+        },
+    });
+    let preview = desk.ok("import.batch_preview", params.clone());
+    params["preview"] = preview["digest"].clone();
+    let done = desk.ok("import.batch_commit", params);
+    assert_eq!(done["published"], true, "{done}");
+}
+
+/// MCP, Web, background, and non-interactive CLI callers can never choose or commit on behalf
+/// of the user; every attempt returns `needs_local_confirmation` and writes nothing.
+#[test]
+fn non_interactive_callers_only_get_needs_local_confirmation() {
+    let desk = solo();
+    let path = desk.d.home.join(CONFIG);
+    let own = format!(
+        "{}\n\
+         [mcp_servers.kept-hdr]\n\
+         url = \"https://kept.paper.invalid/mcp\"\n\
+         [mcp_servers.kept-hdr.http_headers]\n\
+         X-Other = \"{PRIVATE}\"\n",
+        desk.text(CONFIG)
+    );
+    fs::write(&path, &own).unwrap();
+
+    let base = json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] });
+    let found = desk.ok("import.batch_preview", base.clone());
+    let row = find_item(&found, "kept-hdr");
+    let key = row["key"].as_str().unwrap();
+    let secret_key = row["secrets"][0]["key"].as_str().unwrap();
+
+    let head_before = desk.ok("sync.status", json!({}))["head"].clone();
+    for choice in [
+        json!({ "id": "kept-hdr", "set": "solo", "encrypt": false, "secrets": { secret_key: "plain" } }),
+        json!({ "id": "kept-hdr", "set": "solo", "encrypt": false, "secrets": { secret_key: "encrypted" } }),
+        json!({ "id": "kept-hdr", "set": "solo", "encrypt": false, "encrypt_all_secrets": true, "secrets": {} }),
+    ] {
+        let mut params = base.clone();
+        params["choices"] = json!({ key: choice });
+        let preview = desk.ok("import.batch_preview", params.clone());
+        params["preview"] = preview["digest"].clone();
+
+        for (label, caller) in [
+            ("mcp", Caller::mcp(Policy::FULL)),
+            ("web", Caller::web(Policy::FULL)),
+            ("background", Caller::background(Policy::FULL)),
+            ("cli_batch", Caller::cli_batch(Policy::FULL)),
+        ] {
+            let err = desk
+                .d
+                .svc
+                .call(&caller, "import.batch_commit", params.clone())
+                .unwrap_err();
+            assert_eq!(
+                err.code, "needs_local_confirmation",
+                "caller {label}: {err}"
+            );
+        }
+    }
+    assert!(!desk.d.root().join("mcp/kept-hdr.toml").exists());
+    assert_eq!(desk.ok("sync.status", json!({}))["head"], head_before);
+}

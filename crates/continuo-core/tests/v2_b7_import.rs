@@ -371,11 +371,34 @@ fn credential_routes_are_explicit_private_and_bound_to_the_source() {
     let all = b.preview(&Selection::new()).unwrap();
     let row = &all.items[0];
     assert_eq!(row.encryption_prompt, Some(encrypt::preview(true)));
-    assert_eq!(row.secrets.len(), 1);
-    let field = &row.secrets[0];
+    assert_eq!(row.secrets.len(), 2);
+    let field = row.secrets.iter().find(|f| !f.uncertain).unwrap();
+    let site = row.secrets.iter().find(|f| f.uncertain).unwrap();
+    assert_eq!(site.field, "/headers/X-Site");
+    assert!(site.options.contains(&Destination::Plain));
+    assert!(!field.options.contains(&Destination::Plain));
     let mut choices = choose(row, "tour", "work");
     assert!(b.preview(&choices).is_err());
-    for route in field.options {
+    // Choosing only Authorization leaves X-Site undecided and must still be refused.
+    choices
+        .get_mut(&row.key)
+        .unwrap()
+        .secrets
+        .insert(field.key.clone(), Destination::Encrypted);
+    assert!(b.preview(&choices).is_err());
+    // Recognized secret cannot choose Plain.
+    choices
+        .get_mut(&row.key)
+        .unwrap()
+        .secrets
+        .insert(site.key.clone(), Destination::Plain);
+    choices
+        .get_mut(&row.key)
+        .unwrap()
+        .secrets
+        .insert(field.key.clone(), Destination::Plain);
+    assert!(b.preview(&choices).is_err());
+    for &route in &field.options {
         choices
             .get_mut(&row.key)
             .unwrap()
@@ -395,6 +418,7 @@ fn credential_routes_are_explicit_private_and_bound_to_the_source() {
                     .unwrap();
                 let text = std::str::from_utf8(&file.after.as_ref().unwrap().content).unwrap();
                 assert!(!text.contains(&credential) && !text.contains("hidden-account"));
+                assert!(text.contains("hidden-value"));
                 if route == Destination::Discard {
                     assert!(private.is_empty() && !text.contains("Authorization"));
                 } else {
@@ -686,12 +710,21 @@ fn stdio_and_http_servers_from_three_agents_hide_values_and_preserve_native_file
     let mut choices = Selection::new();
     for r in &all.items {
         assert!(matches!(r.column, Column::Attention { .. }));
+        assert!(!r.secrets.is_empty() && r.secrets.iter().all(|f| f.uncertain));
         let id = if r.sources.len() == 2 {
             "gallery-cli"
         } else {
             "gallery-http"
         };
-        choices.extend(choose(r, id, "common"));
+        let mut choice = choose(r, id, "common");
+        for f in &r.secrets {
+            choice
+                .get_mut(&r.key)
+                .unwrap()
+                .secrets
+                .insert(f.key.clone(), Destination::Plain);
+        }
+        choices.extend(choice);
     }
     let p = b.preview(&choices).unwrap();
     assert!(m.commit(&b, &choices, &p).published);

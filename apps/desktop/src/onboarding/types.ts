@@ -1,7 +1,7 @@
 // Answers of the service, as far as the wizards read them (docs/m1-interfaces.md §12).
 import type { Effect, FileSummary } from "../common";
 
-export type Destination = "encrypted" | "local_only" | "discard";
+export type Destination = "encrypted" | "local_only" | "discard" | "plain";
 export type Kind = "note" | "skill" | "mcp";
 export interface Item {
   key: string;
@@ -39,7 +39,13 @@ export interface Item {
     license: string;
   }[];
   effects: Effect[];
-  secrets: { key: string; field: string; options: Destination[] }[];
+  secrets: {
+    key: string;
+    field: string;
+    options: Destination[];
+    uncertain?: boolean;
+    notice?: string | null;
+  }[];
   /** The service's own words about encrypting; only where it can be chosen, or for secrets. */
   encryption_prompt: string | null;
   warnings: string[];
@@ -81,6 +87,7 @@ export interface Choice {
   only?: string[];
   encrypt?: boolean;
   secrets?: Record<string, Destination>;
+  encrypt_all_secrets?: boolean;
   /** Store it with the description in quotes; the only way to import what has `quote`. */
   quote_description?: boolean;
 }

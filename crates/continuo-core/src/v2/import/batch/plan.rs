@@ -56,11 +56,23 @@ impl Batch<'_> {
         }
     }
 
-    fn screen(&self, changes: &RepoChangeset, ledgers: &[SecretLedger]) -> Result<()> {
+    fn screen(
+        &self,
+        changes: &RepoChangeset,
+        ledgers: &[SecretLedger],
+        encrypted_values: &BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
         for change in &changes.changes {
             let Some(blob) = &change.after else { continue };
             let bytes = &blob.content;
             if ledgers.iter().any(|l| l.leaks_into(bytes)) {
+                return Err(blocked());
+            }
+            if encrypted_values
+                .iter()
+                .filter(|v| v.len() >= 8)
+                .any(|v| bytes.windows(v.len()).any(|w| w == v.as_slice()))
+            {
                 return Err(blocked());
             }
             for path in [self.guard.home(), self.library.library().root()] {
@@ -114,6 +126,7 @@ impl Batch<'_> {
         let mut used = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let mut stored = 0u64;
+        let mut encrypted_values: BTreeSet<Vec<u8>> = BTreeSet::new();
         for found in inventory.found {
             let quoted = found.quoted();
             let Found {
@@ -124,9 +137,9 @@ impl Batch<'_> {
             if !seen.insert(row.key.clone()) {
                 return Err(invalid());
             }
-            let mut known = held.find(&row, &content)?;
+            let mut known = held.find(&row, &content, &inventory.ledgers)?;
             if let (None, Some(files)) = (&known, &quoted) {
-                known = held.find(&row, &Content::Package(files.clone()))?;
+                known = held.find(&row, &Content::Package(files.clone()), &inventory.ledgers)?;
             }
             if let Some((id, compared)) = known {
                 skipped.extend(row.sources.iter().map(|loc| Skip {
@@ -169,7 +182,8 @@ impl Batch<'_> {
                     || choice.only.iter().collect::<BTreeSet<_>>().len() != choice.only.len()
                     || !used.insert((row.kind, id.clone()))
                     || self.occupied(row.kind, id)
-                    || (row.kind != EntryKind::Mcp && !choice.secrets.is_empty())
+                    || (row.kind != EntryKind::Mcp
+                        && (!choice.secrets.is_empty() || choice.encrypt_all_secrets))
                     || (choice.encrypt
                         && !matches!(content, Content::Note(_) | Content::Package(_)))
                 {
@@ -182,7 +196,19 @@ impl Batch<'_> {
                 add_reference(sets.get_mut(name).ok_or_else(invalid)?, &row, choice)?;
                 // Whoever confirms the batch reads which entry each effect belongs to.
                 let mut own = row.effects.clone();
-                if !choice.secrets.is_empty() || choice.encrypt {
+                let has_private_route = row.secrets.iter().any(|f| {
+                    matches!(
+                        choice.route_for(f),
+                        Some(Destination::Encrypted | Destination::LocalOnly)
+                    )
+                });
+                if !has_private_route
+                    && !row.secrets.is_empty()
+                    && row.secrets.iter().all(|f| f.uncertain)
+                {
+                    own.0.retain(|e| e.kind != EffectKind::SecretDestination);
+                }
+                if has_private_route || choice.encrypt {
                     own.push(
                         EffectKind::SecretDestination,
                         None,
@@ -268,13 +294,14 @@ impl Batch<'_> {
                         {
                             return Err(blocked());
                         }
-                        let text = private::connection(
+                        let (text, chosen_encrypted) = private::connection(
                             &row,
                             fields,
                             &inventory.ledgers[ledger],
                             choice,
                             &mut private,
                         )?;
+                        encrypted_values.extend(chosen_encrypted);
                         changes.changes.push(RepoFileChange {
                             path: format!("mcp/{id}.toml"),
                             before: None,
@@ -309,7 +336,7 @@ impl Batch<'_> {
             // No partial batch, even if another item would fit.
             changes.changes.clear();
         }
-        self.screen(&changes, &inventory.ledgers)?;
+        self.screen(&changes, &inventory.ledgers, &encrypted_values)?;
         let summaries = changes
             .changes
             .iter()
@@ -356,7 +383,12 @@ impl Batch<'_> {
             binding,
         };
         let output = serde_json::to_vec(&preview).map_err(|_| blocked())?;
-        if inventory.ledgers.iter().any(|l| l.leaks_into(&output)) {
+        if inventory.ledgers.iter().any(|l| l.leaks_into(&output))
+            || encrypted_values
+                .iter()
+                .filter(|v| v.len() >= 8)
+                .any(|v| output.windows(v.len()).any(|w| w == v.as_slice()))
+        {
             return Err(blocked());
         }
         Ok(Prepared {

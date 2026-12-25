@@ -100,7 +100,7 @@ impl NeedsRemote {
                 let fields: Vec<&str> = row
                     .secrets
                     .iter()
-                    .filter(|f| choice.secrets.get(&f.key) == Some(&route))
+                    .filter(|f| choice.route_for(f) == Some(route))
                     .map(|f| f.field.as_str())
                     .collect();
                 if !fields.is_empty() {
@@ -736,15 +736,30 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             details.push(format!("{} 的来源提交 {}", choice.id, pin.commit));
         }
         for field in &row.secrets {
-            let kept = match choice.secrets[&field.key] {
-                Destination::Encrypted => "加密后存进知识库",
-                Destination::LocalOnly => "只存在这台电脑上",
-                Destination::Discard => "不导入，以后重新填",
-            };
-            summary.push(format!(
-                "「{}」里 {} 的密钥：{kept}",
-                choice.id, field.field
-            ));
+            let route = choice.route_for(field).ok_or_else(invalid)?;
+            if field.uncertain {
+                let kept = match route {
+                    Destination::Encrypted => "已选加密，存进密文",
+                    Destination::LocalOnly => "已选只存在这台电脑上",
+                    Destination::Plain => "已选照旧明文，会明文进库",
+                    Destination::Discard => "不导入，以后重新填",
+                };
+                summary.push(format!(
+                    "「{}」里认不出来的 {}（不加密会明文进库）：{kept}",
+                    choice.id, field.field
+                ));
+            } else {
+                let kept = match route {
+                    Destination::Encrypted => "加密后存进知识库",
+                    Destination::LocalOnly => "只存在这台电脑上",
+                    Destination::Discard => "不导入，以后重新填",
+                    Destination::Plain => return Err(invalid()),
+                };
+                summary.push(format!(
+                    "「{}」里 {} 的密钥：{kept}",
+                    choice.id, field.field
+                ));
+            }
         }
         summary.extend(
             row.warnings

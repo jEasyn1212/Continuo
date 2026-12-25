@@ -1795,3 +1795,130 @@ test("A place that cannot be looked at is named, and the agents elsewhere are li
   expect(found.textContent).toContain("这些位置这次没能看，别的照常列出");
   expect(found.textContent).toContain("~/.hermes 没有权限读这个目录");
 });
+
+test("Unrecognized MCP fields warn about plaintext, block until chosen, and support plain or encrypt-all", async () => {
+  world.items = [
+    item("kept-hdr", {
+      kind: "mcp",
+      column: {
+        column: "attention",
+        reason: "有认不出来的字段，不加密会明文进库，需逐项选择或全选加密",
+      },
+      secrets: [
+        {
+          key: "import-hdr",
+          field: "/http_headers/X-Other",
+          options: ["encrypted", "plain", "local_only", "discard"],
+          uncertain: true,
+          notice: "认不出是不是密钥；不加密的话会明文进库",
+        },
+      ],
+    }),
+    item("kept-env", {
+      kind: "mcp",
+      column: {
+        column: "attention",
+        reason: "有认不出来的字段，不加密会明文进库，需逐项选择或全选加密",
+      },
+      secrets: [
+        {
+          key: "import-env",
+          field: "/env/CUSTOM_VAR",
+          options: ["encrypted", "plain", "local_only", "discard"],
+          uncertain: true,
+          notice: "认不出是不是密钥；不加密的话会明文进库",
+        },
+      ],
+    }),
+  ];
+  await connected();
+  await screen.findByText("已勾选 0 项");
+  expect(now()).toContain("/http_headers/X-Other");
+  expect(now()).toContain("/env/CUSTOM_VAR");
+  expect(now()).toContain("不加密会明文进库");
+
+  await act(async () =>
+    fireEvent.click(screen.getByRole("checkbox", { name: /^kept-hdr/ })),
+  );
+  expect(now()).toContain("请先决定是否加密（未选择不能导入）：/http_headers/X-Other");
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(true);
+
+  await act(async () =>
+    fireEvent.change(
+      screen.getByLabelText("kept-hdr 的字段 /http_headers/X-Other"),
+      { target: { value: "plain" } },
+    ),
+  );
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(false);
+
+  await act(async () =>
+    fireEvent.click(screen.getByRole("checkbox", { name: /^kept-env/ })),
+  );
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(true);
+  await click("把 kept-env 认不出来的字段全部选加密");
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(false);
+
+  await click("核对要导入的内容");
+  await screen.findByRole("button", { name: "导入这 2 项" });
+  expect(now()).toContain("会明文进库：/http_headers/X-Other");
+  await click("导入这 2 项");
+  await confirm();
+  await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
+  expect(changes("import.batch_commit")[0].params.choices).toEqual({
+    "key-kept-hdr": {
+      id: "kept-hdr",
+      set: "common",
+      secrets: { "import-hdr": "plain" },
+    },
+    "key-kept-env": {
+      id: "kept-env",
+      set: "common",
+      secrets: { "import-env": "encrypted" },
+    },
+  });
+});
+
+test("Standalone re-import uses the same unrecognized-field choices and batch encrypt-all", async () => {
+  await inUse();
+  world.items = [
+    item("kept-url", {
+      kind: "mcp",
+      column: {
+        column: "attention",
+        reason: "有认不出来的字段，不加密会明文进库，需逐项选择或全选加密",
+      },
+      secrets: [
+        {
+          key: "import-url",
+          field: "/url?x",
+          options: ["encrypted", "plain", "local_only", "discard"],
+          uncertain: true,
+          notice: "认不出是不是密钥；不加密的话会明文进库",
+        },
+      ],
+    }),
+  ];
+  // Reload preview with the uncertain connection in standalone re-import (再导入).
+  cleanup();
+  render(<App />);
+  await click("再导入");
+  await step("挑选要加进来的");
+  await screen.findByText(/\/url\?x/);
+  await act(async () =>
+    fireEvent.click(screen.getByRole("checkbox", { name: /^kept-url/ })),
+  );
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(true);
+  await click("认不出来的字段全部选加密");
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(false);
+  await click("核对要导入的内容");
+  await click("导入这 1 项");
+  await confirm();
+  await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
+  expect(changes("import.batch_commit")[0].params.choices).toEqual({
+    "key-kept-url": {
+      id: "kept-url",
+      set: "common",
+      secrets: { "import-url": "encrypted" },
+    },
+  });
+});

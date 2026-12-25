@@ -89,20 +89,37 @@ export function vendorsOf(instances: Instance[], progress: Progress) {
 /** The service's proposal; what it marks for attention waits for the person. */
 export function pickOf(item: Item, saved: Partial<Pick> | undefined): Pick {
   const { column, set } = item.column;
+  const defaults = Object.fromEntries(
+    item.secrets
+      .filter((s) => !s.uncertain)
+      .map((s) => [s.key, "encrypted" as const]),
+  );
   const pick = {
     on: column === "common" || column === "persona",
     id: item.id,
     set: item.suggestion?.set ?? set ?? COMMON,
     only: item.suggestion?.only ?? [],
     encrypt: false,
-    secrets: Object.fromEntries(
-      item.secrets.map((s) => [s.key, "encrypted" as const]),
-    ),
     ...saved,
+    secrets: { ...defaults, ...saved?.secrets },
   };
   // Its text would change, so only the person's own tick for exactly that brings it in.
   const agreed = !item.quote || !!saved?.quote_description;
   return { ...pick, on: pick.on && item.selectable && agreed };
+}
+
+/** Uncertain fields on ticked connections that have no choice yet. */
+export function undecidedSecrets(items: Item[], picks: Progress["picks"]) {
+  const missing: Record<string, string[]> = {};
+  for (const item of items) {
+    const pick = pickOf(item, picks[item.key]);
+    if (!pick.on) continue;
+    const fields = item.secrets
+      .filter((s) => s.uncertain && !pick.secrets?.[s.key])
+      .map((s) => s.field);
+    if (fields.length > 0) missing[item.key] = fields;
+  }
+  return missing;
 }
 
 /** What `import.batch_preview` and `import.batch_commit` take, from the ticked items. */
@@ -111,17 +128,22 @@ export function choicesOf(items: Item[], picks: Progress["picks"]) {
     items
       .map((item) => [item, pickOf(item, picks[item.key])] as const)
       .filter(([, pick]) => pick.on)
-      .map(([item, { id, set, only, encrypt, secrets }]) => [
-        item.key,
-        {
-          id,
-          set,
-          ...(only?.length && { only }),
-          ...(encryptable(item) && encrypt && { encrypt }),
-          ...(item.secrets.length > 0 && { secrets }),
-          ...(item.quote && { quote_description: true }),
-        },
-      ]),
+      .map(([item, { id, set, only, encrypt, secrets }]) => {
+        const chosen = Object.fromEntries(
+          Object.entries(secrets ?? {}).filter(([, v]) => Boolean(v)),
+        );
+        return [
+          item.key,
+          {
+            id,
+            set,
+            ...(only?.length && { only }),
+            ...(encryptable(item) && encrypt && { encrypt }),
+            ...(item.secrets.length > 0 && { secrets: chosen }),
+            ...(item.quote && { quote_description: true }),
+          },
+        ];
+      }),
   );
 }
 
@@ -409,6 +431,31 @@ export function PickItems({
     }));
   const differences = found.data?.differences ?? {};
   const problems = nameProblems(items, progress.picks, differences);
+  const undecided = undecidedSecrets(items, progress.picks);
+  const hasEncryptableUncertain = items.some((item) =>
+    item.secrets.some((s) => s.uncertain && s.options.includes("encrypted")),
+  );
+  const encryptAllUncertain = () =>
+    update((old) => {
+      const next = { ...old.picks };
+      for (const item of items) {
+        const uncertain = item.secrets.filter(
+          (s) => s.uncertain && s.options.includes("encrypted"),
+        );
+        if (!uncertain.length) continue;
+        const current = pickOf(item, next[item.key]);
+        next[item.key] = {
+          ...next[item.key],
+          secrets: {
+            ...current.secrets,
+            ...Object.fromEntries(
+              uncertain.map((s) => [s.key, "encrypted" as const]),
+            ),
+          },
+        };
+      }
+      return { picks: next };
+    });
   const joining = more ? unbound(found.data?.sources ?? []) : [];
   const agents = [...new Set(instances.map((i) => i.agent))];
   const count = items.filter((item) => pick(item).on).length;
@@ -458,6 +505,18 @@ export function PickItems({
               </p>
             )}
             {!items.length && <p role="status">没有新的内容可以导入。</p>}
+            {hasEncryptableUncertain && (
+              <div className="inset">
+                <p>
+                  有些连接带有认不出来的字段，不加密会明文进库。请逐项选加密或照旧明文，也可以一次全选加密。
+                </p>
+                <div className="actions">
+                  <button type="button" onClick={encryptAllUncertain}>
+                    认不出来的字段全部选加密
+                  </button>
+                </div>
+              </div>
+            )}
             {groups.map((group) => (
               <section key={group.title} aria-label={group.title}>
                 <h3>
@@ -473,6 +532,7 @@ export function PickItems({
                       agents={agents}
                       update={update}
                       problem={problems[item.key]}
+                      missingSecrets={undecided[item.key]}
                       both={differences[item.key]}
                       vendor={found.data?.vendors.find((v) => v.id === item.id)}
                       set={(patch) => set(item, patch)}
@@ -526,6 +586,7 @@ export function PickItems({
             disabled={
               !(count || joining.length) ||
               Object.keys(problems).length > 0 ||
+              Object.keys(undecided).length > 0 ||
               found.loading
             }
             onClick={() => update({ reviewing: true })}
@@ -548,6 +609,7 @@ const groupOf = ({ column: { column }, suggestion, unreadable }: Item) =>
       : column;
 const DESTINATIONS: Record<Destination, string> = {
   encrypted: "加密后同步到其他电脑",
+  plain: "照旧明文（会明文进库）",
   local_only: "只留在这台电脑",
   discard: "不要，导入后自己重填",
 };
@@ -557,6 +619,7 @@ function Row({
   pick,
   agents,
   problem,
+  missingSecrets,
   both,
   vendor: found,
   set,
@@ -566,6 +629,7 @@ function Row({
   pick: Pick;
   agents: string[];
   problem?: string;
+  missingSecrets?: string[];
   both?: Difference[];
   /** What was found where the person said this third-party skill lies. */
   vendor?: VendorView;
@@ -573,6 +637,8 @@ function Row({
   update: Update;
 }) {
   const effects = effectNames(item.effects);
+  const detectedSecrets = item.secrets.filter((s) => !s.uncertain);
+  const uncertainSecrets = item.secrets.filter((s) => s.uncertain);
   // What needs a decision is often the name; do not hide it.
   const [open, setOpen] = useState(item.column.column === "attention");
   const vendor = item.sources.some((s) => s.origin === "vendor");
@@ -619,9 +685,14 @@ function Row({
                 {places.length} 处内容相同，合成一份
               </span>
             )}
-            {item.secrets.length > 0 && (
+            {detectedSecrets.length > 0 && (
               <span className="tag warn">
-                含 {plural(item.secrets.length, "个密钥")}
+                含 {plural(detectedSecrets.length, "个密钥")}
+              </span>
+            )}
+            {uncertainSecrets.length > 0 && (
+              <span className="tag warn">
+                {plural(uncertainSecrets.length, "项认不出来的字段")}
               </span>
             )}
             {effects.map((name) => (
@@ -667,6 +738,12 @@ function Row({
         )}
         {both && <Both id={item.id} items={both} />}
         <VendorSource item={item} view={found} update={update} />
+        {uncertainSecrets.length > 0 && (
+          <p className="warn-text">
+            认不出来的字段（不加密会明文进库）：
+            {uncertainSecrets.map((s) => s.field).join("、")}
+          </p>
+        )}
         {why && <p className="muted">{why}</p>}
         {item.warnings.map((warning, index) => (
           <p key={index} className="warn-text">
@@ -750,14 +827,54 @@ function Row({
                 </span>
               </label>
             )}
+            {uncertainSecrets.some((s) => s.options.includes("encrypted")) && (
+              <div className="actions">
+                <button
+                  type="button"
+                  aria-label={`把 ${item.id} 认不出来的字段全部选加密`}
+                  onClick={() =>
+                    set({
+                      secrets: {
+                        ...pick.secrets,
+                        ...Object.fromEntries(
+                          uncertainSecrets
+                            .filter((s) => s.options.includes("encrypted"))
+                            .map((s) => [s.key, "encrypted" as const]),
+                        ),
+                      },
+                    })
+                  }
+                >
+                  全部选加密
+                </button>
+              </div>
+            )}
+            {missingSecrets && missingSecrets.length > 0 && (
+              <p className="warn-text">
+                请先决定是否加密（未选择不能导入）：{missingSecrets.join("、")}
+              </p>
+            )}
             {item.secrets.map((secret) => (
               <label key={secret.key} className="ob-field">
                 <span>
-                  密钥 <code>{secret.field}</code>
+                  {secret.uncertain ? "认不出来的字段" : "密钥"}{" "}
+                  <code>{secret.field}</code>
                 </span>
+                {secret.uncertain && (
+                  <small>
+                    {secret.notice ?? "认不出是不是密钥；不加密的话会明文进库"}
+                  </small>
+                )}
                 <select
-                  aria-label={`${item.id} 的密钥 ${secret.field}`}
-                  value={pick.secrets?.[secret.key] ?? "encrypted"}
+                  aria-label={
+                    secret.uncertain
+                      ? `${item.id} 的字段 ${secret.field}`
+                      : `${item.id} 的密钥 ${secret.field}`
+                  }
+                  value={
+                    pick.secrets?.[secret.key] ??
+                    (secret.uncertain ? "" : "encrypted")
+                  }
                   onChange={(event) =>
                     set({
                       secrets: {
@@ -767,6 +884,13 @@ function Row({
                     })
                   }
                 >
+                  {secret.uncertain && !pick.secrets?.[secret.key] && (
+                    <option value="">
+                      {secret.options.includes("encrypted")
+                        ? "请选择（加密或明文）"
+                        : "请选择（确认非密钥再选明文）"}
+                    </option>
+                  )}
                   {secret.options.map((option) => (
                     <option key={option} value={option}>
                       {DESTINATIONS[option] ?? option}

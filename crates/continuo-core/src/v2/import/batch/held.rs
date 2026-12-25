@@ -1,7 +1,10 @@
 //! What the library holds already of the things a scan finds. A second batch reads the same
 //! places again: what is in the library is recognised by its content, whatever it is called
 //! there, and a name that means something else now is shown with both texts.
-use super::{private::substitute, *};
+use super::{
+    private::{encode_query_value, substitute},
+    *,
+};
 use crate::v2::{adapter::transforms::mcp::find_secret_handles, library::Storage};
 
 /// A find the library has. It is not offered again, and nothing about it changes.
@@ -89,14 +92,168 @@ fn masked(fields: &Value, agent: Option<&str>) -> Result<(Value, bool)> {
     Ok((fields, !handles.is_empty()))
 }
 
-/// The same connection with its secrets left out, as an import may have been told to.
-fn without_secrets(fields: &Value, agent: Option<&str>) -> Option<Value> {
-    let mut out = fields.clone();
-    for handle in find_secret_handles(fields) {
-        substitute(&mut out, &format!("${{secret:{}}}", handle.0), None).ok()?;
+/// Whether a native string containing `${secret:...}` handles matches a stored library string
+/// `held` (where every stored secret handle has already been replaced by `"（密钥）"`).
+/// Recognized secrets match only `"（密钥）"`; uncertain fields match `"（密钥）"` (previously
+/// encrypted/local-only) or their exact original plain value (previously imported as plain or
+/// already in the library).
+fn match_string(held: &str, found: &str, ledger: &SecretLedger, used_secret: &mut bool) -> bool {
+    if !found.contains("${secret:") {
+        return held == found;
     }
-    namespace(&mut out, agent);
-    Some(out)
+    if let Some((f_base, f_query)) = found.split_once('?') {
+        let (h_base, h_query) = match held.split_once('?') {
+            Some((b, q)) => (b, Some(q)),
+            None => (held, None),
+        };
+        if !match_plain_string(h_base, f_base, ledger, used_secret) {
+            return false;
+        }
+        let h_pairs: Vec<&str> = h_query.map(|q| q.split('&').collect()).unwrap_or_default();
+        let mut h_idx = 0usize;
+        for f_pair in f_query.split('&') {
+            let Some((fk, fv)) = f_pair.split_once('=') else {
+                if h_pairs.get(h_idx) != Some(&f_pair) {
+                    return false;
+                }
+                h_idx += 1;
+                continue;
+            };
+            if !fv.contains("${secret:") {
+                if h_pairs.get(h_idx) != Some(&f_pair) {
+                    return false;
+                }
+                h_idx += 1;
+                continue;
+            }
+            // Secret or uncertain query parameter: may match masked, raw plain (if uncertain),
+            // or be omitted (if discarded).
+            if let Some(h_pair) = h_pairs.get(h_idx) {
+                if let Some((hk, hv)) = h_pair.split_once('=') {
+                    if hk == fk {
+                        let mut matched = false;
+                        let mut local_secret = false;
+                        if hv == "（密钥）" {
+                            matched = true;
+                            local_secret = true;
+                        } else if let Some(handle_id) =
+                            fv.strip_prefix("${secret:").and_then(|r| r.strip_suffix('}'))
+                        {
+                            let rec = ledger.records().iter().find(|r| r.handle.0 == handle_id);
+                            if rec.is_some_and(|r| r.uncertain) {
+                                if let Some(raw) = ledger.raw_value(&SecretHandle(handle_id.into()))
+                                {
+                                    if let Ok(raw_s) = std::str::from_utf8(raw.as_bytes()) {
+                                        if hv == encode_query_value(raw_s) || hv == raw_s {
+                                            matched = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if matched {
+                            *used_secret |= local_secret;
+                            h_idx += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Treated as discarded (absent from `held`).
+        }
+        return h_idx == h_pairs.len();
+    }
+    match_plain_string(held, found, ledger, used_secret)
+}
+
+fn match_plain_string(
+    held: &str,
+    found: &str,
+    ledger: &SecretLedger,
+    used_secret: &mut bool,
+) -> bool {
+    if !found.contains("${secret:") {
+        return held == found;
+    }
+    let handles = find_secret_handles(&Value::String(found.to_owned()));
+    let mut all_masked = found.to_owned();
+    let mut with_plain = found.to_owned();
+    let mut has_detected = false;
+    for handle in &handles {
+        let token = format!("${{secret:{}}}", handle.0);
+        all_masked = all_masked.replace(&token, "（密钥）");
+        let rec = ledger.records().iter().find(|r| r.handle == *handle);
+        if rec.is_some_and(|r| r.uncertain) {
+            if let Some(raw) = ledger.raw_value(handle) {
+                if let Ok(raw_s) = std::str::from_utf8(raw.as_bytes()) {
+                    with_plain = with_plain.replace(&token, raw_s);
+                    continue;
+                }
+            }
+        }
+        has_detected = true;
+        with_plain = with_plain.replace(&token, "（密钥）");
+    }
+    if held == all_masked {
+        *used_secret = true;
+        return true;
+    }
+    if held == with_plain {
+        *used_secret |= has_detected;
+        return true;
+    }
+    false
+}
+
+/// True when `v` contains only secret/uncertain placeholders that could be omitted via `Discard`.
+fn all_discardable(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains("${secret:") && !s.contains('?'),
+        Value::Object(map) => !map.is_empty() && map.values().all(all_discardable),
+        _ => false,
+    }
+}
+
+fn match_value(held: &Value, found: &Value, ledger: &SecretLedger, used_secret: &mut bool) -> bool {
+    match (held, found) {
+        (Value::String(h), Value::String(f)) => match_string(h, f, ledger, used_secret),
+        (Value::Array(ha), Value::Array(fa)) => {
+            ha.len() == fa.len()
+                && ha
+                    .iter()
+                    .zip(fa)
+                    .all(|(h, f)| match_value(h, f, ledger, used_secret))
+        }
+        (Value::Object(hm), Value::Object(fm)) => {
+            for (k, hv) in hm {
+                let Some(fv) = fm.get(k) else {
+                    return false;
+                };
+                if !match_value(hv, fv, ledger, used_secret) {
+                    return false;
+                }
+            }
+            for (k, fv) in fm {
+                if !hm.contains_key(k) && !all_discardable(fv) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => held == found,
+    }
+}
+
+fn connection_matches(
+    held: &Value,
+    fields: &Value,
+    agent: Option<&str>,
+    ledger: &SecretLedger,
+) -> Option<bool> {
+    let mut found = fields.clone();
+    namespace(&mut found, agent);
+    let mut used_secret = false;
+    match_value(held, &found, ledger, &mut used_secret).then_some(used_secret)
 }
 
 fn namespace(fields: &mut Value, agent: Option<&str>) {
@@ -148,7 +305,12 @@ impl<'a> Held<'a> {
     }
 
     /// The entry with the same content: the one of the same name first, else any other.
-    pub fn find(&self, row: &Candidate, content: &Content) -> Result<Option<(String, Compared)>> {
+    pub fn find(
+        &self,
+        row: &Candidate,
+        content: &Content,
+        ledgers: &[SecretLedger],
+    ) -> Result<Option<(String, Compared)>> {
         fn named<'b, T>(
             all: &'b BTreeMap<String, T>,
             id: &str,
@@ -175,20 +337,21 @@ impl<'a> Held<'a> {
             Content::Vendor(Import::Ready { plan, .. }) if plan.changes.is_empty() => {
                 Some(same(&row.id))
             }
-            Content::Connection(fields, _) => {
+            Content::Connection(fields, ledger_idx) => {
                 let agent = Some(row.sources[0].agent.as_str());
-                let (whole, secrets) = masked(fields, agent)?;
-                let without = without_secrets(fields, agent);
-                named(&self.connections, &row.id, |held| {
-                    *held == whole || without.as_ref() == Some(held)
-                })
-                .map(|id| {
-                    let compared = match secrets {
-                        true => Compared::ExceptSecrets,
-                        false => Compared::Same,
-                    };
-                    (id.clone(), compared)
-                })
+                let ledger = &ledgers[*ledger_idx];
+                self.connections
+                    .get_key_value(&row.id)
+                    .into_iter()
+                    .chain(&self.connections)
+                    .find_map(|(id, held)| {
+                        let used_secret = connection_matches(held, fields, agent, ledger)?;
+                        let compared = match used_secret {
+                            true => Compared::ExceptSecrets,
+                            false => Compared::Same,
+                        };
+                        Some((id.clone(), compared))
+                    })
             }
             Content::Local
                 if row.external.is_some()
@@ -290,10 +453,11 @@ impl<'a> Held<'a> {
             }
             // Values of a native connection are never serialized, also those that do not look
             // like a secret: only which settings differ.
-            Content::Connection(fields, _) => {
+            Content::Connection(fields, ledger_idx) => {
                 let agent = Some(row.sources[0].agent.as_str());
-                let found = masked(fields, agent)?.0;
-                let without = without_secrets(fields, agent);
+                let ledger = &ledgers[*ledger_idx];
+                let mut found = fields.clone();
+                namespace(&mut found, agent);
                 let held = &self.connections[id];
                 let keys = |v: &Value| v.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>());
                 keys(held)
@@ -302,10 +466,14 @@ impl<'a> Held<'a> {
                     .flatten()
                     .collect::<BTreeSet<_>>()
                     .into_iter()
-                    .filter(|key| {
-                        // Left out of the library on purpose is no difference.
-                        held.get(key) != found.get(key)
-                            && without.as_ref().is_none_or(|w| held.get(key) != w.get(key))
+                    .filter(|key| match (held.get(key), found.get(key)) {
+                        (Some(hv), Some(fv)) => {
+                            let mut used = false;
+                            !match_value(hv, fv, ledger, &mut used)
+                        }
+                        (None, Some(fv)) => !all_discardable(fv),
+                        (Some(_), None) => true,
+                        (None, None) => false,
                     })
                     .map(|path| Difference {
                         path,

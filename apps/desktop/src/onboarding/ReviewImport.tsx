@@ -241,6 +241,15 @@ export function ReviewImport({
       <ul className="ob-list" aria-label="将要导入">
         {picked.map((item) => {
           const choice = choices[item.key];
+          const plainFields = item.secrets
+            .filter(
+              (s) => s.uncertain && choice.secrets?.[s.key] === "plain",
+            )
+            .map((s) => s.field);
+          const hasSecretRoute =
+            wants(choice, "encrypted") ||
+            wants(choice, "local_only") ||
+            wants(choice, "discard");
           return (
             <li key={item.key}>
               <strong>{choice.id}</strong>
@@ -252,6 +261,7 @@ export function ReviewImport({
                 {choice.only && ` · 只给 ${agentNames(choice.only)}`}
                 {choice.encrypt && " · 整份加密"}
                 {item.secrets.length > 0 &&
+                  hasSecretRoute &&
                   ` · 密钥${
                     wants(choice, "encrypted")
                       ? "加密后同步"
@@ -260,6 +270,11 @@ export function ReviewImport({
                         : "不导入"
                   }`}
               </small>
+              {plainFields.length > 0 && (
+                <small className="ob-reach warn-text">
+                  会明文进库：{plainFields.join("、")}
+                </small>
+              )}
               {targets.get(item.key)?.length ? (
                 <small className="ob-reach">
                   会装到 {placeNames(targets.get(item.key)!)}

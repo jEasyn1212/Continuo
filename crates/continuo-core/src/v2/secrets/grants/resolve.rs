@@ -1113,16 +1113,49 @@ impl Batch {
         // match B3's sensitive-name rules. Do not persist such a value.
         if !expected.is_empty() {
             let mut ledger = SecretLedger::new();
+            let prefix = format!("{}/", route.pointer);
             let filtered = filter_structured_file(&route.asks.rule, content, &mut ledger);
-            let filtered = filtered.and_then(|f| match ledger.leaks_into(&f.bytes) {
-                true => Err(pending()),
-                false => Ok(()),
+            let filtered = filtered.and_then(|f| {
+                // Every released value inside this connection must not appear anywhere outside
+                // it, including inside another connection's unrecognized header/env/arg.
+                let released_values: Vec<Vec<u8>> = ledger
+                    .records()
+                    .iter()
+                    .filter(|r| {
+                        r.pointer.starts_with(&prefix) && expected.contains(&r.value_sha256)
+                    })
+                    .filter_map(|r| {
+                        ledger
+                            .raw_value(&r.handle)
+                            .map(|v| v.as_bytes().to_vec())
+                    })
+                    .collect();
+                let contains_released = |haystack: &[u8]| {
+                    released_values.iter().any(|v| {
+                        v.len() >= 8 && haystack.windows(v.len()).any(|w| w == v.as_slice())
+                    })
+                };
+                let outside_uncertain = ledger.records().iter().any(|r| {
+                    r.uncertain
+                        && !r.pointer.starts_with(&prefix)
+                        && (expected.contains(&r.value_sha256)
+                            || ledger.raw_value(&r.handle).is_some_and(|raw| {
+                                ledger.leaks_into(raw.as_bytes())
+                                    || contains_released(raw.as_bytes())
+                            }))
+                });
+                match ledger.leaks_into(&f.bytes)
+                    || contains_released(&f.bytes)
+                    || outside_uncertain
+                {
+                    true => Err(pending()),
+                    false => Ok(()),
+                }
             });
             filtered.map_err(|e| match lost {
                 true => too_common(route),
                 false => in_plain_sight(route, node, &ledger).unwrap_or(e),
             })?;
-            let prefix = format!("{}/", route.pointer);
             for record in ledger
                 .records()
                 .iter()
@@ -1167,10 +1200,15 @@ fn in_plain_sight(
     let (all, _) = route.pointer.rsplit_once('/')?;
     let secret = |key: &Key| {
         let mut records = ledger.records().iter();
-        key.within(&route.pointer) || !key.name && records.any(|r| r.pointer == key.at)
+        key.within(&route.pointer)
+            || !key.name && records.any(|r| !r.uncertain && r.pointer == key.at)
     };
     let mut lines = BTreeSet::new();
-    for record in ledger.records() {
+    for record in ledger
+        .records()
+        .iter()
+        .filter(|r| r.pointer.starts_with(&format!("{}/", route.pointer)))
+    {
         let value = ledger.raw_value(&record.handle)?.as_bytes();
         let spots = spots(
             route.asks.rule.format,
