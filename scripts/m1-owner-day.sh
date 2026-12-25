@@ -1,24 +1,33 @@
 #!/bin/sh
 # What the person double-clicks in the hands-on M1 acceptance (docs/acceptance-m1-owner.md).
 #
-#   scripts/m1-owner-day.sh prepare APP      # by whoever prepares: the folder with everything
+#   scripts/m1-owner-day.sh prepare APP CLI  # by whoever prepares: the folder with everything
 #
-# The other commands are started by the .command files `prepare` writes there:
+# The other commands are started by the .command files `prepare` writes there. In the person's
+# own account:
 #
-#   install | clean          the person's account: the App, and a gh the test accounts may use
+#   begin      checks what has to be right, keeps the agents' files as they are outside of
+#              Continuo, makes the empty private repository and installs the App. Nothing is
+#              changed unless every check passed.
+#   compare    what differs from the files `begin` kept
+#
+# For the long list only (docs/acceptance-m1-accounts.md), with two macOS test accounts:
+#
+#   accounts | clean         the person's account: a gh the test accounts may use
 #   lay a|b                  a test account: fictional agents, never into an account in use
 #   github | signout | code  a test account that was laid out: GitHub, and a change of code
-#   record | compare         the person's account: what the agents' files were before the takeover
 #
-# `record` reads the real configuration and keeps a copy below HOME, for this account only. It
-# prints no content, and nothing of it leaves this machine.
+# The copy `begin` keeps may hold credentials. It stays below HOME, for this account only.
 set -eu
 umask 022
 
 day="${CONTINUO_DAY:-/Users/Shared/Continuo-acceptance}"
+apps="${CONTINUO_APPS:-/Applications}"
 gh_at=/usr/local/bin/gh
 laid="$HOME/.continuo-acceptance"
 before="$HOME/Continuo-before-takeover"
+library="$HOME/continuo-library"
+repository=continuo-library
 private=continuo-acceptance-private
 public=continuo-acceptance-public
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -33,19 +42,21 @@ test_account() {
 hub() { "$gh_at" "$@"; }
 
 prepare() {
-  app="$1"
+  app="$1" cli="$2"
   [ -d "$app/Contents/MacOS" ] || stop "没有找到打包好的 App：$app"
+  "$cli" version | grep -q '"owner_auth": *"macos"' ||
+    stop '这个 continuo 不会要真的指纹或密码，不能用来验收。'
   [ ! -e "$day" ] || stop "$day 已经在了，先看一眼里面是什么，再决定要不要删。"
-  brew=$(command -v gh) || stop '这台电脑上没有 gh。'
-  mkdir -p "$day/tools"
+  mkdir -p "$day/tools" "$day/附录-测试账号"
   cp -R "$app" "$day/tools/Continuo.app"
-  cp -L "$brew" "$day/tools/gh"
+  cp "$cli" "$day/tools/continuo"
   cp "$here/m1-owner-day.sh" "$here/m1-acceptance-home.sh" "$day/tools/"
-  chmod 755 "$day/tools/gh" "$day/tools"/*.sh
-  for step in \
-    '0-装好 install' '1-布置试验甲 lay a' '1-布置试验乙 lay b' '2-登录GitHub github' \
-    '3-改一处代码 code' '4-退出GitHub signout' '5-记下接管前的样子 record' \
-    '6-和接管前比一比 compare' '9-收拾 clean'; do
+  chmod 755 "$day/tools/continuo" "$day/tools"/*.sh
+  for step in '1-检查并装好 begin' '2-和接管前比一比 compare' \
+    '附录-测试账号/0-准备 accounts' '附录-测试账号/1-布置试验甲 lay a' \
+    '附录-测试账号/1-布置试验乙 lay b' '附录-测试账号/2-登录GitHub github' \
+    '附录-测试账号/3-改一处代码 code' '附录-测试账号/4-退出GitHub signout' \
+    '附录-测试账号/9-收拾 clean'; do
     file="$day/${step%% *}.command"
     printf '#!/bin/sh\nexec "%s/tools/m1-owner-day.sh" %s\n' "$day" "${step#* }" > "$file"
     chmod 755 "$file"
@@ -53,14 +64,108 @@ prepare() {
   echo "放好了：$day"
 }
 
-install_all() {
-  [ ! -e /Applications/Continuo.app ] ||
-    stop '「应用程序」里已经有 Continuo 了。先叫准备的人看看是哪一版，再决定换不换。'
+good() { echo "  好  $1"; }
+bad() { echo "  不行  $1"; failed=1; }
+
+# The seven configurations and whether Continuo writes to them, told by the program that will.
+agents() {
+  "$day/tools/continuo" scan 2> /dev/null | /usr/bin/python3 -c '
+import json, sys
+try:
+    found = json.load(sys.stdin)["data"]["instances"]
+except Exception:
+    print("不行 没能查出这台电脑上的 agent，把这一行发给我们"); sys.exit()
+wanted = {("claude-code", ".claude", None): "Claude Code",
+          ("claude-code", ".claude-personal", None): "Claude Code（个人）",
+          ("codex", ".codex", None): "Codex",
+          ("codex", ".codex", "work"): "Codex（work）",
+          ("codex", ".codex", "personal"): "Codex（personal）",
+          ("hermes", ".hermes", None): "Hermes",
+          ("hermes", ".hermes", "mambo"): "Hermes（mambo）"}
+there = {(i["agent"], i["home"].rstrip("/").split("/")[-1], i.get("native_profile")): i
+         for i in found}
+for key, name in wanted.items():
+    row = there.get(key)
+    version = (row or {}).get("version") or "版本认不出"
+    if row is None:
+        print(f"不行 {name}：没有找到它的配置")
+    elif row.get("refused"):
+        print(f"不行 {name}：它的配置导入不了")
+    elif row.get("read_only"):
+        print(f"不行 {name} {version}：Continuo 还不支持写这个版本")
+    else:
+        print(f"好 {name} {version}")'
+}
+
+# An address of the repository Git reaches without asking anything, as the App will.
+reachable() {
+  for url in "git@github.com:$1/$repository.git" "https://github.com/$1/$repository.git"; do
+    if GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/true \
+      GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' \
+      git ls-remote "$url" > /dev/null 2>&1; then
+      echo "$url"
+      return
+    fi
+  done
+}
+
+begin() {
+  [ ! -f "$laid" ] || stop '这一步在你自己的账号里做。'
+  PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+  failed=
+  echo '先检查，还没有动任何东西：'
+  for new in "$library" "$HOME/.config/continuo" "$before"; do
+    [ ! -e "$new" ] || bad "$new 已经在了，以前做过一半？先找我们看一眼"
+  done
+  found=$(agents)
+  while read -r how what; do
+    if [ "$how" = 好 ]; then good "$what"; else bad "$what"; fi
+  done <<LIST
+$found
+LIST
+  free=$(df -g "$HOME" | awk 'NR == 2 { print $4 }')
+  if [ "$free" -ge 5 ]; then good "磁盘还剩 $free GB"; else bad "磁盘只剩 $free GB，先腾到 5 GB"; fi
+  who=
+  if ! command -v gh > /dev/null; then bad '没有 gh：在终端运行 brew install gh'
+  elif ! who=$(gh api user --jq .login 2> /dev/null); then
+    who=; bad '没有登录 GitHub，或者连不上：在终端运行 gh auth login'
+  else good "登录着 GitHub：$who"; fi
+  if [ -n "$who" ]; then
+    case "$(gh repo view "$who/$repository" --json isPrivate,isEmpty \
+      --jq '"\(.isPrivate) \(.isEmpty)"' 2> /dev/null || echo none)" in
+      none | 'true true') ;;
+      *) bad "GitHub 上已经有 $repository，而且不是空的私有仓。先看看里面是什么，不要的就改个名字" ;;
+    esac
+  fi
+  busy=$(ps -axo comm= | grep -cE '(/|^)(claude|codex)$|/\.claude/remote/ccd-cli/' || true)
+  if [ "$busy" -eq 0 ]; then good '没有 Claude Code 或 Codex 在跑'
+  else bad "还有 $busy 个 Claude Code 或 Codex 在跑。等它们做完，把会话都关掉（Orca 里的也算）"; fi
+  [ -z "$failed" ] || stop '上面写着「不行」的先弄好，再双击一次。什么都没有动。'
+
+  echo; echo '都好了。先在 Continuo 之外留一份原样：'
+  record
+  echo; echo '建一个空的私有仓：'
+  gh repo view "$who/$repository" > /dev/null 2>&1 || gh repo create "$repository" --private
+  url=$(reachable "$who")
+  [ -n "$url" ] || stop "仓库建好了，但这台电脑的 Git 还连不上它。把这一行发给我们，agent 的文件没有动。"
+  if [ -e "$apps/Continuo.app" ]; then
+    mv "$apps/Continuo.app" "$before/Continuo-old.app"
+    echo "原来的 Continuo 挪到了 $before 里。"
+  fi
+  cp -R "$day/tools/Continuo.app" "$apps/Continuo.app"
+  printf %s "$url" | pbcopy
+  echo; echo "装好了。私有仓地址已经复制好，等下直接粘贴："; echo "  $url"
+  open "$apps/Continuo.app"
+}
+
+accounts() {
+  brew=$(command -v gh) || stop '这台电脑上没有 gh。'
   [ ! -e "$gh_at" ] || stop "$gh_at 已经在了，不是这里放的，没有动它。"
-  echo '要在「应用程序」里放 Continuo，再给测试账号放一份 gh。请输入这台 Mac 的登录密码（输入时不显示）。'
+  echo '要给测试账号放一份 gh。请输入这台 Mac 的登录密码（输入时不显示）。'
+  cp -L "$brew" "$day/tools/gh"
   sudo mkdir -p "$(dirname "$gh_at")"
   sudo install -o root -g wheel -m 755 "$day/tools/gh" "$gh_at"
-  cp -R "$day/tools/Continuo.app" /Applications/Continuo.app
+  [ -e "$apps/Continuo.app" ] || cp -R "$day/tools/Continuo.app" "$apps/Continuo.app"
   echo '装好了。'
 }
 
@@ -137,10 +242,7 @@ print(hashlib.sha256(json.dumps(servers).encode()).hexdigest())' "$file") ~/$fil
 driver() { git -C "$HOME/.task" config --local --get-regexp '^merge\.' 2> /dev/null | sort || true; }
 
 record() {
-  [ ! -f "$laid" ] || stop '这一步在你自己的账号里做。'
-  [ ! -e "$before" ] || stop "已经记过了，在 $before。要重新记，先把那个文件夹改个名字。"
-  umask 077
-  mkdir "$before"
+  mkdir -m 700 "$before"
   look > "$before/look.txt"
   driver > "$before/task-driver.txt"
   # Copies as well: what is needed to put things back by hand, should nothing else work.
@@ -151,7 +253,7 @@ record() {
 }
 
 compare() {
-  [ -f "$before/look.txt" ] || stop '还没有记过，先双击「5-记下接管前的样子」。'
+  [ -f "$before/look.txt" ] || stop '还没有留过原样，先双击「1-检查并装好」。'
   now=$(mktemp -d)
   look > "$now/look.txt"
   driver > "$now/task-driver.txt"
@@ -170,18 +272,18 @@ compare() {
 }
 
 clean() {
-  if [ -f "$gh_at" ] && [ "$(sha "$gh_at")" = "$(sha "$day/tools/gh")" ]; then
+  if [ -f "$gh_at" ] && [ -f "$day/tools/gh" ] &&
+    [ "$(sha "$gh_at")" = "$(sha "$day/tools/gh")" ]; then
     echo '要拿走给测试账号用的那份 gh，请输入登录密码。'
     sudo rm "$gh_at"
   fi
   rm -rf "$day"
-  echo "收拾好了。Continuo 留在「应用程序」里。$before 等你放心了再自己删。"
+  echo '收拾好了。Continuo 留在「应用程序」里。'
 }
 
 case "${1-}" in
-  prepare) prepare "${2:?the packaged Continuo.app}" ;;
-  install) install_all ;;
+  prepare) prepare "${2:?the packaged Continuo.app}" "${3:?the release build of continuo}" ;;
   lay) lay "${2:?a or b}" ;;
-  github | signout | code | record | compare | clean) "$1" ;;
-  *) sed -n '2,15p' "$0"; exit 2 ;;
+  begin | compare | accounts | clean | github | signout | code) "$1" ;;
+  *) sed -n '2,23p' "$0"; exit 2 ;;
 esac
