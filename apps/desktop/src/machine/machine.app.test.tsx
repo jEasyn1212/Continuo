@@ -2268,7 +2268,8 @@ test("A sync cut short is settled here though the layouts cannot be read, and sa
       interrupted: { method: "sync.run", changed: 0 },
     });
   // The library folder is still at the commit before.
-  answers["layout.list"] = () => no("blocked", { commit: "c1" });
+  answers["layout.list"] = () =>
+    no("blocked", { commit: "c1", reason: "behind" });
   answers["local.recover_preview"] = () =>
     ok({
       ...{ method: "sync.run", complete: false, files: [file] },
@@ -2310,7 +2311,8 @@ test("A record that cannot be read is named here, instead of a sync that would n
   expect(text()).not.toContain("检查磁盘空间");
   // A sync cut short as well: the layouts cannot be read, and a sync is not what is next.
   cleanup();
-  answers["layout.list"] = () => no("blocked", { commit: "c1" });
+  answers["layout.list"] = () =>
+    no("blocked", { commit: "c1", reason: "behind" });
   await open("读不了的记录");
   await screen.findByText(/处理好上面这份记录/);
   expect(text()).not.toContain("点「立即同步」");
