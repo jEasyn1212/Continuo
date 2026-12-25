@@ -1,0 +1,576 @@
+//! `secret.grant_again`: what was released before and does not count any more is released again
+//! together, with one confirmation and one verification of the owner. The device list, the
+//! layout, a set, the agent's version or a secret's value may have changed since; the
+//! connection, its program and everybody who reads it have not. Whatever was never released is
+//! refused here, and so is what the person wrote by hand: `secret.grant` asks about it alone.
+use super::{
+    keep::released_as,
+    known::{member, tokens},
+    ledger::{only_reads, Basis},
+    *,
+};
+use crate::v2::secrets::publish::Reader;
+
+/// What changed since the release. The connection itself did not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Because {
+    DeviceList,
+    Layout,
+    /// It was encrypted again, although the list is the same.
+    Secret,
+    AgentVersion,
+    /// A set, the connection or a script of it was edited, and says the same about this one.
+    Library,
+    Permissions,
+    /// Something changed and changed back.
+    Meanwhile,
+}
+
+impl Because {
+    fn words(&self) -> &'static str {
+        match self {
+            Self::DeviceList => "设备名单变了",
+            Self::Layout => "布局变了",
+            Self::Secret => "密钥重新发布过",
+            Self::AgentVersion => "agent 版本变了",
+            Self::Library => "组合或者连接的文件改过，这条连接没变",
+            Self::Permissions => "配置文件的权限不再是只有你能读",
+            Self::Meanwhile => "中间变过，现在又和放行时一样",
+        }
+    }
+}
+
+/// This device cannot open the secret now.
+const CLOSED: &str = "closed";
+
+/// Why one is released on its own.
+#[derive(Clone, Debug)]
+struct Alone {
+    reason: &'static str,
+    words: String,
+}
+
+fn alone(reason: &'static str, words: impl Into<String>) -> Alone {
+    Alone {
+        reason,
+        words: words.into(),
+    }
+}
+
+/// One place that was released and does not count any more.
+#[derive(Clone, Debug)]
+pub(crate) struct Lapsed {
+    /// Which of the routes, where it can be judged.
+    index: Option<usize>,
+    target: String,
+    /// Who reads it too.
+    with: Vec<String>,
+    entry: String,
+    ids: Vec<String>,
+    /// Everything that changed, or why it is not among those released together.
+    how: std::result::Result<Vec<Because>, Alone>,
+    /// Every ciphertext is the one of the release, so every value is.
+    same: bool,
+    /// The secrets that have another value now. `None`: nobody looked, or could.
+    new: Option<Vec<String>>,
+}
+
+impl Lapsed {
+    /// See [`State::compare`].
+    pub(super) fn compare(&mut self, batch: &Batch, reader: &Reader) {
+        let Some(index) = self.index.filter(|_| self.how.is_ok() && !self.same) else {
+            return;
+        };
+        match renewed(batch, &batch.routes[index], Some(reader)) {
+            Ok(new) => self.new = Some(new),
+            // It may be opened when the person asks for it.
+            Err(alone) if alone.reason == CLOSED => {}
+            Err(alone) => self.how = Err(alone),
+        }
+    }
+
+    /// As `secret.list` has it.
+    fn row(&self) -> Value {
+        let mut out = json!({
+            "target": self.target, "with": self.with, "entry": self.entry, "ids": self.ids,
+            "message": self.words(),
+        });
+        match &self.how {
+            Ok(because) => {
+                out["because"] = json!(because);
+                let new = self.new.as_ref().map(|new| !new.is_empty());
+                out["new_value"] = json!(new.or(self.same.then_some(false)));
+            }
+            Err(alone) => out["reason"] = json!(alone.reason),
+        }
+        out
+    }
+
+    fn words(&self) -> String {
+        match &self.how {
+            Ok(because) => {
+                let all: Vec<_> = because.iter().map(Because::words).collect();
+                all.join("；")
+            }
+            Err(alone) => alone.words.clone(),
+        }
+    }
+
+    fn named(&self) -> String {
+        let mut all = vec![self.target.as_str()];
+        all.extend(self.with.iter().map(String::as_str));
+        format!("连接「{}」（落点 {}）", self.entry, all.join("、"))
+    }
+
+    fn is(&self, target: &str, entry: &str) -> bool {
+        self.entry == entry && (self.target == target || self.with.iter().any(|t| t == target))
+    }
+}
+
+/// `again` and `alone` of `secret.list`.
+pub(crate) fn rows(all: &[Lapsed]) -> (Vec<Value>, Vec<Value>) {
+    let (again, alone): (Vec<&Lapsed>, Vec<&Lapsed>) = all.iter().partition(|l| l.how.is_ok());
+    let rows = |all: Vec<&Lapsed>| all.into_iter().map(Lapsed::row).collect();
+    (rows(again), rows(alone))
+}
+
+/// Everything that was released on this machine and does not count now. `ledger` was compared
+/// with `batch` already.
+pub(super) fn lapsed(batch: &Batch, ledger: &Ledger) -> Result<Vec<Lapsed>> {
+    let live = &batch.effective.ledger.released;
+    let mut out: Vec<Lapsed> = Vec::new();
+    for (index, route) in batch.routes.iter().enumerate() {
+        let readers = route.readers();
+        let mut had = readers.iter();
+        if !route.active()
+            || !had.any(|id| live.contains_key(&released_as(id, &route.server)))
+            || ledger.ready(route)?
+        {
+            continue;
+        }
+        let mut takers = route.takers.iter().filter(|(_, bound)| bound.is_some());
+        let Some((target, _)) = takers.next() else {
+            continue;
+        };
+        let was = ledger.was(route)?;
+        let now = batch.basis(route)?;
+        let ids: BTreeSet<&String> = route.asks.slots.iter().map(|s| &s.id).collect();
+        out.push(Lapsed {
+            index: Some(index),
+            target: target.clone(),
+            with: readers
+                .iter()
+                .filter(|id| *id != target)
+                .map(|id| id.to_string())
+                .collect(),
+            entry: route.server.clone(),
+            ids: ids.into_iter().cloned().collect(),
+            how: judge(live, route, was, &now, &ledger.came(route)?)?,
+            same: was.is_some_and(|was| was.secrets == now.secrets),
+            new: None,
+        });
+    }
+    // What cannot be released now cannot be released with others either.
+    // One that is not to be written yet has nothing there.
+    let awake = |s: &&Stopped| !s.unsettled && !batch.asleep.contains(&s.target);
+    for s in batch.stopped.iter().filter(awake) {
+        let details = s.error.details.as_ref();
+        let shared = details.and_then(|d| serde_json::from_value(d["targets"].clone()).ok());
+        let all: Vec<String> = shared.unwrap_or_else(|| vec![s.target.clone()]);
+        let mut entries: BTreeMap<&String, Vec<String>> = BTreeMap::new();
+        for (entry, id) in &s.uses {
+            entries.entry(entry).or_default().push(id.clone());
+        }
+        for (entry, ids) in entries {
+            let had = live.contains_key(&released_as(&s.target, entry));
+            if !had || out.iter().any(|l| l.is(&s.target, entry)) {
+                continue;
+            }
+            out.push(Lapsed {
+                index: None,
+                target: s.target.clone(),
+                with: all.iter().filter(|id| **id != s.target).cloned().collect(),
+                entry: entry.clone(),
+                ids,
+                how: Err(alone("not_now", "现在还放行不了，单独放行时会说明差在哪里")),
+                same: false,
+                new: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// What changed since `was`, or why the person has to look at this one alone.
+fn judge(
+    live: &BTreeMap<String, String>,
+    route: &Route,
+    was: Option<&Basis>,
+    now: &Basis,
+    came: &[&str],
+) -> Result<std::result::Result<Vec<Because>, Alone>> {
+    if !route.by_hand.is_empty() {
+        return Ok(Err(alone("by_hand", "文件里的密钥是手写的新值")));
+    }
+    let Some(was) = was else {
+        return Ok(Err(alone(
+            "no_record",
+            "放行记录是旧版本写的，或者丢过，说不出哪里变了；这次单独放行以后，下次就能一起",
+        )));
+    };
+    if was.device != now.device {
+        return Ok(Err(alone(
+            "device",
+            "这台机器的钥匙、设备名或者知识库的远端换过",
+        )));
+    }
+    if was.program != now.program {
+        return Ok(Err(alone("program", "连接用的程序或脚本换过")));
+    }
+    if was.connection != now.connection {
+        return Ok(Err(alone(
+            "connection",
+            "连接的命令、地址或别的设置和上次放行时不一样",
+        )));
+    }
+    let only_reads = only_reads()?;
+    let mut newcomers = Vec::new();
+    let (mut layout, mut sets) = (false, false);
+    for id in route.readers() {
+        let bound = route.takers.get(id).and_then(Option::as_ref);
+        let at = sha256_hex(id.as_bytes());
+        let then = was.readers.get(&at);
+        if then.is_none() || bound.is_some() && then == Some(&only_reads) {
+            newcomers.push(id);
+        }
+        if bound.is_some() {
+            layout |= was.layouts.get(&at) != now.layouts.get(&at);
+            sets |= was.sets.get(&at) != now.sets.get(&at);
+        }
+    }
+    if !newcomers.is_empty() {
+        return Ok(Err(alone(
+            "reader",
+            format!("还没有给落点 {} 放行过", newcomers.join("、")),
+        )));
+    }
+    if !came.is_empty() {
+        return Ok(Err(alone(
+            "reader",
+            format!("放行以后多了也读这个文件的：{}", came.join("、")),
+        )));
+    }
+    let evidence = digest_json(&(&route.asks.op, &route.current))?;
+    let mut readers = route.readers().into_iter();
+    if !readers.all(|id| live.get(&released_as(id, &route.server)) == Some(&evidence)) {
+        return Ok(Err(alone(
+            "not_there",
+            "文件里的密钥不是上次放行时写的那一份",
+        )));
+    }
+    let list = was.list != now.list;
+    let mut because = Vec::new();
+    for (changed, what) in [
+        (list, Because::DeviceList),
+        (layout, Because::Layout),
+        (!list && was.secrets != now.secrets, Because::Secret),
+        (was.version != now.version, Because::AgentVersion),
+        (sets || was.edits != now.edits, Because::Library),
+        (loose(route).is_some(), Because::Permissions),
+    ] {
+        because.extend(changed.then_some(what));
+    }
+    if because.is_empty() {
+        because.push(Because::Meanwhile);
+    }
+    Ok(Ok(because))
+}
+
+/// The secrets of the connection with another value now than the one in its file.
+fn renewed(
+    batch: &Batch,
+    route: &Route,
+    reader: Option<&Reader>,
+) -> std::result::Result<Vec<String>, Alone> {
+    let closed = || {
+        alone(
+            CLOSED,
+            "密钥重新加密过，这台机器现在解不开，说不准是不是换了新值",
+        )
+    };
+    let reader = reader.ok_or_else(closed)?;
+    let asks = &route.asks;
+    let mut now = private::Json(asks.entry.clone());
+    for slot in asks.slots.iter().filter(|s| s.variable.is_none()) {
+        let value = batch
+            .cipher(&slot.id)
+            .and_then(|cipher| reader.decrypt(&cipher))
+            .map_err(|_| closed())?;
+        let text = std::str::from_utf8(&value).map_err(|_| closed())?;
+        let around = asks.entry.to_string();
+        if known::common([&around, &route.pointer], text) {
+            return Err(alone(
+                keep::COMMON,
+                "密钥换了新值，新的那个太短或太常见，要换一个再放行",
+            ));
+        }
+        slot.fill(&asks.codec, &mut now.0, text).map_err(|_| {
+            alone(
+                "unusual_value",
+                "密钥换了新值，新的那个有写不进配置的字符，要换一个再放行",
+            )
+        })?;
+    }
+    let there = member(asks.codec.format, &route.pointer, route.before.as_ref());
+    let (there, _) = there.ok_or_else(closed)?;
+    let (old, new) = (tokens(&asks.entry, &there.0), tokens(&asks.entry, &now.0));
+    let of = |all: &private::Pairs, id: &String| -> BTreeSet<Vec<u8>> {
+        let mine = all.0.iter().filter(|(name, _)| name == id);
+        mine.map(|(_, value)| value.clone().into_bytes()).collect()
+    };
+    let ids: BTreeSet<&String> = new.0.iter().map(|(id, _)| id).collect();
+    let changed = ids.into_iter().filter(|id| of(&old, id) != of(&new, id));
+    Ok(changed.cloned().collect())
+}
+
+pub(crate) fn handler() -> Handler {
+    Handler::Mutate { prepare, commit }
+}
+
+struct Together {
+    ledger: Ledger,
+    batch: Batch,
+    /// Which places, with all of their secrets.
+    all: Vec<(usize, Lapsed)>,
+}
+
+/// The places the person asks for; `None`: all that can go together.
+fn asked(params: &Value) -> Option<Vec<(&str, &str)>> {
+    let items = params["items"].as_array()?;
+    let item = items
+        .iter()
+        .filter_map(|i| Some((i["target"].as_str()?, i["entry"].as_str()?)));
+    Some(item.collect())
+}
+
+fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let batch = Batch::read(ctx.env, host(ctx.env)?).map_err(diagnostic)?;
+    let mut ledger = Ledger::or_afresh(ctx.env)?;
+    ledger.retain(&batch)?;
+    let mut found = lapsed(&batch, &ledger)?;
+    if let Some(items) = asked(params) {
+        let missing = |(target, entry): &&(&str, &str)| !found.iter().any(|l| l.is(target, entry));
+        if let Some((target, entry)) = items.iter().find(missing) {
+            return Err(Code::Blocked
+                .err(format!(
+                    "落点 {target} 的连接「{entry}」没有失效的放行：现在就算数，或者从没放行过。没放行过的要单独放行（命令行是 secret.grant）"
+                ))
+                .details(json!({"reason": "not_lapsed", "target": target, "entry": entry})));
+        }
+        found.retain(|l| items.iter().any(|(target, entry)| l.is(target, entry)));
+    }
+    // Another ciphertext may be another value: only now it is worth opening.
+    let mut reader = None;
+    let mut all = Vec::new();
+    let mut left = Vec::new();
+    for mut l in found {
+        let Some(index) = l.index.filter(|_| l.how.is_ok()) else {
+            left.push(l);
+            continue;
+        };
+        let new = match l.same {
+            true => Ok(Vec::new()),
+            false => {
+                let reader = reader.get_or_insert_with(|| Reader::open(ctx.env).ok());
+                renewed(&batch, &batch.routes[index], reader.as_ref())
+            }
+        };
+        match new {
+            Ok(new) => all.push((index, l, new)),
+            Err(alone) => {
+                l.how = Err(alone);
+                left.push(l);
+            }
+        }
+    }
+    let said: Vec<String> = left
+        .iter()
+        .map(|l| format!("{}：{}", l.named(), l.words()))
+        .collect();
+    if all.is_empty() {
+        // Confirmed a moment ago.
+        if ctx.confirmed.is_some() {
+            return Err(pending());
+        }
+        let message = match said.is_empty() {
+            true => "没有要一起重新放行的：以前放行过的都还算数".to_owned(),
+            false => format!(
+                "没有能一起重新放行的，要单独放行（命令行是 secret.grant）。{}",
+                said.join("。")
+            ),
+        };
+        let (_, alone) = rows(&left);
+        return Err(Code::Blocked
+            .err(message)
+            .details(json!({"reason": "none_together", "alone": alone})));
+    }
+
+    let mut effects = Effects::none();
+    let mut summary = vec![format!(
+        "重新放行 {} 处，都是以前放行过、现在不算数的；连接的命令、地址和程序都没变",
+        all.len()
+    )];
+    let mut details = vec![format!("设备名单第 {} 代", batch.generation)];
+    let (mut files, mut operations, mut scope) = (Vec::new(), Vec::new(), BTreeSet::new());
+    for (index, l, new) in &all {
+        let route = &batch.routes[*index];
+        let slots: Vec<usize> = (0..route.asks.slots.len()).collect();
+        let quoted = |ids: &[String]| {
+            let ids: Vec<String> = ids.iter().map(|id| format!("「{id}」")).collect();
+            ids.concat()
+        };
+        let users = route.recorded().join("、");
+        let mut line = format!(
+            "密钥{}给连接「{}」，落点 {users}。去向：{}。{}",
+            quoted(&l.ids),
+            l.entry,
+            route.display,
+            route.placed(&slots).join("；")
+        );
+        let only = only_read(route);
+        if !only.is_empty() {
+            line.push_str(&format!(
+                "。没有这个连接、但也读得到密钥的落点：{}",
+                only.join("、")
+            ));
+        }
+        for who in route.looking_on() {
+            line.push_str(&format!("。{who}"));
+        }
+        if let Some(mode) = loose(route) {
+            line.push_str(&format!("。文件的权限从 {mode:04o} 收紧到 0600"));
+        }
+        line.push_str(&format!("。不算数的原因：{}", l.words()));
+        summary.push(line);
+        if !new.is_empty() {
+            summary.push(format!(
+                "【新值】连接「{}」（落点 {users}）的密钥{}换了新值，这次写进去的是知识库里现在的值",
+                l.entry,
+                quoted(new)
+            ));
+        }
+        for id in &l.ids {
+            effects.push(
+                EffectKind::SecretDestination,
+                None,
+                format!("密钥「{id}」会交给连接「{}」：{}", l.entry, route.display),
+            );
+        }
+        details.push(format!(
+            "「{}」写进 {} 的 {}，全部设置 {}，放行指纹 {}",
+            l.entry,
+            route.path.display(),
+            route.pointer,
+            route.asks.entry,
+            route.fingerprint
+        ));
+        files.push((node_sha256(&route.before), &route.owners));
+        operations.push((
+            (&route.path, &route.pointer, &route.fingerprint),
+            (
+                &route.asks.entry,
+                &route.takers,
+                route.readers(),
+                &route.beside,
+            ),
+            (l.how.as_ref().ok(), new),
+        ));
+        scope.insert(format!("entry:{}", l.entry));
+        scope.extend(l.ids.iter().map(|id| format!("secret:{id}")));
+        scope.extend(route.readers().iter().map(|id| format!("reader:{id}")));
+        scope.extend(route.beside.keys().map(|id| format!("beside:{id}")));
+    }
+    effects.push(
+        EffectKind::McpConnection,
+        None,
+        "连接的密钥重新写进 agent 的配置",
+    );
+    summary.extend(
+        said.into_iter()
+            .map(|said| format!("不在这一批，要单独放行（命令行是 secret.grant）：{said}")),
+    );
+    summary.extend(ledger.lost());
+    let before = digest_json(&(
+        ledger.revision(),
+        node_sha256(&batch.effective.node),
+        &batch.inputs,
+        files,
+    ))?;
+    let binding = ConfirmationBinding::new(
+        "secret.grant_again",
+        scope.into_iter().collect(),
+        before,
+        &batch.head,
+        digest_json(&operations)?,
+    );
+    let all = all.into_iter().map(|(index, l, _)| (index, l)).collect();
+    Ok(Prepared {
+        binding,
+        effects,
+        summary,
+        details,
+        state: Box::new(Together { ledger, batch, all }),
+    })
+}
+
+fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) -> Result<Value> {
+    if !ctx.caller.can_confirm()
+        || proof.as_ref().map(Confirmation::binding) != Some(prepared.binding.digest()?.as_str())
+    {
+        return Err(Code::NeedsLocalConfirmation.err(WAIT));
+    }
+    let Together {
+        mut ledger,
+        mut batch,
+        all,
+    } = *prepared
+        .state
+        .downcast::<Together>()
+        .map_err(|_| pending())?;
+    // Nothing is written unless everything is what was confirmed.
+    let routes = all.iter().map(|(index, _)| &batch.routes[*index]);
+    batch.check_release(ctx.env, routes).map_err(changed)?;
+    let mut results = Vec::new();
+    for (index, l) in all {
+        let route = &batch.routes[index];
+        let path = route.path.display().to_string();
+        let slots: Vec<usize> = (0..route.asks.slots.len()).collect();
+        let mut row = json!({
+            "target": l.target, "entry": l.entry, "ids": l.ids, "targets": route.recorded(),
+            "status": Status::Pending, "receipt": null,
+        });
+        // One that cannot be written leaves the others alone.
+        match release(ctx.env, &tx.lock, &mut ledger, &mut batch, index, &slots) {
+            Ok((status, receipt)) => {
+                row["status"] = json!(status);
+                row["receipt"] = json!(receipt);
+            }
+            Err(failed) => {
+                let why = match failed {
+                    Failed::Changed(_) => "写到这里的时候情况又变了".to_owned(),
+                    Failed::Refused(e) if refused(&e) => {
+                        "现在放行不了，单独放行时会说明差在哪里".to_owned()
+                    }
+                    Failed::Refused(e) | Failed::Writing(e) => e.message,
+                };
+                row["message"] = json!(format!(
+                    "连接「{}」没有重新放行，{path} 没有动：{why}",
+                    l.entry
+                ));
+            }
+        }
+        results.push(row);
+    }
+    Ok(json!({ "results": results }))
+}

@@ -140,8 +140,8 @@ pub(super) fn preview_switch(ctx: &Ctx, params: &Value) -> Result<Value> {
 /// (landing, connection) of what is released and written now; nothing when that cannot be told.
 fn released(ctx: &Ctx) -> BTreeSet<(String, String)> {
     let released = with_grant_host(ctx.env, "secret.grant", || grants::released(ctx.env));
-    let released = released.and_then(|released| released).unwrap_or(None);
-    let released = released.into_iter().flat_map(|uses| uses.by);
+    let released = released.and_then(|released| released).unwrap_or_default();
+    let released = released.uses.into_iter().flat_map(|uses| uses.by);
     let written = released.filter(|(_, it)| it.status == grants::Status::Granted);
     written
         .map(|((target, entry, _), _)| (target, entry))
