@@ -209,7 +209,7 @@ impl AdapterHost {
         let link = root.join(below);
         let refused = |why: &str| {
             Code::OutOfScope
-                .err("the skills directory is a link that is not followed")
+                .err("技能目录是一个链接，Continuo 不顺着它走")
                 .details(json!({ "path": self.shown(&link), "reason": why }))
         };
         let Some(meta) = node(&link)?.filter(|m| m.file_type().is_symlink()) else {

@@ -52,14 +52,26 @@ pub(super) struct Route {
     /// Who reads the file too: a landing that is switched off or leaves, waits for a decision,
     /// or has no such connection.
     pub others: BTreeSet<String>,
+    /// Agents that read the file through a link of their own, whether Continuo writes them or not:
+    /// which one and how (its digest) → in words.
+    pub beside: BTreeMap<String, String>,
     pub path: PathBuf,
     pub pointer: String,
     pub asks: Asks,
     pub display: String,
     pub fingerprint: String,
     pub before: Option<NodeState>,
+    /// The lines in which somebody wrote another value of the secret over the released one.
+    pub by_hand: Vec<usize>,
+    /// One of them is not published yet, so a release writes another one.
+    pub draft: bool,
+    /// The lines outside the connection that have a value of the secret, too.
+    pub elsewhere: Vec<usize>,
     pub owners: Vec<Fragment>,
     pub current: String,
+    /// For landings that are not to be written yet ([`super::ahead`]): nothing is known, or
+    /// asked, about what is in the file now.
+    pub ahead: bool,
 }
 
 impl Route {
@@ -80,6 +92,32 @@ impl Route {
             .chain(&self.others)
             .map(String::as_str)
             .collect()
+    }
+
+    /// Where the secret in `slots` goes. Not every place can hold the name of a variable: each
+    /// says what is written there.
+    pub fn placed(&self, slots: &[usize]) -> Vec<String> {
+        let config = self.path.display();
+        let mut places: BTreeMap<Option<&String>, Vec<String>> = BTreeMap::new();
+        for slot in slots.iter().map(|n| &self.asks.slots[*n]) {
+            let found = places.entry(slot.variable.as_ref()).or_default();
+            found.push(slot.words());
+        }
+        let lines = places.iter().map(|(variable, places)| {
+            let how = match variable {
+                Some(name) => format!("{config} 里只写环境变量名 {name}，不写密钥"),
+                None => format!("密钥写进 {config}，这个文件只有你的账户能读"),
+            };
+            format!("放在{}；{how}", places.join("、"))
+        });
+        lines.collect()
+    }
+
+    /// Who else has the secret once it is written, one line for each.
+    pub fn looking_on(&self) -> impl Iterator<Item = String> + '_ {
+        let config = self.path.display();
+        let all = self.beside.values();
+        all.map(move |who| format!("它也读 {config}，同样读得到密钥：{who}"))
     }
 
     /// Landings the member is recorded for, with those that take it now.

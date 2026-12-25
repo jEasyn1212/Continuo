@@ -206,7 +206,7 @@ function SummaryPanel({
   status: Status;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, [summary]);
   if (!summary) return <Outcome of={change} />;
   return (
     <Panel
@@ -262,7 +262,7 @@ function Conflicts({
   contents?: Conflict[];
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, status.conflicts);
   const entryName = useEntryName();
   const [chosen, setChosen] = useState<
     Record<string, { side: Choice; seen: string }>
@@ -571,7 +571,7 @@ function Sets({
 const DECIDED = {
   defer: "先放着。本机继续用原来的版本，它还会留在这里。",
   revoke:
-    "不用这个候选了，本机继续用原来的版本。想反悔，到「记录」里点「恢复跟随」。",
+    "不要这次改动了，本机继续用原来的版本。想反悔，到「记录」里点「恢复跟随」。",
 };
 
 function HeldPanel({
@@ -584,7 +584,7 @@ function HeldPanel({
   waits: boolean;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list?.held);
   const title = useTitle();
   const itemName = useItemName();
   if (!list)
@@ -830,11 +830,21 @@ const fingerprint = (h: Held) =>
   JSON.stringify([h.base, h.candidate, h.commits, h.class, h.version]);
 
 const isLayout = (h: Held) => h.reasons.some((r) => r.reason === "layout");
+/** Its text has to be corrected in the library; there is nothing to accept. */
+const isUnreadable = (h: Held) =>
+  h.reasons.some((r) => r.reason === "unreadable");
+/** Something of the agent's own is where it goes. */
+const isOwn = (h: Held) => h.reasons.some((r) => r.reason === "own");
+/** It cannot be replaced as it is: the effects say what to do about it first. */
+const isStuck = (h: Held) =>
+  h.reasons.some((r) => r.reason === "own" && r.stuck);
 /** The landing left the layout; the library still has the entry. */
 const leaves = (h: Held) => h.candidate === null && isLayout(h);
 
 /** What accepting does to the files here, in one sentence or two. */
 function outcome(item: Held): string {
+  if (isUnreadable(item))
+    return "只有它先停着。agent 里现有的那份不动，也不会删。";
   const stays = !!item.kept_packages?.length;
   if (isMove(item))
     return [
@@ -851,6 +861,9 @@ function outcome(item: Held): string {
           : "接受后会从本机删掉这一项。",
       leaves(item) ? "知识库不受影响。" : "",
     ].join("");
+  if (isStuck(item))
+    return "先停着，别的照常更新。照「具体影响」里说的处理好，再同步一次。";
+  if (isOwn(item)) return "接受后先备份 agent 自己的那份，再换成知识库里的。";
   return item.base === null
     ? "接受后会在本机新增这一项。"
     : onlyOrder(item)
@@ -911,6 +924,7 @@ function HeldCard({
   const { openPage } = useShell();
   const all = [item, ...also];
   const card = useOpenedFor(all.map((h) => h.item));
+  const unreadable = isUnreadable(item);
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
   // Nothing is wrong with the entry, so there is nothing to turn down or to put off either.
@@ -962,13 +976,13 @@ function HeldCard({
             ))}
           </ul>
           <p className="muted">
-            它们写在同一处，或者属于同一次布局变化，只能一起换。「暂缓」和「不要这个候选」只管这一项。
+            它们写在同一处，或者属于同一次布局变化，只能一起换。「暂缓」和「不要这次改动」只管这一项。
           </p>
         </div>
       )}
       <KeptPackages items={item.kept_packages} />
       <div>
-        <h3>{waits ? "为什么停着" : "为什么要你确认"}</h3>
+        <h3>{waits || unreadable ? "为什么停着" : "为什么要你确认"}</h3>
         <ul className="sync-lines">
           {barred ? (
             <li>
@@ -976,6 +990,11 @@ function HeldCard({
                 `${also.length ? `${sharers.map(title).join("、")} ` : ""}和 ${title(barred.target)} 用同一个位置，一起停着：`}
               <PathText path={barred.path} /> {visible(barred.reason)}。
             </li>
+          ) : unreadable ? (
+            // The service names the skill and the line.
+            item.effects.map((effect, index) => (
+              <li key={index}>{visible(effect.detail)}</li>
+            ))
           ) : (
             reasons.map((reason, index) => (
               <li key={index}>{reasonText(reason)}</li>
@@ -984,8 +1003,8 @@ function HeldCard({
         </ul>
         {barred && <p>{GOES_ON}</p>}
       </div>
-      {!barred && effects.length > 0 && (
-        <details>
+      {!barred && !unreadable && effects.length > 0 && (
+        <details open={isStuck(item)}>
           <summary>具体影响 {effects.length} 处</summary>
           <ul className="sync-lines">
             {effects.map((effect, index) => (
@@ -1025,7 +1044,8 @@ function HeldCard({
                 </button>
               </>
             ) : (
-              paused && (
+              paused &&
+              !unreadable && (
                 <span className="muted">
                   现在判断不了安不安全，所以不能接受。等它有新版本再看。
                 </span>
@@ -1037,7 +1057,7 @@ function HeldCard({
               disabled={busy}
               onClick={() => decide?.("revoke")}
             >
-              不要这个候选
+              不要这次改动
             </button>
             <button
               type="button"
@@ -1046,7 +1066,16 @@ function HeldCard({
             >
               暂缓
             </button>
-            {!edited && !paused && (
+            {unreadable && (
+              <button
+                type="button"
+                className="primary"
+                onClick={() => openPage("library")}
+              >
+                去知识库改
+              </button>
+            )}
+            {!edited && !paused && !isStuck(item) && (
               <button
                 type="button"
                 className="primary"

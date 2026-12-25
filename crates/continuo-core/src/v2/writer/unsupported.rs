@@ -1,5 +1,8 @@
 //! The M1 writer needs pinned Unix directories and POSIX link and mode semantics.
-use super::{places::DirId, Code, NodeState, Result, Step, Writer};
+use super::{
+    places::{DirId, Places},
+    Code, NodeState, Result, Step, Writer,
+};
 use std::{collections::BTreeSet, ffi::OsString, path::Path};
 
 fn unsupported<T>() -> Result<T> {
@@ -13,6 +16,9 @@ pub(super) fn private_dir(_: &Path) -> Result<()> {
     unsupported()
 }
 pub(super) fn read(_: &Path) -> Result<Option<NodeState>> {
+    unsupported()
+}
+pub(super) fn unfinished(_: &Path, _: usize) -> Result<bool> {
     unsupported()
 }
 pub(super) fn detached(_: &BTreeSet<&Path>, _: &Path) -> bool {
@@ -41,6 +47,10 @@ pub(super) fn displaced(_: &Path) -> crate::Error {
 }
 
 impl Writer {
+    pub(super) fn discard(&self, _: &Path, _: usize, _: &Places) -> Result<()> {
+        unsupported()
+    }
+
     pub(super) fn replace(
         &self,
         _: &str,

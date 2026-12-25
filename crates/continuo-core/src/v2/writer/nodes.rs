@@ -2,7 +2,13 @@
 //! staging, verification and rename so a replaced parent cannot redirect a write.
 //! Guard, write and link handling extracted from K/native.rs @ fb30d4a.
 //! Read-back check extracted from K/mcp/install.rs @ fb30d4a.
-use super::{changed, places::DirId, progress::BEGAN, same, Code, NodeState, Result, Step, Writer};
+use super::{
+    changed,
+    places::{DirId, Places},
+    progress::BEGAN,
+    same, Code, NodeState, Result, Step, Writer,
+};
+use crate::v2::contract::paths::InTheWay;
 use std::{
     collections::BTreeSet,
     ffi::{CStr, CString, OsStr, OsString},
@@ -17,9 +23,7 @@ use std::{
 };
 
 fn unsafe_path() -> crate::Error {
-    Code::OutOfScope.err(
-        "expected an absolute path without traversal, linked parents, hard links or special files",
-    )
+    Code::OutOfScope.err("这里不是普通的文件或目录，或者要经过一个链接才能到")
 }
 
 fn name(s: &OsStr) -> Result<CString> {
@@ -38,8 +42,13 @@ fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
 // (never a slash or ".."). No lookup traverses a caller-supplied symlink.
 fn open_at(dir: &File, leaf: &CStr, flags: i32) -> io::Result<File> {
     let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    // Nobody may open a new temporary file before it is finished, see `unfinished`.
+    let mode = match flags & libc::O_EXCL {
+        0 => 0o600,
+        _ => 0,
+    };
     // SAFETY: fd and string outlive the call. The variadic mode is promoted to int.
-    let fd = check(unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags, 0o600) })?;
+    let fd = check(unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags, mode) })?;
     // SAFETY: openat returned a new, owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
@@ -236,8 +245,84 @@ fn read_at(dir: &File, leaf: &CStr) -> Result<Option<NodeState>> {
     }
 }
 
+/// Whether the file system gives anybody rights to `path` besides its permissions. Also when
+/// it does not say.
+#[cfg(target_os = "macos")]
+fn granted(path: &Path) -> bool {
+    use std::ffi::c_void;
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+    extern "C" {
+        fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut c_void;
+        fn acl_free(list: *mut c_void) -> libc::c_int;
+    }
+    let Ok(path) = name(path.as_os_str()) else {
+        return true;
+    };
+    // SAFETY: the string is live, and a list that is returned is freed once.
+    let list = unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) };
+    if list.is_null() {
+        let none = [
+            Some(libc::ENOENT),
+            Some(libc::ENOTSUP),
+            Some(libc::EOPNOTSUPP),
+        ];
+        return !none.contains(&io::Error::last_os_error().raw_os_error());
+    }
+    unsafe { acl_free(list) };
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn granted(path: &Path) -> bool {
+    let Ok(path) = name(path.as_os_str()) else {
+        return true;
+    };
+    let list = c"system.posix_acl_access";
+    // SAFETY: both strings are live, and nothing is written into a buffer of no length.
+    let len = unsafe { libc::lgetxattr(path.as_ptr(), list.as_ptr(), std::ptr::null_mut(), 0) };
+    let none = [Some(libc::ENODATA), Some(libc::ENOTSUP)];
+    len >= 0 || !none.contains(&io::Error::last_os_error().raw_os_error())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn granted(_: &Path) -> bool {
+    true
+}
+
+fn unfinished_at(dir: &File, path: &Path, most: usize) -> Result<bool> {
+    let Some(meta) = stat(dir, &name(path.file_name().ok_or_else(unsafe_path)?)?)? else {
+        return Ok(false);
+    };
+    // SAFETY: geteuid has no precondition and cannot fail.
+    let own = meta.st_uid == unsafe { libc::geteuid() };
+    let mode = meta.st_mode & (libc::S_IFMT | 0o7777);
+    let short = u64::try_from(meta.st_size).is_ok_and(|size| size <= most as u64);
+    Ok(mode == libc::S_IFREG && own && meta.st_nlink == 1 && short && !granted(path))
+}
+
+/// Whether the temporary file `path` is one [`Writer::replace`] had not finished when its
+/// process ended. Until it holds all of the content nobody may open it, so whatever is in it
+/// came from there, though it need not be the content: a process killed while it writes can
+/// leave anything the kernel had in memory (macOS). `most` is how much it was to hold.
+pub(super) fn unfinished(path: &Path, most: usize) -> Result<bool> {
+    validate(path)?;
+    match directory(path.parent().ok_or_else(unsafe_path)?, false)? {
+        Some(dir) => unfinished_at(&dir, path, most),
+        None => Ok(false),
+    }
+}
+
+/// An error about a link says which one it is and what to do.
 pub(super) fn read(path: &Path) -> Result<Option<NodeState>> {
     validate(path)?;
+    // No home here: every link the person made is in the way.
+    read_node(path).map_err(|e| match Code::OutOfScope.is(&e) {
+        true => InTheWay::told(Path::new(""), path, e),
+        false => e,
+    })
+}
+
+fn read_node(path: &Path) -> Result<Option<NodeState>> {
     let Some(dir) = directory(path.parent().ok_or_else(unsafe_path)?, false)? else {
         return Ok(None);
     };
@@ -316,7 +401,7 @@ fn rename_new(_: &File, _: &CStr, _: &CStr) -> io::Result<()> {
 /// was written into it went along.
 pub(super) fn displaced(dir: &Path) -> crate::Error {
     Code::ExternalChange
-        .err("a directory was moved or replaced while it was being written in; the journal is kept")
+        .err("写的时候目录被挪走或者换掉了，写入的记录留着")
         .details(serde_json::json!({ "paths": [dir], "moved": [dir] }))
 }
 
@@ -324,11 +409,11 @@ pub(super) fn displaced(dir: &Path) -> crate::Error {
 fn not_placed(path: &Path, error: io::Error) -> crate::Error {
     match error.raw_os_error() {
         Some(libc::EEXIST) => Code::ExternalChange
-            .err("something else appeared where a node was about to be written; it was kept")
+            .err("要写的位置刚刚多了别的内容，那份内容留着，没有覆盖")
             .details(serde_json::json!({ "paths": [path] })),
         // `ENOTSUP` on macOS; Linux reports an unknown flag or system call.
         Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS) => Code::Blocked
-            .err("this file system cannot add a node without replacing what may be there")
+            .err("这个磁盘的格式没法保证不覆盖已有的内容，所以没有写")
             .details(serde_json::json!({ "paths": [path] })),
         _ => error.into(),
     }
@@ -347,6 +432,29 @@ impl Drop for Temp<'_> {
 }
 
 impl Writer {
+    /// Take away the temporary file `path`, still as [`unfinished`] as recovery found it.
+    pub(super) fn discard(&self, path: &Path, most: usize, places: &Places) -> Result<()> {
+        validate(path)?;
+        let above = path.parent().ok_or_else(unsafe_path)?;
+        let dir = directory(above, false)?.ok_or_else(changed)?;
+        let opened = id(&dir)?;
+        let in_place = || match places.hold(path, opened) {
+            true => Ok(()),
+            false => Err(displaced(above)),
+        };
+        if !unfinished_at(&dir, path, most)? {
+            return Err(changed());
+        }
+        self.checkpoint("cleanup", "publish")?;
+        in_place()?;
+        let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
+        unlink(&dir, &leaf, false)?;
+        self.checkpoint("cleanup", "remove")?;
+        dir.sync_all()?;
+        self.checkpoint("cleanup", "dirsync")?;
+        in_place()
+    }
+
     /// `step` belongs to the transaction; `None` for this writer's own files.
     pub(super) fn replace(
         &self,
@@ -405,9 +513,13 @@ impl Writer {
                 };
                 self.checkpoint(phase, "temp")?;
                 file.write_all(content)?;
+                self.checkpoint(phase, "write")?;
+                // Whoever may open the file finds all of it, after a power failure too.
+                file.sync_all()?;
+                self.checkpoint(phase, "flush")?;
                 // Exact bits from the plan; fchmod is not subject to the umask.
                 file.set_permissions(fs::Permissions::from_mode(*mode))?;
-                self.checkpoint(phase, "write")?;
+                self.checkpoint(phase, "chmod")?;
                 file.sync_all()?;
                 self.checkpoint(phase, "fsync")?;
                 Some(staged)

@@ -12,6 +12,16 @@ fn edit(text: &str, change: impl Fn(&mut toml_edit::DocumentMut)) -> String {
 
 /// `press` is for `codex/work` alone; its file is read by every Codex profile.
 pub(super) fn solo() -> Desk {
+    alone(|targets| {
+        let mut all = targets.iter_mut();
+        let codex = all.find(|t| t["id"].as_str() == Some("codex")).unwrap();
+        let profiles = codex["native_profiles"].as_table_like_mut().unwrap();
+        profiles.insert("work", toml_edit::value("solo"));
+    })
+}
+
+/// `press` is for those alone who are given the set `solo`.
+pub(super) fn alone(give: impl Fn(&mut toml_edit::ArrayOfTables)) -> Desk {
     let desk = Desk::new();
     let common = fs::read_to_string(desk.d.root().join("sets/common.toml")).unwrap();
     let common = edit(&common, |doc| {
@@ -23,11 +33,7 @@ pub(super) fn solo() -> Desk {
     desk.d.reviewed("sets/solo.toml", set);
     desk.layout(|text| {
         edit(text, |doc| {
-            let targets = doc["targets"].as_array_of_tables_mut().unwrap();
-            let mut all = targets.iter_mut();
-            let codex = all.find(|t| t["id"].as_str() == Some("codex")).unwrap();
-            let profiles = codex["native_profiles"].as_table_like_mut().unwrap();
-            profiles.insert("work", toml_edit::value("solo"));
+            give(doc["targets"].as_array_of_tables_mut().unwrap());
         })
     });
     desk.accept_all();

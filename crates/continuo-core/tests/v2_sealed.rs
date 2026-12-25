@@ -1529,6 +1529,46 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
         }
     }
 
+    /// The files of an agent cannot be written: that one waits, and nothing else does.
+    #[test]
+    fn and_an_agent_that_cannot_be_written_to_waits_alone() {
+        let a = explained();
+        codex(&a, "0.99.0");
+        with_news(&a);
+        codex(&a, "0.177.4");
+        a.chmod(".codex/AGENTS.md", 0o600);
+        a.chmod(".codex", 0o555);
+        encrypted(&a);
+        a.chmod(".codex", 0o755);
+        assert_eq!(news(&a), NATIVES.map(|file| !file.starts_with(".codex/")));
+        a.timed();
+        assert_eq!(news(&a), [true; 3]);
+    }
+
+    /// What this machine has to do cannot be worked out: the entry is encrypted all the same, and
+    /// it is said when the plain text in the library goes.
+    #[test]
+    fn and_a_round_that_fails_says_when_the_plain_text_goes() {
+        let a = explained();
+        codex(&a, "0.99.0");
+        with_news(&a);
+        codex(&a, "0.177.4");
+        a.write(".config/continuo/programs.toml", "[programs.codex\n", 0o600);
+        let done = a.call("library.encrypt", encrypt()).unwrap();
+        fs::remove_file(a.home.join(".config/continuo/programs.toml")).unwrap();
+        let why = done["apply"]["error"]["message"].as_str();
+        let why = why.unwrap_or_else(|| panic!("{done:#}"));
+        let end = format!(
+            "这次没清掉：更新这台电脑上的文件时出错，下一次同步成功后才没有。出错的原因：{why}"
+        );
+        let notice = done["notice"].as_str().unwrap();
+        assert!(notice.ends_with(&end), "{notice}");
+        assert!(a.root().join("notes/codex.md").exists());
+        a.timed();
+        assert!(!a.root().join("notes/codex.md").exists());
+        assert_eq!(news(&a), [true; 3]);
+    }
+
     #[test]
     fn and_what_asks_goes_on_waiting_for_an_answer() {
         let a = explained();
@@ -1917,6 +1957,7 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
             // Empty while something blocks the batch.
             vec![json!({"plan": if plan == "" { json!(zero) } else { plan }})]
         }
+        "local.recover" | "local.recover_preview" => vec![none],
         "local.takeover_revert" | "local.takeover_revert_preview" => vec![json!({"batch":"none"})],
         "import.preview" => vec![import],
         "import.commit" => {
@@ -2053,7 +2094,7 @@ fn sweep(d: &Device, wanted: impl Fn(&str) -> bool) -> Reached {
     reached
 }
 
-/// Giving up a hand edit shows what the text written back does, and nothing of the rest of the
+/// Giving up a hand edit shows what comes back with the text, and nothing of the rest of the
 /// landing. What an encrypted entry refers to or sets is not quoted, to anyone.
 #[test]
 fn restoring_encrypted_text_shows_its_own_effects_and_quotes_nothing() {
@@ -2062,12 +2103,12 @@ fn restoring_encrypted_text_shows_its_own_effects_and_quotes_nothing() {
     a.timed();
     let doc = format!("{}/SKILL.md", SKILLS[0]);
     let run = format!("{}/scripts/run.sh", SKILLS[0]);
+    let reference = format!("@{REFERENCE}.md");
+    // Also in the person's own lines, which come first. With it there nothing would come back.
+    let own = a.text(NATIVES[0]).replacen(&reference, "the shelf", 1);
+    fs::write(a.home.join(NATIVES[0]), own).unwrap();
     for (file, from, kinds) in [
-        (
-            NATIVES[0],
-            "Paper rules of codex",
-            vec!["external_reference"],
-        ),
+        (NATIVES[0], &*reference, vec!["external_reference"]),
         (&doc, "Fold it", vec!["tool_permission"]),
         (&run, "echo", vec!["executable_bit", "executable_content"]),
     ] {

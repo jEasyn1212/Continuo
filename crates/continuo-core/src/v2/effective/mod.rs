@@ -20,23 +20,27 @@
 //! commands and merge drivers) and the reader inventory used before freezing.
 pub mod exec;
 pub mod held;
+pub mod standing;
 pub mod status;
 
 use crate::{
     v2::{
+        adapter::{host::AdapterHost, onlookers::Told, transforms},
         contract::{
             digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
-            NodeState, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
+            NodeState, Receipt, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill,
+            ResolvedTarget,
         },
         effects::{Class, EntryKey, Reason, Slot},
         writer::Writer,
     },
-    Result,
+    Error, Result,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -90,6 +94,16 @@ impl Item {
             _ => {}
         }
         digest_json(&plain)
+    }
+
+    /// The file or directory of the library a note or a skill is, relative to its root.
+    pub fn file(&self) -> Option<String> {
+        match self {
+            Item::Always(n) => Some(format!("notes/{}.md", n.id)),
+            Item::OnDemand(n) => Some(format!("notes/{}.md", n.id)),
+            Item::Skill(s) => Some(s.root.clone()),
+            Item::Mcp(_) => None,
+        }
     }
 
     /// Backed by a file or directory of the active worktree (read through a path).
@@ -175,16 +189,19 @@ fn ordered_keys(t: &ResolvedTarget) -> Vec<(Slot, String)> {
     keys
 }
 
-/// Identity of a landing apart from its entries: a change here is a layout change.
+/// Identity of a landing apart from its entries: a change here is a layout change. Which layout
+/// lists it is no part of it, so one that stays when the person follows another is the same.
 pub fn identity(instance: &Instance, target: &ResolvedTarget) -> Result<String> {
     let mut shape = target.clone();
+    shape.layout.clear();
+    shape.home = physical_path(&target.home);
     shape.always.clear();
     shape.on_demand.clear();
     shape.skills.clear();
     shape.mcp.clear();
     digest_json(&(
         &instance.agent,
-        &instance.home,
+        physical_path(&instance.home),
         &instance.native_profile,
         &shape,
     ))
@@ -264,9 +281,10 @@ impl Landing {
         for m in &mut t.mcp {
             let bound = self.bound.get(&m.id).cloned().unwrap_or_default();
             exec::expand(&mut m.fields, &mut |id| {
-                let b = bound.iter().find(|b| b.skill.id == id).ok_or_else(|| {
-                    Code::Blocked.err("an approved connection lost its skill copy")
-                })?;
+                let b = bound
+                    .iter()
+                    .find(|b| b.skill.id == id)
+                    .ok_or_else(|| Code::Blocked.err("确认过的一个连接要用的技能副本不见了"))?;
                 held::verify_skill(paths, &b.skill)
             })?;
         }
@@ -341,6 +359,18 @@ pub struct Held {
     pub unreachable: Option<status::Unreachable>,
 }
 
+impl Held {
+    /// All it waits for is a place the agent has something of its own at ([`Reason::Own`]).
+    pub fn only_own(&self) -> bool {
+        self.reasons.iter().all(|r| r.place().is_some())
+    }
+
+    /// The library's version of this skill cannot be read ([`Reason::Unreadable`]).
+    pub fn unreadable(&self) -> bool {
+        self.reasons.contains(&Reason::Unreadable)
+    }
+}
+
 /// An entry undone on this machine: it stays at the restored version until it is unpinned,
 /// and any newer candidate asks first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +434,12 @@ pub struct Record {
     /// Landings that got their notes in another order: an undo puts the old one back.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub order: BTreeMap<String, Turned>,
+    /// Places that held something of the agent's own until the person had the library's version
+    /// go there: an undo puts back what was there ([`own`]).
+    ///
+    /// [`own`]: crate::v2::adapter::planner::own
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<(PathBuf, Option<String>)>,
 }
 
 /// A new order of the notes of a landing that was accepted.
@@ -431,10 +467,16 @@ pub struct Ledger {
     #[serde(default)]
     pub landings: BTreeMap<String, Landing>,
     /// Landings the person applied or took over on this machine, and where: only these are
-    /// written by a round. An import records a landing above before anyone does, so this is its
-    /// own record. `None` in a ledger from before it was kept ([`Self::starts`]).
+    /// written without them ([`standing`]). An import records a landing above before anyone does,
+    /// so this is its own record. It is missing only from a ledger older than the record, which
+    /// [`Self::parse`] completes once: the next write of the ledger keeps the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<BTreeMap<String, Instance>>,
+    /// Takeovers given back whose landing the person had written again since: target → batch.
+    /// The takeover state says what was given back ([`standing::Standing::of`] reads both). The
+    /// end of it is kept here, so it is written, and rolled back, with the apply that ended it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resumed: BTreeMap<String, String>,
     /// Hashes only. Maps an approved symbolic MCP operation to its exact
     /// materialized fragment. This is evidence of installation, never authority
     /// to release a value. C3 still requires a fresh destination grant.
@@ -450,6 +492,10 @@ pub struct Ledger {
     /// entries (`drift::left`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Landing>,
+    /// Agents that read through a link of their own what is written for another one, as the
+    /// person was told and went on (`adapter::onlookers`). Only what is new is asked about.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub told: BTreeSet<Told>,
 }
 
 /// The ledger as loaded, with the node it was read from (the writer's `before`).
@@ -460,32 +506,92 @@ pub struct Loaded {
 }
 
 fn untrusted() -> crate::Error {
-    Code::ExternalChange
-        .err("the effective ledger is not the one this machine last wrote; nothing is applied")
+    Code::ExternalChange.err("生效记录和这台电脑上次写的不一样，什么都没写")
 }
 
 impl Ledger {
+    /// `e` refuses what stands in the directory a landing goes to (`now`) and has no record here.
+    /// That may be the directory it comes from under another name: when that one is not there,
+    /// or is the same one, the person is told both, and the way back. Nothing is guessed from it.
+    pub(in crate::v2) fn renamed<'a>(
+        &self,
+        host: &AdapterHost,
+        now: impl IntoIterator<Item = (&'a String, &'a Instance)>,
+        e: Error,
+    ) -> Error {
+        let mut details = e.details.clone().unwrap_or_default();
+        let Some(path) = details["path"]
+            .as_str()
+            .filter(|_| details["reason"] == transforms::NO_RECORD)
+        else {
+            return e;
+        };
+        let moved = now.into_iter().find_map(|(id, new)| {
+            let (old, new) = (&self.landings.get(id)?.instance.home, &new.home);
+            let found = |p: &Path| fs::canonicalize(p).ok();
+            // Where a disk does not tell upper case from lower, the old name still finds it.
+            let spelled = found(new).filter(|at| {
+                let [at, new] = [at.as_path(), new.as_path()].map(Path::as_os_str);
+                at.eq_ignore_ascii_case(new)
+            });
+            let mut all = [Some(new.clone()), spelled].into_iter().flatten();
+            let new = all.find(|at| at != old && Path::new(path).starts_with(at))?;
+            let now = match host.root_away(old) {
+                Some(_) => "现在不在",
+                None if found(old) == found(&new) => "和新的是同一处",
+                None => return None,
+            };
+            Some((host.shown(old), now, host.shown(&new)))
+        });
+        let Some((old, now, new)) = moved else {
+            return e;
+        };
+        details["old_home"] = json!(old);
+        details["new_home"] = json!(new);
+        Code::Blocked
+            .err(format!(
+                "原来的目录 {old} {now}；新的目录 {new} 里有 Continuo 以前写的、这台电脑没有记录的内容，所以没有写。如果只是给目录改了名字，把目录和布局都改回 {old} 就能继续"
+            ))
+            .details(details)
+    }
+
     pub fn path(paths: &LocalPaths) -> PathBuf {
         ledger_path(paths)
     }
 
     /// Read and verify against the newest writer receipt for the ledger path.
     pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
+        Self::load_among(paths, writer, &writer.receipts()?)
+    }
+
+    /// [`Self::load`] with all receipts (oldest first) read already.
+    pub fn load_among(paths: &LocalPaths, writer: &Writer, receipts: &[Receipt]) -> Result<Loaded> {
         let path = ledger_path(paths);
-        let node = read_private(&path)?;
-        let latest = writer
-            .receipts()?
-            .into_iter()
+        let mut node = read_private(&path)?;
+        let latest = receipts
+            .iter()
             .rev()
-            .find_map(|r| r.entries.into_iter().find(|e| e.path == path));
-        let actual = node.as_ref().map(NodeState::sha256);
-        match &latest {
-            Some(entry) if entry.after == actual => {}
-            None if node.is_none() => {}
-            _ => return Err(untrusted()),
+            .find_map(|r| r.entries.iter().find(|e| e.path == path));
+        let trusted = |node: &Option<NodeState>| {
+            let actual = node.as_ref().map(NodeState::sha256);
+            latest.map_or(actual.is_none(), |e| e.after == actual)
+        };
+        if !trusted(&node) {
+            // An interrupted transaction got as far as the ledger: until it is finished, the
+            // one before is in force.
+            node = writer.before_interruption(&path)?.ok_or_else(untrusted)?;
+            if !trusted(&node) {
+                return Err(untrusted());
+            }
         }
         let ledger = Self::parse(&node)?;
         Ok(Loaded { ledger, node })
+    }
+
+    /// What the file says while a write is unfinished, for a read that says so: nothing in it
+    /// counts.
+    pub fn unfinished(paths: &LocalPaths) -> Result<Ledger> {
+        Self::parse(&read_private(&ledger_path(paths))?)
     }
 
     /// The ledger a node holds (an empty one when there is none). Callers verify the node
@@ -496,15 +602,28 @@ impl Ledger {
                 let mut ledger: Ledger =
                     serde_json::from_slice(content).map_err(|_| untrusted())?;
                 if ledger.format != FORMAT {
-                    return Err(Code::InvalidFormat
-                        .err("the effective ledger has an unknown format; upgrade Continuo"));
+                    return Err(Code::InvalidFormat.err("生效记录的格式不认识，请升级 Continuo"));
                 }
                 ledger.share_skills();
+                // Before the record existed only an apply, a takeover or a round put approved
+                // entries in a landing.
+                if ledger.started.is_none() {
+                    let written = (ledger.landings.iter())
+                        .filter(|(_, l)| !items(&l.target).is_empty())
+                        .map(|(id, l)| (id.clone(), l.instance.clone()));
+                    ledger.started = Some(written.collect());
+                    let closed: Vec<String> = (ledger.landings.iter())
+                        .filter(|(id, l)| !ledger.started(id, &l.instance))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    closed.iter().for_each(|id| ledger.close(id));
+                }
                 ledger
             }
             Some(_) => return Err(untrusted()),
             None => Ledger {
                 format: FORMAT,
+                started: Some(BTreeMap::new()),
                 ..Ledger::default()
             },
         })
@@ -554,34 +673,11 @@ impl Ledger {
         })
     }
 
-    /// See `started`. An older ledger tells them by their approved entries: only an apply, a
-    /// takeover or a round put any there.
-    pub fn starts(&self) -> BTreeMap<String, Instance> {
-        self.started.clone().unwrap_or_else(|| {
-            let written = self
-                .landings
-                .iter()
-                .filter(|(_, l)| !items(&l.target).is_empty());
-            written
-                .map(|(id, l)| (id.clone(), l.instance.clone()))
-                .collect()
-        })
-    }
-
     /// Whether the person has the landing `target` at `instance` written on this machine. The
     /// same place under another name in the layout counts.
     pub fn started(&self, target: &str, instance: &Instance) -> bool {
-        self.starts()
-            .iter()
-            .any(|(id, at)| id == target || same_place(at, instance))
-    }
-
-    /// The person applied or took over the landing `target`. Part of the ledger write that goes
-    /// with it, so it holds exactly when that succeeded.
-    pub fn start(&mut self, target: &str, instance: &Instance) {
-        let mut starts = self.starts();
-        starts.insert(target.to_owned(), instance.clone());
-        self.started = Some(starts);
+        let mut starts = self.started.iter().flatten();
+        starts.any(|(id, at)| id == target || same_place(at, instance))
     }
 
     pub fn held(&self, key: &EntryKey) -> Option<&Held> {
@@ -607,15 +703,29 @@ impl Ledger {
     }
 
     /// Entries of `target` that wait for a decision on this machine or that it undid: C4
-    /// keeps them at their approved version, and nothing else may overwrite them.
+    /// keeps them at their approved version, and nothing else may overwrite them. One that does
+    /// both is named once.
     pub fn waiting(&self, target: Option<&str>) -> Vec<String> {
-        self.held
-            .iter()
-            .map(|h| &h.key)
-            .chain(self.pins.iter().map(|p| &p.key))
+        let held = self.held.iter().map(|h| &h.key);
+        let mut seen = BTreeSet::new();
+        held.chain(self.pins.iter().map(|p| &p.key))
             .filter(|k| target.is_none_or(|t| k.target == t))
             .map(|k| k.to_string())
+            .filter(|k| seen.insert(k.clone()))
             .collect()
+    }
+
+    /// What the person does about the entries `waiting` lists. One they kept at its old version
+    /// has its decision already: nothing is left to accept, it follows the library again.
+    pub fn settle(&self, target: Option<&str>) -> &'static str {
+        let here = |k: &EntryKey| target.is_none_or(|t| k.target == t);
+        let held = self.held.iter().any(|h| here(&h.key));
+        let kept = self.pins.iter().any(|p| here(&p.key));
+        match (held, kept) {
+            (true, true) => "先看等着决定的改动（sync.held）：`held` 里的逐条接受或拒绝（sync.decide），`pins` 里你让它停在旧版本的，恢复跟随知识库（sync.unpin）",
+            (false, true) => "这些是你让它停在旧版本的（sync.held 的 `pins`），先恢复跟随知识库（sync.unpin）",
+            _ => "先看等着决定的改动（sync.held），逐条接受或拒绝（sync.decide）",
+        }
     }
 
     /// Approved item of a key.

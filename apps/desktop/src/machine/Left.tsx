@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import {
+  AgentStops,
   call,
   Effects,
   ErrorNotice,
@@ -14,12 +15,14 @@ import {
   useConnection,
   useLoad,
   useShell,
+  visible,
 } from "../common";
 import { useChange } from "./change";
 import { Receipts } from "./History";
 import { WritePlan } from "./LandingDetail";
 import { ACTIONS, LocalEdit, ReclaimReceipt } from "./LocalEdit";
 import { keyOf, Outcome, WritesOff } from "./parts";
+import { unfinished } from "./states";
 import type {
   LeftBehind,
   MachineStatus,
@@ -43,11 +46,10 @@ export function Left({
   reread: () => void;
 }) {
   // Kept here: what was removed is no longer listed, and its receipt must not go with it.
-  const change = useChange(reread);
+  const change = useChange(reread, status && [status.left]);
   const rows = status?.left ?? [];
   const targets = [...new Set(rows.map((row) => row.target))];
-  // Nothing can be written before an unfinished revert is done.
-  const stuck = !!status?.takeover?.revert_incomplete;
+  const stuck = unfinished(status);
   // Of landings the layout still has, the writes are listed with the landing.
   const { can } = useConnection();
   const picked = useState<string | null>(null);
@@ -83,9 +85,7 @@ export function Left({
           以前写的，现在的布局不再用它们。没有你确认，不会移除。
         </p>
       )}
-      {stuck && rows.length > 0 && (
-        <p>上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。</p>
-      )}
+      {stuck && rows.length > 0 && <p>{stuck}</p>}
       {targets.map((target) => {
         const places = rows.filter((row) => row.target === target);
         const removable = places.some((row) => row.removable);
@@ -105,7 +105,7 @@ export function Left({
                 row={row}
                 round={round}
                 change={change}
-                stuck={stuck}
+                stuck={!!stuck}
               />
             ))}
             {removable && inLayout && (
@@ -291,6 +291,8 @@ function Place({
     !!sync &&
     row.waiting.length > 0 &&
     !row.waiting.some((item) => sync.held?.includes(item));
+  // The version of its agent first; somebody is asked after that.
+  const stopped = undone ? undefined : row.stopped;
   const unseen = row.regions.filter((r) => r.status === "blocked");
   const edits = row.regions.filter(
     (r) => r.status !== "blocked" && r.actions.length > 0,
@@ -327,7 +329,18 @@ function Place({
         原来的目录：
         <PathText path={row.home} />
       </p>
-      {row.state === "waiting" && (
+      {stopped?.reason === "asking" && <AgentStops items={[stopped]} />}
+      {stopped && stopped.reason !== "asking" && (
+        <div className="notice warn">
+          <strong>{visible(stopped.what)}，所以现在还不能移除</strong>
+          <p>
+            布局里已经没有它了，一共 {row.waiting.length}{" "}
+            项要移除，现在不用你决定。{visible(stopped.next)}
+            改好以后再同步一次，会先问你。在那之前，内容都还在用。
+          </p>
+        </div>
+      )}
+      {row.state === "waiting" && !stopped && (
         <div className="notice">
           <p>
             {undone

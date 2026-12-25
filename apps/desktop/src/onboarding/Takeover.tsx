@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import {
   call,
   ErrorNotice,
@@ -6,6 +6,7 @@ import {
   nothingToTake,
   Reload,
   ServiceError,
+  skipParams,
   TakeoverPlan,
   useAgents,
   useLinkChoice,
@@ -39,8 +40,10 @@ export function Takeover({
   const { layout } = useAgents();
   const run = useLocalAction();
   const change = useChange();
+  const [agents, setAgents] = useState<string[]>([]);
+  const skip = { agents, set: setAgents };
   const choice = useLinkChoice();
-  const { params } = choice;
+  const params = { ...skipParams(skip), ...choice.params };
   const plan = useFresh(
     sync && layout
       ? `${layout.id}@${sync.head}@${sync.checkout}#${JSON.stringify(params)}`
@@ -104,6 +107,7 @@ export function Takeover({
       ) : (
         <TakeoverPlan
           plan={data}
+          skip={skip}
           retry={<Reload loading={plan.loading} onClick={plan.reload} />}
           why={<Reasons />}
         />

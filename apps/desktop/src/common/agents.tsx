@@ -261,6 +261,16 @@ export function useAgentOf() {
     return agent ? agentName(agent) : title(landing);
   };
 }
+
+/** What to do with a landing whose agent has not read the new content yet. Core names it with its
+ * agent: `work（claude-code）`. */
+export function useReopen() {
+  const title = useTitle();
+  return (who: string) => {
+    const landing = /^(.+)（[^（）]+）$/.exec(who)?.[1] ?? who;
+    return `重新打开 ${title(landing)}，让它读到新内容`;
+  };
+}
 /** Entries of one kind may share a title; those keep the ID next to it. */
 function namesOf(entries: { kind: string; id: string; title: string }[]) {
   const names = new Map<string, string>();

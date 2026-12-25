@@ -98,7 +98,7 @@ function Row({ item }: { item: Existing }) {
             <li key={index}>
               <small>
                 来自 {agentName(s.agent)}
-                {s.profile && ` · ${s.profile}`}
+                {s.profile && ` · ${s.profile}`}{" "}
                 <PathText path={s.source.path} />
               </small>
             </li>
@@ -140,7 +140,13 @@ export function Both({ id, items }: { id: string; items: Difference[] }) {
     </section>
   );
 }
-const Side = ({ title, text }: { title: string; text: string | null }) => (
+export const Side = ({
+  title,
+  text,
+}: {
+  title: string;
+  text: string | null;
+}) => (
   <figure>
     <figcaption>{title}</figcaption>
     {text === null ? (

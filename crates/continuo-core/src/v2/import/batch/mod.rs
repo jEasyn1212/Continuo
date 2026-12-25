@@ -18,7 +18,7 @@ use crate::{
     v2::{
         adapter::host::{AdapterHost, HostView, SecretLedger},
         contract::*,
-        library::Reviewed,
+        library::{head, Reviewed},
         secrets::encrypt,
         vendor::{self, Checkout, Import, ImportStatus},
         writer::Writer,
@@ -120,6 +120,10 @@ pub struct Choice {
     /// Encrypt an entire note or own skill before its first commit.
     #[serde(default)]
     pub encrypt: bool,
+    /// Import the skill with its description in quotes ([`Candidate::quote`]); the native file
+    /// stays as it is.
+    #[serde(default)]
+    pub quote_description: bool,
 }
 
 pub type Selection = BTreeMap<String, Choice>;
@@ -147,12 +151,31 @@ pub struct Candidate {
     pub encryption_prompt: Option<&'static str>,
     pub fields: Vec<String>,
     pub pins: Vec<vendor::Pin>,
+    /// A skill whose `SKILL.md` cannot be read: why, in words. It cannot be chosen, unless as
+    /// `quote` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
+    /// All that is wrong is that the description has no quotes: it can be chosen with
+    /// `quote_description`. The two texts are the person's and not part of the answer by
+    /// themselves, like [`Preview::differences`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<Quote>,
     /// Set where the person could say what third-party skill this is.
     pub external: Option<External>,
     pub warnings: Vec<String>,
     pub selectable: bool,
     /// Where to put it and why; `None` for something that stays on this machine.
     pub suggestion: Option<Suggestion>,
+}
+
+/// One line of a `SKILL.md`, as it is and as it would be stored.
+#[derive(Debug, Serialize)]
+pub struct Quote {
+    pub line: usize,
+    #[serde(skip)]
+    pub before: String,
+    #[serde(skip)]
+    pub after: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -200,6 +223,20 @@ struct Found {
     row: Candidate,
     content: Content,
     real: PathBuf,
+}
+impl Found {
+    /// The package as `quote` would store it.
+    fn quoted(&self) -> Option<BTreeMap<String, RepoBlob>> {
+        let (Some(_), Content::Package(files)) = (&self.row.quote, &self.content) else {
+            return None;
+        };
+        let mut files = files.clone();
+        let file = files.get_mut("SKILL.md")?;
+        file.content = head::quoted(std::str::from_utf8(&file.content).ok()?)?
+            .text
+            .into_bytes();
+        Some(files)
+    }
 }
 #[derive(Default)]
 struct Inventory {

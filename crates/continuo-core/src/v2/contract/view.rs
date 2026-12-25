@@ -197,13 +197,13 @@ fn link_target(dir: &Path, target: &Path) -> PathBuf {
 }
 
 fn out_of_scope() -> crate::Error {
-    Code::OutOfScope.err("path is outside the declared scope")
+    Code::OutOfScope.err("这个位置不在这个 agent 可以读写的范围里")
 }
 
 fn screen(bytes: &[u8]) -> Result<()> {
     match redact::suspect(bytes) {
         Some(s) => Err(Code::Blocked
-            .err("the file looks like it contains a credential; it is not read")
+            .err("这个文件里像是有密钥，所以没有读")
             .details(json!({"rule": s.rule}))),
         None => Ok(()),
     }
@@ -345,7 +345,7 @@ mod unix {
             libc::S_IFREG => NodeKind::File,
             libc::S_IFDIR => NodeKind::Dir,
             libc::S_IFLNK => NodeKind::Symlink,
-            _ => return Err(Code::InvalidParams.err("special files are not supported")),
+            _ => return Err(Code::InvalidParams.err("这里是特殊文件，读不了")),
         };
         let mode = if kind == NodeKind::Symlink {
             0
@@ -408,7 +408,7 @@ mod unix {
                 let (dir, real) = match File::open(&scope.root) {
                     Ok(dir) => {
                         if !dir.metadata()?.is_dir() {
-                            return Err(Code::OutOfScope.err("a scope root is not a directory"));
+                            return Err(Code::OutOfScope.err("配置目录的位置上不是目录"));
                         }
                         let real = fs::canonicalize(&scope.root)?;
                         (Some(dir), real)
@@ -512,7 +512,7 @@ mod unix {
                                 next.push(leaf);
                                 *hops += 1;
                                 if *hops > Self::MAX_LINKS {
-                                    return Err(Code::OutOfScope.err("too many symbolic links"));
+                                    return Err(Code::OutOfScope.err("链接绕了太多层"));
                                 }
                                 return self.node(&next, stat, hops);
                             }
@@ -541,7 +541,7 @@ mod unix {
             let target = readlink_at(dir, leaf)?;
             *hops += 1;
             if *hops > Self::MAX_LINKS {
-                return Err(Code::OutOfScope.err("too many symbolic links"));
+                return Err(Code::OutOfScope.err("链接绕了太多层"));
             }
             Ok(link_target(
                 real.parent().unwrap_or(Path::new("/")),
@@ -575,19 +575,19 @@ mod unix {
                     return Ok(None);
                 };
                 let Node::Entry { dir, leaf, real } = node else {
-                    return Err(Code::InvalidParams.err("not a regular file"));
+                    return Err(Code::InvalidParams.err("这里不是普通文件"));
                 };
                 self.filtered(&real)?;
                 match open_at(&dir, &leaf, libc::O_RDONLY | libc::O_NONBLOCK) {
                     Ok(file) => {
                         let meta = file.metadata()?;
                         if !meta.is_file() {
-                            return Err(Code::InvalidParams.err("not a regular file"));
+                            return Err(Code::InvalidParams.err("这里不是普通文件"));
                         }
                         let mut bytes = Vec::new();
                         file.take(self.limit + 1).read_to_end(&mut bytes)?;
                         if bytes.len() as u64 > self.limit {
-                            return Err(Code::TooLarge.err("file exceeds the read limit"));
+                            return Err(Code::TooLarge.err("文件太大，超过了能读的上限"));
                         }
                         screen(&bytes)?;
                         return Ok(Some(bytes));
@@ -658,9 +658,7 @@ mod unix {
                                         path = self.follow(&dir, &leaf, &real, &mut hops)?;
                                     }
                                     None => return Ok(vec![]),
-                                    Some(_) => {
-                                        return Err(Code::InvalidParams.err("not a directory"))
-                                    }
+                                    Some(_) => return Err(Code::InvalidParams.err("这里不是目录")),
                                 }
                             }
                             Err(e) => return Err(e.into()),
@@ -671,10 +669,10 @@ mod unix {
             let mut names = Vec::new();
             for name in names_of(&handle)? {
                 if names.len() >= Self::MAX_ENTRIES {
-                    return Err(Code::TooLarge.err("directory has too many entries"));
+                    return Err(Code::TooLarge.err("目录里的文件太多"));
                 }
                 let Ok(name) = name.into_string() else {
-                    return Err(Code::InvalidParams.err("non-UTF-8 file name"));
+                    return Err(Code::InvalidParams.err("有文件名不是正常的文字"));
                 };
                 if self.locate(&at.join(&name), true).is_ok() {
                     names.push(name);
@@ -804,7 +802,7 @@ impl MemoryView {
                 None => return Ok(None),
             }
         }
-        Err(Code::OutOfScope.err("symlink loop"))
+        Err(Code::OutOfScope.err("链接绕成了一圈"))
     }
 }
 
@@ -825,7 +823,7 @@ impl ReadOnlyView for MemoryView {
                 screen(bytes)?;
                 Ok(Some(bytes.clone()))
             }
-            Some(_) => Err(Code::InvalidParams.err("not a regular file")),
+            Some(_) => Err(Code::InvalidParams.err("这里不是普通文件")),
             None => Ok(None),
         }
     }
@@ -856,7 +854,7 @@ impl ReadOnlyView for MemoryView {
     fn list(&self, dir: &Path) -> Result<Vec<String>> {
         let dir = match self.follow(dir)? {
             Some((p, MemNode::Dir)) => p,
-            Some(_) => return Err(Code::InvalidParams.err("not a directory")),
+            Some(_) => return Err(Code::InvalidParams.err("这里不是目录")),
             None => normal(dir)?,
         };
         let mut names: Vec<String> = self

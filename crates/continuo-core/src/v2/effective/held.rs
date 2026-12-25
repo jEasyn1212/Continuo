@@ -102,7 +102,10 @@ fn file_node(content: Vec<u8>, executable: bool) -> NodeState {
 pub(crate) fn read_node(path: &Path) -> Result<Option<NodeState>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        // Below a file there is nothing either.
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None)
+        }
         Err(e) => return Err(unreadable(path)(e)),
     };
     let kind = meta.file_type();
@@ -133,7 +136,7 @@ pub(crate) fn read_node(path: &Path) -> Result<Option<NodeState>> {
 fn tampered(path: &Path) -> crate::Error {
     Code::ExternalChange
         .err(format!(
-            "an approved held copy changed on disk at {}; it was kept and nothing that reads it was applied",
+            "确认过的那份内容在本机的副本被改过：{}。它留着没动，用到它的都没有写",
             path.display()
         ))
         .details(json!({ "path": path }))
@@ -144,7 +147,7 @@ fn unreadable(path: &Path) -> impl FnOnce(std::io::Error) -> crate::Error + '_ {
     move |e| {
         Code::Io
             .err(format!(
-                "an approved held copy cannot be read at {}: {e}",
+                "确认过的那份内容在本机的副本读不了：{}（{e}）",
                 path.display()
             ))
             .details(json!({ "path": path }))
@@ -186,13 +189,22 @@ fn expected_skill(
 
 /// Verify an existing copy. `Ok(true)` when complete and intact, `Ok(false)` when absent,
 /// `external_change` when anything there differs (extra, missing or changed files). Its
-/// directories with no file in them are what a write that was taken back leaves: absent. What
-/// Finder leaves counts for nothing ([`litter`]).
+/// directories with no file in them are what a write that was taken back leaves: absent.
 fn verify_dir(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<bool> {
+    match differing(dir, expected)?.as_deref() {
+        None => Ok(false),
+        Some([]) => Ok(true),
+        Some([first, ..]) => Err(tampered(first)),
+    }
+}
+
+/// What is not as `expected` in the copy at `dir`: extra, missing and changed files. `None` when
+/// there is no copy. What Finder leaves counts for nothing ([`litter`]).
+fn differing(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<Option<Vec<PathBuf>>> {
     match read_node(dir)? {
-        None => return Ok(false),
+        None => return Ok(None),
         Some(NodeState::Dir) => {}
-        Some(_) => return Err(tampered(dir)),
+        Some(_) => return Ok(Some(vec![dir.to_path_buf()])),
     }
     let wanted: BTreeSet<&Path> = expected.iter().map(|(p, _)| p.as_path()).collect();
     let mut found = BTreeMap::new();
@@ -202,6 +214,7 @@ fn verify_dir(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<bool> {
         .flat_map(|p| p.ancestors().skip(1).map(Path::to_path_buf))
         .filter(|p| p.starts_with(dir) && p != dir)
         .collect();
+    let mut differ = Vec::new();
     for (path, is_dir) in &found {
         let known = match is_dir {
             true => dirs.contains(path),
@@ -211,18 +224,19 @@ fn verify_dir(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<bool> {
             }
         };
         if !known {
-            return Err(tampered(path));
+            differ.push(path.clone());
         }
     }
-    if !found.keys().any(|path| wanted.contains(path.as_path())) {
-        return Ok(false);
+    if differ.is_empty() && !found.keys().any(|path| wanted.contains(path.as_path())) {
+        return Ok(None);
     }
     for (path, node) in expected {
         if !found.contains_key(path) || read_node(path)?.as_ref() != Some(node) {
-            return Err(tampered(path));
+            differ.push(path.clone());
         }
     }
-    Ok(true)
+    differ.sort();
+    Ok(Some(differ))
 }
 
 /// Everything below `dir`, and whether it is a directory.
@@ -284,15 +298,65 @@ pub fn skill(
     Ok(Copy { path: dir, changes })
 }
 
+/// What a link of the person's own can be pointed at to keep its content ([`anything`]).
+#[derive(Debug, Clone)]
+pub struct Anything {
+    /// The content as it was. Never the directory somebody edited.
+    pub copy: Copy,
+    pub edited: Option<Edited>,
+}
+
+/// An earlier copy of the same content that somebody changed since: through the link, it was
+/// theirs to change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edited {
+    /// What the link led to.
+    pub path: PathBuf,
+    /// The files in it that are not as they were.
+    pub files: Vec<PathBuf>,
+}
+
+/// What is not as `wrote` left it in the copy `path` belongs to (a directory or one file of it):
+/// the digests of its files as they were written.
+pub fn edited(
+    paths: &LocalPaths,
+    path: &Path,
+    wrote: &BTreeMap<PathBuf, String>,
+) -> Result<Vec<PathBuf>> {
+    let root = root(paths);
+    let Ok(rel) = path.strip_prefix(&root) else {
+        return Ok(Vec::new());
+    };
+    let dir: PathBuf = root.join(rel.components().take(2).collect::<PathBuf>());
+    let known: BTreeMap<&PathBuf, &String> =
+        wrote.iter().filter(|(p, _)| p.starts_with(&dir)).collect();
+    if known.is_empty() || !matches!(read_node(&dir)?, Some(NodeState::Dir)) {
+        return Ok(Vec::new());
+    }
+    let mut found = BTreeMap::new();
+    walk(&dir, &mut found)?;
+    let mut there: BTreeSet<PathBuf> = found.into_keys().collect();
+    there.extend(known.keys().map(|p| (*p).clone()));
+    let mut differ = Vec::new();
+    for path in there {
+        let node = read_node(&path)?;
+        let nobodys = (node.as_ref()).is_some_and(|node| node.is_dir() || litter(&path, node));
+        if !nobodys && node.map(|n| n.sha256()).as_ref() != known.get(&path).copied() {
+            differ.push(path);
+        }
+    }
+    Ok(differ)
+}
+
 /// Held copy of what the library has at `path` in `commit`, a directory or one file: for a link
-/// that led there and has to keep its content. Returns what to point the link at; `None` when
-/// the commit has nothing there.
+/// that led there and has to keep its content. `None` when the commit has nothing there. A copy
+/// that was edited is left alone; another one is made next to it.
 pub fn anything(
     paths: &LocalPaths,
     staging: &Staging,
     commit: &str,
     path: &str,
-) -> Result<Option<Copy>> {
+) -> Result<Option<Anything>> {
     let files = staging.files(commit)?;
     let (root, one) = match (files.contains_key(path), path.rsplit_once('/')) {
         (true, Some((root, name))) => (root, Some(name)),
@@ -332,7 +396,7 @@ pub fn anything(
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .take(64)
         .collect();
-    let package = ResolvedSkill {
+    let mut package = ResolvedSkill {
         id: format!("link-{id}"),
         layer: crate::v2::contract::Layer::Common,
         root: root.to_owned(),
@@ -341,11 +405,35 @@ pub fn anything(
         source: PathBuf::new(),
         files: found,
     };
-    let mut copy = skill(paths, staging, commit, &package)?;
-    if let Some(name) = one {
-        copy.path.push(name);
+    let at = |dir: PathBuf| match one {
+        Some(name) => dir.join(name),
+        None => dir,
+    };
+    let mut edited = None;
+    let mut others = 2..;
+    loop {
+        let dir = skill_dir(paths, &package.id, &package.files)?;
+        let mut expected = expected_skill(staging, commit, &package, &dir)?;
+        if let Some(files) = differing(&dir, &expected)? {
+            // One that lost files is completed again: nothing of anybody is there.
+            let gone = |path: &PathBuf| matches!(read_node(path), Ok(None));
+            if !files.iter().all(gone) {
+                edited.get_or_insert(Edited {
+                    path: at(dir),
+                    files,
+                });
+                let other = others.next().unwrap_or(2);
+                package.id = format!("link-{id}-{other}");
+                continue;
+            }
+            expected.retain(|(path, _)| files.contains(path));
+        }
+        let copy = Copy {
+            path: at(dir),
+            changes: create(expected),
+        };
+        return Ok(Some(Anything { copy, edited }));
     }
-    Ok(Some(copy))
 }
 
 /// Verify a skill copy that must already exist (an execution entry about to use it).
@@ -377,8 +465,7 @@ pub fn note(
             _ => return Err(e),
         },
         bytes => bytes?.ok_or_else(|| {
-            Code::Blocked
-                .err("this note cannot be held as plain text; the worktree stays where it is")
+            Code::Blocked.err("这篇内容是加密的，不能另存成明文，所以知识库目录先停在原来的版本")
         })?,
     };
     if sha256_hex(&bytes) != note.sha256 {

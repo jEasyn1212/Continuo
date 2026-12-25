@@ -350,14 +350,19 @@ pub(super) fn settled(ctx: &Ctx, lock: &TxLock, at: u64) -> Result<()> {
 /// The effective round of the integrated `head`: the report every sync starts with. What stops
 /// an agent's part is said in the report; `Err` when the local Git repository did not give what
 /// it should have, a missing or damaged object for one. Then nothing that depends on it counts,
-/// and nothing is sent.
+/// and nothing is sent. `asked`: by a person who pressed or typed it just now.
 pub(super) fn applied(
     ctx: &Ctx,
     lock: &TxLock,
     head: &str,
     fetched_at: Option<u64>,
+    asked: bool,
 ) -> Result<Value> {
-    let round = || super::effective_ops::round(ctx.env, lock, head, fetched_at);
+    let round = match asked {
+        true => super::effective_ops::round_asked,
+        false => super::effective_ops::round,
+    };
+    let round = || round(ctx.env, lock, head, fetched_at);
     let mut value = applied_by(ctx, lock, round)?;
     value["fetched_at"] = json!(fetched_at);
     Ok(value)
@@ -389,14 +394,9 @@ fn applied_by(ctx: &Ctx, lock: &TxLock, round: impl FnOnce() -> Result<Value>) -
         Ok(None) => {}
         Err(e) => value["takeover"] = local(e)?,
     }
-    // The remote may have kept this round waiting; an agent that did not answer in time only
+    // The agents were asked before the lock was taken; one that did not answer in time only
     // holds back its own targets.
-    let settled = (ctx.env.probes()).settle(ctx.env.guard(), false, Code::PlanChanged);
-    let round = match settled {
-        Ok(_) => round(),
-        Err(e) => super::effective_ops::remember(ctx.env, lock, Err(&e)).and(Err(e)),
-    };
-    value["apply"] = match round {
+    value["apply"] = match round() {
         Ok(report) => report,
         Err(e) => local(e)?,
     };
@@ -426,7 +426,7 @@ fn resolve(
     }
     let at = super::effective_ops::now();
     settled(ctx, &tx.lock, at)?;
-    let mut value = applied(ctx, &tx.lock, &plan.head, Some(at)).map_err(|e| {
+    let mut value = applied(ctx, &tx.lock, &plan.head, Some(at), false).map_err(|e| {
         let facts = json!({"received": true, "publication": "not_published"});
         with(e, &facts)
     })?;
@@ -580,7 +580,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let mode = auto_apply(&active)?;
     let publication = unfinished(ctx.env);
     let repair = repair_needed(ctx, &active, &s, &head, &live, &publication)?;
-    Ok(json!({
+    let mut out = json!({
         "repo_id": active.state.repo_id,
         "remote_configured": url.is_some(),
         "remote_url": url.as_deref().map(shown_remote),
@@ -609,9 +609,16 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "summary": status.summary,
         "notices": status.notices,
         "paused": status.paused,
-        "failure": status.failure,
+        "failure": status.failure.as_ref().map(|f| json!({
+            "plan": f.plan,
+            "count": f.count,
+            "error": status.refusal(ctx.env.home()),
+        })),
         "last_error": status.last_error,
-    }))
+        "disagreeing": super::beside::status(ctx, &ledger),
+    });
+    super::interrupted::overview(ctx.env, &mut out);
+    Ok(out)
 }
 
 pub(super) fn check(ctx: &Ctx, _: &Value) -> Result<Value> {

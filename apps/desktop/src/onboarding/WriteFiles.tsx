@@ -82,7 +82,9 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
 
   const files = data?.files.filter((f) => f.change !== "unchanged") ?? [];
   const held =
-    error instanceof ServiceError && Array.isArray(error.details.items);
+    error instanceof ServiceError &&
+    !error.details.beside &&
+    Array.isArray(error.details.items);
   async function apply(binding: string) {
     await change.go(() => run("local.apply", { target: id, plan: binding }));
   }

@@ -88,7 +88,8 @@ pub(super) const WAYS: [(&str, Way); 2] = [
     ("to_dir", (as_link, to_dir)),
 ];
 
-/// Every node below `root`: permissions, and bytes or link target. Links are not followed.
+/// Every node below `root`: permissions, and bytes or link target. Links are not followed. A
+/// temporary file that is not finished cannot be opened: only how much is in it is told.
 pub(super) fn state(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
     let mut out = BTreeMap::new();
     for entry in fs::read_dir(root).unwrap() {
@@ -100,6 +101,8 @@ pub(super) fn state(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
         } else if meta.is_dir() {
             out.extend(state(&path));
             b"dir".to_vec()
+        } else if meta.permissions().mode() & 0o7777 == 0 {
+            format!("{} bytes", meta.len()).into_bytes()
         } else {
             fs::read(&path).unwrap()
         };

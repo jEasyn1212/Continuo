@@ -96,7 +96,7 @@ fn a_folder_that_is_in_the_way_is_named() {
             let details = error.details.unwrap();
             let path = details["path"].as_str().unwrap();
             assert!(path.ends_with(".agents/skills/fold"), "{details}");
-            assert!(details["reason"].is_null(), "{details}");
+            assert_eq!(details["reason"], "no_record", "{details}");
         }
         assert!(tree(&lab) == was);
     }

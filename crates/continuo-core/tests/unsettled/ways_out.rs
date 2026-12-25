@@ -63,6 +63,10 @@ impl Desk {
             "needs_local_confirmation",
             "{case}"
         );
+        grades::nobody_else(|caller| {
+            let service = self.lab.service(TURN);
+            service.call(caller, "sync.repair", ask.clone())
+        });
         self.person("sync.repair", ask)
             .unwrap_or_else(|e| panic!("{case}: {e} {:?}", e.details))
     }
@@ -382,6 +386,10 @@ fn a_secret_that_arrived_after_it_was_given_up_keeps_its_draft() {
     let desk = Desk::new();
     let [_, publish, ..] = operations();
     let child = desk.cut(&publish, true);
+    // Nobody finished it, so it is a draft and nothing else.
+    let secrets = desk.lab.ok("secret.list", json!({}));
+    assert_eq!(secrets["drafts"], json!(["paper"]));
+    assert_eq!(secrets["published"], json!([]));
     desk.person("sync.repair", json!({"action": "give_up"}))
         .unwrap();
     desk.online();
@@ -593,6 +601,15 @@ fn not_there_any_more(theirs: bool) {
             assert_eq!(desk.status()["publication"]["operation"], method);
             assert_eq!(lab.head(), child, "{method}");
         }
+        // It arrived once, which says nothing about now: without the remote nobody decides.
+        lab.remote.flag("offline");
+        for action in ["give_up", "publish_again"] {
+            let e = desk.person("sync.repair", json!({"action": action}));
+            let e = e.unwrap_err();
+            assert!(e.message.contains("看不出它还在不在"), "{e}");
+            assert_eq!(e.details.unwrap()["reason"], "publication_unasked");
+        }
+        desk.online();
         // Pushing the same again would take away what is there now.
         let again = desk.person("sync.repair", json!({"action": "publish_again"}));
         let again = again.unwrap_err();
@@ -687,6 +704,8 @@ fn the_original_stays_until_the_remote_was_asked_again() {
             desk.repair("taken back", "publish_again");
         } else {
             assert_eq!(details["publication"], "unknown", "{error}");
+            assert_eq!(details["reason"], "publication_unfinished", "{error}");
+            assert!(error.message.contains("收尾前"), "{error}");
             desk.online();
             assert_eq!(desk.round()["settled"]["publication"], "published");
         }

@@ -494,6 +494,16 @@ fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -
     }
     findings.check("push")?;
     if let Err(e) = format_v1::validate(scratch.path(), None) {
+        if let Some(note) = head_of(&e) {
+            let finding = Finding {
+                path: format!("notes/{note}.md"),
+                rule: FORMAT.into(),
+                commit: Some(commit.to_owned()),
+            };
+            let mut details = e.details.unwrap_or_default();
+            details["findings"] = json!([finding]);
+            return Err(Code::ScanRejected.err(e.message).details(details));
+        }
         // Name the commit and the repository path only; the reason is a fixed string.
         let path = e
             .message
@@ -511,6 +521,15 @@ fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -
         r.pass(question);
         Ok(())
     })
+}
+
+/// The note whose head is what is wrong. An ID that looks like a credential is not told.
+pub(crate) fn head_of(e: &crate::Error) -> Option<String> {
+    let details = e.details.as_ref()?;
+    let note = details["note"].as_str()?;
+    let told = details["reason"] == format_v1::BAD_HEAD
+        && crate::v2::contract::redact::suspect(note.as_bytes()).is_none();
+    told.then(|| note.to_owned())
 }
 
 /// Rule name of a commit whose whole tree fails format-1 validation.

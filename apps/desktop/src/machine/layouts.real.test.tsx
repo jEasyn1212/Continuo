@@ -193,8 +193,9 @@ confirming(
       LONG,
     );
     await click("预览退回", past);
-    // Only plain text comes back, so the preview was all there is to ask.
+    // Plain text, but for a landing that is not here any more: that is asked.
     await click("退回这次移除", past);
+    await answer("去确认");
     await says(/^已退回，写回了/);
     expect(lab.read(`.claude/${FOLD}`)).toContain("先对折。");
     await region("claude-code 留下的内容");

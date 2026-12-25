@@ -16,7 +16,7 @@ export interface HeldEntry {
   base: string | null;
   /** The version that would replace it; `null`: it would be removed here. */
   candidate: string | null;
-  reasons: { reason: string; kind?: string }[];
+  reasons: { reason: string; kind?: string; stuck?: boolean }[];
   kept_packages?: KeptPackage[];
   /**
    * It waits for this place to be put right, not for a decision. `target` is the landing the place
@@ -157,6 +157,29 @@ export interface LinkInTheWay {
   reason: string;
   next: string;
 }
+/**
+ * The library's folder stays at the version this machine agreed to: what lets it go on. Links are
+ * told one by one below ([`LinksInTheWay`]).
+ */
+export function StaysBack({
+  back,
+  children,
+}: {
+  back?: LocalStatus["held_back"];
+  children?: ReactNode;
+}) {
+  if (!back?.next || (back.links?.length && !back.items.length)) return null;
+  return (
+    <section className="notice" aria-label="知识库文件夹停在旧的一版">
+      <strong>知识库文件夹还停在这台电脑同意过的那一版</strong>
+      <p>
+        <Said text={back.next} />。
+      </p>
+      {children}
+    </section>
+  );
+}
+
 /** Nothing waits for a decision because of these, so nothing else says why there is no update. */
 export function LinksInTheWay({
   status,
@@ -319,7 +342,14 @@ export const declinedText = ({ by }: Pick<Declined, "by">) =>
     ? "这处代码你撤回了，还在用旧的"
     : "这处代码你选了不要，还在用旧的";
 /** Stays for as long as the old code is in use. Nobody has to do anything about it. */
-export function StillOld({ changes }: { changes?: DeclinedHere[] }) {
+export function StillOld({
+  changes,
+  together,
+}: {
+  changes?: DeclinedHere[];
+  /** Where the other entries follow again one by one: why these do not. */
+  together?: boolean;
+}) {
   const { openPage } = useShell();
   const nameOf = useNames();
   return changes?.map((change) => {
@@ -332,6 +362,9 @@ export function StillOld({ changes }: { changes?: DeclinedHere[] }) {
       <div key={item} className="notice" role="note">
         <p>
           {declinedText(change)}：{names.join("、")}。
+          {together &&
+            change.items.length > 1 &&
+            "这几项不能单独恢复，要一起重新决定。"}
         </p>
         <button type="button" onClick={() => openPage("sync", "waiting", item)}>
           重新决定

@@ -3,6 +3,7 @@ import {
   AgentStops,
   agentText,
   byWaiting,
+  besideStep,
   call,
   changesOf,
   type CodeChange,
@@ -15,7 +16,9 @@ import {
   isMove,
   isSameText,
   KeptPackages,
+  type Beside,
   type Landing,
+  type OwnPlace,
   Listed,
   Panel,
   PathText,
@@ -45,7 +48,9 @@ import {
   declinedAt,
   heldOf,
   notStarted,
+  ownOf,
   regionsOf,
+  unfinished,
   UNREADABLE,
   type State,
 } from "./states";
@@ -79,7 +84,6 @@ export function LandingDetail({
   const title = useTitle();
   const nameOf = useNames();
   const itemName = useItemName();
-  const change = useChange(reread);
   const { id } = landing;
   // What others wrote to a file it shares is not its own yet.
   const fresh = notStarted(status, id);
@@ -107,12 +111,13 @@ export function LandingDetail({
     status?.readable_by_others?.paths.filter((path) =>
       regions.some((r) => r.region.path === path),
     ) ?? [];
+  const row = status?.targets.find((t) => t.target === id);
+  const change = useChange(reread, status && [row, held, exposed]);
   const unavailable = status?.unavailable.find((u) => u.target === id);
   const steps =
     status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
   const paused = status?.takeover?.paused_targets?.includes(id);
-  // Nothing else can be previewed or written before that is finished.
-  const stuck = !!status?.takeover?.revert_incomplete;
+  const stuck = unfinished(status);
   const back = !stuck && givenBack(status, id);
   const writable =
     status &&
@@ -176,6 +181,7 @@ export function LandingDetail({
           </div>
         )}
         <StillOld changes={declinedAt(sync?.declined, id)} />
+        <OwnPlaces places={ownOf(status, id)} writable={!!writable} />
         <KeptPackages items={kept} />
         <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (
@@ -192,9 +198,7 @@ export function LandingDetail({
             </ul>
           </div>
         )}
-        {stuck && (
-          <p>上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。</p>
-        )}
+        {stuck && <p>{stuck}</p>}
         {back && can("local.takeover_preview") === "ready" && (
           <div className="actions">
             <button type="button" onClick={takeOver}>
@@ -218,7 +222,6 @@ export function LandingDetail({
           <WritePlan
             target={id}
             back={back}
-            fresh={fresh}
             settled={
               !back &&
               !fresh &&
@@ -259,6 +262,39 @@ export interface Waiting {
   code_changes?: CodeChange[];
   stopped?: { target: string }[];
 }
+/** Where the agent keeps something of its own, and how to have the library's there instead. */
+function OwnPlaces({
+  places,
+  writable,
+}: {
+  places: OwnPlace[];
+  /** The preview below replaces them. */
+  writable: boolean;
+}) {
+  if (!places.length) return null;
+  return (
+    <div className="notice">
+      <strong>这 {places.length} 处归 agent 自己管，Continuo 不写</strong>
+      <ul className="bullets">
+        {places.map((place) => (
+          <li key={`${place.path}\0${place.locator}`}>
+            <Said text={place.why} />
+          </li>
+        ))}
+      </ul>
+      <p>
+        {places.some((place) => place.state === "declined")
+          ? "想留着就不用做什么。说过不要的，想换成知识库里的，先到同步页「本机保持不变的项」里点「恢复跟随」，同步一次再接受，原来的会先备份。"
+          : places.every((place) => place.stuck)
+            ? "想留着就不用做什么。想换成知识库里的，照上面说的处理好，再同步一次。"
+            : writable
+              ? "要换成知识库里的，用下面的预览写入，原来的先备份。想留着就不用做什么。"
+              : "想留着就不用做什么。要换成知识库里的，先处理好这个落点上的其他事，再在这里写入。"}
+      </p>
+    </div>
+  );
+}
+
 /** What waits on the sync page. A landing that only got another folder says so. */
 function Waits({ items, data }: { items: string[]; data?: Waiting }) {
   const itemName = useItemName();
@@ -317,7 +353,6 @@ export function WritePlan({
   removing = false,
   settled,
   back = false,
-  fresh = false,
   round,
   change,
 }: {
@@ -328,12 +363,11 @@ export function WritePlan({
   settled: boolean;
   /** Given back: writing it is what has it written by itself again. */
   back?: boolean;
-  /** Never applied or taken over here. */
-  fresh?: boolean;
   round: number;
   change: Change;
 }) {
   const { can } = useConnection();
+  const { openPage } = useShell();
   const { data, error, loading, reload } = useLoad(
     can("local.plan") === "ready" ? `${target}#${round}` : null,
     () => patient(() => call<Plan>("local.plan", { target })),
@@ -341,23 +375,41 @@ export function WritePlan({
   if (loading) return <p role="status">正在预览…</p>;
   if (error) {
     const blocked = error instanceof ServiceError && error.code === "blocked";
-    const waits = blocked && Array.isArray(error.details.items);
+    const beside = blocked ? (error.details.beside as Beside[]) : undefined;
+    // Held back by its own entries, or by what another landing has at the same place.
+    const step = beside?.length ? besideStep(beside) : null;
+    const details = blocked ? error.details : {};
+    const waits = !!beside?.length || Array.isArray(details.items);
     return (
       <>
         {back && <h3>重新应用</h3>}
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
-        {(back || (fresh && blocked)) && !waits && (
-          <p className="muted">
-            多半是 agent 里原有的那份还在。
-            {back ? "重新接管" : "下面的「接管」"}会替换它，并且先备份。
-          </p>
-        )}
-        {waits && (
-          <ToDecide
-            items={error.details.items as string[]}
-            changes={error.details.code_changes as CodeChange[] | undefined}
-          />
-        )}
+        {waits &&
+          (beside?.length && !step ? (
+            <button type="button" onClick={() => openPage("library")}>
+              去知识库
+            </button>
+          ) : step && step !== "waiting" ? (
+            <button
+              type="button"
+              onClick={() =>
+                step === "records"
+                  ? openPage("sync", "records")
+                  : openPage("sync")
+              }
+            >
+              去同步页
+            </button>
+          ) : step ? (
+            <button type="button" onClick={() => openPage("sync", "waiting")}>
+              去同步页决定
+            </button>
+          ) : (
+            <ToDecide
+              items={details.items as string[]}
+              changes={details.code_changes as CodeChange[] | undefined}
+            />
+          ))}
       </>
     );
   }

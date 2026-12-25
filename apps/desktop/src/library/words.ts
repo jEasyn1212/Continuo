@@ -30,6 +30,7 @@ export const CLASSES: Record<Class, string> = {
 const REASONS: Record<string, string> = {
   off: "这台电脑关掉了自动写入",
   pinned: "这台电脑上撤回过它",
+  own: "那个位置上有 agent 自己的内容，先不动它",
   hand_edit: "原生文件被手改过",
   double_edit: "两台设备都改过它",
   layout: "这个落点还没应用过，或者刚变过",
@@ -37,6 +38,7 @@ const REASONS: Record<string, string> = {
   no_answer: "这次没有问到 agent 的版本",
   version_unknown: "认不出 agent 的版本",
   version_unsupported: "不支持 agent 现在的版本",
+  unreadable: "SKILL.md 的开头读不了，先不写它，agent 里现有的那份不动",
   ...BY_HAND,
   unisolated: "现在没法单独留住旧版本",
   shared: "别的落点也在用同一份，要一起确认",

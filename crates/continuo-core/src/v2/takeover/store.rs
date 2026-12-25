@@ -16,7 +16,8 @@ use crate::{
             digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Code, Instance,
             LocalPaths, NodeState, Ownership, TxLock,
         },
-        effective::same_place,
+        effective::{same_place, Ledger},
+        writer::Writer,
     },
     Result,
 };
@@ -37,7 +38,7 @@ pub fn root(paths: &LocalPaths) -> PathBuf {
     paths.takeover_state()
 }
 
-fn state_file(paths: &LocalPaths) -> PathBuf {
+pub(crate) fn state_file(paths: &LocalPaths) -> PathBuf {
     root(paths).join(STATE_FILE)
 }
 
@@ -320,7 +321,8 @@ pub struct TakeoverState {
     /// Recorded writeback alerts (observed states preserved).
     #[serde(default)]
     pub writeback_alerts: Vec<WritebackAlert>,
-    /// Landings given back and not written since.
+    /// Landings given back. One that was written again since stays here until something else is
+    /// given back: `Ledger::resumed` has the end of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub given_back: Vec<GivenBack>,
     /// Links that led into the active worktree before a takeover and lead to a held copy since
@@ -332,6 +334,10 @@ pub struct TakeoverState {
     /// commit again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub catch_up: bool,
+    /// Something was taken over here, but this record was gone: which landings were given back
+    /// is not known, so nothing is written by itself until a takeover makes a new record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
     /// History of all takeover batches (oldest first).
     #[serde(default)]
     pub batches: Vec<BatchRecord>,
@@ -360,24 +366,22 @@ impl TakeoverState {
         self.paused_targets.contains(target_id)
     }
 
-    /// The person gave back the landing `target` at `instance`.
+    /// The last time the person gave back the landing `target` at `instance`, ended or not:
+    /// `effective::standing` says which.
     pub fn given_back(&self, target: &str, instance: &Instance) -> Option<&GivenBack> {
         self.given_back.iter().find(|g| g.is(target, instance))
     }
 
-    /// The person applied these landings or took them over again.
-    pub(super) fn resume(&mut self, landings: &[(String, Instance)]) {
-        self.given_back
-            .retain(|g| !landings.iter().any(|(id, at)| g.is(id, at)));
-    }
-
-    /// Record that `landings` are given back with `batch_id`. Returns those that were not yet.
+    /// Record that `landings` are given back with `batch_id`. Returns those that were not yet;
+    /// `ledger` says which were written again since an earlier time.
     pub(super) fn give_back(
         &mut self,
         batch_id: &str,
         at: u64,
+        ledger: &Ledger,
         landings: Vec<(String, Option<Instance>)>,
     ) -> Vec<String> {
+        self.given_back.retain(|g| ledger.gave_back(g));
         let mut added = Vec::new();
         for (target, instance) in landings {
             if self.given_back.iter().any(|g| g.target == target) {
@@ -477,9 +481,34 @@ fn write_checked<T: Serialize + DeserializeOwned>(
     Ok(())
 }
 
-/// Read-only load of `state/takeover/state.json`. Never writes anything.
+/// Read-only load of `state/takeover/state.json`. Never writes anything. A machine without the
+/// file was never taken over, unless a backup or a receipt says otherwise.
 pub fn load_state(paths: &LocalPaths) -> Result<TakeoverState> {
-    Ok(read_checked(&state_file(paths), STATE_LIMIT)?.unwrap_or_default())
+    Ok(match read_checked(&state_file(paths), STATE_LIMIT)? {
+        Some(state) => state,
+        None => TakeoverState {
+            lost: taken_over_before(paths)?,
+            ..TakeoverState::default()
+        },
+    })
+}
+
+fn taken_over_before(paths: &LocalPaths) -> Result<bool> {
+    match fs::read_dir(root(paths)) {
+        Ok(entries) => {
+            for entry in entries {
+                if entry?.path().join(BACKUP_FILE).exists() {
+                    return Ok(true);
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let switches = Writer::new(paths).switch_receipts()?;
+    Ok(switches
+        .iter()
+        .any(|r| r.switch.kind.starts_with("local.takeover")))
 }
 
 /// Save `state/takeover/state.json` atomically under `TxLock`.
@@ -505,17 +534,6 @@ pub fn save_backup(lock: &TxLock, backup: &TakeoverBackup) -> Result<PathBuf> {
     let path = backup_file(lock.paths(), &backup.batch_id)?;
     write_checked(lock, &path, backup, BACKUP_LIMIT)?;
     Ok(path)
-}
-
-/// The person applied the landing `target` at `instance` and that succeeded: it is written by
-/// itself again.
-pub fn resume(lock: &TxLock, target: &str, instance: &Instance) -> Result<()> {
-    let mut state = load_state(lock.paths())?;
-    if state.given_back(target, instance).is_none() {
-        return Ok(());
-    }
-    state.resume(&[(target.to_owned(), instance.clone())]);
-    save_state(lock, &state)
 }
 
 /// The round after a revert was tried ([`TakeoverState::catch_up`]).

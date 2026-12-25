@@ -8,29 +8,68 @@
 //! * the writer transaction completed (its receipt exists): the ledger must be at its new
 //!   bytes, the worktree is moved to the new commit, and the switch completes; when the
 //!   checkout is refused, the native half is rolled back through the writer instead;
-//! * it did not: every native node and the ledger must be back at their old bytes, the
-//!   worktree returns to the old commit, and the switch is closed as rolled back;
-//! * anything else (bytes nobody journaled, a refused rollback) pauses with the journal kept,
-//!   and nothing is overwritten.
+//! * it did not: the writer has taken back what it wrote, so a native file with other bytes was
+//!   changed by somebody else and stays. The ledger must be at its old bytes, the worktree
+//!   returns to the old commit, and the switch is closed as rolled back;
+//! * anything else (another ledger, a refused rollback) pauses with the journal kept, and
+//!   nothing is overwritten.
 //!
-//! A plan whose switch rolled back twice in a row is not attempted again.
+//! A plan whose switch rolled back twice in a row is only attempted again when a person asks.
 use super::{compute::Planned, Engine, Path, Report};
 use crate::{
     v2::{
-        contract::{plan::node_sha256, Changeset, Code, NodeState, Receipt, Recovery},
+        contract::{plan::node_sha256, Changeset, Code, NodeState, Receipt, Recovery, TxLock},
         effective::{
-            status::{Notice, Status},
+            status::{Cause, Notice, Status, Stop},
             RecordKind,
         },
-        writer::{Switch, SwitchLink, SwitchNode, SwitchOutcome},
+        writer::{refused_node, Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
     },
     Result,
 };
 
 fn paused(detail: &str) -> crate::Error {
     Code::ExternalChange
-        .err("an interrupted apply could not be completed or rolled back; it is paused and nothing was overwritten")
+        .err("上一次写到一半停了，现在接不上也退不回去，所以先停着，没有覆盖任何内容")
         .details(serde_json::json!({ "detail": detail }))
+}
+
+/// Write down where an unfinished switch stopped, before its files go back: with `cause` when the
+/// write itself said it, without when the program was ended. It is only told to the person, so
+/// not being able to write it down stops nothing.
+pub(crate) fn note_stop(writer: &Writer, lock: &TxLock, cause: Option<&crate::Error>) {
+    let note = || -> Result<()> {
+        let pending = writer.switch_pending()?;
+        let Some(sw) = pending.filter(|sw| sw.kind.starts_with("sync.")) else {
+            return Ok(());
+        };
+        let mut status = Status::load(lock.paths())?;
+        if cause.is_none() && status.stop.as_ref().is_some_and(|s| s.switch == sw.id) {
+            return Ok(());
+        }
+        // The error names the file when it was about one, of the agents or of the library.
+        let detail = |key: &str| cause.and_then(|e| e.details.as_ref()?.get(key));
+        let named = cause.and_then(refused_node).or_else(|| {
+            let first = detail("paths")?.get(0)?.as_str()?;
+            Some(sw.worktree.join(first))
+        });
+        status.stop = Some(Stop {
+            path: match named {
+                Some(path) => Some(path),
+                None => writer.stopped_at()?,
+            },
+            switch: sw.id,
+            cause: cause.map(|e| Cause {
+                code: e.code.clone(),
+                message: match detail("reason").and_then(|reason| reason.as_str()) {
+                    Some(reason) => format!("{}: {reason}", e.message),
+                    None => e.message.clone(),
+                },
+            }),
+        });
+        status.save(lock)
+    };
+    let _ = note();
 }
 
 /// [`paused`] because of `cause`: the files it names, or else the checkout at `library`, and why.
@@ -61,13 +100,14 @@ fn paused_by(detail: &str, library: Option<&Path>, cause: &crate::Error) -> crat
 }
 
 impl Engine<'_> {
-    pub(super) fn execute(&self, mut p: Planned) -> Result<Report> {
+    /// `asked`: a person asked for exactly this just now, so it is tried whatever came of it
+    /// before.
+    pub(super) fn execute(&self, mut p: Planned, asked: bool) -> Result<Report> {
         let paths = self.lock.paths();
         let mut status = Status::load(paths)?;
-        if status.stopped(&p.plan) {
-            return Err(Code::Blocked.err(
-                "this change failed twice in a row and is not retried automatically; review it on this machine",
-            ));
+        if !asked && status.stopped(&p.plan) {
+            let refusal = status.refusal(self.lock.guard().home());
+            return Err(refusal.unwrap_or_else(|| Code::Internal.err("missing failure record")));
         }
         let mut revert = None;
         if let Some(inverse) = &p.inverse {
@@ -97,7 +137,8 @@ impl Engine<'_> {
             applied: p.moved.iter().map(|c| c.key.clone()).collect(),
             held: self.views(&p.ledger)?,
             manual_steps: p.manual_steps.clone(),
-            given_back: p.given_back.iter().cloned().collect(),
+            given_back: (p.given_back.iter().filter(|_| !p.lost).cloned()).collect(),
+            takeover_lost: p.lost,
             not_started: p.not_started.iter().cloned().collect(),
             unreachable: p.unreachable.clone(),
             checkout: p.to.clone(),
@@ -159,18 +200,29 @@ impl Engine<'_> {
             record: p.record.clone(),
         };
         self.writer.begin_switch(self.lock, &switch)?;
-        self.fault("native")?;
-        self.writer.apply(self.lock, &changeset)?;
-        self.fault("checkout")?;
-        if moves_worktree {
-            let to = p.to.as_deref().unwrap_or_default();
-            self.staging.checkout(self.lock, self.worktree, to)?;
+        let written = || -> Result<()> {
+            self.fault("native")?;
+            {
+                let _by_hand = (!p.brought_back.is_empty()).then(|| self.lock.by_hand());
+                self.writer.apply(self.lock, &changeset)?;
+            }
+            self.fault("checkout")?;
+            if moves_worktree {
+                let to = p.to.as_deref().unwrap_or_default();
+                self.staging.checkout(self.lock, self.worktree, to)?;
+            }
+            if let Some(commit) = &revert {
+                self.staging.finish_inverse(self.lock, commit)?;
+            }
+            self.fault("receipt")
+        };
+        if let Err(cause) = written() {
+            note_stop(self.writer, self.lock, Some(&cause));
+            return Err(cause);
         }
-        if let Some(commit) = revert {
-            self.staging.finish_inverse(self.lock, &commit)?;
-            report.commit = Some(commit);
+        if revert.is_some() {
+            report.commit = revert;
         }
-        self.fault("receipt")?;
         self.writer
             .finish_switch(self.lock, &switch, SwitchOutcome::Completed, self.now)?;
         self.settle(&mut status, &p)?;
@@ -180,7 +232,7 @@ impl Engine<'_> {
 
     /// Bookkeeping after a completed (or empty) switch.
     fn settle(&self, status: &mut Status, p: &Planned) -> Result<()> {
-        status.failure = None;
+        status.succeeded();
         status.paused = None;
         if let Some(at) = p.fetched_at {
             status.last_remote_check = Some(at);
@@ -216,10 +268,11 @@ impl Engine<'_> {
 
     /// Complete or roll back an interrupted switch. `None` when nothing was pending.
     pub fn recover(&self) -> Result<Option<SwitchOutcome>> {
+        note_stop(self.writer, self.lock, None);
         let report = self.writer.recover(self.lock)?;
         if let Recovery::Blocked { paths } = &report.action {
             return Err(Code::ExternalChange
-                .err("an interrupted apply met files changed by someone else; they were kept and the apply is paused")
+                .err("上一次写到一半停了，之后有文件被改过；改过的内容都留着，写入先停在这里")
                 .details(serde_json::json!({ "paths": paths })));
         }
         let Some(sw) = self.writer.switch_pending()? else {
@@ -237,7 +290,7 @@ impl Engine<'_> {
         let ledger_now = self.writer.node_digest(&sw.ledger.path)?;
         if let Some(receipt) = done {
             if ledger_now != sw.ledger.after {
-                return Err(paused("the effective ledger changed after the apply"));
+                return Err(paused("写完以后，生效记录又变了"));
             }
             let from = sw.from.as_deref();
             let moved = |commit: &str, other: Option<&str>| {
@@ -245,13 +298,15 @@ impl Engine<'_> {
             };
             let followed = sw.to.as_deref().map(|to| moved(to, from));
             if followed.is_some_and(|moved| moved.is_err()) {
-                // The worktree cannot follow: return the native half.
-                let edited = |e| paused_by("native files changed after the apply", None, &e);
-                let rollback = self.writer.rollback_plan(&receipt.id).map_err(edited)?;
+                // The worktree cannot follow: return the native half, but for what somebody
+                // changed since.
+                let edited = |e| paused_by("写完以后，agent 的文件又变了", None, &e);
+                let rollback = self.writer.rollback_plan_keeping(&receipt.id);
+                let rollback = rollback.map_err(edited)?;
                 self.writer.apply(self.lock, &rollback).map_err(edited)?;
                 if let Some(from) = from {
                     moved(from, sw.to.as_deref()).map_err(|e| {
-                        paused_by("the worktree cannot return", Some(&sw.worktree), &e)
+                        paused_by("知识库目录换不回原来的版本", Some(&sw.worktree), &e)
                     })?;
                 }
                 self.writer
@@ -268,36 +323,25 @@ impl Engine<'_> {
                     .as_deref()
                     .and_then(|id| ledger.record(id))
                     .filter(|r| r.kind == RecordKind::Undo)
-                    .ok_or_else(|| paused("missing receipt-backed undo record"))?;
+                    .ok_or_else(|| paused("找不到这次撤销的记录"))?;
                 if let Some(commit) = &undo.commit {
                     self.staging.finish_inverse(self.lock, commit)?;
                 }
             }
             self.writer
                 .finish_switch(self.lock, &sw, SwitchOutcome::Completed, self.now)?;
-            status.failure = None;
+            status.succeeded();
             status.save(self.lock)?;
             return Ok(Some(SwitchOutcome::Completed));
         }
-        let managed = sw.nodes.iter().map(|n| n.path.as_path()).collect();
-        for node in &sw.nodes {
-            // What somebody else made of a file before it was written stays; the entry it belongs
-            // to is reported as edited from now on.
-            let now = self.writer.digest_among(&managed, &node.path)?;
-            if now != node.before && now == node.after && !report.kept.contains(&node.path) {
-                let detail = "a native file is new although the apply has no receipt";
-                return Err(paused(detail)
-                    .details(serde_json::json!({ "detail": detail, "paths": [node.path] })));
-            }
-        }
         if ledger_now != sw.ledger.before {
-            return Err(paused("the effective ledger is not at its old bytes"));
+            return Err(paused("生效记录不是写之前的样子"));
         }
         if let Some(from) = &sw.from {
             self.staging
                 .resume(self.lock, &sw.worktree, from, sw.to.as_deref())
                 .map_err(|e| {
-                    let detail = "the worktree cannot return to the approved commit";
+                    let detail = "知识库目录换不回确认过的版本";
                     paused_by(detail, Some(&sw.worktree), &e)
                 })?;
         }

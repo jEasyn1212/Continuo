@@ -1,7 +1,7 @@
 //! Why nothing is written for an agent whose version is not known, not supported or was not
 //! said this time, and what the person can do about it. A round, `local.status`, `local.plan`,
 //! `local.apply`, `sync.decide` and the takeover preview all say it with these words.
-use super::{AdapterHost, AdapterStatus, Program};
+use super::{probes::REPLACED, AdapterHost, AdapterStatus, Program};
 use crate::{
     v2::{
         contract::{Adapter, Code, Instance},
@@ -48,7 +48,7 @@ impl AdapterHost {
         if !Code::ProbeFailed.is(&error) || silent.is_empty() {
             return error;
         }
-        let what: Vec<String> = silent.keys().map(|a| unheard(&self.name(a))).collect();
+        let what: Vec<String> = silent.keys().map(|a| self.unheard(a)).collect();
         let next: BTreeSet<String> = silent.keys().map(|a| self.ask_again(a)).collect();
         let next: String = next.into_iter().collect();
         let mut details = match error.details {
@@ -62,7 +62,8 @@ impl AdapterHost {
             .details(Value::Object(details))
     }
 
-    fn name(&self, agent: &str) -> String {
+    /// What people call `agent`.
+    pub(in crate::v2) fn name(&self, agent: &str) -> String {
         match self.resolve(agent) {
             AdapterStatus::Available(adapter) => Adapter::info(&adapter).name.clone(),
             AdapterStatus::Missing { .. } => agent.to_owned(),
@@ -85,7 +86,7 @@ impl AdapterHost {
         } else if self.silent(instance) {
             (
                 Reason::NoAnswer,
-                unheard(name),
+                self.unheard(&instance.agent),
                 self.ask_again(&instance.agent),
             )
         } else if !adapter.is_version_read_only(version.as_deref()) {
@@ -124,14 +125,29 @@ impl AdapterHost {
                 format!("主目录里装的那一份读不出版本。更新或重装 {name}。")
             }
             _ => format!(
-                "这台电脑上有它的配置，但找不到它的程序：只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，在 ~/.local/bin 里放一个指向它的链接；用 volta 或 asdf 装的，{}。已经卸载的，把 {} 移走，就会按没装跳过。",
+                "这台电脑上有它的配置，但找不到它的程序：只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，在 ~/.local/bin 里放一个指向它的链接；用 volta 或 asdf 装的，{}。已经卸载的，把 {} 移走，就会跳过它。",
                 real(agent),
                 instance.home.display()
             ),
         }
     }
 
+    fn replaced(&self, agent: &str) -> bool {
+        self.probes.silence().get(agent) == Some(&REPLACED)
+    }
+
+    fn unheard(&self, agent: &str) -> String {
+        let name = self.name(agent);
+        match self.replaced(agent) {
+            true => format!("问过 {name} 的版本以后，它的程序又换了"),
+            false => format!("这次没有问到 {name} 的版本"),
+        }
+    }
+
     fn ask_again(&self, agent: &str) -> String {
+        if self.replaced(agent) {
+            return "它可能正在更新，等更新完再试一次。".into();
+        }
         let Some(Program::Found { path }) = self.program(agent) else {
             return "电脑忙的时候会这样，再试一次就好。".into();
         };
@@ -150,10 +166,6 @@ impl AdapterHost {
 }
 
 const AGAIN: &str = "改好以后再试一次。";
-
-fn unheard(name: &str) -> String {
-    format!("这次没有问到 {name} 的版本")
-}
 
 /// How to link to a program one of the version managers installed.
 fn real(agent: &str) -> String {

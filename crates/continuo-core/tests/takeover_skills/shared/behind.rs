@@ -307,10 +307,19 @@ fn a_link_the_person_put_on_the_way_is_named_until_it_is_dealt_with() {
     let links = &status["held_back"]["links"];
     assert_eq!(links.as_array().unwrap().len(), 1, "{status:#}");
     assert_eq!(links[0]["path"], json!(a.at(LINK).join("crane")));
+    // Nothing waits for a decision, so nobody is sent to look for one.
+    let layouts = a.call("layout.list", json!({})).unwrap();
+    for back in [&status["held_back"], &layouts["held_back"]] {
+        assert_eq!((&back["items"], &back["links"]), (&json!([]), links));
+        assert!(back["next"].as_str().unwrap().contains("`links`"), "{back}");
+    }
     let e = a.call("local.apply", json!({ "target": a.first }));
     let e = e.unwrap_err();
     assert_eq!(e.code, "blocked");
-    assert!(e.message.contains("~/.claude-personal/skills/crane"), "{e}");
+    // The link and what to do about it; not the directory above, which is in nobody's way.
+    let way = links[0]["next"].as_str().unwrap();
+    assert!(e.message.contains(way), "{e}");
+    assert!(!e.message.contains("要先处理好这些位置"), "{e}");
     assert_eq!(&e.details.unwrap()["links"], links);
 
     // Either way it names: the skill goes, or the directory is back.

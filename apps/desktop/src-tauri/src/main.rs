@@ -352,7 +352,9 @@ mod tests {
             let claude = self.home.join(".claude");
             std::fs::create_dir_all(&claude).unwrap();
             // What npm leaves: the version without starting a program.
-            let package = self.home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+            let package = self
+                .home
+                .join(".local/lib/node_modules/@anthropic-ai/claude-code");
             std::fs::create_dir_all(&package).unwrap();
             std::fs::write(
                 package.join("package.json"),

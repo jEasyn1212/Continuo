@@ -12,6 +12,7 @@ import {
   useAgents,
   useShell,
   oneLine,
+  visible,
 } from "../common";
 import {
   agentNames,
@@ -25,7 +26,7 @@ import {
   suggestionText,
   useName,
 } from "./labels";
-import { Both, Held } from "./Held";
+import { Both, Held, Side } from "./Held";
 import type { Pick, Progress, Update } from "./progress";
 import { isExternal, Vendors, VendorSource } from "./Vendors";
 import { Needs, useFresh } from "./steps";
@@ -99,7 +100,9 @@ export function pickOf(item: Item, saved: Partial<Pick> | undefined): Pick {
     ),
     ...saved,
   };
-  return { ...pick, on: pick.on && item.selectable };
+  // Its text would change, so only the person's own tick for exactly that brings it in.
+  const agreed = !item.quote || !!saved?.quote_description;
+  return { ...pick, on: pick.on && item.selectable && agreed };
 }
 
 /** What `import.batch_preview` and `import.batch_commit` take, from the ticked items. */
@@ -116,6 +119,7 @@ export function choicesOf(items: Item[], picks: Progress["picks"]) {
           ...(only?.length && { only }),
           ...(encryptable(item) && encrypt && { encrypt }),
           ...(item.secrets.length > 0 && { secrets }),
+          ...(item.quote && { quote_description: true }),
         },
       ]),
   );
@@ -536,8 +540,12 @@ export function PickItems({
   );
 }
 
-const groupOf = ({ column: { column }, suggestion }: Item) =>
-  column === "common" && suggestion?.basis === "one_agent" ? "one" : column;
+const groupOf = ({ column: { column }, suggestion, unreadable }: Item) =>
+  unreadable
+    ? "attention"
+    : column === "common" && suggestion?.basis === "one_agent"
+      ? "one"
+      : column;
 const DESTINATIONS: Record<Destination, string> = {
   encrypted: "加密后同步到其他电脑",
   local_only: "只留在这台电脑",
@@ -594,8 +602,13 @@ function Row({
         <input
           type="checkbox"
           checked={pick.on}
-          disabled={!item.selectable}
-          onChange={() => set({ on: !pick.on })}
+          disabled={!item.selectable || (!!item.quote && !pick.on)}
+          onChange={() =>
+            set({
+              on: !pick.on,
+              ...(item.quote && { quote_description: !pick.on }),
+            })
+          }
         />
         <span>
           <strong>{item.id}</strong>
@@ -620,10 +633,37 @@ function Row({
         </span>
       </label>
       <div className="ob-more">
-        {item.column.reason && (
+        {item.unreadable && (
+          <p className="warn-text">
+            {item.unreadable}。{!pick.on && "只有它先不导入，不影响其他的。"}
+          </p>
+        )}
+        {item.column.reason && (!item.unreadable || item.quote) && (
           <p className="warn-text">
             <Said text={item.column.reason} />
           </p>
+        )}
+        {item.quote && (
+          <>
+            <label className="ob-check">
+              <input
+                type="checkbox"
+                aria-label={`给 ${item.id} 的说明加上引号再导入`}
+                checked={pick.on}
+                onChange={() =>
+                  set({ on: !pick.on, quote_description: !pick.on })
+                }
+              />
+              <span>
+                给说明加上引号再导入
+                <small>
+                  只改存进知识库的那份，agent 里的原文件不动。改的是第{" "}
+                  {item.quote.line} 行：
+                </small>
+              </span>
+            </label>
+            <Quoted item={item} />
+          </>
         )}
         {both && <Both id={item.id} items={both} />}
         <VendorSource item={item} view={found} update={update} />
@@ -638,7 +678,7 @@ function Row({
             <li key={index}>
               <small>
                 来自 {agentName(s.agent)}
-                {s.profile && ` · ${s.profile}`}
+                {s.profile && ` · ${s.profile}`}{" "}
                 <PathText path={s.source.path} />
               </small>
             </li>
@@ -739,6 +779,17 @@ function Row({
         )}
       </div>
     </li>
+  );
+}
+
+/** The one line that changes, before and after. */
+export function Quoted({ item: { id, quote } }: { item: Item }) {
+  if (!quote?.before || !quote.after) return null;
+  return (
+    <div className="ob-sides" role="group" aria-label={`${id} 改前改后`}>
+      <Side title="改前" text={visible(quote.before)} />
+      <Side title="改后" text={visible(quote.after)} />
+    </div>
   );
 }
 

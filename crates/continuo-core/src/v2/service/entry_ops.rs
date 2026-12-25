@@ -32,7 +32,7 @@ use crate::{
             TxLock,
         },
         diff::Differ,
-        effective::{self, exec, held, Item, Ledger},
+        effective::{self, exec, held, standing::Standing, Item, Ledger},
         effects::{self as fx, class_of, AutoApply, Class, EntryKey, Reason, Side, Slot},
         git::publish::Staging,
         layout::single::{self, Expansion, Selection},
@@ -81,7 +81,7 @@ pub(super) fn with_main<T>(ctx: &Ctx, edit: bool, f: impl FnOnce(&Main) -> Resul
         } else {
             let head = staging
                 .head()?
-                .ok_or_else(|| Code::NotFound.err("the library has no commit yet"))?;
+                .ok_or_else(|| Code::NotFound.err("知识库里还没有任何内容"))?;
             check_commit_identity(&staging, &head, &active.state)?;
             head
         };
@@ -240,15 +240,17 @@ impl Index {
     }
 }
 
-/// Title and description of an entry. An entry that cannot be read as text (ciphertext, a
-/// malformed header) is listed by its ID instead of failing the list.
+/// Title and description of an entry, and why the head of a skill cannot be read. An entry that
+/// cannot be read as text (ciphertext, a malformed header) is listed by its ID instead of failing
+/// the list.
 fn heading(
     view: &Reviewed<'_>,
     index: &Index,
     kind: EntryKind,
     id: &str,
     storage: Storage,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, Option<String>) {
+    let mut unreadable = None;
     let (title, description) = match (kind, storage) {
         (_, Storage::Encrypted) => (None, None),
         (EntryKind::Note, _) => match view.note(id) {
@@ -258,10 +260,14 @@ fn heading(
         (EntryKind::Skill, _) => {
             let root = match skill_file(view, id, storage) {
                 Some(path) => path.trim_end_matches("/SKILL.md").to_owned(),
-                None => return (id.to_owned(), None),
+                None => return (id.to_owned(), None, None),
             };
-            match view.skill_header(&root) {
-                Ok((name, description)) => (Some(name), Some(description)),
+            match view.skill_head(&root) {
+                Ok(Ok((name, description))) => (Some(name), Some(description)),
+                Ok(Err(bad)) => {
+                    unreadable = Some(bad.words());
+                    (None, None)
+                }
                 Err(_) => (None, None),
             }
         }
@@ -276,7 +282,11 @@ fn heading(
             None => (None, None),
         },
     };
-    (title.unwrap_or_else(|| id.to_owned()), description)
+    (
+        title.unwrap_or_else(|| id.to_owned()),
+        description,
+        unreadable,
+    )
 }
 
 fn skill_dir(id: &str, storage: Storage) -> String {
@@ -306,13 +316,16 @@ fn row(
     id: &str,
     storage: Storage,
 ) -> Result<Map<String, Value>> {
-    let (title, description) = heading(view, index, kind, id, storage);
+    let (title, description, unreadable) = heading(view, index, kind, id, storage);
     let mut out = Map::new();
     out.insert("kind".into(), json!(kind));
     out.insert("id".into(), json!(id));
     out.insert("title".into(), json!(title));
     if let Some(description) = description {
         out.insert("description".into(), json!(description));
+    }
+    if let Some(why) = unreadable {
+        out.insert("unreadable".into(), json!(why));
     }
     out.insert("version".into(), json!(view.previous(kind, id)?));
     out.insert("sets".into(), json!(index.sets(kind, id)));
@@ -575,20 +588,39 @@ impl Landings {
 
 /// An edit after which a landing no longer resolves (conflicting load modes, a missing
 /// trigger, the root whose skills directory it shares gone) is refused: this machine could not
-/// render it.
+/// render it. So is one after which a skill there cannot be read any more.
 fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
-    let broken: Vec<_> = after
+    let unreadable = after.ready.iter().flat_map(|now| {
+        let old = before.ready.iter().find(|r| r.target.id == now.target.id);
+        let new = now
+            .unreadable
+            .iter()
+            .filter(move |(id, _)| old.is_some_and(|old| !old.unreadable.contains_key(*id)));
+        new.map(|(id, skill)| {
+            json!({
+                "target": now.target.id,
+                "code": Code::InvalidFormat.as_str(),
+                "message": skill.words(id),
+                "skill": id,
+                "line": skill.why.line,
+            })
+        })
+    });
+    let failed: Vec<_> = after
         .failed
         .iter()
         .filter(|(id, _)| before.ready.iter().any(|r| r.target.id == *id))
         .collect();
+    let broken: Vec<Value> = failed
+        .iter()
+        .map(|(id, e)| json!({"target": id, "code": e.code, "message": e.message}))
+        .chain(unreadable)
+        .collect();
     if broken.is_empty() {
         return Ok(());
     }
-    let row =
-        |(id, e): &&(String, Error)| json!({"target": id, "code": e.code, "message": e.message});
-    let mut details = json!({ "targets": broken.iter().map(row).collect::<Vec<_>>() });
-    let unplaced: Vec<String> = (broken.iter().filter_map(|(_, e)| targets::unplaced(e))).collect();
+    let mut details = json!({ "targets": broken });
+    let unplaced: Vec<String> = (failed.iter().filter_map(|(_, e)| targets::unplaced(e))).collect();
     if !unplaced.is_empty() {
         details["reason"] = json!(format!(
             "{}。要把那个移出布局，先移出这个",
@@ -1007,6 +1039,8 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     "以后看新版本，从跟来源的{}改成跟{follow}",
                     from.join("、")
                 ));
+            } else {
+                summary.push(format!("看新版本跟来源的{follow}"));
             }
             details.push(format!(
                 "「{id}」的来源提交从 {} 换成 {}",
@@ -1250,6 +1284,7 @@ impl Impact<'_> {
         for key in live.keys().chain(main.keys()).collect::<BTreeSet<_>>() {
             let entry = EntryKey::new(&r.id, key.0, &key.1);
             if r.moved.contains(key)
+                || (key.0 == Slot::Skill && after.unreadable.contains_key(&key.1))
                 || self.ledger.held(&entry).is_some()
                 || self.ledger.pin(&entry).is_some()
             {
@@ -1315,27 +1350,32 @@ impl Impact<'_> {
         let mut effects = Effects(r.effects.0.clone());
         let at = r.after.as_ref().or(r.before.as_ref()).map(|r| &r.instance);
         let taken = load_state(self.ctx.env.paths())?;
-        let given_back = at.is_some_and(|at| taken.given_back(&r.id, at).is_some());
-        let started = at.is_none_or(|at| self.ledger.started(&r.id, at));
+        let standing = at.map(|at| Standing::of(&self.ledger, &taken, &r.id, at));
+        let left_alone = match standing.unwrap_or(Standing::Open) {
+            Standing::Open => None,
+            Standing::GivenBack => Some(Reason::GivenBack),
+            Standing::NotStarted => Some(Reason::NotStarted),
+            Standing::Lost => Some(Reason::TakeoverLost),
+        };
         let files = match &r.after {
-            _ if given_back || !started => {
+            _ if left_alone.is_some() => {
                 // Whatever moves, a round leaves this landing alone.
-                reasons = BTreeSet::from([match given_back {
-                    true => Reason::GivenBack,
-                    false => Reason::NotStarted,
-                }]);
+                reasons = left_alone.into_iter().collect();
                 also.clear();
-                Ok((Vec::new(), Effects::none()))
+                Ok((Vec::new(), Effects::none(), Effects::none()))
             }
-            None => self.leaving(&r.id).map(|files| (files, Effects::none())),
+            None => (self.leaving(&r.id)).map(|files| (files, Effects::none(), Effects::none())),
             Some(after) => self.landed(r, after, &mut also),
         };
         let (files, error) = match files {
-            Ok((files, derived)) => {
+            Ok((files, derived, along)) => {
                 // An entry that waits for another reason is held before anything is rendered.
                 if class_of(&reasons) == Class::Auto {
                     reasons.extend(derived.0.iter().map(|e| Reason::Effect { kind: e.kind }));
                     effects.extend(derived);
+                }
+                if class_of(&reasons) != Class::Auto {
+                    effects.extend(along);
                 }
                 (files, None)
             }
@@ -1386,16 +1426,20 @@ impl Impact<'_> {
 
     /// The native files of a landing, and what writing them adds to the effects of the edit. As
     /// in a round, an entry whose native change turns out to need a decision is left out and
-    /// the rest is rendered again.
+    /// the rest is rendered again. Last, who else reads what the edit writes there.
     fn landed(
         &self,
         r: &Reached,
         after: &Resolved,
         also: &mut BTreeMap<(Slot, String), BTreeSet<Reason>>,
-    ) -> Result<(Vec<FileSummary>, Effects)> {
+    ) -> Result<(Vec<FileSummary>, Effects, Effects)> {
         loop {
-            let (files, derived) = self.files(r, after, also)?;
-            let mut effects = Effects::none();
+            let native_ops::Impact {
+                files,
+                effects: derived,
+                along: known,
+            } = self.files(r, after, also)?;
+            let (mut effects, mut along) = (Effects::none(), Effects::none());
             let mut held = false;
             for (key, found) in derived {
                 match also.get_mut(&(key.slot, key.id)) {
@@ -1407,8 +1451,13 @@ impl Impact<'_> {
                     None => effects.extend(found),
                 }
             }
+            for (key, found) in known {
+                if !also.contains_key(&(key.slot, key.id)) {
+                    along.extend(found);
+                }
+            }
             if !held {
-                return Ok((files, effects));
+                return Ok((files, effects, along));
             }
         }
     }
@@ -1421,7 +1470,7 @@ impl Impact<'_> {
         r: &Reached,
         after: &Resolved,
         also: &BTreeMap<(Slot, String), BTreeSet<Reason>>,
-    ) -> Result<(Vec<FileSummary>, BTreeMap<EntryKey, Effects>)> {
+    ) -> Result<native_ops::Impact> {
         let paths = self.ctx.env.paths();
         let live = match self.known(r)? {
             true => self
@@ -1460,6 +1509,8 @@ impl Impact<'_> {
         let order = [target.clone()];
         let shown = effective::with_items(&target, &order, &chosen);
         let resolved = Resolved {
+            unreadable: after.unreadable.clone(),
+            kept: BTreeMap::new(),
             instance: after.instance.clone(),
             target,
         };

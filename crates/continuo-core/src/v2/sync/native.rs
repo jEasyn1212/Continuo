@@ -72,13 +72,17 @@ fn root(changes: &Changeset, owned: &Ownership, path: &Path) -> PathBuf {
     let above = path.parent().unwrap_or(path);
     if own.is_empty() {
         // The person's own files, which come back with a revert: into the place Continuo had a
-        // package at, or next to the `SKILL.md` that comes with them.
-        let starts = |dir: &&Path| {
+        // package at, or next to the `SKILL.md` that comes with them. A skill can hold another
+        // one, which is no package of its own.
+        let comes = |dir: &&Path| {
             let doc = dir.join("SKILL.md");
-            !entries(dir).is_empty() || changes.changes.iter().any(|c| c.path == doc)
+            changes.changes.iter().any(|c| c.path == doc)
         };
-        let start = above.ancestors().find(starts).unwrap_or(above);
-        return start.to_path_buf();
+        let had = above.ancestors().filter(|dir| !entries(dir).is_empty());
+        let start = had
+            .last()
+            .or_else(|| above.ancestors().filter(comes).last());
+        return start.unwrap_or(above).to_path_buf();
     }
     above
         .ancestors()
@@ -110,7 +114,7 @@ fn content(node: Option<&NodeState>, path: &Path, at: &str) -> Result<Option<Val
     let Some(NodeState::File { content, .. }) = node else {
         return Ok(None);
     };
-    let unreadable = || Code::Blocked.err("the file cannot be read as text or settings");
+    let unreadable = || Code::Blocked.err("这个文件读不懂，不是正常的文字或配置");
     let text = std::str::from_utf8(content).map_err(|_| unreadable())?;
     if !at.starts_with('/') {
         return Ok(marked::extract(text, at, marked::END)?.map(Value::String));

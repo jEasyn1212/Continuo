@@ -4,7 +4,7 @@
 //! one-time `auto_apply` disclosure. Required local state, not a cache, but nothing here can
 //! make content live: only the ledger and the native bytes written with it can.
 use crate::{
-    v2::contract::{Code, LocalPaths, TxLock},
+    v2::contract::{paths::physical_path, Code, LocalPaths, TxLock},
     Result,
 };
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::{ErrorKind, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// Offline for at least 7×24 hours, counted from the last successful remote check.
@@ -70,6 +70,28 @@ pub struct Failure {
     /// Digest of the plan that failed.
     pub plan: String,
     pub count: u32,
+    /// The last time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Stop>,
+}
+
+/// Where a switch stopped and what stopped it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    /// ID of the switch.
+    pub switch: String,
+    /// The first file that was not written any more; `None` when it was none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// What the write answered; `None` when the program was ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cause {
+    pub code: String,
+    pub message: String,
 }
 
 /// Source conflicts stop the entire batch before the effective round.
@@ -91,6 +113,9 @@ pub struct Unreachable {
     pub path: String,
     /// What is wrong there and what helps, for the person.
     pub reason: String,
+    /// The library waits for this place as well: links into it went away with the directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub library: bool,
 }
 
 /// What the last round could not write: anything at all, or some `landings` alone.
@@ -122,6 +147,9 @@ pub struct Status {
     pub acknowledged: Option<Summary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+    /// Where the unfinished switch stopped, noted while its files still show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Stop>,
     #[serde(default)]
     pub notices: Vec<Notice>,
     /// The `auto_apply = "text"` default was disclosed to the user.
@@ -135,7 +163,7 @@ pub struct Status {
     pub last_error: Option<LastError>,
 }
 
-/// A plan that failed this many times in a row is not retried automatically.
+/// A plan that failed this many times in a row is only tried again when a person asks for it.
 pub const MAX_FAILURES: u32 = 2;
 
 impl Status {
@@ -211,15 +239,16 @@ impl Status {
     }
 
     pub fn failed(&mut self, plan: &str) {
-        match &mut self.failure {
-            Some(f) if f.plan == plan => f.count += 1,
-            _ => {
-                self.failure = Some(Failure {
-                    plan: plan.to_owned(),
-                    count: 1,
-                })
-            }
-        }
+        let before = self.failure.take().filter(|f| f.plan == plan);
+        self.failure = Some(Failure {
+            plan: plan.to_owned(),
+            count: before.map_or(0, |f| f.count).saturating_add(1),
+            stop: self.stop.take(),
+        });
+    }
+
+    pub fn succeeded(&mut self) {
+        (self.failure, self.stop) = (None, None);
     }
 
     /// The same plan already failed twice in a row.
@@ -227,6 +256,41 @@ impl Status {
         self.failure
             .as_ref()
             .is_some_and(|f| f.plan == plan && f.count >= MAX_FAILURES)
+    }
+
+    /// What everybody is told who needs the change that failed twice: which file, why, and that
+    /// the person tries it again with a sync.
+    pub fn refusal(&self, home: &Path) -> Option<crate::Error> {
+        let failure = self.failure.as_ref().filter(|f| f.count >= MAX_FAILURES)?;
+        let mut details = serde_json::json!({
+            "reason": "failed_before",
+            "count": failure.count,
+            "next": "在 App 的「同步」页点「立即同步」，或者在终端运行 continuo sync：会先把上次没写完的收好，再试一次。后台、网页和 MCP 不会再试",
+        });
+        let stop = failure.stop.as_ref();
+        let mut at = String::new();
+        if let Some(path) = stop.and_then(|s| s.path.as_deref()) {
+            let inside = [home, &physical_path(home)]
+                .into_iter()
+                .find_map(|home| path.strip_prefix(home).ok());
+            let path = match inside {
+                Some(rest) => format!("~/{}", rest.display()),
+                None => path.display().to_string(),
+            };
+            at = format!("停在 {path}，");
+            details["path"] = path.into();
+        }
+        let why = match stop.map(|s| &s.cause) {
+            Some(Some(cause)) => {
+                details["cause"] = serde_json::json!(cause);
+                format!("原因：{}", cause.message)
+            }
+            Some(None) => "写到一半程序被关掉了".to_owned(),
+            None => "原因没有记下来".to_owned(),
+        };
+        let count = failure.count;
+        let message = format!("同一处改动连续 {count} 次没有写成，已经退回原样：{at}{why}");
+        Some(Code::Blocked.err(message).details(details))
     }
 }
 

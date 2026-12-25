@@ -67,6 +67,7 @@ impl Lab {
     }
 
     fn confirmed(&self, method: &str, params: Value) -> Result<Value, Error> {
+        grades::nobody_else(|caller| self.service.call(caller, method, params.clone()));
         let caller = Caller::cli_interactive(Policy::FULL, Box::new(Approve));
         self.service.call(&caller, method, params)
     }
@@ -229,6 +230,8 @@ fn d1_registers_the_batch_two_operations() {
         "local.takeover_preview",
         "local.takeover",
         "local.takeover_revert",
+        "local.recover_preview",
+        "local.recover",
         // The App's pages (docs/m1-interfaces.md §12.14).
         "library.list",
         "library.read",

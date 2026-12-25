@@ -228,7 +228,16 @@ fn what_stayed_for_a_file_of_the_person_goes_once_it_is_moved_away() {
     assert_eq!(listed(&round(&lab)), BTreeMap::new());
 
     // Taken back, it is what it was: something a landing left.
-    does(&lab, "local.rollback", json!({"receipt": done["receipt"]}));
+    let params = json!({"receipt": done["receipt"]});
+    let refused = lab.batch("local.rollback", params.clone()).unwrap_err();
+    assert_eq!(refused.code, "needs_local_confirmation");
+    let (result, shown) = lab.confirmed("local.rollback", params);
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let effects = format!("{:?}", shown[0].effects);
+    assert!(
+        effects.contains("把落点 hermes 离开时留下的内容放回去"),
+        "{effects}"
+    );
     assert_eq!(natives(&lab), full);
     assert_eq!(judged(&lab, &place(&lab)), all("remove"));
     assert_eq!(listed(&round(&lab)), sees("hermes", true));
@@ -570,6 +579,10 @@ fn a_link_where_a_landing_left_something_can_be_given_up() {
         lab.fail("local.reclaim", params.clone(), "needs_local_confirmation");
         let (result, asked) = lab.confirmed("local.reclaim", params);
         let done = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+        assert!(told(
+            &json!([done["next"]]),
+            &["local.rollback", "不写 target"]
+        ));
         assert!(
             told(&json!(asked[0].summary), &["不再管", "hermes"]),
             "{asked:?}"
@@ -714,7 +727,23 @@ fn what_is_there_again_as_it_was_is_recognized() {
     fs::write(root.join("SKILL.md"), &mine).unwrap();
     switch(&lab, "default");
     round(&lab);
-    lab.fail("local.apply", json!({"target": "hermes"}), "blocked");
+    let kept = natives(&lab);
+    let e = lab.fail(
+        "local.apply",
+        json!({"target": "hermes"}),
+        "needs_local_confirmation",
+    );
+    let details = e.details.unwrap();
+    let effects = details["effects"].as_array().unwrap();
+    let at = |kind: &str, end: &str| {
+        let mut said = effects.iter();
+        said.any(|e| e["kind"] == kind && e["path"].as_str().is_some_and(|p| p.ends_with(end)))
+    };
+    assert!(at("takeover", "skills/fold"), "{details:#}");
+    // Their own file in it goes too, and nobody says that Continuo wrote it.
+    assert!(at("deletion", "skills/fold/user.txt"), "{details:#}");
+    assert!(!details.to_string().contains("Continuo 写在这里的"));
+    assert_eq!(natives(&lab), kept);
     assert_eq!(fs::read_to_string(root.join("SKILL.md")).unwrap(), mine);
     fs::write(root.join("SKILL.md"), SKILL).unwrap();
     write_back(&lab);

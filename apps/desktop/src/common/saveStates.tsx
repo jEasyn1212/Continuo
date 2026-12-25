@@ -1,3 +1,4 @@
+import { OPERATIONS, type Method } from "../operations";
 import {
   standStill,
   type DeclinedHere,
@@ -5,6 +6,7 @@ import {
   type LinkInTheWay,
   type Unreached,
 } from "./held";
+import { Said } from "./plain";
 import type { Stopped } from "./stopped";
 
 /** `sync.status`. Times are seconds since 1970. */
@@ -25,7 +27,15 @@ export interface SyncStatus {
   notices: { record: string; at: number; entries: string[] }[];
   summary: { offline: number; entries: string[]; at: number } | null;
   paused: string | null;
-  failure: { count: number } | null;
+  /** `error`: it failed so often that only the person has it tried again. */
+  failure: {
+    count: number;
+    error?: {
+      code: string;
+      message: string;
+      details?: Record<string, unknown>;
+    } | null;
+  } | null;
   /**
    * What the last round could not write. With `landings` it is only these, and everything else
    * is fine; without, the whole round stopped.
@@ -39,13 +49,26 @@ export interface SyncStatus {
     landings: Unreached[];
   } | null;
   remote_configured?: boolean;
+  /** As in `LocalStatus`; also left out while another operation is at work. */
+  interrupted?: { method: string; changed: number };
+  /**
+   * A record of a takeover or of a write cannot be read, and nothing is written until it can.
+   * There is no `interrupted` then. `file` is null where nobody can say which one it is.
+   */
+  damaged?: { message: string; file: string | null; next: string };
   /** What is applied without asking, until the person has acknowledged it once. */
   disclosure?: string[] | null;
 }
+/** Named by what it was part of. */
+export const cutShort = (method: string | undefined) => {
+  const name = method && OPERATIONS[method as Method];
+  return `上次${name ? `「${name}」` : ""}写到一半停了`;
+};
 /** Why no sync writes a landing, by the reason a preview gives: the person starts it. */
 export const BY_HAND: Record<string, string> = {
   given_back: "你退回了它的接管，重新应用或重新接管以后才写",
   not_started: "还没有写进这个 agent，应用或接管以后才会自动更新",
+  takeover_lost: "这台电脑的接管记录不见了，先不写任何落点",
 };
 export type RegionStatus =
   | "clean"
@@ -61,6 +84,22 @@ export type RegionStatus =
   | "pending_review"
   | "blocked";
 /** `local.status`: the managed fragments of each landing. Digests only, never contents. */
+export interface OwnPlace {
+  path: string;
+  /** The key or the marked part inside the file; without it the whole file or folder. */
+  locator?: string;
+  /** The entries that would go there. */
+  items: string[];
+  /** The person gave it back to the agent. */
+  returned: boolean;
+  /** Something there has to change first; `why` says what. */
+  stuck?: boolean;
+  /** `declined`: the person chose the agent's; `found`: no round looked at it since. */
+  state: "waiting" | "declined" | "found";
+  /** One sentence, ready to be shown. */
+  why: string;
+  next: string;
+}
 export interface LocalStatus {
   targets: {
     /** What a person has to change in a file first, ready to be shown. */
@@ -77,6 +116,10 @@ export interface LocalStatus {
     given_back?: { batch_id: string; at: number };
     /** Nobody applied it or took it over on this computer yet, so nothing is written by itself. */
     not_started?: boolean;
+    /** Skills left out here because their `SKILL.md` cannot be read. */
+    unreadable?: { id: string; why: string }[];
+    /** Places where the agent has something of its own, which nothing replaces unasked. */
+    own?: OwnPlace[];
     /** Nothing is written because of the version of the agent; nothing else is wrong. */
     stopped?: Stopped;
   }[];
@@ -104,9 +147,16 @@ export interface LocalStatus {
     regions: { region: { path: string } }[];
   }[];
   /** The library of this machine stays at an earlier version. `links`: those that keep it there. */
-  held_back?: { items: string[]; links?: LinkInTheWay[] };
+  held_back?: {
+    items: string[];
+    /** What lets the library's folder go on, for the person. */
+    next?: string;
+    links?: LinkInTheWay[];
+  };
   /** Files with encrypted content that other accounts can read; the next write tightens them. */
   readable_by_others?: { paths: string[] };
+  /** A write that stopped halfway. One of a takeover that needs the person is in `takeover`. */
+  interrupted?: { method: string; changed: number };
   /** Only on a machine where a takeover was made or tried. */
   takeover?: TakeoverStatus;
 }
@@ -132,6 +182,10 @@ export interface TakeoverStatus {
   } | null;
   /** Landings of batches that were given back and not written since. */
   given_back?: { target: string; batch_id: string; at: number }[];
+  /** The record is gone, and with it which landings were given back: none is written. */
+  lost?: boolean;
+  /** Links into a copy a revert made, whose content somebody edited: no library has that. */
+  edited_copies?: EditedCopy[];
   /** 退回未完成: retry with `local.takeover_revert` for the same batch. */
   revert_incomplete: {
     batch_id: string;
@@ -139,6 +193,13 @@ export interface TakeoverStatus {
     paths: string[];
     recorded_at: number;
   } | null;
+}
+
+export interface EditedCopy {
+  link: string;
+  copy: string;
+  files: string[];
+  choice?: "edited" | "original";
 }
 
 export interface SaveState {
@@ -194,17 +255,37 @@ export function saveStates(
   };
 }
 
+/** Which record cannot be read, and what the person does about it. */
+export function Damaged({ damaged }: Required<Pick<SyncStatus, "damaged">>) {
+  return (
+    <>
+      <p className="warn-text">
+        <Said text={damaged.message} />。
+      </p>
+      <p>
+        <Said text={damaged.next} />。
+      </p>
+    </>
+  );
+}
+
 function native(
   sync: SyncStatus,
   local?: LocalStatus,
   held?: HeldEntry[],
 ): SaveState {
+  if (sync.interrupted)
+    return { tone: "warn", text: "上次写到一半停了，要先收好" };
+  if (sync.damaged)
+    return { tone: "warn", text: "有一份记录读不了，先不写新内容" };
   if (!local) {
     if (!sync.applied) return { tone: "unknown", text: "还没有写入记录" };
     return sync.applied === sync.head && !sync.held.length
       ? { tone: "done", text: "原生文件已写" }
       : { tone: "todo", text: "库里有更新还没写入" };
   }
+  if (local.takeover?.lost)
+    return { tone: "warn", text: "接管记录不见了，先不写任何落点" };
   // What only the person writes, given back or never applied, is not waiting for anything.
   const targets = local.targets.filter((t) => !t.given_back && !t.not_started);
   if (local.targets.length && !targets.length)

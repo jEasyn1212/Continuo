@@ -10,31 +10,35 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
-    leaving,
+    leaving, onlookers,
     repo_ops::{downcast, text},
-    state::{active, trusted_staging, RepoState},
+    state::{active, shown, trusted_staging, RepoState, BEHIND},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
-        adapter::host::Stopped,
+        adapter::{host::Stopped, onlookers::Onlooker},
         contract::{
             api::KeptPackage, digest_json, error::Code, redact::redact, Changeset, Confirmation,
-            ConfirmationBinding, Effects, Instance, ResolvedTarget, TxLock,
+            ConfirmationBinding, Effects, Instance, Ownership, ResolvedTarget, TxLock,
         },
         effective::{
             exec,
+            standing::Standing,
             status::{LastError, SourceStop, Status, Unreachable},
             Held, Landing, Ledger, Record,
         },
         effects::{AutoApply, EntryKey, Reason, Slot},
         git::publish::Staging,
-        layout::single::Selection,
+        layout::single::{expand::Status as Bound, Selection},
         sync::{self, Absent, Engine, Hooks, OneChange, With},
-        takeover::store::{load_state, TakeoverState},
+        takeover::{
+            store::{load_state, TakeoverState},
+            BatchRecord,
+        },
         writer::{SwitchReceipt, Writer},
     },
-    Result,
+    Error, Result,
 };
 use serde_json::{json, Value};
 use std::{
@@ -56,6 +60,13 @@ struct ServiceHooks<'a> {
     unreachable: RefCell<BTreeMap<String, Vec<Unreachable>>>,
     /// Per commit already resolved, the landings its layout has that are not rendered here.
     absent: RefCell<BTreeMap<String, Absent>>,
+    /// Per commit already resolved, the skills whose library version cannot be read.
+    unreadable: RefCell<BTreeMap<String, sync::Unreadable>>,
+    /// Per commit already resolved, the landings its layout has and the instances written here.
+    listed: RefCell<BTreeMap<String, (BTreeMap<String, Instance>, Vec<(String, Instance)>)>>,
+    /// Per commit already resolved, the landings its layout dropped whose agent has no version
+    /// Continuo writes for now.
+    dropped: RefCell<BTreeMap<String, BTreeMap<String, Stopped>>>,
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
     /// previews in one call resolve the same commit).
     resolved: Option<RefCell<Resolved>>,
@@ -96,7 +107,25 @@ impl Hooks for ServiceHooks<'_> {
                 self.absent
                     .borrow_mut()
                     .insert(commit.to_owned(), landed.absent);
-                landed.ready
+                let skills = landed.ready.iter().flat_map(|r| {
+                    r.unreadable.iter().map(|(id, skill)| {
+                        let key = EntryKey::new(&r.target.id, Slot::Skill, id);
+                        (key, (skill.words(id), skill.sha256.clone()))
+                    })
+                });
+                self.unreadable
+                    .borrow_mut()
+                    .insert(commit.to_owned(), skills.collect());
+                let ready = landed.ready.iter();
+                let ready = ready.map(|r| (r.target.id.clone(), r.instance.clone()));
+                self.listed
+                    .borrow_mut()
+                    .insert(commit.to_owned(), (landed.listed, ready.collect()));
+                self.dropped
+                    .borrow_mut()
+                    .insert(commit.to_owned(), landed.stopped);
+                let ready = landed.ready.into_iter();
+                ready.map(|r| (r.instance, r.target)).collect()
             }
         };
         if let Some(known) = known {
@@ -137,6 +166,26 @@ impl Hooks for ServiceHooks<'_> {
             .unwrap_or_default())
     }
 
+    fn unreadable(&self, commit: &str) -> Result<sync::Unreadable> {
+        if !self.unreadable.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        let known = self.unreadable.borrow();
+        Ok(known.get(commit).cloned().unwrap_or_default())
+    }
+
+    fn dropped(&self, commit: &str) -> Result<BTreeMap<String, Stopped>> {
+        if !self.dropped.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        Ok(self
+            .dropped
+            .borrow()
+            .get(commit)
+            .cloned()
+            .unwrap_or_default())
+    }
+
     fn judged(&self, place: &Landing) -> bool {
         targets::judged(self.env, place)
     }
@@ -145,16 +194,37 @@ impl Hooks for ServiceHooks<'_> {
         targets::stopped(self.env, instance)
     }
 
-    fn given_back(&self, target: &str, instance: &Instance) -> bool {
-        self.takeover.given_back(target, instance).is_some()
-    }
-
-    fn first_by_hand(&self) -> bool {
-        true
+    fn standing(&self, ledger: &Ledger, target: &str, instance: &Instance) -> Standing {
+        Standing::of(ledger, &self.takeover, target, instance)
     }
 
     fn read_copies(&self) -> BTreeSet<PathBuf> {
         self.takeover.fixed_copies()
+    }
+
+    fn onlookers(
+        &self,
+        commit: Option<&str>,
+        ledger: &Ledger,
+        owned: &Ownership,
+    ) -> Result<Vec<Onlooker>> {
+        let (mut listed, ready) = match commit {
+            None => Default::default(),
+            Some(commit) => {
+                if !self.listed.borrow().contains_key(commit) {
+                    self.landings(commit)?;
+                }
+                let known = self.listed.borrow();
+                known.get(commit).cloned().unwrap_or_default()
+            }
+        };
+        let open = |(id, at): &&(String, Instance)| {
+            self.standing(ledger, id, at) == Standing::Open && self.stopped(at).is_none()
+        };
+        let written: BTreeSet<String> = ready.iter().filter(open).map(|r| r.0.clone()).collect();
+        listed.extend(ready);
+        let places = onlookers::places(&listed, ledger, |id| written.contains(id));
+        onlookers::onlookers(self.env, places, owned)
     }
 
     fn granted(&self, lock: &TxLock, target: &str, entry: &str, secret: &str) -> Result<bool> {
@@ -213,6 +283,9 @@ fn engine<T>(
         unopened: RefCell::default(),
         unreachable: RefCell::default(),
         absent: RefCell::default(),
+        unreadable: RefCell::default(),
+        listed: RefCell::default(),
+        dropped: RefCell::default(),
         resolved,
         takeover: load_state(env.paths())?,
     };
@@ -243,6 +316,51 @@ pub(super) fn locked<T>(ctx: &Ctx, f: impl FnOnce(&TxLock) -> Result<T>) -> Resu
     }
 }
 
+/// `e` with the place that really stops this machine, when it is refused because the library went
+/// on and the round after that did not finish: syncing again would only stop there again.
+pub(super) fn named(ctx: &Ctx, e: Error) -> Error {
+    let behind = e.details.as_ref().filter(|d| d["reason"] == BEHIND);
+    let Some(commit) = behind.and_then(|d| d["commit"].as_str()) else {
+        return e;
+    };
+    let cause = locked(ctx, |lock| {
+        with_engine(ctx.env, lock, |engine| Ok(engine.stopped_by(commit)))
+    });
+    let cause = match cause {
+        Ok(Some(cause)) => cause,
+        Err(cause) if !Code::Busy.is(&cause) => cause,
+        _ => return e,
+    };
+    let place = cause.details.as_ref().and_then(|d| d["path"].as_str());
+    let place = place.map(PathBuf::from).or_else(|| closed(ctx));
+    let place = place.map(|path| path.display().to_string());
+    let place = place.filter(|path| !cause.message.contains(path));
+    let place = place.map_or_else(String::new, |path| format!("（{path}）"));
+    Code::Blocked
+        .err(format!(
+            "知识库的新内容还没写完，卡在这一处：{}{place}。先处理它，再同步一次",
+            cause.message
+        ))
+        .details(json!({
+            "reason": BEHIND,
+            "commit": commit,
+            "cause": {"code": cause.code, "message": cause.message, "details": cause.details},
+            "next": "deal with `cause`, then sync.run",
+        }))
+}
+
+/// The directory of a landing here that cannot be looked into: the system's own error does not
+/// say which one it is about.
+fn closed(ctx: &Ctx) -> Option<PathBuf> {
+    let ledger = ledger(ctx.env).ok()?;
+    let homes = ledger.landings.into_values().map(|l| l.instance.home);
+    let shut = |home: &PathBuf| match std::fs::read_dir(home) {
+        Ok(_) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    homes.into_iter().find(shut)
+}
+
 /// Even without selected landings, a round can safely advance a clean checkout.
 pub(super) fn round(
     env: &ServiceEnv,
@@ -251,6 +369,16 @@ pub(super) fn round(
     fetched_at: Option<u64>,
 ) -> Result<Value> {
     reported(env, lock, |e| e.round(commit, fetched_at))
+}
+
+/// The same for a person who asked for a sync just now ([`Engine::round_asked`]).
+pub(super) fn round_asked(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    commit: &str,
+    fetched_at: Option<u64>,
+) -> Result<Value> {
+    reported(env, lock, |e| e.round_asked(commit, fetched_at))
 }
 
 /// The same round when only the layout of this machine changed ([`Engine::list`]).
@@ -308,14 +436,10 @@ pub(super) fn remember(
         Ok(report) => {
             let rows = report["unreachable"].clone();
             let landings: Vec<Unreachable> = serde_json::from_value(rows).unwrap_or_default();
-            let each = landings
-                .iter()
-                .map(|l| format!("{}（{}：{}）", l.target, l.path, l.reason));
-            let each: Vec<String> = each.collect();
-            (!each.is_empty()).then(|| LastError {
+            (!landings.is_empty()).then(|| LastError {
                 at,
                 code: Code::Blocked.as_str().to_owned(),
-                message: format!("这些落点这次没有更新，别的照常：{}", each.join("；")),
+                message: format!("这些落点这次没有更新，别的照常：{}", shown(&landings)),
                 details: None,
                 landings,
             })
@@ -344,7 +468,14 @@ fn report(
             })));
     }
     let before = ledger(env)?;
-    let report = with_engine(env, lock, run).map_err(|cause| super::put_back(env, lock, cause))?;
+    let failed = Status::load(env.paths())?.failure;
+    let report = with_engine(env, lock, run).map_err(|cause| {
+        let cause = super::put_back(env, lock, cause);
+        // Not tried again by itself from now on: which file, why and what to do.
+        let status = Status::load(env.paths()).ok();
+        let stopped = status.filter(|s| s.failure != failed);
+        stopped.and_then(|s| s.refusal(env.home())).unwrap_or(cause)
+    })?;
     let mut out = serde_json::to_value(&report)?;
     for (row, h) in out["held"]
         .as_array_mut()
@@ -549,10 +680,27 @@ fn by_entry(keys: &BTreeSet<EntryKey>) -> Vec<String> {
         .collect()
 }
 
+/// The agents a round of this machine asks about: those of what is live here, of what landings
+/// left behind and of the selected layout. Read without the lock: one that is missing is only
+/// not asked for this time, and nothing is written for it.
+pub(super) fn agents(env: &ServiceEnv) -> BTreeSet<String> {
+    let ledger = ledger(env).unwrap_or_default();
+    let known = ledger.landings.into_values().chain(ledger.left);
+    let mut all: BTreeSet<String> = known.map(|l| l.instance.agent).collect();
+    let selected = || -> Result<Vec<String>> {
+        let (approved, _) = targets::Approved::readable(env)?;
+        let expansion = approved.expansion(env, &approved.view()?)?;
+        let ready = (expansion.landings.into_iter()).filter(|l| l.status == Bound::Ready);
+        Ok(ready.map(|l| l.agent).collect())
+    };
+    all.extend(selected().unwrap_or_default());
+    all
+}
+
 /// The landings that have entries waiting because of their agent, with what is wrong with it now
 /// and what to do. One the agent of which is fine again is not listed: the next round goes on
 /// with it.
-fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
+pub(super) fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
     let waits = |h: &&Held| h.reasons.iter().any(Reason::of_the_agent);
     let held = ledger.held.iter().filter(waits);
     let targets: BTreeSet<&str> = held.map(|h| h.key.target.as_str()).collect();
@@ -621,6 +769,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
     locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let ledger = ledger(ctx.env)?;
+            let takeover = load_state(ctx.env.paths())?;
             let mut records = e.records()?;
             records.reverse();
             let status = e.status()?;
@@ -669,7 +818,13 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?;
             let records: Vec<Value> = records
                 .iter()
-                .map(|r| record_view(r, changes.next().flatten()))
+                .map(|r| {
+                    let mut row = record_view(r, changes.next().flatten());
+                    if let Some(batch) = takeover_of(&takeover, &ledger, r) {
+                        row["batch"] = json!(batch);
+                    }
+                    row
+                })
                 .collect();
             let conflicts = match current_stop(e.staging, &status)? {
                 Some(stop) => history.conflicts(stop)?,
@@ -797,9 +952,7 @@ fn check_one_change(
 fn check_plan(params: &Value, binding: &ConfirmationBinding) -> Result<()> {
     let digest = binding.digest()?;
     if text(params, "plan").is_some_and(|p| p != digest) {
-        return Err(
-            Code::PlanChanged.err("the frozen change moved since it was listed; list it again")
-        );
+        return Err(Code::PlanChanged.err("列出来以后这个改动又变了，请刷新再决定"));
     }
     Ok(())
 }
@@ -821,7 +974,7 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 let now = with.get(key).map(|all| version(&ledger, all));
                 if now.transpose()?.as_deref() != Some(*seen) {
                     return Err(Code::PlanChanged
-                        .err("this frozen change is not the one that was listed; list it again")
+                        .err("列出来以后这个改动又变了，请刷新再决定")
                         .details(json!({ "item": key.to_string() })));
                 }
             }
@@ -882,7 +1035,7 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                         .iter()
                         .map(|k| ledger.held(k))
                         .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                        .ok_or_else(|| Code::NotFound.err("这一条没有在等决定"))?;
                     // Bound to the candidates shown: a newer arrival makes the decision stale.
                     let candidates: Vec<_> = held.iter().map(|h| &h.candidate).collect();
                     let states: Vec<_> = held
@@ -914,12 +1067,29 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                             false => format!("{}先不决定，继续用现在的版本", key.words()),
                         });
                     }
-                    if keys.iter().any(|k| ledger.held(k).is_some_and(|h| h.loads)) {
+                    let loads = |k: &&EntryKey| ledger.held(k).is_some_and(|h| h.loads);
+                    let loads: BTreeSet<&EntryKey> = keys.iter().filter(loads).collect();
+                    if !loads.is_empty() {
                         let at = e.staging.worktree_head(e.worktree)?.unwrap_or_default();
-                        summary.push(format!(
-                            "知识库目录不动，从那里加载代码的连接继续跑现在的代码（版本 {}）",
-                            at.chars().take(12).collect::<String>()
-                        ));
+                        let at: String = at.chars().take(12).collect();
+                        let away =
+                            e.away(&ledger, &e.writer.ownership()?, loads.iter().copied())?;
+                        // Nothing runs what is in a file that is not there.
+                        let known = |k: &&EntryKey| away.iter().any(|a| a.keys.contains(*k));
+                        summary.push(match loads.iter().all(known) {
+                            true => format!("知识库目录不动，还是现在的代码（版本 {at}）"),
+                            false => format!(
+                                "知识库目录不动，从那里加载代码的连接继续跑现在的代码（版本 {at}）"
+                            ),
+                        });
+                        summary.extend(away.iter().map(|a| {
+                            format!(
+                                "{} 的连接 {} 现在没在跑：它的文件现在不在（{}）。放回来以后，跑的也是这一版",
+                                a.agent,
+                                a.ids(),
+                                a.file
+                            )
+                        }));
                     }
                     Ok(Prepared {
                         binding,
@@ -1004,9 +1174,7 @@ pub(super) fn undo_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let repository = params["revert_repository"] == true;
     if repository {
         if !ctx.caller.can_confirm() {
-            return Err(
-                Code::NeedsLocalConfirmation.err("confirm the repository revert on this machine")
-            );
+            return Err(Code::NeedsLocalConfirmation.err("撤回知识库里的提交要在这台电脑上确认"));
         }
         super::repo_ops::sync_plan(ctx)?;
     }
@@ -1018,7 +1186,35 @@ pub(super) fn undo_record(ctx: &Ctx, record: &str) -> Result<Prepared> {
     prepare_undo(ctx, record, false)
 }
 
+/// The takeover that wrote apply record `r`. It moved files the record does not know about, so
+/// it is given back as a whole batch. The record carries the name of its batch; one written
+/// before it did is told by its time and commit.
+fn takeover_of(state: &TakeoverState, ledger: &Ledger, r: &Record) -> Option<String> {
+    let of = |b: &&BatchRecord| {
+        b.batch_id == r.id
+            || r.kind == crate::v2::effective::RecordKind::Confirmed
+                && b.created_at == r.at
+                && Some(&b.commit) == r.commit.as_ref()
+                && ledger.record(&b.batch_id).is_none()
+    };
+    state.batches.iter().find(of).map(|b| b.batch_id.clone())
+}
+
 fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
+    let ledger = ledger(ctx.env)?;
+    let state = load_state(ctx.env.paths())?;
+    if let Some(batch) = ledger
+        .record(record)
+        .and_then(|r| takeover_of(&state, &ledger, r))
+    {
+        return Err(Code::Blocked
+            .err("this was written by a takeover, which is given back as a whole")
+            .details(json!({
+                "reason": "takeover_record",
+                "batch": batch,
+                "next": "local.takeover_revert_preview for this batch, then local.takeover_revert",
+            })));
+    }
     locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let p = if repository {
@@ -1079,9 +1275,20 @@ pub(super) fn undo_commit(
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
     let Undo(p) = downcast(prepared)?;
-    with_engine(ctx.env, &tx.lock, |e| {
+    let staging = trusted_staging(ctx.env, &active(ctx.env)?.state);
+    let head = staging.head()?;
+    let mut out = with_engine(ctx.env, &tx.lock, |e| {
         Ok(serde_json::to_value(e.commit(p, confirmation.as_ref())?)?)
-    })
+    })?;
+    // The library has a commit more: it is live here like any other edit of the library, or
+    // nothing could be read until the next sync.
+    if let Some(now) = staging.head()?.filter(|now| Some(now) != head.as_ref()) {
+        out["apply"] = match round(ctx.env, &tx.lock, &now, None) {
+            Ok(report) => report,
+            Err(e) => json!({"error": e}),
+        };
+    }
+    Ok(out)
 }
 
 /// Who wrote a writer receipt through a switch.
@@ -1140,13 +1347,11 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 for (key, seen) in &asked {
                     let which = || json!({ "item": key.to_string() });
                     let pin = ledger.pin(key).ok_or_else(|| {
-                        Code::NotFound
-                            .err("this entry is not pinned")
-                            .details(which())
+                        Code::NotFound.err("这一条没有停在旧版本").details(which())
                     })?;
                     if seen.is_some() && digest_json(pin)?.as_str() != seen.unwrap_or_default() {
                         return Err(Code::PlanChanged
-                            .err("this is not the decision that was listed; list it again")
+                            .err("列出来以后这个决定又变了，请刷新再试")
                             .details(which()));
                     }
                     pins.push(pin);
@@ -1279,4 +1484,53 @@ pub(super) fn release_commit(
         }
         Ok(json!({"method":ctx.op.method,"scope":scope}))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::{effective::RecordKind, takeover::BatchStatus};
+
+    /// An apply confirmed in the second of a takeover, from the same commit, is not part of it.
+    #[test]
+    fn an_apply_in_the_second_of_a_takeover_is_not_taken_for_it() {
+        let batch = |id: &str| BatchRecord {
+            batch_id: id.into(),
+            layout: "default".into(),
+            commit: "c1".into(),
+            targets: vec!["codex".into()],
+            status: BatchStatus::Active,
+            created_at: 7,
+            updated_at: 7,
+            receipt_id: None,
+            switch_id: None,
+            backup_path: "backup.json".into(),
+        };
+        let record = |id: &str| Record {
+            id: id.into(),
+            kind: RecordKind::Confirmed,
+            at: 7,
+            commit: Some("c1".into()),
+            changes: Vec::new(),
+            files: Vec::new(),
+            undo: None,
+            left: Vec::new(),
+            order: BTreeMap::new(),
+            replaced: Vec::new(),
+        };
+        let state = TakeoverState {
+            batches: vec![batch("t7")],
+            ..TakeoverState::default()
+        };
+        let mut ledger = Ledger {
+            records: vec![record("t7"), record("apply")],
+            ..Ledger::default()
+        };
+        let of = |ledger: &Ledger, id: &str| takeover_of(&state, ledger, &record(id));
+        assert_eq!(of(&ledger, "t7").as_deref(), Some("t7"));
+        assert_eq!(of(&ledger, "apply"), None);
+        // A takeover of before the record carried its name.
+        ledger.records = vec![record("old")];
+        assert_eq!(of(&ledger, "old").as_deref(), Some("t7"));
+    }
 }

@@ -47,6 +47,7 @@ test.runIf(ownerDouble())(
     await click("同步");
     await click("立即同步");
     await says(/有 1 个落点没有更新，原因写在上面/);
+    // The number is there once the list of what waits is read.
     await says("1 个落点这次没有更新，别的都正常");
     expect(page()).toContain("~/.hermes/profiles/mambo 没有权限读这个目录");
     expect(page()).not.toContain("没有成功");

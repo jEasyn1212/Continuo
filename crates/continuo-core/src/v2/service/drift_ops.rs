@@ -10,8 +10,8 @@
 //! one that is still approved although the layout dropped it, at its approved entries.
 use super::{
     effective_ops,
-    leaving::{self, Holding, Release},
-    native_ops,
+    leaving::{self, Release},
+    native_ops, own_places,
     releases::Releases,
     repo_ops::{downcast, text},
     state::{expand_path, trusted_staging, Active},
@@ -21,13 +21,15 @@ use super::{
 use crate::{
     v2::{
         adapter::host::AdapterHost,
-        contract::{error::Code, Changeset, Confirmation, Instance, ResolvedTarget, TxLock},
+        contract::{
+            error::Code, Changeset, Confirmation, EffectKind, Instance, ResolvedTarget, TxLock,
+        },
         diff::{Differ, Shown},
         drift::{
             left::{self, Left},
             Action, Drift, Review, Status,
         },
-        effective::{Landing, Ledger},
+        effective::{standing::Standing, Landing, Ledger},
         secrets::sealed::Confidential,
         takeover::store::load_state,
         writer::Writer,
@@ -35,7 +37,7 @@ use crate::{
     Error, Result,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Pairs = Vec<(Instance, ResolvedTarget)>;
 
@@ -47,10 +49,23 @@ struct Inputs {
     pairs: Pairs,
     /// Landings of the layout that cannot be judged now, with why.
     unavailable: Vec<(String, Error)>,
-    /// While C4 holds the active worktree back, the entries and the links it waits on: the
-    /// fragments are judged against what this machine has live, the effective ledger's landings
-    /// (review B N2).
-    held_back: Option<(Vec<String>, Vec<Holding>)>,
+    /// By landing, the skills left out because the library's version cannot be read.
+    unreadable: BTreeMap<String, Vec<Value>>,
+    /// While C4 holds the active worktree back, what it waits on: the fragments are judged
+    /// against what this machine has live, the effective ledger's landings (review B N2).
+    held_back: Option<Value>,
+}
+
+/// The skills no version of the library can be read of, as the last round left them waiting:
+/// by landing, like [`Inputs::unreadable`].
+fn waiting_unread(ledger: &Ledger) -> BTreeMap<String, Vec<Value>> {
+    let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for h in ledger.held.iter().filter(|h| h.unreadable()) {
+        let why = h.effects.0.iter().find(|e| e.kind == EffectKind::Unknown);
+        let skill = json!({"id": h.key.id, "why": why.map(|e| &e.detail)});
+        out.entry(h.key.target.clone()).or_default().push(skill);
+    }
+    out
 }
 
 impl Inputs {
@@ -65,11 +80,11 @@ impl Inputs {
                     Err(e) => unavailable.push((target.id, e)),
                 }
             }
+            let links = leaving::holding(ctx.env, &live.back)?;
+            let meanwhile = "在那以前，知识库停在这台电脑确认过的版本，别的内容按现在生效的显示";
             return Ok(Self {
-                held_back: Some((
-                    live.back.ledger.waiting(None),
-                    leaving::holding(ctx.env, &live.back)?,
-                )),
+                held_back: Some(live.back.told(ctx.env, &links, meanwhile)),
+                unreadable: waiting_unread(&live.back.ledger),
                 active: live.active,
                 host,
                 writer,
@@ -78,15 +93,29 @@ impl Inputs {
             });
         }
         let approved = Approved::load(ctx.env)?;
-        let (pairs, unavailable) = {
+        let (pairs, unreadable, unavailable) = {
             let view = approved.opened(ctx.env)?;
             let expansion = approved.expansion(ctx.env, &view)?;
-            let (resolved, failed) = targets::resolve_all(ctx.env, &view, &expansion);
+            let (mut resolved, failed) = targets::resolve_all(ctx.env, &view, &expansion);
+            let ledger = effective_ops::ledger(ctx.env)?;
+            let taken = load_state(ctx.env.paths())?;
+            for r in &mut resolved {
+                let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
+                r.keep(&ledger, standing == Standing::GivenBack);
+            }
+            let unreadable = resolved.iter().filter(|r| !r.unreadable.is_empty());
+            let unreadable = unreadable.map(|r| {
+                let skills = r.unreadable.iter();
+                let skills = skills.map(|(id, s)| json!({"id": id, "why": s.words(id)}));
+                (r.target.id.clone(), skills.collect())
+            });
+            let unreadable = unreadable.collect();
             (
                 resolved
                     .into_iter()
                     .map(|r| (r.instance, r.target))
                     .collect::<Vec<_>>(),
+                unreadable,
                 failed,
             )
         };
@@ -95,6 +124,7 @@ impl Inputs {
             host,
             writer,
             pairs,
+            unreadable,
             unavailable,
             held_back: None,
         })
@@ -152,24 +182,38 @@ impl Inputs {
 /// Per-target state of the selected layout: each managed fragment's status, candidates and the
 /// actions that would resolve it. Reads the receipts under the service's lock.
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
+    // Read without the lock only where there is no library to lock.
+    let Some(lock) = ctx.lock else {
+        return Err(Code::NotFound.err("initialize the library first"));
+    };
     // A takeover that is not taken back completely is in the answer itself.
-    if load_state(ctx.env.paths())?.revert_incomplete.is_none() {
-        super::settled(ctx.env)?;
+    if super::takeover_ops::unsettled(ctx.env, lock)?.is_none() {
+        super::settled(ctx.env).map_err(|mut e| {
+            let write = super::interrupted::status(ctx.env, lock);
+            if let (Some(details), Ok(Some(write))) = (&mut e.details, write) {
+                details["interrupted"] = write;
+            }
+            e
+        })?;
     }
     let inputs = Inputs::load(ctx)?;
-    let lock = ctx
-        .lock
-        .ok_or_else(|| Code::Internal.err("local.status reads under the service's lock"))?;
     let ledger = effective_ops::ledger(ctx.env)?;
     let behind = left::left(&ledger, &inputs.writer.ownership()?, &inputs.host);
-    let given_back = load_state(ctx.env.paths())?;
+    let takeover = load_state(ctx.env.paths())?;
     let releases = match ledger.released.is_empty() {
         true => None,
         false => Some(Releases::load(ctx.env, &ledger)?),
     };
-    // What a person has to do about the secrets in the files of a landing.
+    // A write that was cut off: what is there may be its own doing, and not a hand edit.
+    let unfinished = releases.as_ref().and_then(Releases::unfinished);
+    // What a person has to do about the secrets in the files of a landing, and in those it had
+    // before.
     let secrets = |target: &str| -> Vec<String> {
         let steps = releases.iter().flat_map(|r| r.steps(&ledger, target));
+        steps.map(|(_, words)| words.to_owned()).collect()
+    };
+    let secrets_behind = |target: &str| -> Vec<String> {
+        let steps = releases.iter().flat_map(|r| r.behind(target));
         steps.map(|(_, words)| words.to_owned()).collect()
     };
     let mut rows = Vec::new();
@@ -195,6 +239,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             steps.retain(|said| !words.contains(said.as_str()));
             steps.insert(words);
         }
+        if behind.iter().all(|l| l.place.target.id != target.id) {
+            steps.extend(secrets_behind(&target.id));
+        }
         let mut row = json!({
             "target": target.id,
             "agent": target.agent,
@@ -202,13 +249,28 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "kept_packages": kept,
             "manual_steps": steps,
         });
-        if let Some(g) = given_back.given_back(&target.id, instance) {
-            row["given_back"] = json!({"batch_id": g.batch_id, "at": g.at});
-        } else if !ledger.started(&target.id, instance) {
-            row["not_started"] = json!(true);
+        let standing = Standing::of(&ledger, &takeover, &target.id, instance);
+        match standing {
+            // The whole takeover says so (`takeover.lost`).
+            Standing::Open | Standing::Lost => {}
+            Standing::GivenBack => {
+                let g = takeover.given_back(&target.id, instance);
+                row["given_back"] = json!(g.map(|g| json!({"batch_id": g.batch_id, "at": g.at})));
+            }
+            Standing::NotStarted => row["not_started"] = json!(true),
         }
         if let Some(stopped) = targets::stopped(ctx.env, instance) {
             row["stopped"] = json!(stopped);
+        }
+        if standing == Standing::Open {
+            let look = |d: &Drift<'_>| Ok(own_places::rows(d, &ledger, (instance, target)));
+            let own = inputs.with(ctx, lock, look)?;
+            if !own.is_empty() {
+                row["own"] = json!(own);
+            }
+        }
+        if let Some(skills) = inputs.unreadable.get(&target.id) {
+            row["unreadable"] = json!(skills);
         }
         rows.push(row);
     }
@@ -222,7 +284,15 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         let steps = row["manual_steps"].as_array_mut();
         // One landing may have left several places.
         if let Some(steps) = steps.filter(|_| told.insert(target.clone())) {
-            steps.extend(secrets(&target).into_iter().map(Value::from));
+            let here = inputs.pairs.iter().any(|(_, t)| t.id == target);
+            let mut words = secrets_behind(&target);
+            words.extend((!here).then(|| secrets(&target)).into_iter().flatten());
+            steps.extend(words.into_iter().map(Value::from));
+        }
+        if let (Some(words), Some(steps)) = (unfinished, row["manual_steps"].as_array_mut()) {
+            if !steps.is_empty() {
+                *steps = vec![json!(words)];
+            }
         }
     }
     let mut out = json!({"targets": rows, "unavailable": unavailable, "left": left});
@@ -233,22 +303,19 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     if !exposed.is_empty() {
         out["readable_by_others"] = json!({
             "paths": exposed,
-            "next": "these files hold encrypted content; the next local.apply makes them readable by their owner only again",
+            "next": "这些文件里有加密内容，现在别的账户也能读；下一次应用（local.apply）会改回只有自己能读",
         });
     }
-    if let Some((items, links)) = &inputs.held_back {
-        out["held_back"] = json!({
-            "items": items,
-            "next": "the active library stays at the version this machine approved until these are decided with sync.held and sync.decide; every other entry is shown as it is live",
-        });
-        if !links.is_empty() {
-            out["held_back"]["links"] = json!(links);
-        }
+    if let Some(back) = &inputs.held_back {
+        out["held_back"] = back.clone();
     }
     // C5: the live takeover batch, an unfinished revert and legacy write-back. A sync records
     // write-back; this only looks.
     if let Some(report) = super::takeover_ops::status(ctx.env, lock)? {
         out["takeover"] = report;
+    }
+    if let Some(write) = super::interrupted::status(ctx.env, lock)? {
+        out["interrupted"] = write;
     }
     Ok(out)
 }
@@ -279,7 +346,8 @@ fn left_rows(
             let mut reviews = inputs.among(ctx, lock, &approved, |d| d.inspect(id))?;
             let mut steps = Vec::new();
             for r in &mut reviews {
-                let edited = !r.actions.is_empty();
+                // What is gone already does not keep the rest here.
+                let edited = !r.actions.is_empty() && r.status != Status::Deleted;
                 r.actions.retain(|a| *a == Action::Restore);
                 if waiting(ledger, r).is_empty() {
                     r.actions.clear();
@@ -291,7 +359,7 @@ fn left_rows(
                     ));
                 }
             }
-            rows.push(json!({
+            let mut row = json!({
                 "target": id,
                 "agent": landing.instance.agent,
                 "home": landing.instance.home,
@@ -301,7 +369,11 @@ fn left_rows(
                 "regions": reviews,
                 "kept_packages": [],
                 "manual_steps": steps,
-            }));
+            });
+            if let Some(stopped) = targets::stopped(ctx.env, &landing.instance) {
+                row["stopped"] = json!(stopped);
+            }
+            rows.push(row);
         }
     }
     for place in leaving::places(ctx.env, ledger)? {
@@ -411,9 +483,9 @@ fn addressed(ctx: &Ctx, drift: &Drift<'_>, params: &Value) -> Result<Review> {
         .collect();
     match matches.len() {
         1 => Ok(matches.into_iter().next().expect("one")),
-        0 => Err(Code::NotFound.err("no managed fragment of that target at that path")),
+        0 => Err(Code::NotFound.err("这个落点在那个位置没有 Continuo 写的内容")),
         _ => Err(Code::InvalidParams
-            .err("that file holds several managed fragments; pass locator")
+            .err("那个文件里有好几处 Continuo 写的内容，请指明是哪一处（locator）")
             .details(
                 json!({"locators": matches.iter().map(|r| &r.region.locator).collect::<Vec<_>>()}),
             )),
@@ -511,11 +583,29 @@ fn requested<T>(
         basis.choose(ctx, &mut inputs, &ledger)?;
         review = inputs.with(ctx, lock, |drift| addressed(ctx, drift, params))?;
     } else if !items.is_empty() && action.is_some() {
+        // What was refused is not in the list of what waits.
+        let waits = ledger
+            .held
+            .iter()
+            .any(|h| items.contains(&h.key.to_string()));
+        let (why, then) = match waits {
+            true => (
+                "知识库的新版本还在等你决定",
+                "再接受或者不要（sync.held、sync.decide）",
+            ),
+            false => (
+                "知识库的新版本你选了不要",
+                "想要新版本，再让它重新问你一次（sync.held 的 declined、sync.unpin）",
+            ),
+        };
         return Err(Code::Blocked
-            .err("this fragment's entry waits for a decision on this machine; only its approved text can be restored before that")
+            .err(format!("这一处{why}，现在只能恢复成批准的那份，没有做任何改动"))
             .details(json!({
                 "items": items,
-                "next": "undo the hand edit with action restore, then list the entry with sync.held and accept or revoke it with sync.decide",
+                "next": format!(
+                    "先恢复（local.reclaim 的 restore），{then}。恢复会换掉你手改的内容，想留着先自己另存一份；恢复以前的整个文件会备份在 {}",
+                    super::below_home(ctx.env.home(), &ctx.env.paths().writer_state())
+                ),
             })));
     }
     inputs
@@ -583,9 +673,7 @@ fn released(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
 
 fn check_shown(params: &Value, binding: &str) -> Result<()> {
     if text(params, "plan").is_some_and(|p| p != binding) {
-        return Err(
-            Code::PlanChanged.err("the hand edit changed since it was previewed; preview again")
-        );
+        return Err(Code::PlanChanged.err("预览以后这处手改又变了，请重新预览"));
     }
     Ok(())
 }
@@ -630,7 +718,7 @@ pub(super) fn reclaim_commit(
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
     let confirmation = confirmation
-        .ok_or_else(|| Code::NeedsLocalConfirmation.err("a reclaim is always confirmed locally"))?;
+        .ok_or_else(|| Code::NeedsLocalConfirmation.err("收回手改要在这台电脑上确认"))?;
     if let Some(LettingGo { target, changes }) = prepared.state.downcast_ref() {
         let receipt = Writer::new(ctx.env.paths()).apply(&tx.lock, changes)?;
         return Ok(json!({
@@ -638,7 +726,7 @@ pub(super) fn reclaim_commit(
             "target": target,
             "commit": null,
             "receipt": receipt.map(|r| r.id),
-            "next": "the records are gone and the files are as they were; the landing does not write there when it comes back, unless this receipt is rolled back or the place is taken over again",
+            "next": "记录去掉了，文件没有动；这个落点回来以后也不会写那里，除非退回这一次（命令行是 local.rollback，只写 receipt，不写 target），或者重新接管那里",
         }));
     }
     let plan: ReclaimPlan = downcast(prepared)?;
@@ -653,12 +741,20 @@ pub(super) fn reclaim_commit(
             Some(&inputs.active.state.repo),
         )
     })?;
+    // The file as it was, with what was edited.
+    let region = &plan.review.region;
+    let mut written = resolution.receipt.iter().flat_map(|r| &r.entries);
+    let backup = written
+        .find(|e| e.path == region.path)
+        .and_then(|e| e.backup.as_ref())
+        .map(|name| super::below_home(ctx.env.home(), &ctx.env.paths().writer_state().join(name)));
     let mut out = json!({
         "action": plan.action,
-        "target": plan.review.region.target,
+        "target": region.target,
         "commit": resolution.commit,
         "receipt": resolution.receipt.as_ref().map(|r| &r.id),
-        "next": "the reclaimed source went through this machine's apply rules (C4); nothing was pushed until the next sync",
+        "backup": backup,
+        "next": "收回的内容已经按这台电脑的规则应用，下一次同步才会推送",
     });
     // Review B M2: the confirmed reclaim commit goes through C4 in the same transaction, so
     // the effective ledger, the ownership record and the active worktree move with it. The

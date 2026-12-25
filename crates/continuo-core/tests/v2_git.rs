@@ -1340,9 +1340,20 @@ fn a_checkout_that_cannot_go_back_either_is_not_taken_for_done() {
         let lock = device.lock();
         device.staging.resume(&lock, &tree, at, Some(other))
     };
-    fs::write(&rules, "Tw").unwrap();
-    end(&first, &second).unwrap();
-    assert_eq!(fs::read(&rules).unwrap(), b"One.\n");
+    // Only the beginning is there, or already the size without the bytes.
+    for begun in ["", "Tw", "\0\0\0\0\0", "Tw\0\0\0", "On\0\0"] {
+        for (at, other, whole) in [(&second, &first, "Two.\n"), (&first, &second, "One.\n")] {
+            fs::write(&rules, begun).unwrap();
+            end(at, other).unwrap();
+            assert_eq!(fs::read_to_string(&rules).unwrap(), whole, "{begun:?}");
+        }
+    }
+    for theirs in ["\0\0\0\0\0\0", "\0\0o.\n", "Tw\0\0\n"] {
+        fs::write(&rules, theirs).unwrap();
+        let err = end(&second, &first).unwrap_err();
+        assert_eq!(err.code, "external_change", "{theirs:?}: {err}");
+        assert_eq!(fs::read_to_string(&rules).unwrap(), theirs);
+    }
     // Somebody's own text is not from either commit. It is in the way of the second one, and
     // stays when the first one is there anyway.
     fs::write(&rules, "Mine.\n").unwrap();

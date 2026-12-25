@@ -1,8 +1,13 @@
 import { useState, type FormEvent } from "react";
 import {
+  Damaged,
+  type Beside,
+  besideStep,
+  besideText,
   byWaiting,
   call,
   countsOf,
+  cutShort,
   describeError,
   ErrorNotice,
   mergedText,
@@ -11,6 +16,7 @@ import {
   NotYet,
   Panel,
   PathText,
+  Said,
   patient,
   rightNow,
   SaveStates,
@@ -102,6 +108,13 @@ export function Overview({
   };
 
   const waits = held?.held ?? (status.held.length ? undefined : []);
+  // Why the last round wrote nothing, unless an answer below says it already.
+  const whole =
+    !status.last_error?.landings.length &&
+    !failure &&
+    !last?.error &&
+    !report?.apply.error &&
+    status.last_error;
   return (
     <>
       <SaveStates states={saveStates(status, local, waits)} />
@@ -112,15 +125,13 @@ export function Overview({
         devices={devices}
         openTab={openTab}
         failure={failure}
+        told={!!whole}
+        start={() => void start()}
       />
       <StillOld changes={status.declined} />
       <UnreachedLandings items={status.last_error?.landings} held={waits} />
       <LinksInTheWay status={local} />
-      {status.last_error &&
-        !status.last_error.landings.length &&
-        !failure &&
-        !last?.error &&
-        !report?.apply.error && <WholeRound error={status.last_error} />}
+      {whole && <WholeRound error={whole} />}
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
         {last?.error && !sync.result && (
@@ -268,14 +279,17 @@ function Todo({
 }: {
   text: string;
   action: string;
-  onClick: () => void;
+  /** None where it may not be done here; the page says why below. */
+  onClick?: () => void;
 }) {
   return (
     <div className="sync-todo">
       <span>{text}</span>
-      <button type="button" onClick={onClick}>
-        {action}
-      </button>
+      {onClick && (
+        <button type="button" onClick={onClick}>
+          {action}
+        </button>
+      )}
     </div>
   );
 }
@@ -288,6 +302,8 @@ function Todos({
   devices,
   openTab,
   failure,
+  told,
+  start,
 }: {
   status: Status;
   held?: HeldList;
@@ -295,11 +311,29 @@ function Todos({
   devices?: DeviceList;
   openTab: (tab: TabId) => void;
   failure: unknown;
+  /** Why nothing was written stands below. */
+  told: boolean;
+  /** Sync now: what failed twice is only tried again when the person asks. */
+  start: () => void;
 }) {
-  const { openPage } = useShell();
   const counts = waitingCounts(status, held);
   const { times = 0, decide = 0, version = 0 } = counts ?? {};
-  const rows: [text: string, action: string, go: () => void][] = [];
+  const { can } = useConnection();
+  const { openPage } = useShell();
+  const rows: [text: string, action: string, go?: () => void][] = [];
+  // Every other write waits for it.
+  if (status.interrupted) {
+    const { method, changed } = status.interrupted;
+    rows.push([
+      `${cutShort(method)}，${
+        changed
+          ? `有 ${changed} 个文件后来又被改过，要你看过再决定`
+          : "下次同步会先把它收好，也可以现在就处理"
+      }`,
+      "去本机应用",
+      () => openPage("machine"),
+    ]);
+  }
   if (status.conflicts.length)
     rows.push([
       `${status.conflicts.length} 项两边都改了，选完才能继续同步`,
@@ -357,18 +391,52 @@ function Todos({
       "去看记录",
       () => openTab("records"),
     ]);
-  if (status.failure && !failure)
+  if (status.failure && !failure) {
+    const { error } = status.failure;
     rows.push([
-      `写入本机连续失败了 ${status.failure.count} 次`,
-      "去本机应用",
-      () => openPage("machine"),
+      error && !told
+        ? describeError(
+            new ServiceError(error.code, error.message, error.details),
+          ).title
+        : "上次写入本机没有写成，已经退回原样",
+      "立即同步",
+      can("sync.run") === "ready" ? start : undefined,
     ]);
-  if (!rows.length && !status.external_changes) return null;
+  }
+  const apart = status.disagreeing ?? [];
+  const { damaged } = status;
+  if (!damaged && !rows.length && !status.external_changes && !apart.length)
+    return null;
   return (
     <Panel title="等你处理">
+      {/* As a write that stopped halfway: every other write waits for it. */}
+      {damaged && (
+        <div role="group" aria-label="读不了的记录">
+          <Damaged damaged={damaged} />
+        </div>
+      )}
       {rows.map(([text, action, go]) => (
         <Todo key={text} text={text} action={action} onClick={go} />
       ))}
+      {apart.length > 0 && (
+        <div role="group" aria-label="对不上的落点">
+          <p className="warn-text">
+            有落点共用同一个文件，要的内容却不一样。文件现在是其中一个的样子，对上之前
+            Continuo 不会动它：
+          </p>
+          <ul className="rows">
+            {apart.map((one, index) => (
+              <li key={index}>
+                <span>
+                  <PathText path={one.path} />
+                  <small>{besideText(one)}。</small>
+                </span>
+                <Step of={one} openTab={openTab} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {status.external_changes > 0 && (
         <div>
           <p>
@@ -391,6 +459,25 @@ function Todos({
         </div>
       )}
     </Panel>
+  );
+}
+
+/** The first thing to do about one of them; a plain sync has its own button below. */
+function Step({ of, openTab }: { of: Beside; openTab: (tab: TabId) => void }) {
+  const { openPage } = useShell();
+  const step = besideStep([of]);
+  if (step === "overview") return null;
+  return step === null ? (
+    <button type="button" onClick={() => openPage("library")}>
+      去知识库
+    </button>
+  ) : (
+    <button
+      type="button"
+      onClick={() => openTab(step === "records" ? "records" : "waiting")}
+    >
+      {step === "records" ? "去记录" : "去确认"}
+    </button>
   );
 }
 
@@ -435,7 +522,7 @@ function Remote({
   noRemote: boolean;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, [status.remote, status.remote_configured]);
   const [remote, setRemote] = useState("");
   const [open, setOpen] = useState(false);
   const known = status.remote !== null || status.remote_configured === true;
@@ -508,7 +595,7 @@ function Disclosure({
   settled: boolean;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, [lines, settled]);
   const { connection } = useConnection();
   if (!lines?.length || settled)
     return change.result ? <Outcome of={change} /> : null;
@@ -609,10 +696,28 @@ function Reason({ error, openTab }: Stop) {
   const details = error instanceof ServiceError ? error.details : {};
   const code = error instanceof ServiceError ? error.code : "";
   const findings = findingsOf(error);
+  if (details.reason === "note_head" && details.from === "remote")
+    return (
+      <div className="notice error" role="alert">
+        <strong>取回来的改动里有一篇笔记读不了，没有合进来</strong>
+        <p>
+          <Said text={(error as Error).message} />。
+        </p>
+        <p>
+          它是在别的电脑上直接用 Git
+          推上去的。历史里的每次提交都要检查，所以在那边改好再推，这里还是会停下，这一版还没有办法跳过那一次。这台电脑上的内容没有变，照常能用。
+        </p>
+      </div>
+    );
   if (findings.length)
     return (
       <div className="notice error" role="alert">
         <strong>有内容不该进仓库，已经拦下，没有推送</strong>
+        {details.reason === "note_head" && (
+          <p>
+            <Said text={(error as Error).message} />。
+          </p>
+        )}
         <Findings findings={findings} />
         <p>处理完后，点「只检查，不推送」再看一次。</p>
       </div>
@@ -921,12 +1026,12 @@ function Repair({
   failure: unknown;
   reread: () => void;
 }) {
-  const change = useChange(reread);
   const { openEntry } = useShell();
   const action = repairOf(status, failure);
   const stuck = findingsOf(failure).filter((finding) => finding.commit);
   const backups = status.path_backups ?? [];
   const unfinished = status.publication;
+  const change = useChange(reread, [action, unfinished, stuck, backups]);
   if (!action && !unfinished && !stuck.length && !backups.length)
     return change.result ? <Outcome of={change} /> : null;
   const repair =

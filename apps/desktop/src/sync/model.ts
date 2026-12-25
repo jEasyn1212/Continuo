@@ -1,4 +1,5 @@
 import {
+  type Beside,
   countsOf,
   call,
   patient,
@@ -51,11 +52,13 @@ export interface ApplyRecord {
   entries: string[];
   /** For an undo the record it undid, otherwise the undo that undid this one. */
   undo?: string | null;
+  /** The takeover that wrote it: given back as a whole, never undone by itself. */
+  batch?: string;
   changes?: FileChange[];
 }
 export interface Pin {
   item: string;
-  /** Empty when it was left by 「不要这个候选」 instead of an undo. */
+  /** Empty when it was left by 「不要这次改动」 instead of an undo. */
   record: string;
   at: number;
 }
@@ -120,6 +123,8 @@ export type Status = SyncStatus & {
   repair?: { action: RepairAction } | null;
   publication?: Unfinished | null;
   external_paths?: string[];
+  /** Landings that share a file and want different things in it, from an earlier version. */
+  disagreeing?: Beside[];
 };
 /** What became of an operation whose push had been interrupted. */
 export interface Settled {
@@ -215,13 +220,20 @@ export interface SecretList {
     target: string;
     entry?: string;
     /** `lapsed`: the release no longer holds, and the value still stands in the file.
-     * `unknown`: cannot be told now, a change waits; an earlier value may still stand there. */
-    status: "granted" | "pending" | "lapsed" | "unknown";
+     * `unknown`: cannot be told now, a change waits; an earlier value may still stand there.
+     * `recorded`: nothing is written yet, the apply or takeover of the landing writes it. */
+    status: "granted" | "recorded" | "pending" | "lapsed" | "unknown";
     /** Other landings that read the same file, also those without this connection. The ones with
      * it have their own row, and are released and taken back together with this one. */
     with?: string[];
     /** Where the value still stands and what to do; empty where a waiting change explains it. */
     manual_steps?: string[];
+    /** Agents that read the file through a link of their own, in words. */
+    beside?: string[];
+    /** Those of them who came after the release, which does not count for them. */
+    newcomers?: string[];
+    /** What to do about the file before anything can be released into it. */
+    why?: string;
   }[];
 }
 
@@ -299,11 +311,13 @@ const EFFECT_REASONS: Record<string, string> = {
   secret_destination: "密钥会被交给新的去处。",
   deletion: "这一项会从本机删除。",
   layout_change: "布局变了。",
+  takeover: "会替换 agent 自己的内容，原来的先备份。",
   visibility_expansion: "能看到这份内容的 agent 变多了。",
 };
 const REASONS: Record<string, string> = {
   off: "你设置了不自动应用这类改动。",
   pinned: "你在本机撤回过它，之后的改动都先问你。",
+  own: "那个位置上已经有 agent 自己的内容。选「不要这次改动」，就一直留着它。",
   hand_edit: "本机的原生文件被手工改过，自动写入会盖掉那份改动。",
   double_edit: "两台电脑都改过这一项。",
   layout: "这个落点是新的、被去掉了，或者它的位置和设置变了。",
@@ -312,6 +326,7 @@ const REASONS: Record<string, string> = {
     "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问版本。",
   version_unknown: "同步时认不出这个 agent 的版本，所以先不写它。",
   version_unsupported: "Continuo 不支持这个 agent 同步时的版本，所以先不写它。",
+  unreadable: "它的 SKILL.md 开头读不了，改好之前不会写进 agent。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
   order: "几篇文字换了先后，这样排会让其中某一行开始起作用。",

@@ -9,7 +9,13 @@ import { oneLine, place } from "./visible";
  * for people already.
  */
 const WORDS: [RegExp, string][] = [
-  [/（(?:命令行是[^）]*|(?:secret|local|sync)\.[a-z_]+)）/g, ""],
+  [
+    /（(?:命令行是[^）]*|(?:secret|local|sync)\.[a-z_]+(?: 的 `[a-z_]+`)?(?:、(?:secret|local|sync)\.[a-z_]+)*)）/g,
+    "",
+  ],
+  // Which field of the answer says it.
+  [/`items` 里(?=有)/g, ""],
+  [/`links` 里的链接/g, "有链接"],
   [/，?先用 local\.reclaim 决定怎么处理/g, "，先决定怎么处理它"],
   [
     /；确定不要了，就对落点 .+? 选「不再管理这一处」.*$/,

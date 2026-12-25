@@ -52,18 +52,30 @@ test("The service's own words are folded away, and an unknown code still reads w
   expect(screen.queryByRole("button")).toBeNull();
 });
 
+test("New content that is not on this machine yet names what stops it", () => {
+  const behind = (message: string, more: object) =>
+    describeError(
+      new ServiceError("blocked", message, {
+        ...{ commit: "c1", reason: "behind" },
+        ...more,
+      }),
+    );
+  const said = behind("x", {});
+  expect(said.title).toContain("还没有做完");
+  expect(said.next).toContain("立即同步");
+  const cause = { code: "blocked", message: "~/.claude 是一个链接" };
+  const why = `知识库的新内容还没写完，卡在这一处：${cause.message}。先处理它，再同步一次`;
+  expect(behind(why, { cause }).next).toContain(cause.message);
+});
+
 test("A directory that was moved during a write is named", () => {
   const pending = (moved: string[]) =>
     describeError(
       new ServiceError("journal_pending", "", { paths: ["~/a"], moved }),
     );
   expect(pending(["~/.claude/skills"]).next).toContain("~/.claude/skills");
-  expect(pending(["~/.claude/skills"]).next).not.toContain("删掉");
+  expect(pending(["~/.claude/skills"]).next).toContain("「本机应用」页");
   expect(pending([]).title).toBe(ERRORS.journal_pending[0]);
-  const aside = "~/.config/continuo/state/writer/places.json";
-  const gone = { paths: ["~/a"], moved: ["~/a"], aside };
-  const said = describeError(new ServiceError("journal_pending", "", gone));
-  expect(said.next).toContain(`把 ${aside} 挪到别的文件夹再同步`);
 });
 
 test("A write that failed halfway says what became of the files", () => {
@@ -117,6 +129,7 @@ test("A file changed after it was written says what to put back, and where that 
     { path: "~/c", was: "nothing" },
   ]);
   expect(title).toContain("后来又被改过");
+  expect(next).toContain("到「本机应用」页最上面处理：改过的留着，其余的退回");
   expect(next).toContain("那次写入之前的样子");
   expect(next).toContain(`raw -o - ${kept} | base64 -D > ~/'my notes/a.md'；`);
   expect(next).toContain("（权限 0644）用终端放回");
@@ -157,8 +170,14 @@ test("Landings that want something else at one place are named with what they wa
   expect(said.next).toContain(
     "codex/home 要副本，要的内容是另一个版本，它自己也在等你决定；",
   );
-  expect(said.next).toContain("codex/trip 要移除这一项，因为");
+  expect(said.next).toContain(
+    "codex/trip 没有这一项，因为你在这台电脑上选过不要这次改动",
+  );
+  expect(said.next).toContain("点「恢复跟随」");
   expect(said.next).toContain("codex/desk 要什么现在还判断不了，");
+  expect(text({ conflicts, others: others.slice(0, 2) }).next).toContain(
+    "或者先决定它们在等的改动",
+  );
   // One landing applied by itself has no `others`.
   expect(text({ conflicts }).next).toContain("codex、codex/work");
   const other = [{ kind: "content", targets: ["codex"], path: "~/a" }];
@@ -277,6 +296,23 @@ test("A directory that is not there is not something deleted from the library", 
   expect(next).toContain("放回来就行");
 });
 
+test("Why a landing is not written has its own words, and what to do", () => {
+  const standing = read("crates/continuo-core/src/v2/effective/standing.rs");
+  for (const reason of [
+    "given_back",
+    "not_started",
+    "takeover_lost",
+    "takeover_record",
+  ]) {
+    if (reason !== "takeover_record") expect(standing).toContain(`"${reason}"`);
+    const { title, next } = describeError(
+      new ServiceError("blocked", "raw words", { reason, target: "codex" }),
+    );
+    expect(title).not.toBe(ERRORS.blocked[0]);
+    expect(next).toContain("本机应用页");
+  }
+});
+
 test("A shared connection that cannot be released says what differs or what is missing", () => {
   const said = (details: object) =>
     describeError(new ServiceError("blocked", "raw", { ...details }));
@@ -342,6 +378,43 @@ test("What stands in the way of a release or of taking it back is told in plain 
   expect(edited.title).toContain("手改过");
   expect(edited.next).toContain("/tmp/config.toml");
   expect(edited.title + edited.next).not.toContain("native_changed");
+  // For a release: which agent, which connection, and what has to be done first.
+  const why = (more: object) =>
+    said("blocked", "raw", {
+      ...{ reason: "native_changed", for: "codex/work", entry: "press" },
+      ...{ path: "/Users/ann/.codex/config.toml", ...more },
+    });
+  for (const [more, ...words] of [
+    [{ why: "own" }, "不是 Continuo 写的", "接管", "~/.codex/config.toml"],
+    [{ why: "not_applied" }, "还没有对它应用过", "应用这个落点"],
+    [{ why: "edited" }, "手改过", "选好留哪一份", "~/.codex/config.toml"],
+    [
+      {
+        reason: "native_mode",
+        why: "hard_link",
+        says: "它在别处还有一个硬链接",
+      },
+      ...["它的配置文件现在不能写", "它在别处还有一个硬链接。"],
+    ],
+    [{ reason: "native_mode" }, "它的配置文件现在不能写", "是不是你自己的"],
+    [{ reason: "no_route" }, "没有用到这个密钥", "不用放行"],
+    [{ reason: "no_route", why: "not_here" }, "停用", "放回布局"],
+  ] as [object, ...string[]][]) {
+    const { title, next } = why(more);
+    expect(title).toContain("codex/work");
+    for (const word of words) expect(title + next).toContain(word);
+  }
+  expect(why({ why: "own" }).title).toContain("「press」");
+  const link =
+    "/Users/ann/.claude 是一个链接，指到 /Users/ann/b。把它换掉，再试一次";
+  expect(said("out_of_scope", link, { why: "link" })).toMatchObject({
+    title: "要读写的地方有一个链接，没有做任何改动",
+    next: "~/.claude 是一个链接，指到 ~/b。把它换掉，再试一次。",
+  });
+  const note = "笔记「desk」第 3 行读不了";
+  expect(said("invalid_format_v1", note, { reason: "note_head" }).next).toBe(
+    `${note}。改好以后再试一次。`,
+  );
   expect(
     said("blocked", "raw", { reason: "ambiguous_route", entries: ["a", "b"] })
       .title,
@@ -432,6 +505,13 @@ test("Each way an interrupted push can end says what the person can do", () => {
   }
   const undo = "要取消信任，另外移除这台设备";
   expect(said({ reason: "publication_arrived", undo })).toContain(undo);
+  expect(said({ reason: "publication_unasked" })).toContain("连不上私有仓");
+  const asked = said({
+    publication: "unknown",
+    reason: "publication_unfinished",
+  });
+  expect(asked).toContain("已经推上去了");
+  expect(asked).not.toContain("不能确定");
   const file = "~/.config/continuo/state/secrets/device.json";
   const damaged = said({ reason: "record_damaged", file });
   expect(damaged).toContain(file);

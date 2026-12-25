@@ -15,12 +15,13 @@ use crate::{
             digest_json, error::Code, Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
         layout::single::{self, select_in_local, Selection},
-        secrets::{encrypt, publish},
+        secrets::{encrypt, grants, publish},
         writer::Writer,
     },
     Result,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 /// Resolution of each target of the selected layout (or the one named): notes, skills and
 /// servers it would receive, where each came from, and the resident and index budget.
@@ -68,6 +69,7 @@ pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
                     "mcp": t.mcp.iter().map(|m| &m.id).collect::<Vec<_>>(),
                     "budget": c.budget,
                     "sources": sources,
+                    "unreadable": c.unreadable.iter().map(|(id, skill)| json!({"id": id, "why": skill.words(id)})).collect::<Vec<_>>(),
                 })
             }
             Err(e) => {
@@ -93,10 +95,9 @@ pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
     )?;
     let mut out = json!({"layouts": layouts});
     if let Some(back) = held_back {
-        out["held_back"] = json!({
-            "items": back.ledger.waiting(None),
-            "next": "layouts are listed as this machine approved them; switching needs these decided first with sync.held and sync.decide",
-        });
+        let links = leaving::holding(ctx.env, &back)?;
+        let meanwhile = "在那以前，布局按这台电脑确认过的版本列出，暂时不能换";
+        out["held_back"] = back.told(ctx.env, &links, meanwhile);
     }
     Ok(out)
 }
@@ -134,6 +135,17 @@ pub(super) fn preview_switch(ctx: &Ctx, params: &Value) -> Result<Value> {
     let approved = Approved::load(ctx.env)?;
     let to = text(params, "layout").ok_or_else(|| Code::InvalidParams.err("layout is required"))?;
     Ok(serde_json::to_value(preview(ctx, &approved, to)?)?)
+}
+
+/// (landing, connection) of what is released and written now; nothing when that cannot be told.
+fn released(ctx: &Ctx) -> BTreeSet<(String, String)> {
+    let released = with_grant_host(ctx.env, "secret.grant", || grants::released(ctx.env));
+    let released = released.and_then(|released| released).unwrap_or(None);
+    let released = released.into_iter().flat_map(|uses| uses.by);
+    let written = released.filter(|(_, it)| it.status == grants::Status::Granted);
+    written
+        .map(|((target, entry, _), _)| (target, entry))
+        .collect()
 }
 
 struct SelectPlan {
@@ -202,6 +214,21 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         "暂时写不了的落点",
         preview.paused.iter().map(|t| t.id.as_str()).collect(),
     );
+    let from = local.map(|l| l.layout.as_str());
+    // A release counts for the layout it was given in.
+    let mut again = BTreeSet::new();
+    if from.is_some_and(|from| from != to) {
+        again = released(ctx);
+        again.retain(|(target, _)| preview.kept.iter().any(|k| &k.target.id == target));
+    }
+    if !again.is_empty() {
+        let entries: BTreeSet<&str> = again.iter().map(|(_, entry)| entry.as_str()).collect();
+        summary.push(format!(
+            "切换以后有 {} 处密钥要重新放行：{}。在那之前，agent 文件里原来的密钥还在",
+            again.len(),
+            Vec::from_iter(entries).join("、"),
+        ));
+    }
     summary.push("现在只改这个选择；agent 的文件要到下次应用时才会变".into());
     Ok(Prepared {
         binding: ConfirmationBinding::new(
@@ -272,16 +299,13 @@ pub(super) fn encrypt_commit(
     let failed = |e: &crate::Error| json!({ "error": e });
     let round = round.and_then(|round| round);
     out["apply"] = round.map_or_else(|e| failed(&e), |mut round| round["apply"].take());
-    let why = match out["apply"]["error"]["message"].as_str() {
-        None => {
-            let ledger = effective_ops::ledger(ctx.env)?;
-            let moved = ledger.checkout.as_ref() == Some(&commit);
-            (!moved).then(|| "还有改动在等你决定".to_owned())
-        }
-        Some(why) => Some(why.to_owned()),
+    let error = out["apply"]["error"]["message"].as_str();
+    let moved = match error {
+        None => effective_ops::ledger(ctx.env)?.checkout.as_ref() == Some(&commit),
+        Some(_) => false,
     };
-    if let Some(why) = why.filter(|_| out["notice"] == encrypt::preview(false)) {
-        out["notice"] = json!(encrypt::left_behind(&why));
+    if !moved && out["notice"] == encrypt::preview(false) {
+        out["notice"] = json!(encrypt::left_behind(error));
     }
     Ok(out)
 }

@@ -27,19 +27,23 @@ pub mod grants;
 pub mod launchd;
 mod merge;
 mod native;
+mod noticed;
 mod order;
 pub mod readers;
 mod together;
 pub use together::{OneChange, With};
 
+pub(crate) use apply::note_stop;
 pub(crate) use checkout::{declined, not_as_approved, Holding};
-pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
+pub(crate) use compute::{between, fresh_effects, item_effects, left_as_own, links_into, Back};
 pub(crate) use native::{graded, joined, standing};
+pub(crate) use noticed::noticed;
 
 use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView, Obstacle, Readers, Stopped},
+            onlookers::Onlooker,
             planner::{
                 retire::{package, Users},
                 KnownReader,
@@ -48,18 +52,19 @@ use crate::{
         },
         contract::{
             api::KeptPackage, authorize_with, redact::redact, view, Caller, Code, Confirm,
-            Confirmation, Effect, Effects, EntryKind, Fragment, Instance, ResolvedTarget, TxLock,
+            Confirmation, Effect, Effects, EntryKind, Fragment, Instance, Ownership,
+            ResolvedTarget, TxLock,
         },
         effective::{
-            exec::MergeDriver, status::Status, status::Summary, status::Unreachable, Held, Landing,
-            Ledger, Pin, Record, State,
+            exec::MergeDriver, standing::Standing, status::Status, status::Summary,
+            status::Unreachable, Held, Landing, Ledger, Pin, Record, State,
         },
         effects::{AutoApply, Class, EntryKey, Reason, Slot, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
         secrets::sealed::Confidential,
         writer::{refused_node, SwitchOutcome, Writer},
     },
-    Result,
+    Error, Result,
 };
 use serde::Serialize;
 use std::{
@@ -69,6 +74,9 @@ use std::{
 
 /// Landings a layout has that are not rendered here → their root, when it is known.
 pub type Absent = BTreeMap<String, Option<PathBuf>>;
+
+/// Skills whose `SKILL.md` cannot be read → why, and the version of the entry that is about.
+pub type Unreadable = BTreeMap<EntryKey, (String, String)>;
 
 /// What the integrator supplies.
 pub trait Hooks {
@@ -93,6 +101,16 @@ pub trait Hooks {
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
     }
+    /// Landings the layout of `commit` dropped whose agent has no version Continuo writes for
+    /// now, with why. Taking them away waits for the version like writing would.
+    fn dropped(&self, _commit: &str) -> Result<BTreeMap<String, Stopped>> {
+        Ok(BTreeMap::new())
+    }
+    /// Skills left out of `landings(commit)` one by one because their `SKILL.md` cannot be read.
+    /// Never taken for removed: the version this machine approved stays, everything else goes on.
+    fn unreadable(&self, _commit: &str) -> Result<Unreadable> {
+        Ok(Unreadable::new())
+    }
     /// Whether what is still recorded for `place`, which its landing left, can be judged on this
     /// machine now. Without an answer nothing there is taken for gone.
     fn judged(&self, _place: &Landing) -> bool {
@@ -110,14 +128,9 @@ pub trait Hooks {
     fn drivers(&self) -> Result<Vec<MergeDriver>> {
         Ok(Vec::new())
     }
-    /// The person gave this landing back with a takeover and did not apply it since: nothing
-    /// writes there by itself, and what is there is theirs.
-    fn given_back(&self, _target: &str, _instance: &Instance) -> bool {
-        false
-    }
-    /// Whether a landing waits for the person's first `local.apply` or takeover
-    /// ([`Ledger::started`](crate::v2::effective::Ledger::started)) before a round writes it.
-    fn first_by_hand(&self) -> bool;
+    /// Whether this landing may be written here without the person ([`Standing::of`]). One that
+    /// may not is left alone: what is there is theirs.
+    fn standing(&self, ledger: &Ledger, target: &str, instance: &Instance) -> Standing;
     /// Held copies somebody besides the ledger still reads.
     fn read_copies(&self) -> BTreeSet<PathBuf> {
         BTreeSet::new()
@@ -125,6 +138,16 @@ pub trait Hooks {
     /// Agents that read shared paths without being a landing.
     fn known_readers(&self) -> Vec<KnownReader> {
         Vec::new()
+    }
+    /// Agents of this machine nothing is written for at `commit`, with what they read. Asked
+    /// only when something is about to be written.
+    fn onlookers(
+        &self,
+        _commit: Option<&str>,
+        _ledger: &Ledger,
+        _owned: &Ownership,
+    ) -> Result<Vec<Onlooker>> {
+        Ok(Vec::new())
     }
     /// Contract-test interruption points: `native`, `checkout`, `receipt`.
     #[doc(hidden)]
@@ -197,6 +220,9 @@ pub struct Report {
     /// Landings this round left alone because the person gave them back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub given_back: Vec<String>,
+    /// This round wrote no landing: the takeover record that says which are the person's is gone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub takeover_lost: bool,
     /// Landings this round left alone because nobody applied them or took them over here yet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_started: Vec<String>,
@@ -350,8 +376,9 @@ impl Engine<'_> {
                     continue;
                 };
                 let targets = f.readers.clone();
-                let kept = package(&view.materializer(), &owned, path, targets)?;
-                if let Some(kept) = kept {
+                // What cannot be looked at, like a place behind a link the person made, says
+                // nothing here, and stops nobody else.
+                if let Ok(Some(kept)) = package(&view.materializer(), &owned, path, targets) {
                     out.entry(h.key.clone()).or_default().push(kept);
                 }
             }
@@ -396,6 +423,16 @@ impl Engine<'_> {
     /// plain text moves; everything else is frozen and listed. `fetched_at` is the time of the
     /// successful remote check that preceded it (offline summary).
     pub fn round(&self, commit: &str, fetched_at: Option<u64>) -> Result<Report> {
+        self.rounded(commit, fetched_at, false)
+    }
+
+    /// The same round for a person who asked for it just now: what failed twice in a row is
+    /// tried once more, after what is left of the last time went back.
+    pub fn round_asked(&self, commit: &str, fetched_at: Option<u64>) -> Result<Report> {
+        self.rounded(commit, fetched_at, true)
+    }
+
+    fn rounded(&self, commit: &str, fetched_at: Option<u64>, asked: bool) -> Result<Report> {
         let recovered = self.recover()?;
         let request = Request::Round {
             commit: commit.to_owned(),
@@ -406,7 +443,7 @@ impl Engine<'_> {
         loop {
             let planned = self.compute(&request, true, stuck.clone())?;
             let readers = planned.readers.clone();
-            match self.execute(planned) {
+            match self.execute(planned, asked) {
                 Ok(mut report) => {
                     report.recovered = recovered;
                     return Ok(report);
@@ -426,7 +463,7 @@ impl Engine<'_> {
                     // Something that goes there without any of them, like a secret to take out.
                     if !again {
                         let target = ids.first().map_or("", String::as_str);
-                        return Err(self.host.barred(target, &o));
+                        return Err(self.host.barred(target, "", &o));
                     }
                 }
             }
@@ -444,6 +481,16 @@ impl Engine<'_> {
         Ok((Obstacle::failed(path, &e), ids.clone()))
     }
 
+    /// What a round to `commit` fails on now, without writing anything.
+    pub fn stopped_by(&self, commit: &str) -> Option<Error> {
+        let request = Request::Round {
+            commit: commit.to_owned(),
+            fetched_at: None,
+            later: BTreeSet::new(),
+        };
+        self.compute(&request, false, compute::Stuck::new()).err()
+    }
+
     /// A round that leaves the agents' files alone: it records what waits for a decision. What
     /// a round applies by itself is left for the next one.
     pub fn list(&self, commit: &str) -> Result<Report> {
@@ -457,7 +504,7 @@ impl Engine<'_> {
             };
             let planned = self.compute(&request, true, compute::Stuck::new())?;
             if planned.moved.is_empty() {
-                let mut report = self.execute(planned)?;
+                let mut report = self.execute(planned, false)?;
                 report.recovered = recovered;
                 return Ok(report);
             }
@@ -554,23 +601,24 @@ impl Engine<'_> {
         let again = self.compute(&prepared.request, true, compute::Stuck::new())?;
         if again.binding.digest()? != prepared.binding {
             return Err(Code::ConfirmationStale
-                .err("the change was confirmed against an older state; preview again")
+                .err("确认以后情况又变了，请重新看一遍再确认")
                 .details(serde_json::json!({ "binding": prepared.binding })));
         }
         let needs = prepared.confirm == Confirm::Always || !again.effects.is_empty();
         if needs && proof.map(Confirmation::binding) != Some(prepared.binding.as_str()) {
             return Err(Code::NeedsLocalConfirmation
-                .err("confirm this change in the Continuo App or an interactive CLI")
+                .err("这个改动要在 Continuo App 或者命令行里当面确认")
                 .details(serde_json::json!({
                     "method": prepared.method,
                     "binding": prepared.binding,
                     "summary": prepared.summary,
                 })));
         }
+        // Only what was confirmed is written: all of it, or nothing. Asked for this one time, and
+        // never repeated by itself.
         let readers = again.readers.clone();
-        // Only what was confirmed is written: all of it, or nothing.
         let placed = |e| self.host.placed(e, &readers);
-        self.execute(again).map_err(placed)
+        self.execute(again, true).map_err(placed)
     }
 
     /// Keep the approved versions and do not offer these candidates again (`sync.decide`
@@ -583,7 +631,7 @@ impl Engine<'_> {
             let held = l
                 .held(key)
                 .cloned()
-                .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                .ok_or_else(|| Code::NotFound.err("这一条没有在等决定"))?;
             // Refusing what else a connection waits for leaves its code as it was refused.
             let before = l.pin(key).and_then(|p| p.code.clone());
             l.held.retain(|h| &h.key != key);
@@ -604,7 +652,7 @@ impl Engine<'_> {
         let loaded = Ledger::load(self.lock.paths(), self.writer)?;
         let mut l = loaded.ledger.clone();
         if keys.iter().any(|key| l.pin(key).is_none()) {
-            return Err(Code::NotFound.err("this entry is not pinned"));
+            return Err(Code::NotFound.err("这一条没有停在旧版本"));
         }
         l.pins.retain(|p| !keys.contains(&p.key));
         self.write_ledger(&l, &loaded.node)

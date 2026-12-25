@@ -36,6 +36,8 @@ use crate::{
             scan,
         },
         secrets::sealed::{self, Opener},
+        service::ServiceEnv,
+        writer::begun,
     },
     Result,
 };
@@ -275,6 +277,11 @@ impl Staging {
     pub(crate) fn with_opener(mut self, opener: std::sync::Arc<Opener>) -> Self {
         self.opener = Some(opener);
         self
+    }
+
+    /// The machine this repository is on, where encrypted entries may be opened.
+    pub(crate) fn env(&self) -> Option<&ServiceEnv> {
+        self.opener.as_deref().map(Opener::env)
     }
 
     /// Test synchronization point (`push:scanned`). No environment or request toggles.
@@ -888,7 +895,7 @@ impl Staging {
             .into_values()
             .filter_map(|bytes| {
                 let text = String::from_utf8(bytes).ok()?;
-                let (_, body) = crate::format_v1::split_note(&path, id, &text).ok()?;
+                let (_, body) = crate::format_v1::split_note(id, &text).ok()?;
                 Some(body.to_owned())
             })
             .collect())
@@ -1134,7 +1141,7 @@ impl Staging {
     }
 
     /// Git stopped while it was writing `path` of `commit`: the old file is gone and nothing, or
-    /// only the beginning of the new one, is there.
+    /// the new one only [`begun`], is there. The whole of it with other permissions is an edit.
     fn cut_short(&self, worktree: &Path, commit: &str, path: &str) -> bool {
         let file = worktree.join(path);
         let meta = match fs::symlink_metadata(&file) {
@@ -1145,7 +1152,7 @@ impl Staging {
         meta.is_file()
             && fs::read(&file).is_ok_and(|now| {
                 let whole = self.git.run(&self.dir, &["cat-file", "blob", &blob], None);
-                whole.is_ok_and(|whole| now.len() < whole.len() && whole.starts_with(&now))
+                whole.is_ok_and(|whole| now != whole && begun(&now, &whole))
             })
     }
 
@@ -1250,7 +1257,7 @@ impl Staging {
         let differ = self.rewritten(worktree, &entries.iter().collect::<Vec<_>>())?;
         if !differ.is_empty() {
             return Err(Code::GitFailed
-                .err("worktree bytes differ from the commit; a line-ending or filter setting converted them")
+                .err("files of the library checkout are not as the commit has them: they could not be replaced (permissions, a lock), or a line-ending or filter setting converted them")
                 .details(json!({ "paths": differ })));
         }
         Ok(())

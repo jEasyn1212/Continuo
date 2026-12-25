@@ -88,7 +88,7 @@ fn rejects_broken_references_and_shapes_with_file_context() {
             "notes/palette.md",
             "name: palette",
             "name: wrong",
-            "name must match",
+            "第 2 行的 name",
         ),
         (
             "layouts/mini-daily.toml",
@@ -150,10 +150,11 @@ fn rejects_broken_references_and_shapes_with_file_context() {
     ] {
         let tmp = sample();
         replace(tmp.path(), file, old, new);
-        let diagnostic = if file.ends_with(".age") {
-            "secrets/manifest.toml"
-        } else {
-            file
+        let diagnostic = match file {
+            // A person knows the note by its name.
+            "notes/palette.md" => "笔记「palette」",
+            _ if file.ends_with(".age") => "secrets/manifest.toml",
+            _ => file,
         };
         rejects(tmp.path(), LOCAL, diagnostic, hint);
     }

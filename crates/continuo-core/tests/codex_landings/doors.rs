@@ -233,7 +233,7 @@ const EDITED: [&str; 4] = [
 ];
 
 /// Operations that write without being a door of their own.
-const ELSEWHERE: [(&str, &[&str]); 4] = [
+const ELSEWHERE: [(&str, &[&str]); 5] = [
     (
         "ends in a round, which holds what has to be asked about",
         &[
@@ -255,6 +255,10 @@ const ELSEWHERE: [(&str, &[&str]); 4] = [
     (
         "puts the files of the person back (`what_the_person_had_comes_back_judged`)",
         &["local.takeover_revert"],
+    ),
+    (
+        "takes back what a write that stopped halfway did (`v2_service`, `grades`)",
+        &["local.recover"],
     ),
     (
         "writes credentials, never entries (`v2_c3`, `grant_shared`)",
@@ -381,7 +385,7 @@ fn ready(way: &str) -> Lab {
     lab
 }
 
-fn effects(value: &Value) -> Vec<Effect> {
+pub(super) fn effects(value: &Value) -> Vec<Effect> {
     serde_json::from_value(value["effects"].clone()).unwrap()
 }
 

@@ -17,7 +17,7 @@ struct Checked<T> {
 }
 
 fn corrupt() -> crate::Error {
-    Code::Io.err("writer state is incomplete or damaged; keep the journal and backups")
+    Code::Io.err("写入的记录不完整或者坏了，请留着记录和备份")
 }
 
 /// Writer state files are private: 0600.
@@ -158,7 +158,7 @@ impl Writer {
 
     pub(super) fn check_pending(&self) -> Result<()> {
         if nodes::read(&self.dir.join("journal.json"))?.is_some() {
-            return Err(Code::JournalPending.err("recover the pending writer transaction first"));
+            return Err(Code::JournalPending.err(super::UNFINISHED));
         }
         Ok(())
     }
@@ -294,6 +294,22 @@ impl Writer {
                 backup: entry.backup.as_ref().map(|name| self.dir.join(name)),
             })
             .collect())
+    }
+
+    /// The record of an unfinished write that cannot be read, if it is one of those that say
+    /// how far the write got.
+    pub fn damaged(&self) -> Option<PathBuf> {
+        let at = |name: &str| Some(self.dir.join(name));
+        let Ok(journal) = self.journal() else {
+            return at("journal.json");
+        };
+        if self.switch_pending().is_err() {
+            return at(super::switch::JOURNAL);
+        }
+        match self.saved_places(&journal?) {
+            Err(_) => at(super::places::FILE),
+            Ok(_) => None,
+        }
     }
 
     // A sequence assigned under TxLock gives a stable order even across clock changes.
