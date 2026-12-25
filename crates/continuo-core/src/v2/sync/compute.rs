@@ -2787,9 +2787,12 @@ impl Engine<'_> {
             Ok(())
         };
         // Of the entries of landings that are written, those with a file somebody reads from the
-        // checkout who would have other code there, not confirmed yet, or taken back.
+        // checkout who would have other code there, not confirmed yet, or taken back. A landing
+        // an old tool writes to only waits: what was not confirmed for it still is not.
         let ours = |all: &Entries| -> Entries {
-            let all = all.iter().filter(|(k, _)| !by_hand.contains(&k.target));
+            let all = all
+                .iter()
+                .filter(|(k, _)| !by_hand.contains(&k.target) || written_back.contains(&k.target));
             all.map(|(k, v)| (k.clone(), v.clone())).collect()
         };
         let read_there = |known: &mut Option<Vec<Onlooker>>,
