@@ -106,6 +106,8 @@ pub(super) struct Batch {
     pub written_back: BTreeSet<String>,
     /// The landings of the layout that work on this machine.
     pub here: BTreeSet<String>,
+    /// Those of every layout of the library, also the ones this machine does not follow.
+    pub laid_out: BTreeSet<String>,
     /// Where a secret goes once such a landing is applied ([`super::ahead`]), for everybody who
     /// takes the same there.
     pub ahead: Vec<Route>,
@@ -126,6 +128,18 @@ pub(super) struct Batch {
     /// The library, the device list and this device.
     local: String,
     ciphers: BTreeMap<String, String>,
+}
+/// The landings a layout has; none where it cannot be read, which stops somewhere else.
+fn landings(layout: &[u8]) -> BTreeSet<String> {
+    let layout = super::super::parse::<crate::format_v1::Layout>(layout);
+    let all = layout.into_iter().flat_map(|l| l.targets);
+    all.flat_map(|t| {
+        let profiles = t.native_profiles.unwrap_or_default().into_keys();
+        let mut ids: Vec<_> = profiles.map(|p| format!("{}/{p}", t.id)).collect();
+        ids.push(t.id);
+        ids
+    })
+    .collect()
 }
 fn read(env: &ServiceEnv, path: &Path) -> Result<Vec<u8>> {
     Ok(identity::read(env.guard(), path, true)?
@@ -263,7 +277,7 @@ impl Batch {
         if head != anchor.commit || staging.worktree_head(&root)?.as_ref() != Some(&head) {
             return Err(Code::PlanChanged.err(WAIT));
         }
-        let mut entries = BTreeMap::new();
+        let (mut entries, mut laid_out) = (BTreeMap::new(), BTreeSet::new());
         let git = Git::default();
         let tree = ls_tree(&git, staging.dir(), &head)?;
         for chunk in tree.chunks(32) {
@@ -274,6 +288,9 @@ impl Batch {
                     return Err(device_error());
                 }
                 let bytes = blobs.get(&file.oid).ok_or_else(device_error)?;
+                if file.path.starts_with("layouts/") {
+                    laid_out.extend(landings(bytes));
+                }
                 entries.insert(
                     file.path.clone(),
                     RepoEntry::of(bytes, file.mode == "100755"),
@@ -335,6 +352,7 @@ impl Batch {
             asleep: BTreeSet::new(),
             written_back: BTreeSet::new(),
             here: BTreeSet::new(),
+            laid_out,
             ahead: vec![],
             effective: effective::Ledger::load(env.paths(), &Writer::new(env.paths()))
                 .map_err(|_| reason("effective_ledger"))?,

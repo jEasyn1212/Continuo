@@ -368,6 +368,8 @@ pub(crate) struct State {
     pub lapsed: Vec<again::Lapsed>,
     /// It is the folder of the library that keeps anything from being told.
     pub dirty: bool,
+    /// The library here is ahead of the published one, or behind it: a sync settles that.
+    pub sync_first: bool,
     batch: Option<Batch>,
 }
 impl State {
@@ -392,10 +394,12 @@ pub(crate) fn released_when(env: &ServiceEnv, when: When) -> Result<State> {
     let batch = match Batch::read_when(env, host(env)?, when) {
         Ok(batch) => batch,
         Err(e) => {
+            let dirty = why(&e) == DIRTY;
             return Ok(State {
                 // `inspect` drops every grant in any other state.
                 uses: unsettled(&e).then(Uses::default),
-                dirty: e.details.is_some_and(|d| d["reason"] == DIRTY),
+                sync_first: Code::PlanChanged.is(&e) && !dirty,
+                dirty,
                 ..State::default()
             });
         }

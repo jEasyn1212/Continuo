@@ -145,15 +145,14 @@ fn a_new_device_list_is_confirmed_once_for_all_of_them() {
         "{shown}"
     );
     assert_eq!(names(&lists(&desk).0), THREE[..2]);
-    for (target, entry) in [("hermes-work", "press"), ("codex", "press")] {
-        let items = json!({"items": [
-            {"target": "codex", "entry": "fold"}, {"target": target, "entry": entry}]});
-        let e = desk.call("secret.grant_again", items).unwrap_err();
-        says(&e.message, &[target, "从没放行过"]);
-        let details = e.details.unwrap();
-        assert_eq!(details["reason"], "not_lapsed");
-        assert_eq!(details["target"], target);
-    }
+    // One of them counts by now: nothing of what was asked for is written.
+    let items = json!({"items": [
+        {"target": "codex", "entry": "fold"}, {"target": "codex", "entry": "press"}]});
+    let e = desk.call("secret.grant_again", items).unwrap_err();
+    says(&e.message, &["codex", "「press」", "现在就算数"]);
+    let details = e.details.unwrap();
+    assert_eq!(details["reason"], "not_lapsed");
+    assert_eq!(details["target"], "codex");
     assert_eq!(names(&lists(&desk).0), THREE[..2]);
 }
 

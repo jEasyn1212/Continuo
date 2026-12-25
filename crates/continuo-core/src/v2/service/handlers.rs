@@ -359,7 +359,13 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
-    (out["again"], out["alone"]) = (json!([]), json!([]));
+    out["sync_first"] = json!(false);
+    let show = |out: &mut Value, rows: grants::again::Rows| {
+        out["again"] = json!(rows.again);
+        out["alone"] = json!(rows.alone);
+        out["first"] = json!(rows.first);
+    };
+    show(&mut out, grants::again::Rows::default());
     let published = out["published"]
         .as_array()
         .is_some_and(|ids| !ids.is_empty());
@@ -413,8 +419,8 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         })
     });
     out["uses"] = rows.collect();
-    let (again, alone) = releases.lapsed();
-    (out["again"], out["alone"]) = (json!(again), json!(alone));
+    show(&mut out, releases.lapsed());
+    out["sync_first"] = json!(releases.sync_first());
     Ok(out)
 }
 
