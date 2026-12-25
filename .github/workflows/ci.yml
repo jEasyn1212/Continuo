@@ -87,9 +87,9 @@ jobs:
           cli=target/release/continuo
           test -d "$app/Contents/MacOS"
           test "$("$cli" version | jq -r .data.owner_auth)" = macos
-          if grep -raE "CONTINUO_TEST_(OWNER_AUTH|HALFWAY)" "$app" "$cli"; then echo "A test feature is in there"; exit 1; fi
+          if grep -raE "CONTINUO_TEST_(OWNER_AUTH|HALFWAY)|file:https:ssh" "$app" "$cli"; then echo "A test feature is in there"; exit 1; fi
           # And a release build that asks for one does not compile.
-          for feature in test-owner-auth test-halfway; do
+          for feature in test-owner-auth test-halfway test-mirror; do
             if cargo check --release -p continuo-core --locked --features "$feature" 2> "$RUNNER_TEMP/refused"; then
               echo "A release build accepted $feature"; exit 1
             fi

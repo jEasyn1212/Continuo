@@ -9,7 +9,7 @@
 mod fetch;
 mod look;
 
-pub(crate) use fetch::{branches, discard, fetch, sweep, Named, Want};
+pub(crate) use fetch::{branches, discard, fetch, named_host, sweep, Named, Want};
 pub(crate) use look::{committed, skills, FileKind, Skill, ADD_LIMIT};
 
 use crate::{
@@ -27,6 +27,7 @@ use crate::{
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -100,6 +101,11 @@ pub struct Report {
     pub bytes: u64,
 }
 
+/// Something the person can put right: what is wrong, and what to do about it.
+pub(crate) fn told(code: Code, what: impl Into<String>, next: &str) -> Error {
+    code.err(what)
+        .details(json!({"reason": "link", "next": next}))
+}
 fn invalid(path: &str, hint: &str) -> Error {
     Code::InvalidFormat.err(format!("{path}: {hint}"))
 }

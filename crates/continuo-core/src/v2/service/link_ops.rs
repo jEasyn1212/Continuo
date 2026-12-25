@@ -3,8 +3,8 @@
 //! ones: a snapshot and a lock each, in one commit, with the set they go into when one is named.
 //! The commit, its effects and its confirmation are those of every library edit (`entry_ops`).
 //!
-//! Only `https://` and `git@` addresses, never with a user name or a token. The fetch uses what
-//! Git on this machine can already sign in with and asks nobody anything.
+//! Only `https://` and `git@` addresses of a named host, never with a user name or a token. The
+//! fetch uses what Git on this machine can already sign in with and asks nobody anything.
 use super::{entry_ops::with_main, repo_ops::text, vendor_ops, Ctx};
 use crate::{
     format_v1::{git_branch, git_remote, is_id},
@@ -13,17 +13,23 @@ use crate::{
             caller::Origin, digest_json, display_safe, Code, EntryKind, PathGuard, RepoChangeset,
         },
         library::{Reviewed, Storage},
-        vendor::{self, Checkout, FileKind, Import, Named, Skill, Want, ADD_LIMIT},
+        vendor::{self, told, Checkout, FileKind, Import, Named, Skill, Want, ADD_LIMIT},
     },
     Error, Result,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Something the person can put right: what is wrong, and what to do about it.
-fn told(code: Code, what: impl Into<String>, next: &str) -> Error {
-    code.err(what)
-        .details(json!({"reason": "link", "next": next}))
+/// A name can be judged by the person who reads it, and never leads to this machine by itself.
+fn named(repo: &str) -> Result<()> {
+    match vendor::named_host(repo) {
+        true => Ok(()),
+        false => Err(told(
+            Code::InvalidParams,
+            "这个地址是一个 IP，或者是这台电脑、局域网里的名字，不能从那里添加",
+            "用网站的域名，比如 https://github.com/作者/仓库。公司自己的网站也要用它的域名",
+        )),
+    }
 }
 
 const PASTE: &str = "打开仓库页面，把浏览器地址栏里的地址整个复制过来。也可以贴某个技能文件夹，或者它的 SKILL.md 的地址";
@@ -60,6 +66,7 @@ fn parse(given: &str) -> Result<Link> {
                     && path.chars().all(plain)
                     && !path.split('/').any(|part| matches!(part, "" | "." | "..")) =>
             {
+                named(&repo)?;
                 Ok(Link {
                     repo,
                     place: Vec::new(),
@@ -133,6 +140,7 @@ fn parse(given: &str) -> Result<Link> {
     if !git_remote(&repo) {
         return Err(no("这不是一个能用的地址"));
     }
+    named(&repo)?;
     Ok(Link { repo, place, file })
 }
 
@@ -743,6 +751,65 @@ mod tests {
             let e = parse(given).unwrap_err();
             assert_eq!(e.code, "invalid_params", "{given}");
             assert!(!e.message.contains("token"));
+        }
+    }
+
+    /// A number, in whatever way it is written, and the names of this machine and of the ones
+    /// next to it. A name inside a company is a name like any other.
+    #[test]
+    fn a_number_or_a_name_of_this_machine_is_no_address() {
+        for host in [
+            "127.0.0.1",
+            "10.0.0.8",
+            "192.168.1.2:8443",
+            "140.82.112.3",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.1",
+            "0",
+            "127.0.0.1.",
+            "%31%32%37.0.0.1",
+            "１２７.0.0.1",
+            "[::1]",
+            "[::ffff:127.0.0.1]:443",
+            "[fe80::1]",
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "localhost:3000",
+            "paper.localhost",
+            "studio.local",
+            "studio.LOCAL.",
+        ] {
+            let e = parse(&format!("https://{host}/art/paper-kit")).unwrap_err();
+            assert_eq!(e.code, "invalid_params", "{host}: {e}");
+            assert!(e.message.contains("IP"), "{host}: {e}");
+        }
+        for host in [
+            "127.0.0.1",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.1",
+            "localhost",
+            "Localhost",
+            "paper.localhost",
+            "studio.local",
+        ] {
+            let e = parse(&format!("git@{host}:art/paper-kit.git")).unwrap_err();
+            assert_eq!(e.code, "invalid_params", "{host}: {e}");
+            assert!(e.message.contains("IP"), "{host}: {e}");
+        }
+        for host in [
+            "git.paper.example",
+            "gitlab",
+            "localhost.paper.example",
+            "local.paper.example",
+            "10.paper.example",
+        ] {
+            assert!(parse(&format!("https://{host}/art/paper-kit")).is_ok());
+            assert!(parse(&format!("git@{host}:art/paper-kit.git")).is_ok());
         }
     }
 

@@ -18,10 +18,15 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::Write,
+    net::TcpListener,
     os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
 };
 use tempfile::TempDir;
 
@@ -902,6 +907,58 @@ fn a_source_out_of_reach_and_a_person_who_changes_their_mind() {
     let (e, _) = other.asked("vendor.preview_add", link);
     assert_eq!(e.unwrap_err().code, "not_found");
     assert!(!other.home.join(".config/continuo/cache/vendor").exists());
+}
+
+/// Somebody listens on this machine; whether anyone came.
+struct Listener {
+    port: u16,
+    came: Arc<AtomicBool>,
+}
+
+impl Listener {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let came = Arc::new(AtomicBool::new(false));
+        let seen = came.clone();
+        // Ends with the test program.
+        thread::spawn(move || {
+            for guest in listener.incoming() {
+                seen.store(true, Ordering::SeqCst);
+                drop(guest);
+            }
+        });
+        Self { port, came }
+    }
+}
+
+#[test]
+fn an_address_on_this_machine_is_refused_before_anybody_is_asked() {
+    let desk = Desk::new();
+    let here = Listener::new();
+    for host in ["127.0.0.1", "localhost", "2130706433", "0x7f.1"] {
+        let link = format!("https://{host}:{}/art/paper-kit", here.port);
+        let web = Caller::web(Policy::FULL);
+        let e = desk
+            .service
+            .call(&web, "vendor.preview_add", json!({ "link": link }))
+            .unwrap_err();
+        assert_eq!(e.code, "invalid_params", "{host}: {e}");
+        let said = desk.told(
+            "vendor.preview_add",
+            json!({ "link": link }),
+            "invalid_params",
+        );
+        assert!(said.contains("IP"), "{host}: {said}");
+    }
+    for link in ["git@127.0.0.1:art/kit", "git@localhost:art/kit"] {
+        desk.told(
+            "vendor.preview_add",
+            json!({ "link": link }),
+            "invalid_params",
+        );
+    }
+    assert!(!here.came.load(Ordering::SeqCst));
 }
 
 /// A repository that is one skill, with all that lies around in a repository.

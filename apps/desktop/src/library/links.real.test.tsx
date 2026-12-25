@@ -1,6 +1,7 @@
 // Adding somebody else's skills from a pasted address, against the real service: the App with
 // the terminal of the CLI in place of the native dialog, and the browser, which can only look.
-// The repository is a local one; this HOME's Git finds it under an address that does not exist.
+// The repository is a local one, answering through a stand-in for `ssh` at an address that does
+// not exist.
 import {
   act,
   cleanup,
