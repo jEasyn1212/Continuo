@@ -1,8 +1,8 @@
 //! Manifest body schema for adapter API 1 (B3 full M1 declarative schema) and its validation.
 //!
 //! Supported sections:
-//! - Outer identity: `id`, `name`, `api = 1`, optional `supported_versions`, `require_version`,
-//!   `exclude`
+//! - Outer identity: `id`, `name`, `api = 1`, optional `supported_versions`, `tried_version`,
+//!   `require_version`, `exclude`
 //! - `[detect]`: `home`, optional `profiles_dir`, `profile_file_suffix`
 //! - `[profiles]`: optional `dir` (with `{native_profile}`)
 //! - `[instructions]`: `file`, `transform` (`marked_block` | `toml_string_key`), optional `key`,
@@ -21,7 +21,7 @@
 use super::{
     extension::{ExtensionField, ExtensionSchema, ExtensionType},
     scan::Detector,
-    version::VersionReq,
+    version::{Version, VersionReq},
 };
 use crate::{
     v2::{
@@ -67,6 +67,8 @@ struct Raw {
     api: u32,
     #[serde(default)]
     supported_versions: Option<String>,
+    #[serde(default)]
+    tried_version: Option<String>,
     #[serde(default)]
     require_version: bool,
     #[serde(default)]
@@ -295,6 +297,8 @@ struct RawVariant {
 pub(super) struct Spec {
     pub info: AdapterInfo,
     pub supported_versions: Option<VersionReq>,
+    /// The newest version the agent was tried with, one of the supported ones.
+    pub tried_version: Option<Version>,
     pub require_version: bool,
     pub exclude: Vec<String>,
     /// Default configuration root relative to the user home (the part after `~/`).
@@ -793,6 +797,19 @@ pub(super) fn parse(text: &str) -> Result<Spec> {
         .as_deref()
         .map(VersionReq::parse)
         .transpose()?;
+    let tried_version = match raw.tried_version.as_deref() {
+        None => None,
+        Some(tried) => {
+            let supported = |v: &Version| {
+                let req = supported_versions.as_ref();
+                req.is_none_or(|req| req.matches(v.clone()))
+            };
+            let version = Version::parse(tried).filter(supported);
+            Some(version.ok_or_else(|| {
+                invalid("manifest tried_version must be one of supported_versions")
+            })?)
+        }
+    };
     for ex in &raw.exclude {
         relative("exclude", ex)?;
     }
@@ -897,6 +914,7 @@ pub(super) fn parse(text: &str) -> Result<Spec> {
             api: raw.api,
         },
         supported_versions,
+        tried_version,
         require_version: raw.require_version,
         exclude: raw.exclude,
         default_home,

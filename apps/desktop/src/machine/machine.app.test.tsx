@@ -576,6 +576,23 @@ test("An agent whose version is not known is named with what to do, and nothing 
   expect(calls("local.plan")).toHaveLength(0);
 });
 
+test("An agent newer than what was tried is said in one line, and asks for nothing", async () => {
+  const [row] = status.targets;
+  const what = "Claude Code 2.9.0：这个版本比我们试过的新，写入照常。";
+  status.targets = [
+    { ...row, newer: { agent: "claude-code", version: "2.9.0", what } },
+  ];
+  await open();
+  expect((await screen.findByText(what)).className).toBe("muted");
+  expect(screen.getAllByText(what)).toHaveLength(1);
+  expect(document.querySelector(".notice")).toBeNull();
+  // The preview goes on as for any other version, and nothing is counted as waiting.
+  await waitFor(() => expect(calls("local.plan")).toHaveLength(1));
+  expect(text()).not.toContain("先不写");
+  expect(text()).not.toContain("要先处理");
+  expect(calls("local.plan", "api_confirm")).toEqual([]);
+});
+
 test("While an agent is asked for its version the page says so, and goes on by itself", async () => {
   const landing = (more: object) => ({
     target: "claude-code",
@@ -1503,7 +1520,7 @@ test("A removal that waits for the version of its agent says so and asks for no 
       stopped: {
         agent: "hermes",
         reason: "version_unsupported",
-        what: "这台电脑上的 Hermes 是 9.9.9，Continuo 支持的是 >=0.22.5, <0.23.0",
+        what: "这台电脑上的 Hermes 是 9.9.9，Continuo 支持的是 >=0.22.5, <1.0",
         next: "把 Hermes 或 Continuo 更新到对得上的版本。",
       },
     }),

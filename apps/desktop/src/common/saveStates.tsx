@@ -124,6 +124,8 @@ export interface LocalStatus {
     own?: OwnPlace[];
     /** Nothing is written because of the version of the agent; nothing else is wrong. */
     stopped?: Stopped;
+    /** The agent is newer than what was tried. It is written for, and nobody has to act. */
+    newer?: { agent: string; version: string; what: string };
   }[];
   unavailable: {
     target: string;

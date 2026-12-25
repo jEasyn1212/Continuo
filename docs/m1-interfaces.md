@@ -807,6 +807,7 @@ api  = 1                        # 必须为 1；其他正整数 → blocked；<=
 
 # 可选版本与排除规则
 supported_versions = ">=0.100, <1.0"  # 可选 semver 范围；不匹配或无法解析 → 自动降为只读
+tried_version      = "0.177.4"        # 可选；用真程序试过的最新版本，要在上面的范围里，否则 invalid_params
 require_version    = false            # 默认 false；true 时 version = None 也只读
 exclude            = ["auth.json", "sessions", "memories", ".env"]  # 自动加入所有 instance.home 的 PathScope.exclude
 
@@ -945,7 +946,7 @@ scope  = "shared"
 #### 11.3.2 渲染路径（`AdapterHost::sanitize_target` + `AdapterHost::render`）
 
 1. 缺插件：`AdapterHost::resolve` 返回 `AdapterStatus::Missing`，`AdapterHost::render` 返回带 `Support::Blocked` 和 `EffectKind::Unknown` 的空计划，零写入。
-2. 未知版本：`AdapterHost::prepare_instance` 强制 `instance.read_only = true`，写范围为空，`render` 报 `Blocked` + `EffectKind::Unknown`，导入仍可正常只读运行。
+2. 版本认不出，或不在 `supported_versions` 里：`AdapterHost::prepare_instance` 强制 `instance.read_only = true`，写范围为空，`render` 报 `Blocked` + `EffectKind::Unknown`，导入仍可正常只读运行。
 3. 哈希钉住：`AdapterHost::register_trusted(manifest_text, "sha256:<HEX>")` 校验 SHA-256，不符拒绝（`Code::Blocked`）。
 4. 渲染前净化：`AdapterHost::sanitize_target` 先用清单校验 `target.extension`（拒绝未知选项、密钥引用、疑似凭据、本机绝对路径），再筛查常驻/按需笔记，最后过滤 `ResolvedMcp.fields` 只留可移植键与清单声明的 `x.<agent>` 键、把任何原值密钥替换成 `${secret:host-secret-N}` 句柄后才调用 `adapter.render`。
 
@@ -2834,7 +2835,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
   - **Claude Code、Codex**：npm 装的是一个链接，指进包 `@anthropic-ai/claude-code` 或 `@openai/codex`，读那个包的 `package.json`，不启动程序，全局目录在哪都行（包括 Homebrew 的 npm）。单个可执行文件就运行 `--version`，条件和 §12.30 一样，临时目录另设成 `CLAUDE_CONFIG_DIR` 或 `CODEX_HOME`。
   - **Hermes**：有程序就运行 `hermes --version`，条件一样，临时目录另设成 `HERMES_HOME`。它多半从源码装，`~/.hermes/hermes-agent` 里的版本文件和程序差一个小版本是常事，所以程序指进这个目录时也问程序，不看那些文件；程序的版本受支持就能写、能接管。
   - 一个程序都找不到，才看主目录下的安装目录（两个 npm 目录里的包，或 `~/.hermes/hermes-agent`）。换过安装方式以后旧包、旧目录可能还在，程序在就不看它们；程序没答上来也不拿它们顶上。以前 Codex 和 Hermes 是先看安装目录，留着的旧包会盖过正在用的程序。
-  - Claude Code 的清单范围是 `>=1.0, <3.0`，1.x 和 2.x 都能写。
+  - 清单范围：Claude Code `>=1.0, <3.0`，Codex `>=0.177.4, <1.0`，Hermes `>=0.22.5, <1.0`。范围里的小版本都能写，见下面「比试过的新」。
 - `0.22.5+19732.ga428f53` 这样带构建信息的，按 `0.22.5` 判断，后面是哪次构建不算另一个版本；`-rc.1` 这样的预发布仍然认不出。
 - 版本变了就停，即使重算出来的计划一样。绑定的内容没有改。
 - 从头就没答上来的 agent：它自己的改动不能接受、不能写入、不能接管（`probe_failed`，接管预览的阻断类型是 `agent_silent`），不会弹确认。别的 agent 照常。它在生效清单里的记录保持原样。
@@ -2904,6 +2905,17 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 - `local.status`：`targets[].stopped`。
 - `local.plan`、`local.apply`、`sync.decide`、`local.reclaim`：报上表的错误，`message` 是 `what`，`details` 是同一份，不弹确认，什么都没写。这一条先于「有条目在等决定」。
 - App 对这些条目不给任何按钮，只在上面写一次怎么办；终端把同样的话写到 stderr。
+
+**比试过的新，照常写**（`adapter::host::Newer`，`m1-version-range`）
+
+以前 Codex 只写 0.177.4，Hermes 只写 0.22.x，agent 升一个小版本就停。理由是位置和格式变得快，Codex 就换过技能目录；但 Codex 几乎每周都升，天天停写比这更糟。现在写到下一个大版本以前，更低、跨大版本、认不出的照旧停（终稿 6.2）。
+
+- 清单里的 `tried_version` 是用真程序试过的最新版本：Claude Code 2.1.354、Codex 0.177.4、Hermes 0.22.5。只用来说明，不影响能不能写。
+- 版本比它新、又在范围里时，`local.status` 的 `targets[].newer = {agent, version, what}`；没有就不出现。它和 `stopped` 不会同时有，没应用过或已退回接管的落点也没有。
+- 「本机应用」把 `what` 显示成一行小字：写入照常；没有读到时可能是它换了位置，请先更新 Continuo；写错了可以在这里退回。不弹框，不用确认，不计入等你处理的数量，也不放进 `sync.run`、`sync.held`。
+- 只升级 agent、库里没有改动时，下一轮同步不写任何文件。
+- 兜底没有变：配置文件读不懂就停那一处，写完回读核对，写入前版本又变了照旧作废确认。新版本换了读的位置这一种查不出来，所以写在那句话里。
+- 用新版本试过以后，把 `tried_version` 改成它，那句话就不再出现。
 
 **回滚和撤回是例外**　`local.rollback` 和 `sync.undo_apply` 不等版本：它们写回的是这台电脑上原来就有的内容，不带进新东西，是人发现写坏了以后的退路。版本出问题的时候往往正是需要退回的时候，这时拦住，人就只能自己改文件。按生效清单里记着的版本（最后一次写它时认得出的）写，确认的档位、绑定和手改的保护都不变，仍要人自己发起；撤回过的内容，版本恢复以后也不会自动写回来。`local.reclaim` 的「换回库里的」会写进库里现在的内容，和应用一样要等版本。
 

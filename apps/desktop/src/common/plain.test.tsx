@@ -131,3 +131,11 @@ test("A secret left in a file is told without the commands of a terminal", () =>
     "连接「press」写在 ~/.codex/config.toml，已经没有落点用它，但还留在文件里，第 7 行还有放行过的密钥。可以直接收回放行，只去掉密钥，别的内容都留着；想连这一条一起拿掉，就在「本机应用」页移除它；也可以打开这个文件，删掉这几行里的密钥",
   );
 });
+
+test("what was not seen in the real Codex is said without paths or profiles", () => {
+  const said = plainText(
+    "真实 Codex 进程加载 ~/.agents/skills 与 profile 配置需在目标机器手工复核。",
+  );
+  expect(said).toContain("没有在真实的 Codex 里看过");
+  expect(said).not.toContain("profile");
+});
