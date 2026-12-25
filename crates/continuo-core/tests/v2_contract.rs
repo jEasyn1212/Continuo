@@ -177,6 +177,7 @@ fn catalog_is_complete_and_consistent() {
         "sync.rebuild",
         "secret.set",
         "secret.grant",
+        "secret.grant_again",
         "secret.revoke",
         "device.setup",
         "device.approve",

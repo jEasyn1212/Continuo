@@ -505,12 +505,15 @@ fn one_place(e: &crate::Error) -> bool {
     Code::Io.is(e) || Code::OutOfScope.is(e)
 }
 
-/// `e` with the node it is about.
-fn at_node(path: &Path, e: crate::Error) -> crate::Error {
-    if !one_place(&e) || e.details.is_some() {
-        return e;
+/// `e` with the node it is about, next to what it says about it already.
+fn at_node(path: &Path, mut e: crate::Error) -> crate::Error {
+    if one_place(&e) {
+        let details = e.details.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(said) = details.as_object_mut() {
+            said.entry("node").or_insert(serde_json::json!(path));
+        }
     }
-    e.details(serde_json::json!({ "node": path }))
+    e
 }
 
 /// The node [`Writer::apply`] could not read or write, when it was just that one.

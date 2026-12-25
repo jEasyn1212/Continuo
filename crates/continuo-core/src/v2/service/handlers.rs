@@ -188,6 +188,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         // N1 is closed by C4: a connection that loads library code indirectly is frozen
         // whenever that code changes, until this machine confirms (docs/m1-interfaces.md §6).
         "secret.grant" => grants::handler(),
+        "secret.grant_again" => grants::again::handler(),
         "secret.revoke" => grants::revoke::handler(),
         "secret.list" => Handler::Read(secret_list),
         "library.encrypt" => Handler::Mutate {
@@ -221,6 +222,7 @@ pub(super) fn with_grant_host<T>(
     if !matches!(
         method,
         "secret.grant"
+            | "secret.grant_again"
             | "local.receipts"
             | "local.rollback_preview"
             | "local.rollback"
@@ -318,7 +320,8 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 /// is for all of them), and `manual_steps` what to do where a release does not count any more.
 /// `beside`: agents that read it too through a link of their own, in words, and `newcomers`
 /// those the release does not count for. `why`: what to do about the file before anything can be
-/// released into it. IDs, paths and line numbers only.
+/// released into it. `again` are the places `secret.grant_again` releases together, `alone` those
+/// that lapsed and have to be asked about one by one. IDs, paths and line numbers only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
     // A write that was cut off may have left the ledger half done: every use says so then.
@@ -350,6 +353,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
+    (out["again"], out["alone"]) = (json!([]), json!([]));
     let published = out["published"]
         .as_array()
         .is_some_and(|ids| !ids.is_empty());
@@ -403,6 +407,8 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         })
     });
     out["uses"] = rows.collect();
+    let (again, alone) = releases.lapsed();
+    (out["again"], out["alone"]) = (json!(again), json!(alone));
     Ok(out)
 }
 

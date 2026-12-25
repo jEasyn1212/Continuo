@@ -1,8 +1,10 @@
 //! Real local service and two isolated homes. No system identity or keychain.
 #![cfg(unix)]
+mod bad_note;
 mod grades;
 mod grant_inputs;
 mod grant_shared;
+mod history_slip;
 mod takeover_skills;
 use age::secrecy::SecretString;
 use continuo_core::{

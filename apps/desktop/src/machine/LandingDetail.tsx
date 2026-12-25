@@ -36,6 +36,7 @@ import {
   useNames,
   useShell,
   useTitle,
+  Versions,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { History } from "./History";
@@ -52,6 +53,7 @@ import {
   regionsOf,
   unfinished,
   UNREADABLE,
+  unreadableOf,
   type State,
 } from "./states";
 import type { Applied, MachineStatus, Plan } from "./types";
@@ -116,7 +118,6 @@ export function LandingDetail({
   const unavailable = status?.unavailable.find((u) => u.target === id);
   const steps =
     status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
-  const paused = status?.takeover?.paused_targets?.includes(id);
   const stuck = unfinished(status);
   const back = !stuck && givenBack(status, id);
   const writable =
@@ -124,7 +125,6 @@ export function LandingDetail({
     !stuck &&
     landing.status.state === "ready" &&
     !unavailable &&
-    !paused &&
     !stopped &&
     !edits.length &&
     (fresh || !held.length);
@@ -182,6 +182,14 @@ export function LandingDetail({
         )}
         <StillOld changes={declinedAt(sync?.declined, id)} />
         <OwnPlaces places={ownOf(status, id)} writable={!!writable} />
+        {(unavailable ? [] : unreadableOf(status, id)).map((entry) => (
+          <div key={`${entry.kind}:${entry.id}`} className="notice">
+            <p>
+              <Said text={entry.why} />。
+            </p>
+            <Versions {...entry} />
+          </div>
+        ))}
         <KeptPackages items={kept} />
         <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (

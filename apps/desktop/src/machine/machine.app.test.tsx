@@ -290,7 +290,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "✎本机改过",
     "●等你决定",
     "−会移除",
-    "⚠有技能读不了",
+    "⚠有内容读不了",
     "○还没写入",
     "○还没写入",
     "–停在你选的版本",
@@ -307,7 +307,10 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   );
   await click(/Frozen/);
   expect((await region_("Frozen")).textContent).toContain("rules");
-  expect(calls("local.plan")).toHaveLength(0);
+  // The first one can be written by the person; what waits is decided elsewhere.
+  expect(calls("local.plan").map((s) => s.params)).toEqual([
+    { target: "old-tool" },
+  ]);
   await click("去同步页决定");
   expect(openPage).toHaveBeenCalledWith("sync", "waiting", "frozen:note:rules");
 });
@@ -320,6 +323,32 @@ test("A preview of a landing nobody applied says why it cannot be written", asyn
   await open();
   await screen.findByRole("button", { name: "重新预览" });
   expect(text()).toContain("应用或接管以后才会自动更新");
+});
+
+test("A note that cannot be read is named with its day, and the landing can still be written", async () => {
+  const why = "笔记「habits」这一版先不写进 agent：第 2 行不合 YAML 的写法";
+  const at = Date.UTC(2026, 10, 20, 4) / 1000;
+  const row = {
+    target: "claude-code",
+    agent: "x",
+    regions: [region(".claude/CLAUDE.md", "update")],
+    unreadable: [
+      {
+        ...{ kind: "note", id: "habits", why },
+        broken: { commit: "bad0001", at, outside: true },
+        kept: { commit: "0ld0001", at: at - 86_400 * 13 },
+      },
+    ],
+  };
+  status.targets = [row];
+  status.held_back = { items: ["claude-code:always:habits"] };
+  answers["local.plan"] = () => ok(plan([file(".claude/CLAUDE.md")]));
+  await open();
+  expect(text()).toContain(why);
+  expect(text()).toMatch(/这一版是 2026年11月20日/);
+  expect(text()).toMatch(/还在用 2026年11月7日.* 的旧版/);
+  expect(text()).not.toContain("处改动在等你决定");
+  await screen.findByRole("button", { name: "写入到这个 agent" });
 });
 
 test("What stays the agent's own is named where the library's can be put there", async () => {
@@ -2324,7 +2353,17 @@ test("An old tool writing again is said once per file", async () => {
     path: `${HOME}/.codex/AGENTS.md`,
     targets: ["codex"],
     marker: "<!-- my-hub:identity:start -->",
+    tool: "me sync",
+    stop: "不要再运行 me sync，也不要点 my-hub 里的「同步」",
   };
+  landings = [landing("codex")];
+  status.targets = [
+    {
+      target: "codex",
+      agent: "codex",
+      regions: [region("AGENTS.md", "update")],
+    },
+  ];
   status.takeover = {
     ...ACTIVE,
     alerts: [
@@ -2336,10 +2375,15 @@ test("An old tool writing again is said once per file", async () => {
   };
   await open();
   const notice = await screen.findByRole("alert", { name: "旧工具写回" });
-  expect(within(notice).getAllByRole("listitem")).toHaveLength(1);
-  expect(notice.textContent).toContain("又出现了 my-hub:identity先停掉");
-  expect(notice.textContent).toContain("已经暂停写入：codex");
+  const said = within(notice).getAllByRole("listitem");
+  expect(said.map((row) => row.textContent)).toEqual([
+    expect.stringMatching(/又出现了 my-hub:identity$/),
+    "写它的是 me sync：不要再运行 me sync，也不要点 my-hub 里的「同步」。",
+  ]);
+  expect(notice.textContent).toContain("先不自动写：Codex。别的落点照常");
   expect(notice.textContent).toContain("先停掉写它的旧工具");
+  // Nothing writes there by itself; the person still may.
+  expect(screen.getByRole("button", { name: "写入到这个 agent" })).toBeTruthy();
 });
 
 const variable = (name: string, more: object = {}) => ({

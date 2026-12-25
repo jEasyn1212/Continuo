@@ -1228,6 +1228,7 @@ impl Takeover<'_> {
             switch_id: Some(switch_id.clone()),
             keep: plan.left.iter().cloned().collect(),
             given_back: given_back.clone(),
+            left: Vec::new(),
         });
         store::save_state(lock, &state)?;
         let shown = sync_status
@@ -1443,7 +1444,7 @@ impl Takeover<'_> {
         mut kept: BTreeSet<PathBuf>,
     ) -> std::result::Result<BTreeSet<PathBuf>, Vec<PathBuf>> {
         let unknown = |_| Vec::new();
-        let report = self.writer.recover(lock).map_err(|e| super::named(&e))?;
+        let report = self.recover_write(lock).map_err(|e| super::named(&e))?;
         if let Recovery::Blocked { paths } = report.action {
             return Err(paths);
         }

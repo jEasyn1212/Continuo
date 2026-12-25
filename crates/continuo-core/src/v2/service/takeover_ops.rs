@@ -28,8 +28,9 @@ use crate::{
         secrets::grants,
         takeover::store::load_state,
         takeover::{
-            self, store::RevertIncomplete, Blocker, BlockerKind, CopyChoice, LandingReadiness,
-            LegacyController, ManualOnlyLegacy, Takeover, TakeoverLanding, Without, NOT_YET,
+            self, store::RevertIncomplete, tool_of, Blocker, BlockerKind, CopyChoice,
+            LandingReadiness, LegacyController, ManualOnlyLegacy, Takeover, TakeoverLanding,
+            Without, WritebackAlert, WritebackReport, NOT_YET,
         },
         writer::Writer,
     },
@@ -152,10 +153,13 @@ impl takeover::Hooks for ServiceHooks<'_> {
             .map(|mut r| {
                 let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
                 r.keep(&ledger, standing == Standing::GivenBack);
+                let readiness = match r.incomplete() {
+                    Some(reason) => LandingReadiness::Blocked { reason },
+                    None => LandingReadiness::Ready,
+                };
                 TakeoverLanding {
-                    unreadable: (r.unreadable.iter())
-                        .map(|(id, skill)| format!("{}；agent 里现有的那份不动", skill.words(id)))
-                        .collect(),
+                    readiness,
+                    unreadable: r.left_out(),
                     kept: r.kept,
                     ..TakeoverLanding::ready(r.instance, r.target)
                 }
@@ -661,7 +665,38 @@ pub(super) fn writeback(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>
         return Ok(None);
     }
     let report = with_takeover(env, lock, |t| t.detect_writeback(lock))?;
-    Ok(Some(serde_json::to_value(report)?))
+    Ok(Some(named(&report)?))
+}
+
+/// Where an earlier tool wrote again what the landing `target` has, as it stands now: the file,
+/// the tool and how a person stops it.
+pub(super) fn written_back(
+    ctx: &Ctx,
+    target: &str,
+) -> Result<BTreeSet<(PathBuf, &'static str, &'static str)>> {
+    let state = takeover::store::load_state(ctx.env.paths())?;
+    if state.active_batch.is_none() && state.writeback_alerts.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let report = locked(ctx, |lock| with_takeover(ctx.env, lock, |t| t.writeback()))?;
+    let its = |a: &&WritebackAlert| a.targets.iter().any(|t| t == target);
+    let named = report.alerts.iter().filter(its).map(|a| {
+        let (tool, stop) = tool_of(&a.marker);
+        (a.path.clone(), tool, stop)
+    });
+    Ok(named.collect())
+}
+
+/// The report with the tool that left each marker and how a person stops it.
+fn named(report: &WritebackReport) -> Result<Value> {
+    let mut out = serde_json::to_value(report)?;
+    let rows = out["alerts"].as_array_mut().into_iter().flatten();
+    for (row, alert) in rows.zip(&report.alerts) {
+        let (tool, stop) = tool_of(&alert.marker);
+        row["tool"] = json!(tool);
+        row["stop"] = json!(stop);
+    }
+    Ok(out)
 }
 
 /// The takeover part of `local.status`, read only: write-back as it stands now, the batch that
@@ -672,7 +707,7 @@ pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
     if state.batches.is_empty() && stopped.is_none() && !state.lost {
         return Ok(None);
     }
-    let mut out = serde_json::to_value(with_takeover(env, lock, |t| t.writeback())?)?;
+    let mut out = named(&with_takeover(env, lock, |t| t.writeback())?)?;
     out["active"] = json!(state
         .active_batch
         .as_deref()

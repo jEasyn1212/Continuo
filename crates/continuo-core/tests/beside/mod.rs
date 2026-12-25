@@ -71,6 +71,12 @@ impl House {
         assert_eq!(everything(self), before);
         let details = e.details.clone().unwrap();
         assert!(details["beside"].is_array(), "{e} {details:#}");
+        for row in details["beside"].as_array().unwrap() {
+            let item = row["items"][0].as_str().unwrap();
+            let command = format!("continuo unpin --item {item}；continuo sync");
+            let next = row["next"].as_str().unwrap();
+            assert_eq!(next.contains(&command), row["why"] == "kept", "{next}");
+        }
         apart(&details["beside"])
     }
 
@@ -78,7 +84,7 @@ impl House {
         apart(&self.ok("sync.status", json!({}))["disagreeing"])
     }
 
-    fn held(&self) -> Vec<String> {
+    pub(super) fn held(&self) -> Vec<String> {
         let held = self.ok("sync.held", json!({}));
         let rows = held["held"].as_array().unwrap().iter();
         rows.map(|h| h["item"].as_str().unwrap().to_owned())

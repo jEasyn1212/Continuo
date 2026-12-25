@@ -15,6 +15,7 @@ import {
   type Counts,
   type Waits,
   type Unreached,
+  type Version,
 } from "../common";
 
 /*
@@ -43,6 +44,9 @@ export interface Held extends HeldEntry {
   version?: string;
   /** The other items that accepting this one accepts too: `target:slot:id`. */
   with?: string[];
+  /** Only of one that cannot be read. */
+  broken?: Version | null;
+  kept?: Version | null;
 }
 export interface ApplyRecord {
   id: string;
@@ -107,6 +111,8 @@ export type RepairAction =
   | "resume_import"
   | "abandon"
   | "normalize_paths"
+  /** Old mistakes in the history of the private repository. */
+  | "skip_history"
   /** The three for an operation whose push was interrupted, and for the record of it. */
   | "give_up"
   | "publish_again"
@@ -326,7 +332,7 @@ const REASONS: Record<string, string> = {
     "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问版本。",
   version_unknown: "同步时认不出这个 agent 的版本，所以先不写它。",
   version_unsupported: "Continuo 不支持这个 agent 同步时的版本，所以先不写它。",
-  unreadable: "它的 SKILL.md 开头读不了，改好之前不会写进 agent。",
+  unreadable: "它的开头写坏了，读不了，改好之前不会写进 agent。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
   order: "几篇文字换了先后，这样排会让其中某一行开始起作用。",

@@ -8,6 +8,7 @@ import {
 } from "./held";
 import { Said } from "./plain";
 import type { Stopped } from "./stopped";
+import type { Unread } from "./unread";
 
 /** `sync.status`. Times are seconds since 1970. */
 export interface SyncStatus {
@@ -69,6 +70,7 @@ export const BY_HAND: Record<string, string> = {
   given_back: "你退回了它的接管，重新应用或重新接管以后才写",
   not_started: "还没有写进这个 agent，应用或接管以后才会自动更新",
   takeover_lost: "这台电脑的接管记录不见了，先不写任何落点",
+  written_back: "旧工具又写了它的文件，停掉旧工具、删掉它写的内容以后才写",
 };
 export type RegionStatus =
   | "clean"
@@ -116,8 +118,8 @@ export interface LocalStatus {
     given_back?: { batch_id: string; at: number };
     /** Nobody applied it or took it over on this computer yet, so nothing is written by itself. */
     not_started?: boolean;
-    /** Skills left out here because their `SKILL.md` cannot be read. */
-    unreadable?: { id: string; why: string }[];
+    /** Skills and notes whose version in the library cannot be read, so it is not written. */
+    unreadable?: Unread[];
     /** Places where the agent has something of its own, which nothing replaces unasked. */
     own?: OwnPlace[];
     /** Nothing is written because of the version of the agent; nothing else is wrong. */
@@ -168,9 +170,13 @@ export interface TakeoverStatus {
     path: string;
     targets: string[];
     marker: string;
+    /** Which one wrote it, and how to stop that. */
+    tool?: string;
+    stop?: string;
     observed_digest: string | null;
     detected_at: number;
   }[];
+  /** Landings nothing writes by itself while such a mark is in a file of theirs. */
   paused_targets: string[];
   /** The batch Continuo manages now. */
   active: {
@@ -286,6 +292,12 @@ function native(
   }
   if (local.takeover?.lost)
     return { tone: "warn", text: "接管记录不见了，先不写任何落点" };
+  const again = local.takeover?.paused_targets?.length;
+  if (again)
+    return {
+      tone: "warn",
+      text: `旧工具又写了 ${again} 个落点的文件，先不写它们`,
+    };
   // What only the person writes, given back or never applied, is not waiting for anything.
   const targets = local.targets.filter((t) => !t.given_back && !t.not_started);
   if (local.targets.length && !targets.length)

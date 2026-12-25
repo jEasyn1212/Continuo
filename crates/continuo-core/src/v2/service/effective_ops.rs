@@ -20,7 +20,7 @@ use crate::{
         adapter::{host::Stopped, onlookers::Onlooker},
         contract::{
             api::KeptPackage, digest_json, error::Code, redact::redact, Changeset, Confirmation,
-            ConfirmationBinding, Effects, Instance, Ownership, ResolvedTarget, TxLock,
+            ConfirmationBinding, Effects, EntryKind, Instance, Ownership, ResolvedTarget, TxLock,
         },
         effective::{
             exec,
@@ -60,7 +60,7 @@ struct ServiceHooks<'a> {
     unreachable: RefCell<BTreeMap<String, Vec<Unreachable>>>,
     /// Per commit already resolved, the landings its layout has that are not rendered here.
     absent: RefCell<BTreeMap<String, Absent>>,
-    /// Per commit already resolved, the skills whose library version cannot be read.
+    /// Per commit already resolved, the entries whose library version cannot be read.
     unreadable: RefCell<BTreeMap<String, sync::Unreadable>>,
     /// Per commit already resolved, the landings its layout has and the instances written here.
     listed: RefCell<BTreeMap<String, (BTreeMap<String, Instance>, Vec<(String, Instance)>)>>,
@@ -107,15 +107,15 @@ impl Hooks for ServiceHooks<'_> {
                 self.absent
                     .borrow_mut()
                     .insert(commit.to_owned(), landed.absent);
-                let skills = landed.ready.iter().flat_map(|r| {
-                    r.unreadable.iter().map(|(id, skill)| {
-                        let key = EntryKey::new(&r.target.id, Slot::Skill, id);
-                        (key, (skill.words(id), skill.sha256.clone()))
+                let unread = landed.ready.iter().flat_map(|r| {
+                    r.unreadable.iter().map(|((slot, id), one)| {
+                        let key = EntryKey::new(&r.target.id, *slot, id);
+                        (key, (one.words(id), one.sha256.clone()))
                     })
                 });
                 self.unreadable
                     .borrow_mut()
-                    .insert(commit.to_owned(), skills.collect());
+                    .insert(commit.to_owned(), unread.collect());
                 let ready = landed.ready.iter();
                 let ready = ready.map(|r| (r.target.id.clone(), r.instance.clone()));
                 self.listed
@@ -753,6 +753,42 @@ fn record_view(r: &Record, changes: Option<Vec<FileView>>) -> Value {
     })
 }
 
+/// For an entry whose version in the library cannot be read: `broken`, when that version got
+/// there and whether somebody else than Continuo wrote it; and `kept`, when the version this
+/// machine goes on with is from, `null` where it has none.
+pub(super) fn versions(staging: &Staging, ledger: &Ledger, key: &EntryKey) -> Result<Value> {
+    let id = &key.id;
+    let paths = match key.slot.kind() {
+        EntryKind::Note => vec![format!("notes/{id}.md")],
+        kind => vec![format!("{}/{id}", kind.dir()), format!("vendor/{id}")],
+    };
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let broken = match staging.head()? {
+        Some(head) => staging.last_change(&head, &paths)?,
+        None => None,
+    };
+    let landing = ledger.landings.get(&key.target);
+    let at = |slot| landing.and_then(|l| l.commit_of(slot, &key.id));
+    let commit = match key.slot {
+        Slot::Always | Slot::OnDemand => at(Slot::Always).or_else(|| at(Slot::OnDemand)),
+        slot => at(slot),
+    };
+    let kept = commit.map(|commit| -> Result<Value> {
+        let made = known(staging.last_change(commit, &paths))?.flatten();
+        // Rebuilt history may not have it any more; the version is held here all the same.
+        Ok(made.map_or_else(|| json!({ "commit": commit }), |made| json!(made)))
+    });
+    let kept = kept.transpose()?;
+    Ok(json!({ "broken": broken, "kept": kept }))
+}
+
+/// Add the fields of `more` to `row`.
+pub(super) fn merge(row: &mut Value, more: Value) {
+    if let (Some(row), Value::Object(more)) = (row.as_object_mut(), more) {
+        row.extend(more);
+    }
+}
+
 /// `None` when a version is no longer in the history of this machine.
 fn known<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
@@ -813,6 +849,9 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
                     v["version"] = json!(version(&ledger, all)?);
                     v["with"] = json!(besides(&h.key, all));
                     v["changes"] = json!(changes.next().flatten());
+                    if h.reasons.contains(&Reason::Unreadable) {
+                        merge(&mut v, versions(e.staging, &ledger, &h.key)?);
+                    }
                     Ok(v)
                 })
                 .collect::<Result<Vec<_>>>()?;

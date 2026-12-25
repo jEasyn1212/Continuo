@@ -639,11 +639,79 @@ test("A note whose head cannot be read is named, wherever it comes from", async 
   await click("立即同步");
   expect(panel()).toContain(said);
   expect(panel()).toContain("已经拦下，没有推送");
-  answers["sync.run"] = bad({ from: "remote" });
+  const commit = "e".repeat(40);
+  const rule = "note_unsealed";
+  answers["sync.run"] = bad({
+    ...{ reason: rule, findings: undefined, back: null },
+    refused: [{ path: "notes/desk.md", rule, commit, at: 1_700_000_000 }],
+  });
   await click("立即同步");
   expect(panel()).toContain(said);
-  expect(panel()).toContain("在那边改好再推，这里还是会停下");
+  expect(panel()).toContain("整份加密的笔记被换成了明文，没有合进来");
   expect(panel()).not.toContain("已经拦下，没有推送");
+  expect(panel()).not.toContain("可以退回到");
+});
+
+const SLIP = {
+  ...{ path: "sets/common.toml", kind: "set", why: "第 1 行写错了" },
+  ...{ commit: "e".repeat(40), at: 1_700_000_000, outside: true },
+};
+const GONE = {
+  ...{ path: "notes/desk", kind: "removed", why: "被直接删掉了" },
+  ...{ commit: "f".repeat(40), at: 1_700_100_000, outside: true },
+};
+const slipped = (more: object) =>
+  new No("scan_rejected", { reason: "history_slip", slips: [SLIP], ...more });
+
+test("Old mistakes are listed, and passed over after a local confirmation", async () => {
+  answers["sync.run"] = slipped({
+    ...{ now: false, slips: [SLIP, GONE] },
+    ...{ next: "sync.repair", action: "skip_history" },
+  });
+  answers["sync.repair"] = new Ask({ skipped: 2, next: "sync.run" });
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("最新的一版已经改好了");
+  expect(panel()).toContain("第 1 行写错了");
+  expect(panel()).toContain("被直接删掉了");
+  expect(panel()).toContain("没有经过 Continuo");
+  expect(made("sync.check")).toHaveLength(0);
+  expect(panel()).not.toContain("放弃这些内容");
+  await click("跳过这几处");
+  await click("去确认");
+  expect(confirmed("sync.repair")[0].params).toEqual({
+    action: "skip_history",
+  });
+  expect(panel()).toContain("记下了。再点一次「立即同步」。");
+  expect(panel()).not.toContain("跳过这几处");
+});
+
+test("As long as the newest version is wrong there is nothing to confirm", async () => {
+  answers["sync.run"] = slipped({ now: true });
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("最新的一版有写错的地方");
+  expect(panel()).toContain("退回那一次改动");
+  expect(panel()).not.toContain("跳过这几处");
+  answers["sync.run"] = slipped({ now: true, slips: [GONE] });
+  await click("立即同步");
+  expect(panel()).toContain("把那一次删除退回去");
+});
+
+test("What is never passed over says where to go back to", async () => {
+  const at = 1_700_000_000;
+  const { code, details } = new No("scan_rejected", {
+    reason: "history_refused",
+    back: { commit: "a".repeat(40), at, outside: false },
+    refused: [{ path: null, rule: "secret_value", commit: "e".repeat(40), at }],
+  });
+  answers["sync.run"] = new No(code, details, "先作废，再退回到那天");
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("私有仓的历史里有不能放过的内容");
+  expect(panel()).toContain("先作废，再退回到那天。");
+  expect(panel()).toContain("a".repeat(40));
+  expect(panel()).not.toContain("跳过这几处");
 });
 
 test("A held change shows the difference with hidden characters spelled out", async () => {
@@ -880,6 +948,56 @@ test("A skill that cannot be read says which line, and is no removal", async () 
   expect(screen.queryByRole("button", { name: "接受" })).toBeNull();
   await click("去知识库改");
   await screen.findByRole("heading", { level: 1, name: "知识库" });
+});
+
+test("A note that cannot be read says since when, who changed it and what the agent has meanwhile", async () => {
+  const detail = "笔记「habits」这一版先不写进 agent：第 2 行不合 YAML 的写法";
+  const at = (day: number) => Date.UTC(2026, 10, day, 4) / 1000;
+  const note = (id: string, more: object) => ({
+    ...HELD,
+    item: `claude-code:always:${id}`,
+    key: { target: "claude-code", slot: "always", id },
+    class: "pause",
+    reasons: [{ reason: "unreadable" }],
+    effects: [{ kind: "unknown", detail }],
+    broken: { commit: "bad0001", at: at(20), outside: true },
+    ...more,
+  });
+  answers["sync.held"] = lists({
+    held: [
+      note("habits", {
+        kept: { commit: "0ld0001", at: at(7) },
+        with: ["codex:always:habits"],
+      }),
+      note("fresh", { base: null, kept: null }),
+      note("mine", {
+        broken: { commit: "bad0002", at: at(21), outside: false },
+        kept: { commit: "0ld0002" },
+      }),
+    ],
+  });
+  await open();
+  await tab(/^等你处理/);
+  const [old, fresh, mine] = screen.getAllByRole("article");
+  expect(old.textContent).toContain(detail);
+  expect(old.textContent).toContain("agent 里现有的那份不动，也不会删");
+  expect(old.textContent).toMatch(/这一版是 2026年11月20日.* 存进知识库的/);
+  expect(old.textContent).toContain("在网页上或者直接用 Git 改的");
+  expect(old.textContent).toContain("记录里没有写是哪台电脑");
+  // Nothing can be accepted, so nothing goes with it either.
+  expect(old.textContent).not.toContain("一起接受");
+  expect(old.textContent).toMatch(/还在用 2026年11月7日.* 的旧版/);
+  // Which commit is only for who looks for it.
+  const fold = old.querySelector("details.fold")!;
+  expect(fold.hasAttribute("open")).toBe(false);
+  expect(fold.textContent).toContain("notes/habits.md");
+  expect(fold.textContent).toContain("bad0001");
+  expect(fold.textContent).toContain("0ld0001");
+  expect(fresh.textContent).toContain("agent 里先没有这一篇");
+  expect(fresh.textContent).not.toContain("现有的那份不动");
+  expect(mine.textContent).toContain("是用 Continuo 存的");
+  expect(mine.textContent).toContain("还在用原来的旧版");
+  expect(screen.queryByRole("button", { name: "接受" })).toBeNull();
 });
 
 const SCRIPT = { reason: "effect", kind: "executable_content" };

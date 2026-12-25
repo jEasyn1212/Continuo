@@ -235,32 +235,77 @@ pub(super) fn compose_landing(
 pub(super) struct Resolved {
     pub instance: Instance,
     pub target: ResolvedTarget,
-    /// Skills it should have and does not: the library's version cannot be read.
+    /// Skills and notes it should have and does not: the library's version cannot be read.
     pub unreadable: Unreadable,
     /// Those of them this machine installed before the library's got that way, and the commit of
     /// the version it has ([`Resolved::keep`]). They are in `target`.
-    pub kept: BTreeMap<String, String>,
+    pub kept: Kept,
+    /// Nothing this machine approved stands here: the whole landing is about to be written.
+    pub first: bool,
 }
 
+/// The commit of the version that stays, by entry.
+pub(super) type Kept = BTreeMap<(Slot, String), String>;
+
 impl Resolved {
-    /// Leave the version of an unreadable skill where this machine installed one. What stands in
+    /// Leave the version of an unreadable entry where this machine installed one. What stands in
     /// the agent's directory of a landing nobody applied here, or that was given back, is not
     /// that version.
     pub fn keep(&mut self, ledger: &Ledger, given_back: bool) {
         let id = &self.target.id;
-        let Some(live) = ledger.landings.get(id) else {
+        let live = ledger.landings.get(id).filter(|live| {
+            !given_back && ledger.started(id, &self.instance) && !live.moved_to(&self.instance)
+        });
+        let Some(live) = live else {
+            self.first = true;
             return;
         };
-        if given_back || !ledger.started(id, &self.instance) || live.moved_to(&self.instance) {
-            return;
-        }
-        for skill in &live.target.skills {
-            let commit = live.commit_of(Slot::Skill, &skill.id);
-            if let (true, Some(commit)) = (self.unreadable.contains_key(&skill.id), commit) {
-                self.kept.insert(skill.id.clone(), commit.to_owned());
-                self.target.skills.push(skill.clone());
+        let mut chosen = effective::items(&self.target);
+        for (key, item) in effective::items(&live.target) {
+            let commit = live.commit_of(key.0, &key.1);
+            if let (true, Some(commit)) = (self.waits(&key), commit) {
+                self.kept.insert(key.clone(), commit.to_owned());
+                chosen.insert(key, item);
             }
         }
+        if !self.kept.is_empty() {
+            let order = [self.target.clone(), live.target.clone()];
+            self.target = effective::with_items(&self.target, &order, &chosen);
+        }
+    }
+
+    /// Whether the library's version of this entry of an approved landing cannot be read. A note
+    /// may be used in another way there by now.
+    fn waits(&self, (slot, id): &(Slot, String)) -> bool {
+        let is = |slot| self.unreadable.contains_key(&(slot, id.clone()));
+        match slot {
+            Slot::Always | Slot::OnDemand => is(Slot::Always) || is(Slot::OnDemand),
+            _ => is(*slot),
+        }
+    }
+
+    /// What was left out, for the person: what is wrong, and what the agent has meanwhile.
+    pub fn left_out(&self) -> Vec<String> {
+        let said = self.unreadable.iter().map(|((slot, id), one)| {
+            let kept = |slot| self.kept.contains_key(&(slot, id.clone()));
+            let then = match slot {
+                Slot::Always | Slot::OnDemand if kept(Slot::Always) || kept(Slot::OnDemand) => {
+                    "先用这台电脑上原来的旧版"
+                }
+                Slot::Always | Slot::OnDemand => "改好以后再写",
+                _ => "agent 里现有的那份不动",
+            };
+            format!("{}；{then}", one.words(id))
+        });
+        said.collect()
+    }
+
+    /// Why this landing cannot be started: the text the agent has now would be replaced by one
+    /// that lacks a note of it.
+    pub fn incomplete(&self) -> Option<String> {
+        let mut texts = self.unreadable.iter().filter(|(k, _)| k.0 == Slot::Always);
+        let ((_, id), one) = texts.next().filter(|_| self.first)?;
+        Some(compose::lacking(&one.words(id)))
     }
 }
 
@@ -311,7 +356,8 @@ fn resolve_among(
         instance,
         target: composed.target,
         unreadable: composed.unreadable,
-        kept: BTreeMap::new(),
+        kept: Kept::new(),
+        first: false,
     })
 }
 

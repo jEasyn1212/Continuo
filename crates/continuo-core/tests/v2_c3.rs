@@ -1,6 +1,8 @@
 //! Real C2 publication, reviewed Git tree, B2 expansion, B3 host and A3 writes.
 //! All identities, remote repositories and native configurations are temporary.
 #![cfg(unix)]
+#[path = "c3/sets.rs"]
+mod sets;
 use age::secrecy::SecretString;
 use continuo_core::{
     v2::{
