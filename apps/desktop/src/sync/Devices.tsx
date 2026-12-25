@@ -518,8 +518,10 @@ function Release({
   const shared = (use.with ?? []).filter(takes);
   const readers = (use.with ?? []).filter((target) => !takes(target));
   const { status, manual_steps: steps = [] } = use;
-  // The line is only named where the value was found.
-  const stands = steps.find((step) => /第 [\d、 ]+ 行还有/.test(step));
+  // The line is only named where the value was found, or it stands as it was written.
+  const stands = steps.find((step) =>
+    /第 [\d、 ]+ 行(还有|有这个密钥)|密钥还在里面/.test(step),
+  );
   return (
     <li>
       <span>
@@ -582,9 +584,16 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const [name, setName] = useState("");
   const [target, setTarget] = useState("");
   const [open, setOpen] = useState<string | null>(null);
-  const ids = [
-    ...new Set([...list.published, ...list.local_only, ...list.drafts]),
-  ].sort();
+  const stored = new Set([
+    ...list.published,
+    ...list.local_only,
+    ...list.drafts,
+  ]);
+  // One that left the library, and may still stand in a file of an agent.
+  const over = (list.uses ?? [])
+    .filter((use) => use.status !== "pending" && !stored.has(use.id))
+    .map((use) => use.id);
+  const ids = [...new Set([...stored, ...over])].sort();
   const targets = layout?.targets ?? [];
   const named = (id: string) => secretName(id, list.uses, nameOf);
   const set = (id: string) =>
@@ -680,11 +689,13 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                 <strong>{named(id)}</strong>
                 {named(id) !== oneLine(id) && <small>编号 {oneLine(id)}</small>}
                 <small>
-                  {list.drafts.includes(id)
-                    ? "填好了，还没发布"
-                    : list.published.includes(id)
-                      ? "已加密存进私有仓"
-                      : "只在这台电脑上"}
+                  {!stored.has(id)
+                    ? "知识库里没有它，agent 的文件里可能还有"
+                    : list.drafts.includes(id)
+                      ? "填好了，还没发布"
+                      : list.published.includes(id)
+                        ? "已加密存进私有仓"
+                        : "只在这台电脑上"}
                 </small>
               </span>
               <span className="actions">
@@ -759,26 +770,28 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                       </div>
                     )}
                   </Can>
-                  <Can method="secret.forget">
-                    <div className="actions">
-                      <span className="muted">
-                        移除后所有电脑都不能再用它，网站上的旧密钥要另外作废
-                      </span>
-                      <button
-                        type="button"
-                        className="danger"
-                        disabled={change.busy}
-                        onClick={() =>
-                          void change.change(
-                            () => change.run("secret.forget", { id }),
-                            `移除了 ${named(id)}。`,
-                          )
-                        }
-                      >
-                        移除
-                      </button>
-                    </div>
-                  </Can>
+                  {stored.has(id) && (
+                    <Can method="secret.forget">
+                      <div className="actions">
+                        <span className="muted">
+                          移除后所有电脑都不能再用它，网站上的旧密钥要另外作废
+                        </span>
+                        <button
+                          type="button"
+                          className="danger"
+                          disabled={change.busy}
+                          onClick={() =>
+                            void change.change(
+                              () => change.run("secret.forget", { id }),
+                              `移除了 ${named(id)}。`,
+                            )
+                          }
+                        >
+                          移除
+                        </button>
+                      </div>
+                    </Can>
+                  )}
                 </div>
               )}
             </li>

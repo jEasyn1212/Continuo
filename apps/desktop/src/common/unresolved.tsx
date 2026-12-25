@@ -1,4 +1,4 @@
-import { describeError } from "./errors";
+import { AWAY, describeError } from "./errors";
 import { ServiceError } from "../api";
 import { oneLine } from "./visible";
 
@@ -8,7 +8,11 @@ export interface Unresolved {
   title: string | null;
   code: string;
   message: string;
-  details?: { variable?: string; status?: { missing?: string[] } } | null;
+  details?: {
+    variable?: string;
+    status?: { missing?: string[] };
+    missing_directory?: string;
+  } | null;
   /** `layout.preview_vars`: it can be written now and could not be afterwards. */
   stops?: boolean;
 }
@@ -26,9 +30,11 @@ export function UnresolvedList({ items = [] }: { items?: Unresolved[] }) {
             {u.stops ? "会停下，已有的文件先留着：" : "现在写不了："}
             {lacks
               ? `缺变量「${oneLine(lacks)}」`
-              : u.code === "not_found"
-                ? "那个位置没有这个 agent 的配置文件夹。先在那里打开一次这个 agent，或者换个位置"
-                : describeError(new ServiceError(u.code, u.message)).title}
+              : u.details?.missing_directory
+                ? `目录 ${oneLine(u.details.missing_directory)} 现在不在。${AWAY}`
+                : u.code === "not_found"
+                  ? "那个位置没有这个 agent 的配置文件夹。先在那里打开一次这个 agent，或者换个位置"
+                  : describeError(new ServiceError(u.code, u.message)).title}
           </li>
         );
       })}

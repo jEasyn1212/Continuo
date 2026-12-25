@@ -188,7 +188,7 @@ export function Takeover({
             <strong>上次退回没有做完，两边的自动写入都停着</strong>
             <p>
               {time(incomplete.recorded_at)}
-              ，退回时发现下面的文件被别的程序改过，Continuo
+              ，下面的文件没能退回去，Continuo
               没有覆盖它们。逐个决定以后，就能把剩下的退完。
             </p>
             <Paths paths={incomplete.paths} />
@@ -374,7 +374,8 @@ function TakenOverReceipt({ done }: { done: TakenOver }) {
 
 /**
  * The whole batch back to before the takeover. A file something else changed since is never
- * overwritten: the person either puts it back, or says for that one file that it stays.
+ * overwritten: the person either puts it back, or says for that one file that it stays. The same
+ * for a place that cannot be written now, which is not called changed.
  */
 function Revert({
   batch,
@@ -389,7 +390,9 @@ function Revert({
   const title = useTitle();
   const [fates, setFates] = useState<Record<string, "keep" | "restore">>({});
   // A changed choice is a new preview; the files stay listed while it loads.
-  const [seen, setSeen] = useState<{ path: string; back: boolean }[]>([]);
+  const [seen, setSeen] = useState<
+    { path: string; back: boolean; reason?: string }[]
+  >([]);
   const [copies, setCopies] = useState<Record<string, "edited" | "original">>(
     {},
   );
@@ -424,16 +427,46 @@ function Revert({
           setFates({});
         throw failed;
       });
-      setSeen(
+      const reasonOf = (
+        rows: { path: string; reason?: string }[] = [],
+        path = "",
+      ) => rows.find((row) => row.path === path)?.reason;
+      setSeen((old) =>
         preview.external_conflicts.map((path) => ({
           path,
           back: !!preview.restorable?.includes(path),
+          reason:
+            reasonOf(preview.unwritable, path) ??
+            // Once it is kept nothing is in its way any more.
+            (kept.includes(path) ? reasonOf(old, path) : undefined),
         })),
       );
       setTouched(preview.edited_copies ?? []);
       return preview;
     },
   );
+  const locked = seen.filter(({ reason }) => reason);
+  const edited = seen.filter(({ reason }) => !reason);
+  const stands = locked.map(({ path, reason = "" }) => (
+    <label key={path}>
+      <input
+        type="checkbox"
+        checked={fates[path] === "keep"}
+        onChange={(event) => {
+          const { [path]: _, ...others } = fates;
+          setFates(
+            event.target.checked ? { ...others, [path]: "keep" } : others,
+          );
+        }}
+      />
+      <span>
+        保留现状 <PathText path={path} />
+        <small>
+          <Said text={reason} />
+        </small>
+      </span>
+    </label>
+  ));
   const stopped = data?.legacy_entries_to_restore ?? [];
   const byHand = data?.legacy_entries_manual ?? [];
   // Besides the chosen files: directories that something else has put files into.
@@ -444,14 +477,14 @@ function Revert({
     [];
   return (
     <section className="plan" aria-label="整批退回预览">
-      {seen.length > 0 && (
+      {edited.length > 0 && (
         <fieldset className="machine-choices" disabled={change.busy}>
           <legend>接管以后，这些文件被别的程序改过</legend>
           <p>
             你没选以前，Continuo
             不会覆盖它们。逐个选留哪一份，也可以自己把文件改回接管后的样子再点「重新核对」。
           </p>
-          {seen.map(({ path, back }) => (
+          {edited.map(({ path, back }) => (
             <fieldset key={path} className="machine-choices">
               <legend>
                 <PathText path={path} />
@@ -486,12 +519,26 @@ function Revert({
             留现在的，以后不归 Continuo
             管，备份仍然留着；换回接管前的，现在的内容也在本机留一份备份。
           </p>
-          <div className="actions">
-            <button type="button" onClick={reload}>
-              重新核对
-            </button>
-          </div>
         </fieldset>
+      )}
+      {locked.length > 0 && (
+        <fieldset className="machine-choices" disabled={change.busy}>
+          <legend>这些位置现在写不了</legend>
+          <p>
+            照每一处写的办法处理好，再点「重新核对」。也可以逐个勾选保留现状，其余的照常退回。
+          </p>
+          {stands}
+          <p className="muted">
+            保留现状的内容还由 Continuo 记着，处理好以后可以重新接管。
+          </p>
+        </fieldset>
+      )}
+      {seen.length > 0 && (
+        <div className="actions">
+          <button type="button" disabled={change.busy} onClick={reload}>
+            重新核对
+          </button>
+        </div>
       )}
       {touched.map((one) => (
         <fieldset
@@ -590,7 +637,9 @@ function Revert({
           )}
           <Effects effects={data.effects} />
           {!data.ready ? (
-            <p className="muted">上面每一处都有了决定，才能整批退回。</p>
+            <p className="muted">
+              上面列出的都处理好或者有了决定，才能整批退回。
+            </p>
           ) : can("local.takeover_revert") === "ready" ? (
             <div className="actions">
               <button
@@ -601,43 +650,58 @@ function Revert({
                   void change.run<Reverted>(
                     "local.takeover_revert",
                     { ...params, plan: data.plan },
-                    (done) => (
-                      <>
-                        <strong>
-                          已整批退回，恢复了 {done.restored_paths.length} 个文件
-                        </strong>
-                        {done.kept_paths.length > 0 && (
-                          <>
-                            <p>保留现状、以后不归 Continuo 管：</p>
-                            <Paths paths={done.kept_paths} />
-                          </>
-                        )}
-                        {done.replaced?.map(({ path, backup }) => (
-                          <p key={path}>
-                            <PathText path={path} /> 换回了接管前的
-                            {backup && (
-                              <>
-                                ，换掉的内容在 <PathText path={backup} />
-                              </>
-                            )}
-                          </p>
-                        ))}
-                        {!!data.gives_back?.length && (
+                    (done) => {
+                      const waits = (path: string) =>
+                        locked.some((row) => row.path === path);
+                      const waiting = done.kept_paths.filter(waits);
+                      const left = done.kept_paths.filter((p) => !waits(p));
+                      return (
+                        <>
+                          <strong>
+                            已整批退回，恢复了 {done.restored_paths.length}{" "}
+                            个文件
+                          </strong>
+                          {left.length > 0 && (
+                            <>
+                              <p>保留现状、以后不归 Continuo 管：</p>
+                              <Paths paths={left} />
+                            </>
+                          )}
+                          {waiting.length > 0 && (
+                            <>
+                              <p>
+                                当时写不了、保留现状的，处理好以后可以重新接管：
+                              </p>
+                              <Paths paths={waiting} />
+                            </>
+                          )}
+                          {done.replaced?.map(({ path, backup }) => (
+                            <p key={path}>
+                              <PathText path={path} /> 换回了接管前的
+                              {backup && (
+                                <>
+                                  ，换掉的内容在 <PathText path={backup} />
+                                </>
+                              )}
+                            </p>
+                          ))}
+                          {!!data.gives_back?.length && (
+                            <p>
+                              {data.gives_back.map(title).join("、")}{" "}
+                              先不自动写。要恢复，重新应用或者重新接管。
+                            </p>
+                          )}
+                          {done.apply?.error && (
+                            <p>
+                              知识库在这台电脑上还没跟到最新，下次同步会再试。
+                            </p>
+                          )}
                           <p>
-                            {data.gives_back.map(title).join("、")}{" "}
-                            先不自动写。要恢复，重新应用或者重新接管。
+                            备份还在 <PathText path={done.backup_preserved} />
                           </p>
-                        )}
-                        {done.apply?.error && (
-                          <p>
-                            知识库在这台电脑上还没跟到最新，下次同步会再试。
-                          </p>
-                        )}
-                        <p>
-                          备份还在 <PathText path={done.backup_preserved} />
-                        </p>
-                      </>
-                    ),
+                        </>
+                      );
+                    },
                   )
                 }
               >

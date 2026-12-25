@@ -3,8 +3,9 @@ import { OPERATIONS, shellQuote } from "../operations";
 import type { Part } from "./shell";
 import { useTitle } from "./agents";
 import { plainText } from "./plain";
-import { place } from "./visible";
+import type { Unreached } from "./held";
 import { waitsForAgent } from "./stopped";
+import { oneLine, place } from "./visible";
 
 export interface ErrorText {
   /** What happened, in one plain sentence. */
@@ -138,6 +139,9 @@ const OWNER: Record<string, [title: string, next: string]> = {
 const minutes = (seconds: number) =>
   seconds < 60 ? `${seconds} 秒` : `${Math.ceil(seconds / 60)} 分钟`;
 
+/** Nobody can tell which of the two it is. */
+export const AWAY =
+  "移走了的，放回来就行；还没装过的，先装好这个 agent 并运行一次。";
 /** Why a round stopped before anything was sent: the private repository was not reached or not
  * trusted, or this computer's own copy cannot be read. */
 const REMOTE: Record<string, [title: string, next: string]> = {
@@ -609,28 +613,43 @@ export function describeError(
       next: "到同步页的「设备与密钥」里，按连接一条一条放行或收回。",
       detail: detailOf(code, message, details),
     };
+  if (code === "not_found" && typeof details.missing_directory === "string")
+    return {
+      title: `目录 ${oneLine(details.missing_directory)} 现在不在`,
+      next: AWAY,
+      detail: detailOf(code, message, details),
+    };
   if (code === "not_found" && method === "secret.revoke")
     return {
       title: "没有可收回的，没有做任何改动",
       next: "这条连接现在没有放行，文件里也没有它的密钥。",
     };
   // One place on this machine: which one and what helps is a sentence, not a code.
-  const place =
+  const spot =
     typeof details.path === "string" &&
     /[\u4e00-\u9fff]/.test(String(details.reason))
       ? `${details.path}：${plainText(String(details.reason))}。`
       : "";
-  if (place && code === "blocked")
+  if (spot && code === "blocked")
     return {
       title: `${details.target ? title(String(details.target)) : "这个落点"} 现在停着，没有写`,
-      next: place,
+      next: spot,
+      detail: detailOf(code, message, details),
+    };
+  // Of a whole batch: each place, and what helps there.
+  const unwritable = details.unwritable as
+    { path: string; reason: string }[] | undefined;
+  if (code === "blocked" && Array.isArray(unwritable) && unwritable.length)
+    return {
+      title: "有位置现在写不了，没有做任何改动",
+      next: `${unwritable.map((u) => `${u.path}：${plainText(u.reason)}`).join("；")}。处理好再重新预览，或者对它选「保留现状」，其余的照常退回。`,
       detail: detailOf(code, message, details),
     };
   // The write itself went wrong; the files are fine again.
   if (details.rolled_back === true)
     return {
       title: "写到一半没有成功，已经全部退回原样",
-      next: place || (ERRORS[code]?.[1] ?? RELOAD),
+      next: spot || (ERRORS[code]?.[1] ?? RELOAD),
       detail: detailOf(code, message, details),
     };
   if (details.finished === true)
@@ -652,13 +671,39 @@ export function describeError(
         .join("；")}。先处理这些，再试一次。`,
       detail: detailOf(code, message, details),
     };
-  // What waits, or was turned down, keeps the library folder of this machine where it is.
-  if (code === "blocked" && details.checkout && details.commit)
+  // What waits, or was turned down, keeps the library folder of this machine where it is; so does
+  // a place that cannot be seen or an old link, and about those there is nothing to decide.
+  if (code === "blocked" && details.checkout && details.commit) {
+    const rows = <T,>(value: unknown) =>
+      (Array.isArray(value) ? value : []) as T[];
+    const end = (text: string) => plainText(text).replace(/。$/, "");
+    const ways = [
+      ...rows<Unreached>(details.unreachable).map(
+        (l) => `${title(l.target)} 的 ${l.path}：${end(l.reason)}`,
+      ),
+      ...rows<{ path: string; reason: string; next: string }>(
+        details.links,
+      ).map(
+        (l) =>
+          `以前装的链接 ${place(l.path)}：${end(l.reason)}。${end(l.next)}`,
+      ),
+    ];
+    const decide = !ways.length || said.includes("sync.decide");
     return {
-      title: "这一步要用知识库里最新的代码，没有做任何改动",
-      next: "到同步页的「等你处理」里，先决定还在等的改动；选过不要的代码，要点「重新决定」再接受。然后再试一次。",
+      title: ways.length
+        ? "知识库的新版本还没有在这台电脑上生效，所以这一步先不能做，没有做任何改动"
+        : "这一步要用知识库里最新的代码，没有做任何改动",
+      next: [
+        ways.length > 0 &&
+          `${ways.join("；")}。处理好以后再同步一次${decide ? "。" : "就行，不用你决定什么。"}`,
+        decide &&
+          `${ways.length ? "另外，" : ""}到同步页的「等你处理」里，先决定还在等的改动；选过不要的代码，要点「重新决定」再接受。然后再试一次。`,
+      ]
+        .filter(Boolean)
+        .join(""),
       detail: detailOf(code, message, details),
     };
+  }
   // The library went on and its folder here did not: a sync or an import stopped in between. The
   // service names the place where it can.
   if (code === "blocked" && details.reason === "behind" && details.cause)

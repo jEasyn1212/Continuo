@@ -184,6 +184,19 @@ test("Landings that want something else at one place are named with what they wa
   expect(text({ conflicts: other }).title).toBe(ERRORS.blocked[0]);
 });
 
+test("Places that cannot be written are named with what helps", () => {
+  const { title, next } = describeError(
+    new ServiceError("blocked", "还不能退回", {
+      unwritable: [
+        { path: "~/a", reason: "这个文件上了锁" },
+        { path: "~/b", reason: "这个目录现在不在" },
+      ],
+    }),
+  );
+  expect(title).toBe("有位置现在写不了，没有做任何改动");
+  expect(next).toContain("~/a：这个文件上了锁；~/b：这个目录现在不在。");
+});
+
 test("A write that other landings came to use says whose writes go back first", () => {
   const { title, next } = describeError(
     new ServiceError("blocked", "other targets need what this receipt wrote", {
@@ -239,6 +252,48 @@ test("A step that needs the latest code leads to what keeps the old one", () => 
   );
   expect(title).toContain("要用知识库里最新的代码，没有做任何改动");
   expect(next).toContain("重新决定");
+});
+
+test("A place that keeps the library back is named, and nothing is asked to be decided", () => {
+  const place = {
+    target: "codex",
+    agent: "codex",
+    path: "~/.agents/skills",
+    reason: "现在不在，放回来就一起继续",
+  };
+  const said = (next: string, more: object) =>
+    describeError(
+      new ServiceError("blocked", "raw", {
+        ...{ commit: "b", checkout: "a", items: ["codex:skill:fold"], next },
+        ...more,
+      }),
+    );
+  const only = said("这些位置处理好，再同步一次就继续", {
+    unreachable: [place],
+  });
+  expect(only.title).toContain("没有做任何改动");
+  const away = "codex 的 ~/.agents/skills：现在不在，放回来就一起继续";
+  expect(only.next).toBe(`${away}。处理好以后再同步一次就行，不用你决定什么。`);
+  // Several things may be in the way at once, and each is told.
+  const links = [
+    { path: "/Users/me/bin/a", reason: "它指着知识库", next: "删掉它。" },
+  ];
+  const all = said("逐条接受或拒绝（sync.decide）", {
+    unreachable: [place],
+    links,
+  }).next;
+  expect(all).toContain(
+    `${away}；以前装的链接 ~/bin/a：它指着知识库。删掉它。处理好以后再同步一次。`,
+  );
+  expect(all).toContain("另外，到同步页的「等你处理」里，先决定还在等的改动");
+});
+
+test("A directory that is not there is not something deleted from the library", () => {
+  const { title, next } = describeError(
+    new ServiceError("not_found", "raw", { missing_directory: "~/paper/hm" }),
+  );
+  expect(title).toBe("目录 ~/paper/hm 现在不在");
+  expect(next).toContain("放回来就行");
 });
 
 test("Why a landing is not written has its own words, and what to do", () => {

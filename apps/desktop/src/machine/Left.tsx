@@ -10,6 +10,7 @@ import {
   Panel,
   PathText,
   patient,
+  Said,
   ServiceError,
   useConnection,
   useLoad,
@@ -313,8 +314,11 @@ function Place({
   const listed = (row.error ? unseen.some(settles) : unseen.length > 0)
     ? tops(unseen)
     : [];
+  // Always said: a secret stays in a file, and what is offered here does not name it.
+  const released = row.manual_steps.filter((s) => s.includes("secret.revoke"));
   const steps = row.manual_steps.filter(
     (step) =>
+      !released.includes(step) &&
       !step.includes("local.apply") &&
       !shown.some((path) => step.includes(path)) &&
       !listed.some((r) => about(r)(step)),
@@ -387,6 +391,22 @@ function Place({
           />
         ))}
       <KeptPackages items={kept} />
+      {released.length > 0 && (
+        <div className="notice">
+          <strong>文件里可能还有放行过的密钥</strong>
+          <ul className="bullets">
+            {released.map((step) => (
+              <li key={step}>
+                <Said text={step} />
+              </li>
+            ))}
+          </ul>
+          <p>收回要到同步页的「设备与密钥」里点「收回」。</p>
+          <button type="button" onClick={() => openPage("sync")}>
+            去同步页
+          </button>
+        </div>
+      )}
       <Listed title="还要你自己做" items={steps} />
       {row.state === "left" && kept.length + steps.length > 0 && (
         <p className="muted">

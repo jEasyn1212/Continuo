@@ -1,10 +1,13 @@
 import { useState, type FormEvent } from "react";
 import {
+  Damaged,
   type Beside,
   besideStep,
   besideText,
+  byWaiting,
   call,
   countsOf,
+  cutShort,
   describeError,
   ErrorNotice,
   mergedText,
@@ -16,6 +19,7 @@ import {
   PathText,
   Said,
   patient,
+  rightNow,
   SaveStates,
   StillOld,
   saveStates,
@@ -26,6 +30,7 @@ import {
   visible,
   type LastCheck,
   type LocalStatus,
+  LinksInTheWay,
   UnreachedLandings,
 } from "../common";
 import { Can, Outcome, useChange, type Change } from "./change";
@@ -127,6 +132,7 @@ export function Overview({
       />
       <StillOld changes={status.declined} />
       <UnreachedLandings items={status.last_error?.landings} held={waits} />
+      <LinksInTheWay status={local} />
       {whole && <WholeRound error={whole} />}
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
@@ -316,7 +322,21 @@ function Todos({
   const counts = waitingCounts(status, held);
   const { times = 0, decide = 0, version = 0 } = counts ?? {};
   const { can } = useConnection();
+  const { openPage } = useShell();
   const rows: [text: string, action: string, go?: () => void][] = [];
+  // Every other write waits for it.
+  if (status.interrupted) {
+    const { method, changed } = status.interrupted;
+    rows.push([
+      `${cutShort(method)}，${
+        changed
+          ? `有 ${changed} 个文件后来又被改过，要你看过再决定`
+          : "下次同步会先把它收好，也可以现在就处理"
+      }`,
+      "去本机应用",
+      () => openPage("machine"),
+    ]);
+  }
   if (status.conflicts.length)
     rows.push([
       `${status.conflicts.length} 项两边都改了，选完才能继续同步`,
@@ -343,10 +363,17 @@ function Todos({
       "去看看",
       () => openTab("waiting"),
     ]);
+  const right =
+    !!held &&
+    byWaiting(held.held, held.code_changes).version.every((h) =>
+      rightNow((h.tied ?? h).item, held.stopped),
+    );
   if (version)
     rows.push([
-      `${version} 项改动因为 agent 的版本先不写，不用你确认`,
-      "看怎么处理",
+      right
+        ? `${version} 项改动还没写：agent 的版本已经可以用了，再同步一次就会接着写或者来问你`
+        : `${version} 项改动因为 agent 的版本先不写，不用你确认`,
+      right ? "去看看" : "看怎么处理",
       () => openTab("waiting"),
     ]);
   if (devices?.review)
@@ -380,9 +407,17 @@ function Todos({
     ]);
   }
   const apart = status.disagreeing ?? [];
-  if (!rows.length && !status.external_changes && !apart.length) return null;
+  const { damaged } = status;
+  if (!damaged && !rows.length && !status.external_changes && !apart.length)
+    return null;
   return (
     <Panel title="等你处理">
+      {/* As a write that stopped halfway: every other write waits for it. */}
+      {damaged && (
+        <div role="group" aria-label="读不了的记录">
+          <Damaged damaged={damaged} />
+        </div>
+      )}
       {rows.map(([text, action, go]) => (
         <Todo key={text} text={text} action={action} onClick={go} />
       ))}

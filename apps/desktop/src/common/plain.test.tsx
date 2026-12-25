@@ -17,6 +17,8 @@ const CORE = [
   "/Users/me/x 现在是一个链接，记录先留着；确定不要了，就对落点 codex 的 /Users/me/x 选「不再管理这一处」（命令行是 local.reclaim，path 写这个路径，action 写 unmanage），文件和链接都不动",
   "处理好以后，对落点 codex 再写入一次（命令行是 local.apply），能移除的会列出来等你确认",
   "/Users/me/.codex/config.toml 里有放行过的密钥（连接「a」），但它的权限是 0644，别的账户也能读；这个文件这次不写。先把权限改成 0600（终端里 chmod 600 /Users/me/.codex/config.toml），再看这些连接要不要重新放行",
+  "`items` 里有 3 个连接跑的是知识库文件夹里的同一份代码，新代码在等你决定：在同步页一起接受，或者一起不要（sync.held 的 `code_changes`、sync.decide），接受以后知识库才会跟上；`links` 里的链接还指着知识库文件夹，照每一条写的办法处理好，再同步一次（sync.run）",
+  "你不要或者撤回过知识库文件夹里的新代码，`items` 里有 3 个连接跑的是那同一份：在同步页的「记录」里把它们一起恢复跟随（sync.held 的 `declined`、sync.unpin），就会再来问你；别的内容照常能看、能应用（local.status、local.plan、local.reclaim）",
   "MCP 连接「fold」要用密钥 [import-82c575ae11223344]，放行以后才写进去",
 ];
 
@@ -25,7 +27,7 @@ test("no operation, parameter or flag of the command line is said on a page", ()
     const text = plainText(said);
     expect(text).toMatch(/[\u4e00-\u9fff]/);
     expect(text).not.toMatch(
-      /(?:local|sync|secret)\.[a-z_]+|命令行|--\w+|chmod|unmanage|import-|\/Users\//,
+      /(?:local|sync|secret)\.[a-z_]+|`|命令行|--\w+|chmod|unmanage|import-|\/Users\//,
     );
   }
   expect(plainText(CORE.at(-1)!)).toBe(
@@ -118,4 +120,14 @@ test("the path of an effect starts its own line", () => {
   expect(
     screen.getByText("~/.codex/config.toml").closest("small"),
   ).not.toBeNull();
+});
+
+test("A secret left in a file is told without the commands of a terminal", () => {
+  expect(
+    plainText(
+      "连接「press」写在 ~/.codex/config.toml，已经没有落点用它，但还留在文件里，第 7 行还有放行过的密钥。可以直接收回放行（命令行是 secret.revoke，target 填 codex，entry 填 press），只去掉密钥，别的内容都留着；想连这一条一起拿掉，就对落点 codex 再写入一次（命令行是 local.apply）；也可以打开这个文件，删掉这几行里的密钥",
+    ),
+  ).toBe(
+    "连接「press」写在 ~/.codex/config.toml，已经没有落点用它，但还留在文件里，第 7 行还有放行过的密钥。可以直接收回放行，只去掉密钥，别的内容都留着；想连这一条一起拿掉，就在「本机应用」页移除它；也可以打开这个文件，删掉这几行里的密钥",
+  );
 });

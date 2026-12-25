@@ -98,7 +98,7 @@ function Row({ item }: { item: Existing }) {
             <li key={index}>
               <small>
                 来自 {agentName(s.agent)}
-                {s.profile && ` · ${s.profile}`}
+                {s.profile && ` · ${s.profile}`}{" "}
                 <PathText path={s.source.path} />
               </small>
             </li>

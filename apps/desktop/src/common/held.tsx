@@ -1,10 +1,12 @@
 import type { ReactNode } from "react";
 import { PathText } from "./PathText";
-import { useNames, useTitle } from "./agents";
+import { agentName, useAgentOf, useAgents, useNames, useTitle } from "./agents";
 import { changesOf, type CodeChange, type Declined } from "./decisions";
+import { Said } from "./plain";
 import { useShell } from "./shell";
-import type { Sorted } from "./stopped";
-import { visible } from "./visible";
+import { rightNow, SyncAgain, type Sorted } from "./stopped";
+import type { LocalStatus } from "./saveStates";
+import { oneLine, visible } from "./visible";
 
 /** What both pages that name waiting entries read of `sync.held`. */
 export interface HeldEntry {
@@ -87,7 +89,14 @@ export interface Unreached {
   agent: string;
   path: string;
   reason: string;
+  /** The library of this machine waits for this place as well. */
+  library?: boolean;
 }
+/** What else there is to say of a round that left such places out. */
+export const besides = (items: Unreached[]) =>
+  items.some((i) => i.library)
+    ? "知识库也先停在这台电脑确认过的版本"
+    : "别的都正常";
 /** Landings that stand still only because they share the place of another one. */
 type Standing = Pick<HeldEntry, "item" | "unreachable">;
 export const sharersOf = (entries: Standing[] = []): Unreached[] =>
@@ -122,7 +131,7 @@ export function UnreachedLandings({
   return (
     <div className="notice warn">
       <strong>
-        {held ? `${all.size} 个` : "有"}落点这次没有更新，别的都正常
+        {held ? `${all.size} 个` : "有"}落点这次没有更新，{besides(items)}
       </strong>
       <ul className="bullets">
         {items.map(({ target, path, reason }) => (
@@ -142,34 +151,151 @@ export function UnreachedLandings({
   );
 }
 
+/** A link into the library that Continuo can neither move nor point at a copy. */
+export interface LinkInTheWay {
+  path: string;
+  reason: string;
+  next: string;
+}
+/**
+ * The library's folder stays at the version this machine agreed to: what lets it go on. Links are
+ * told one by one below ([`LinksInTheWay`]).
+ */
+export function StaysBack({
+  back,
+  children,
+}: {
+  back?: LocalStatus["held_back"];
+  children?: ReactNode;
+}) {
+  if (!back?.next || (back.links?.length && !back.items.length)) return null;
+  return (
+    <section className="notice" aria-label="知识库文件夹停在旧的一版">
+      <strong>知识库文件夹还停在这台电脑同意过的那一版</strong>
+      <p>
+        <Said text={back.next} />。
+      </p>
+      {children}
+    </section>
+  );
+}
+
+/** Nothing waits for a decision because of these, so nothing else says why there is no update. */
+export function LinksInTheWay({
+  status,
+  action,
+}: {
+  status?: Pick<LocalStatus, "held_back" | "left"> & {
+    targets: Pick<
+      LocalStatus["targets"][number],
+      "target" | "agent" | "regions"
+    >[];
+  };
+  /** Where the page has no button of its own to sync with. */
+  action?: ReactNode;
+}) {
+  const { layout } = useAgents();
+  const title = useTitle();
+  const links = status?.held_back?.links;
+  if (!links?.length) return null;
+  const { left = [], targets } = status!;
+  const ownerOf = (path: string) => {
+    const row =
+      [...left, ...targets].find((r) =>
+        r.regions.some(({ region }) => region.path === path),
+      ) ?? left.find((r) => path.startsWith(`${r.home}/`));
+    if (!row) return "";
+    const { target, agent } = row;
+    // The layout no longer names one that left it.
+    return layout?.targets.some((t) => t.id === target) || target === agent
+      ? title(target)
+      : `${agentName(agent)}（${oneLine(target)}）`;
+  };
+  return (
+    <section className="notice warn" aria-label="挡着更新的链接">
+      <strong>知识库的更新还没有在这台电脑上生效</strong>
+      <p>要先处理{links.length > 1 && `这 ${links.length} 处`}：</p>
+      <ul className="bullets">
+        {links.map(({ path, reason, next }) => {
+          const owner = ownerOf(path);
+          return (
+            <li key={path}>
+              {owner && `${owner} 的 `}
+              <PathText path={path} />
+              <br />
+              为什么停着：这里直接读知识库文件夹里的内容，一更新就会跟着变。本来可以先替它留一份现在的内容，但{" "}
+              <Said text={reason} />。
+              <br />
+              怎么处理：
+              <Said text={next} />。
+            </li>
+          );
+        })}
+      </ul>
+      <p>处理好以后，再同步一次就会更新。</p>
+      {action}
+    </section>
+  );
+}
+
 /**
  * What holds up entries that are not decided now, each place or agent once.
  */
-export function StandsStill({ rows }: { rows: Sorted<HeldEntry>[] }) {
+export function StandsStill({
+  rows,
+  stopped,
+}: {
+  rows: Sorted<HeldEntry>[];
+  /** As `sync.held` has it: landings whose agent is not right now. */
+  stopped?: { target: string }[];
+}) {
   const title = useTitle();
-  const lines = new Map<string, ReactNode>();
+  const agentOf = useAgentOf();
+  const lines = new Map<string, { names: Set<string>; why: ReactNode }>();
   for (const { item, unreachable } of rows.map((r) => r.tied ?? r)) {
-    const target = unreachable?.target ?? item.split(":")[0];
-    lines.set(
-      `${target} ${unreachable?.path}`,
-      <>
-        {title(target)}：
-        {unreachable ? (
-          <>
-            <PathText path={unreachable.path} /> {visible(unreachable.reason)}。
-          </>
-        ) : (
-          "agent 的版本现在不能用，所以先不写它。"
-        )}
-      </>,
+    const right = !unreachable && rightNow(item, stopped);
+    const key = unreachable
+      ? `${unreachable.path} ${unreachable.reason}`
+      : String(right);
+    const line = lines.get(key) ?? {
+      names: new Set(),
+      why: unreachable ? (
+        <>
+          ：
+          <PathText path={unreachable.path} /> {visible(unreachable.reason)}。
+        </>
+      ) : right ? (
+        " 的版本已经可以用了，还差再同步一次。"
+      ) : (
+        " 的版本现在不能用，所以先不写它。"
+      ),
+    };
+    // A place is of a landing, a version of the whole agent.
+    line.names.add(
+      unreachable ? title(unreachable.target) : agentOf(item.split(":")[0]),
     );
+    lines.set(key, line);
   }
   return (
     <ul className="bullets">
-      {[...lines].map(([key, line]) => (
-        <li key={key}>{line}</li>
+      {[...lines].map(([key, { names, why }]) => (
+        <li key={key}>
+          {[...names].join("、")}
+          {why}
+        </li>
       ))}
     </ul>
+  );
+}
+/** The agents are right again, and nothing goes on before the next round. */
+export function RightAgain({ targets }: { targets: string[] }) {
+  const agents = new Set(targets.map(useAgentOf()));
+  return (
+    <div className="notice">
+      <strong>{[...agents].join("、")} 的版本已经可以用了，还没再同步</strong>
+      <p>再同步一次，能自动写入的就会接着写，带命令或引用这类的会先问你。</p>
+      <SyncAgain />
+    </div>
   );
 }
 export const SAME_COPY =
@@ -216,7 +342,14 @@ export const declinedText = ({ by }: Pick<Declined, "by">) =>
     ? "这处代码你撤回了，还在用旧的"
     : "这处代码你选了不要，还在用旧的";
 /** Stays for as long as the old code is in use. Nobody has to do anything about it. */
-export function StillOld({ changes }: { changes?: DeclinedHere[] }) {
+export function StillOld({
+  changes,
+  together,
+}: {
+  changes?: DeclinedHere[];
+  /** Where the other entries follow again one by one: why these do not. */
+  together?: boolean;
+}) {
   const { openPage } = useShell();
   const nameOf = useNames();
   return changes?.map((change) => {
@@ -229,6 +362,9 @@ export function StillOld({ changes }: { changes?: DeclinedHere[] }) {
       <div key={item} className="notice" role="note">
         <p>
           {declinedText(change)}：{names.join("、")}。
+          {together &&
+            change.items.length > 1 &&
+            "这几项不能单独恢复，要一起重新决定。"}
         </p>
         <button type="button" onClick={() => openPage("sync", "waiting", item)}>
           重新决定

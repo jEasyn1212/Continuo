@@ -1,11 +1,12 @@
 .machine-landings {
   display: grid;
-  grid-template-columns: 290px minmax(0, 1fr);
+  grid-template-columns: 330px minmax(0, 1fr);
   gap: 18px;
   align-items: start;
 }
 .machine-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   margin: 0 -8px;
 }
@@ -14,9 +15,21 @@
   min-height: 44px;
   padding: 6px 8px;
 }
+/* The label is never broken; a long name is cut, and is whole on the button and beside it. */
 .machine-list .tag {
-  flex-shrink: 1;
-  text-align: left;
+  white-space: nowrap;
+}
+.machine-list .agent-label,
+.machine-list .agent-label > span {
+  min-width: 0;
+}
+.machine-list .agent-label > :first-child {
+  flex-shrink: 0;
+}
+.machine-list .agent-label strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .machine-landings small,
 .machine-choices small {

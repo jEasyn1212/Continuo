@@ -85,9 +85,15 @@ export function countsOf(
   };
 }
 
+/**
+ * Whether the version of the agent an entry waited for is right by now, and only a round is
+ * missing. `stopped`: the landings whose agent is still not right, as `sync.held` lists them.
+ */
+export const rightNow = (item: string, stopped?: { target: string }[]) =>
+  !!stopped && !stopped.some(({ target }) => target === item.split(":")[0]);
 /** What becomes of an entry that waits for its agent: the same words on every page. */
-export const agentText = (entry: Pick<Waits, "reasons">) =>
-  `先停着，现在不用你决定。版本对了再同步一次，${asksAfterwards(entry) ? "之后会先问你" : "就会自动写入"}。`;
+export const agentText = (entry: Pick<Waits, "reasons">, right = false) =>
+  `先停着，现在不用你决定。${right ? "版本已经可以用了，" : "版本对了"}再同步一次，${asksAfterwards(entry) ? "之后会先问你" : "就会自动写入"}。`;
 export function SyncAgain() {
   const { openPage } = useShell();
   return (
