@@ -10,6 +10,7 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
+    later::{self, Back},
     leaving, onlookers,
     repo_ops::{downcast, text},
     state::{active, trusted_staging, RepoState},
@@ -673,7 +674,7 @@ fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
-fn entry_key(item: &str) -> Result<EntryKey> {
+pub(super) fn entry_key(item: &str) -> Result<EntryKey> {
     let mut parts = item.splitn(3, ':');
     let (Some(target), Some(slot), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(Code::InvalidParams.err("item must be target:slot:id as sync.held lists it"));
@@ -1028,12 +1029,29 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                             false => format!("{}先不决定，继续用现在的版本", key.words()),
                         });
                     }
-                    if keys.iter().any(|k| ledger.held(k).is_some_and(|h| h.loads)) {
+                    let loads = |k: &&EntryKey| ledger.held(k).is_some_and(|h| h.loads);
+                    let loads: BTreeSet<&EntryKey> = keys.iter().filter(loads).collect();
+                    if !loads.is_empty() {
                         let at = e.staging.worktree_head(e.worktree)?.unwrap_or_default();
-                        summary.push(format!(
-                            "知识库目录不动，从那里加载代码的连接继续跑现在的代码（版本 {}）",
-                            at.chars().take(12).collect::<String>()
-                        ));
+                        let at: String = at.chars().take(12).collect();
+                        let away =
+                            e.away(&ledger, &e.writer.ownership()?, loads.iter().copied())?;
+                        // Nothing runs what is in a file that is not there.
+                        let known = |k: &&EntryKey| away.iter().any(|a| a.keys.contains(*k));
+                        summary.push(match loads.iter().all(known) {
+                            true => format!("知识库目录不动，还是现在的代码（版本 {at}）"),
+                            false => format!(
+                                "知识库目录不动，从那里加载代码的连接继续跑现在的代码（版本 {at}）"
+                            ),
+                        });
+                        summary.extend(away.iter().map(|a| {
+                            format!(
+                                "{} 的连接 {} 现在没在跑：它的文件现在不在（{}）。放回来以后，跑的也是这一版",
+                                a.agent,
+                                a.ids(),
+                                a.file
+                            )
+                        }));
                     }
                     Ok(Prepared {
                         binding,
@@ -1161,7 +1179,7 @@ fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
                 "next": "local.takeover_revert_preview for this batch, then local.takeover_revert",
             })));
     }
-    locked(ctx, |lock| {
+    let prepared = locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let p = if repository {
                 e.prepare_revert(record)?
@@ -1176,7 +1194,8 @@ fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
                 state: Box::new(Undo(p)),
             })
         })
-    })
+    });
+    prepared.map_err(|e| later::named(ctx, Back::Record(record), e))
 }
 
 /// What undoing one apply record on this machine would do.

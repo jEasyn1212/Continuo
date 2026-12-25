@@ -333,6 +333,16 @@ impl Confidential {
         self.covers(&format!("{}/{id}", kind.dir()))
     }
 
+    /// The history could not be read: that every entry counts as encrypted is a precaution.
+    pub fn unknown(&self) -> bool {
+        self.unknown
+    }
+
+    /// [`Self::holds`] for the entry a plain library file belongs to.
+    pub fn covers_file(&self, path: &str) -> bool {
+        sealed_at(path).is_some_and(|(sealed, _)| self.covers(entry(&sealed)))
+    }
+
     /// [`Self::holds`] for an entry by its logical name (`notes/<id>`, `skills/<id>`).
     pub fn covers(&self, entry: &str) -> bool {
         self.unknown || self.entries.contains(entry)

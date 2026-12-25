@@ -14,6 +14,7 @@ const LANDINGS: [(&str, &str, &str); 4] = [
 ];
 const LINK: &str = "它是一个链接";
 const FILE: &str = "这里应该是一个目录，现在是一个文件";
+const AWAY: &str = "这个目录现在不在";
 const CLOSED: &str = "没有权限读这个目录";
 const READ_ONLY: &str = "这个目录现在不能写";
 const TWICE: &str = "这个文件在别处还有一个硬链接";
@@ -297,6 +298,67 @@ fn a_directory_nobody_may_read_stops_only_its_own_landing() {
     }
 }
 
+/// A disk that is away, or a directory somebody moved: nothing of it was taken out by hand.
+#[test]
+fn a_directory_that_is_not_there_stops_only_its_own_landing() {
+    let lab = furnished();
+    for (stopped, at) in [
+        ("hermes", "~/.hermes"),
+        ("hermes", "~/.hermes/skills"),
+        ("codex", "~/.agents/skills"),
+        ("codex", "~/.agents"),
+        ("codex", "~/.codex"),
+    ] {
+        let here = lab.home.join(at.trim_start_matches("~/"));
+        let away = lab.home.join("away");
+        Case {
+            stopped: &[stopped],
+            place: [at, AWAY],
+            seen: &[stopped],
+            bend: &|| fs::rename(&here, &away).unwrap(),
+            mend: &|| {
+                assert!(!here.exists(), "nobody made another one there");
+                fs::rename(&away, &here).unwrap();
+            },
+        }
+        .stops_only_them(&lab);
+    }
+}
+
+/// What comes back is judged like anything else then: another text was written by hand, and what
+/// is missing was taken out by hand.
+#[test]
+fn what_comes_back_different_was_changed_by_hand() {
+    let lab = furnished();
+    let here = lab.home.join(".hermes/skills");
+    let away = lab.home.join("away");
+    fs::rename(&here, &away).unwrap();
+    let text = "News while it is away";
+    news(&lab, text);
+    waits_alone(&lab, &["hermes"], ["~/.hermes/skills", AWAY]);
+
+    let skill = away.join("fold/SKILL.md");
+    let mine = fs::read_to_string(&skill).unwrap() + "Mine.\n";
+    fs::write(&skill, &mine).unwrap();
+    fs::remove_dir_all(away.join("desk")).unwrap();
+    fs::rename(&away, &here).unwrap();
+    round(&lab);
+    let held = lab.ok("sync.held", json!({}))["held"].clone();
+    for item in ["hermes:skill:fold", "hermes:on_demand:desk"] {
+        let mut all = held.as_array().unwrap().iter();
+        let row = all.find(|h| h["item"] == item).expect(item);
+        assert!(row["unreachable"].is_null(), "{row}");
+        assert!(row["reasons"].to_string().contains("hand_edit"), "{row}");
+    }
+    assert!(says(&lab, ".hermes/SOUL.md", text));
+    assert_eq!(
+        fs::read_to_string(here.join("fold/SKILL.md")).unwrap(),
+        mine
+    );
+    assert!(!here.join("desk").exists());
+    assert_eq!(last_error(&lab), json!(null));
+}
+
 /// It is still read, so it only shows when something is to be written there.
 #[test]
 fn a_directory_nobody_may_write_stops_only_its_own_landing() {
@@ -496,6 +558,78 @@ fn a_landing_leaves_a_closed_directory() {
             assert_eq!(lab.ok("local.status", json!({}))["left"], json!([]));
             lab.sentinel_intact();
         }
+    }
+}
+
+/// A landing leaves the layout while what it wrote in is not there: that is the way out for who
+/// does not have it any more. What was in it stays on record, and goes when it is there again and
+/// the person says so.
+#[test]
+fn a_landing_leaves_a_directory_that_is_not_there() {
+    leaves_what_is_away(false);
+}
+
+/// The same for one that goes to another configuration root.
+#[test]
+fn a_landing_moves_from_a_directory_that_is_not_there() {
+    leaves_what_is_away(true);
+}
+
+fn leaves_what_is_away(moves: bool) {
+    for gone in [".hermes/skills", ".hermes"] {
+        println!("{gone}");
+        let lab = furnished();
+        let mut after = target("claude-code", "claude-code", ".claude");
+        after += &target("codex", "codex", ".codex");
+        if moves {
+            fs::create_dir_all(lab.home.join(".hermes-two")).unwrap();
+            fs::write(lab.home.join(".hermes-two/config.yaml"), "model: other\n").unwrap();
+            after += &(target("hermes", "hermes", ".hermes-two") + "install = \"copy\"\n");
+        }
+        layouts(&lab, "after", &after);
+        round(&lab);
+        let (here, away) = (lab.home.join(gone), lab.home.join("away"));
+        let kept = of(&lab, &["hermes"]);
+        fs::rename(&here, &away).unwrap();
+        // Hermes installs its program in there as well; this one is somewhere else.
+        let program = lab.home.join(".local/bin/hermes");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(&program, "#!/bin/sh\necho 'Hermes Agent v0.22.5'\n").unwrap();
+        mode(&lab, ".local/bin/hermes", 0o755);
+
+        let preview = lab.ok("layout.preview_switch", json!({ "layout": "after" }));
+        let params = json!({"layout": "after", "plan": preview["digest"]});
+        let done = does(&lab, "layout.select", params);
+        assert!(done["apply"]["error"].is_null(), "{done}");
+        let text = "Meanwhile";
+        news(&lab, text);
+        round(&lab);
+        accept_all(&lab);
+        round(&lab);
+        for (target, file, dir) in &LANDINGS[..1] {
+            assert!(says(&lab, file, text), "{target}");
+            assert!(says(&lab, &format!("{dir}/fold/SKILL.md"), text));
+        }
+        assert_eq!(says(&lab, ".hermes-two/SOUL.md", text), moves);
+        assert!(!here.exists());
+        let status = lab.ok("local.status", json!({}));
+        let left = status["left"].as_array().unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        names(&left[0], [here.to_str().unwrap(), "这个目录不在"]);
+        assert_eq!(last_error(&lab), json!(null));
+
+        fs::rename(&away, &here).unwrap();
+        if gone == ".hermes" {
+            same(&of(&lab, &["hermes"]), &kept);
+        }
+        round(&lab);
+        assert_eq!(held(&lab), Vec::<String>::new());
+        does(&lab, "local.apply", json!({ "target": "hermes" }));
+        assert!(!exists(&lab, ".hermes/skills/fold"));
+        assert!(!says(&lab, ".hermes/SOUL.md", "continuo:start"));
+        assert_eq!(exists(&lab, ".hermes-two/skills/fold"), moves);
+        assert_eq!(lab.ok("local.status", json!({}))["left"], json!([]));
+        lab.sentinel_intact();
     }
 }
 

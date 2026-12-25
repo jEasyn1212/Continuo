@@ -30,7 +30,7 @@ use crate::{
         },
         compose::{self, Composition, Unreadable},
         contract::{
-            error::Code, paths::link_on_the_way, Instance, Ownership, Receipt, RepoEntry,
+            error::Code, paths::link_on_the_way, Fragment, Instance, Ownership, Receipt, RepoEntry,
             ResolvedTarget, TxLock,
         },
         effective::{self, standing::Standing, status::Unreachable, Ledger},
@@ -290,7 +290,7 @@ fn resolve_among(
         .get(id)
         .ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
     let mut target = ready(landing)?;
-    root_open(env, id, &target.home)?;
+    root_open(env, id, &target.agent, &target.home, owned)?;
     checked(env, &target.home)?;
     let adapter = adapter::builtin(&target.agent)?;
     let instance = instances_at(env, adapter.as_ref(), &target.home)?
@@ -318,11 +318,27 @@ fn resolve_among(
 }
 
 /// Refuses a landing whose configuration root cannot be looked at: finding its agent there would
-/// only say that it is not there.
-fn root_open(env: &ServiceEnv, id: &str, root: &Path) -> Result<()> {
+/// only say that it is not there. So does a root that is not there although this machine wrote
+/// the landing: a disk may be away.
+fn root_open(
+    env: &ServiceEnv,
+    id: &str,
+    agent: &str,
+    root: &Path,
+    owned: &Ownership,
+) -> Result<()> {
     let host = env.adapters();
-    match host.root_obstacle(root) {
-        Some(o) => Err(host.barred(id, &o)),
+    let mut way = host.root_obstacle(root);
+    if way.is_none() && host.root_away(root).is_some() {
+        let live = effective_ops::ledger(env)?;
+        let here = live.landings.get(id).filter(|l| l.instance.home == root);
+        let its = |f: &Fragment| f.sha256.is_some() && f.readers.iter().any(|r| r == id);
+        if here.is_some() && owned.values().flatten().any(its) {
+            way = host.root_away(root);
+        }
+    }
+    match way {
+        Some(o) => Err(host.barred(id, agent, &o)),
         None => Ok(()),
     }
 }
@@ -332,7 +348,7 @@ fn root_open(env: &ServiceEnv, id: &str, root: &Path) -> Result<()> {
 fn places_open(env: &ServiceEnv, id: &str, instance: &Instance, owned: &Ownership) -> Result<()> {
     let host = env.adapters();
     match host.obstacles(id, instance, owned, &[])?.first() {
-        Some(o) => Err(host.barred(id, o)),
+        Some(o) => Err(host.barred(id, &instance.agent, o)),
         None => Ok(()),
     }
 }
@@ -429,7 +445,8 @@ pub(super) fn unreachable(landing: &Unopened) -> Option<Unreachable> {
 /// The same refusals for a landing that is written as it was approved, without looking for it
 /// again.
 pub(super) fn still_there(env: &ServiceEnv, id: &str, approved: &Instance) -> Result<()> {
-    root_open(env, id, &approved.home)?;
+    let owned = recorded(env)?;
+    root_open(env, id, &approved.agent, &approved.home, &owned)?;
     let adapter = adapter::builtin(&approved.agent)?;
     let now = instances_at(env, adapter.as_ref(), &approved.home)?
         .into_iter()
@@ -441,7 +458,7 @@ pub(super) fn still_there(env: &ServiceEnv, id: &str, approved: &Instance) -> Re
         }
         None => {}
     }
-    places_open(env, id, approved, &recorded(env)?)
+    places_open(env, id, approved, &owned)
 }
 
 /// For a rollback: a link that no longer leads where the earlier write went is for the person to
@@ -500,12 +517,17 @@ fn gone(home: &Path) -> bool {
 
 /// Whether this machine can tell what the agent of an approved landing reads now. The ledger
 /// keeps the version it was approved with; while the agent is gone or its version cannot be
-/// told, nothing it had is taken away, also when the layout drops the landing.
+/// told, nothing it had is taken away, also when the layout drops the landing. Where its whole
+/// configuration root is not there, nothing of it reads anything: what was in there keeps its
+/// record ([`retire::away`](crate::v2::adapter::planner::retire::away)).
 pub(super) fn judged(env: &ServiceEnv, landing: &effective::Landing) -> bool {
     let approved = &landing.instance;
+    let host = env.adapters();
+    if host.root_obstacle(&approved.home).is_none() && host.root_away(&approved.home).is_some() {
+        return stopped(env, approved).is_none();
+    }
     let now = adapter::builtin(&approved.agent)
         .and_then(|adapter| instances_at(env, adapter.as_ref(), &approved.home));
-    let host = env.adapters();
     now.unwrap_or_default()
         .iter()
         .filter(|i| i.native_profile == approved.native_profile)

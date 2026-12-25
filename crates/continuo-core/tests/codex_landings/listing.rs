@@ -74,6 +74,73 @@ fn a_round_is_listed_while_it_can_be_taken_back() {
     assert_eq!(rounds(&lab), now);
 }
 
+/// Copies go when their time is over. A write that needs one of them is not offered any more, and
+/// that includes the write before it: what that one left in the ledger is read from the next.
+/// Named, it says so. The others are none the worse.
+#[test]
+fn writes_whose_backup_was_cleared_after_its_time_leave_the_list() {
+    let lab = house();
+    let done: Vec<String> = ["claude-desk", "claude-trip", "hermes-trip"]
+        .iter()
+        .map(|target| apply(&lab, target)["receipt"].as_str().unwrap().to_owned())
+        .collect();
+    let listed = || -> Vec<(String, bool)> {
+        let list = lab.ok("local.receipts", json!({}));
+        let rows = list["receipts"].as_array().unwrap().iter();
+        rows.map(|r| {
+            let id = r["id"].as_str().unwrap().to_owned();
+            (id, r["latest"].as_bool().unwrap())
+        })
+        .collect()
+    };
+    let row = |n: usize, latest: bool| (done[n].clone(), latest);
+    let state = lab.home.join(".config/continuo/state/writer");
+    let files = |start: &str, id: &str| -> Vec<PathBuf> {
+        let all = fs::read_dir(&state).unwrap().map(|e| e.unwrap().path());
+        let of = |p: &PathBuf| {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            name.starts_with(start) && name.contains(id)
+        };
+        all.filter(of).collect()
+    };
+    let age = |id: &str, days: u64| {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 3600);
+        for path in files("receipt-", id) {
+            fs::File::open(path).unwrap().set_modified(then).unwrap();
+        }
+    };
+    // Old alone is nothing: the copies are there.
+    age(&done[0], 40);
+    age(&done[1], 31);
+    let all = [row(2, true), row(1, false), row(0, false)];
+    assert_eq!(listed(), all);
+
+    for path in files("backup-", &done[1]) {
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(listed(), [row(2, true)]);
+    for id in &done[..2] {
+        let named = json!({ "receipt": id });
+        let e = lab.fail("local.rollback_preview", named.clone(), "not_found");
+        assert!(e.message.contains("备份已经到期"), "{e}");
+        assert_eq!(e.details.unwrap()["reason"], "backup_expired");
+        let (refused, asked) = lab.confirmed("local.rollback", named);
+        assert_eq!(refused.unwrap_err().code, "not_found");
+        assert!(asked.is_empty(), "nobody is asked about it");
+    }
+    // The newest goes back, and then there is none to pick.
+    super::done(lab.confirmed("local.rollback", json!({})));
+    assert_eq!(listed(), []);
+    lab.fail("local.rollback_preview", json!({}), "not_found");
+
+    // The same copies missing before their time are lost, not cleared: both writes say so.
+    age(&done[0], 29);
+    age(&done[1], 29);
+    assert_eq!(listed(), [row(1, true), row(0, false)]);
+    let e = lab.fail("local.rollback_preview", json!({}), "io");
+    assert_eq!(e.details.unwrap()["reason"], "backup_lost");
+}
+
 /// What was stored before one write is gone, or only half of it is there. The list is read all
 /// the same: that write says so when somebody opens it, and the others go back as before.
 #[test]

@@ -29,6 +29,7 @@ use uuid::Uuid;
 mod writer_keeping;
 mod writer_links;
 mod writer_races;
+mod writer_retain;
 mod writer_swap;
 
 struct Home {
@@ -1093,6 +1094,18 @@ fn a_foreign_temporary_file_still_blocks_recovery() {
         ("the beginning, from an earlier version", true, |t| {
             fill(t, "ne", 0o600)
         }),
+        // Killed while it wrote: the size is there, and not all of the bytes.
+        ("nothing but its size, from an earlier version", true, |t| {
+            fill(t, "\0\0\0", 0o600)
+        }),
+        (
+            "the beginning and zeros, from an earlier version",
+            true,
+            |t| fill(t, "n\0", 0o600),
+        ),
+        ("one zero more", false, |t| fill(t, "\0\0\0\0", 0o600)),
+        ("zeros in between", false, |t| fill(t, "n\0w", 0o600)),
+        ("another beginning", false, |t| fill(t, "3\0\0", 0o600)),
         ("one byte more", false, |t| fill(t, "30\n\0", 0)),
         ("its owner may read it", false, |t| fill(t, "30\n", 0o400)),
         ("its owner may write it", false, |t| fill(t, "30\n", 0o200)),

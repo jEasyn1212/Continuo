@@ -1,11 +1,12 @@
 //! What keeps a landing from being read or written now, and what the person can do about it.
 //!
-//! A directory of an agent may be a link, a plain file, closed or read-only at any moment. The
-//! landing it belongs to then waits as a whole, and so does every other that has the same
+//! A directory of an agent may be a link, a plain file, closed, read-only or not there at any
+//! moment. The landing it belongs to then waits as a whole, and so does every other that has the same
 //! directory; nobody else does. Nothing is remembered: the next round looks again.
 use super::AdapterHost;
 use crate::{
     v2::{
+        adapter::planner::retire::{self, Unseen},
         contract::{
             error::Code, paths::link_on_the_way, view, Changeset, FileChange, Fragment, Instance,
             NodeState, Ownership, PathScope, PlanOp,
@@ -17,11 +18,16 @@ use crate::{
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 const LINK: &str = "它是一个链接，不顺着它读写；换回原来的目录就能继续";
 const NOT_A_DIRECTORY: &str = "这里应该是一个目录，现在是一个文件；换回原来的目录就能继续";
+const AWAY: &str =
+    "这个目录现在不在，里面的内容看不到（可能是外接盘没插上，或者被挪走了），记录都留着；把它放回来就自动继续，真的不用这个 agent 了，就把这个落点移出布局，再接受移除";
+const FILE_AWAY: &str =
+    "这个文件现在不在，里面的内容看不到（可能被挪走或者删掉了），记录都留着；把它放回来就能继续，真的不用这个 agent 了，就把这个落点移出布局，再接受移除";
 const CLOSED: &str = "没有权限读这个目录；改回权限就能继续";
 const READ_ONLY: &str = "这个目录现在不能写；改成可以写就能继续";
 const LOCKED: &str = "它被锁定了，改不了；解除锁定就能继续";
@@ -167,6 +173,14 @@ fn on_the_way(home: &Path, dir: &Path) -> Option<Obstacle> {
     })
 }
 
+/// The directory whose absence hides what was on record at `path`.
+fn away(owned: &Ownership, path: &Path) -> Option<Obstacle> {
+    match retire::away(owned, path)? {
+        Unseen::Folder(first) => Some(Obstacle::new(&first, AWAY)),
+        _ => None,
+    }
+}
+
 fn below(scope: &PathScope, rel: &str) -> PathBuf {
     let parts = rel.split('/').filter(|part| !part.is_empty());
     parts.fold(scope.root.clone(), |at, part| at.join(part))
@@ -176,6 +190,20 @@ impl AdapterHost {
     /// What keeps a configuration root from being looked at.
     pub(in crate::v2) fn root_obstacle(&self, root: &Path) -> Option<Obstacle> {
         on_the_way(&self.user_home, root)
+    }
+
+    /// That a configuration root something was written at is not there.
+    pub(in crate::v2) fn root_away(&self, root: &Path) -> Option<Obstacle> {
+        away(&Ownership::new(), &root.join("it"))
+    }
+
+    /// What is not there where something was written to the file `path`: the file, or a directory
+    /// it is in. For who has to know what an agent runs once it is back; everywhere else a file
+    /// that is gone from a directory that is there was taken away by hand.
+    pub(in crate::v2) fn not_there(&self, owned: &Ownership, path: &Path) -> Option<Obstacle> {
+        let e = path.symlink_metadata().err()?;
+        let gone = || away(owned, path).unwrap_or_else(|| Obstacle::new(path, FILE_AWAY));
+        (e.kind() == ErrorKind::NotFound).then(gone)
     }
 
     /// What keeps the directories of `scopes` from being looked at, by where it is.
@@ -196,8 +224,10 @@ impl AdapterHost {
     }
 
     /// What keeps landing `id` from being read at `instance` now: in the way of the directories
-    /// it writes in, or a closed one below them where it has something on record or `ops` go.
-    /// Something else in the place of a directory below is an edit, and judged as one.
+    /// it writes in, or a closed one below them where it has something on record or `ops` go. Also
+    /// a directory that is not there with what was on record in it; one Continuo made itself, for
+    /// a skill, is not meant. Something else in the place of a directory below is an edit, and
+    /// judged as one.
     pub(in crate::v2) fn obstacles(
         &self,
         id: &str,
@@ -210,6 +240,14 @@ impl AdapterHost {
         let reads = |f: &Fragment| f.sha256.is_some() && f.readers.iter().any(|r| r == id);
         let its = owned.iter().filter(|(_, all)| all.iter().any(reads));
         let its = its.map(|(path, _)| path.as_path());
+        let its = its.filter(|path| view::allowed(&scope.write, path));
+        for path in its.clone() {
+            let gone = |e: std::io::Error| e.kind() == ErrorKind::NotFound;
+            if path.symlink_metadata().is_err_and(gone) && !found.values().any(|o| o.hides(path)) {
+                let o = away(owned, path);
+                found.extend(o.map(|o| (o.at.clone(), o)));
+            }
+        }
         let mut seen = BTreeSet::new();
         for path in its.chain(ops.iter().map(|p| p.op.path())) {
             if !view::allowed(&scope.write, path) {
@@ -274,10 +312,18 @@ impl AdapterHost {
         e.details(details)
     }
 
-    /// Refuses to write landing `target` because of `o`.
-    pub(in crate::v2) fn barred(&self, target: &str, o: &Obstacle) -> Error {
+    /// Refuses to write landing `target` of `agent`, when that is known, because of `o`.
+    pub(in crate::v2) fn barred(&self, target: &str, agent: &str, o: &Obstacle) -> Error {
+        let place = self.words(o);
+        let said = match agent {
+            "" => format!("现在写不了，什么都没写。{place}"),
+            _ => {
+                let name = self.name(agent);
+                format!("落点 {target}（{name}）现在停着，那里什么都没写。{place}")
+            }
+        };
         Code::Blocked
-            .err("a directory of this target cannot be read or written now; nothing was written there")
+            .err(said)
             .details(json!({ "target": target, "path": self.shown(&o.at), "reason": o.why }))
     }
 }

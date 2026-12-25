@@ -10,7 +10,7 @@ use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView},
-            planner::retire::{released, removal, retire, Region, Retired, Unseen, Users},
+            planner::retire::{away, released, removal, retire, Region, Retired, Unseen, Users},
             transforms::{self, structured, swap},
         },
         contract::{
@@ -25,7 +25,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{ErrorKind, Result as Io},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -166,33 +166,6 @@ pub fn keep(
     }
 }
 
-/// Whether nothing is at `path` for good. Folders Continuo made itself may have gone with
-/// everything in them; the one they were put into has to be here and readable.
-fn absent(owned: &Ownership, path: &Path) -> Found {
-    let mut at = path;
-    while let Some(folder) = at.parent() {
-        match fs::read_dir(folder).and_then(|all| all.collect::<Io<Vec<_>>>()) {
-            Ok(_) => return Found::Gone,
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Found::Unseen(Unseen::Unread(folder.to_path_buf()))
-            }
-            // The folder of a note on demand is on nobody's record.
-            Err(_) if swap::whole(owned, folder).is_some() || at.ends_with("SKILL.md") => {
-                at = folder;
-            }
-            Err(_) => {
-                let missing = |p: &&Path| {
-                    fs::symlink_metadata(p).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-                };
-                let first = folder.ancestors().take_while(missing).last();
-                let first = first.unwrap_or(folder).to_path_buf();
-                return Found::Unseen(Unseen::Folder(first));
-            }
-        }
-    }
-    Found::Unseen(Unseen::Unread(path.to_path_buf()))
-}
-
 /// Whether `node`, which has nothing where `op` looks, has nothing at all there: neither the
 /// file nor the table the key was in says anything.
 fn says_nothing(op: &FileOp, node: &NodeState) -> Option<bool> {
@@ -230,12 +203,10 @@ impl Left {
         let scope = host.scope(&self.place.instance).unwrap_or_default();
         let view = HostView::open(&scope.write, &scope.fields).ok();
         let home = &self.place.instance.home;
-        let away = link_on_the_way(host.user_home(), home).map(Unseen::Link);
-        let away = away.or_else(|| match absent(&Ownership::new(), &home.join("it")) {
-            Found::Unseen(why @ Unseen::Folder(_)) => Some(why),
-            _ => None,
-        });
-        let see = |region: &Region| match &away {
+        let link = link_on_the_way(host.user_home(), home).map(Unseen::Link);
+        let gone = || away(&Ownership::new(), &home.join("it"));
+        let hidden = link.or_else(|| gone().filter(|why| matches!(why, Unseen::Folder(_))));
+        let see = |region: &Region| match &hidden {
             Some(why) => Found::Unseen(why.clone()),
             None => self.see(owned, region, host, view.as_ref(), &scope.fields),
         };
@@ -260,7 +231,9 @@ impl Left {
         match fs::symlink_metadata(path) {
             Ok(_) if locator.is_none() => return Found::There,
             Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return absent(owned, path),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return away(owned, path).map_or(Found::Gone, Found::Unseen)
+            }
             Err(_) => return Found::Unseen(Unseen::Unread(path.clone())),
         }
         let inside = || {
@@ -525,28 +498,28 @@ mod tests {
         let doc = fold.join("SKILL.md");
         let owned = owned(&skills);
         fs::create_dir_all(&fold).unwrap();
-        assert_eq!(absent(&owned, &doc), Found::Gone);
+        assert_eq!(away(&owned, &doc), None);
 
         // A folder nobody may list, or enter. The superuser reads everything.
         for mode in [0o300, 0o000] {
             fs::set_permissions(&fold, fs::Permissions::from_mode(mode)).unwrap();
             if fs::read_dir(&fold).is_err() {
-                let unread = Found::Unseen(Unseen::Unread(fold.clone()));
-                assert_eq!(absent(&owned, &doc), unread, "{mode:o}");
+                let unread = Some(Unseen::Unread(fold.clone()));
+                assert_eq!(away(&owned, &doc), unread, "{mode:o}");
             }
         }
         fs::set_permissions(&fold, fs::Permissions::from_mode(0o700)).unwrap();
 
         // The folder Continuo made, with everything in it.
         fs::remove_dir(&fold).unwrap();
-        assert_eq!(absent(&owned, &doc), Found::Gone);
-        assert_eq!(absent(&owned, &fold), Found::Gone);
+        assert_eq!(away(&owned, &doc), None);
+        assert_eq!(away(&owned, &fold), None);
         // The one it was put into, or the agent: whatever was there may come back.
         for folder in [&skills, &home] {
             fs::remove_dir(folder).unwrap();
-            let away = Found::Unseen(Unseen::Folder(folder.clone()));
-            assert_eq!(absent(&owned, &doc), away);
-            assert_eq!(absent(&owned, &fold), away);
+            let missing = Some(Unseen::Folder(folder.clone()));
+            assert_eq!(away(&owned, &doc), missing);
+            assert_eq!(away(&owned, &fold), missing);
         }
     }
 

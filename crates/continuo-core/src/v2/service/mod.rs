@@ -31,6 +31,7 @@ mod history_view;
 mod import_ops;
 mod installs;
 mod interrupted;
+mod later;
 mod leaving;
 mod library_ops;
 mod native_ops;
@@ -38,6 +39,7 @@ mod onlookers;
 mod receipts;
 mod releases;
 mod repo_ops;
+mod retention;
 mod round_ops;
 mod shared;
 mod state;
@@ -383,7 +385,7 @@ impl Service {
     pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value> {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
-        super::contract::cancel::scope(caller.cancel(), || {
+        let result = super::contract::cancel::scope(caller.cancel(), || {
             serving(&env, caller, || {
                 super::git::control::reading(|| {
                     handlers::with_grant_host(&env, method, || {
@@ -393,7 +395,13 @@ impl Service {
                     })?
                 })
             })
-        })
+        });
+        // The operation is over, whatever came of it; its result stands as it is.
+        if operation(method).is_some_and(|op| permitted(op, caller)) {
+            let writes = Self::handler_kind(method) == Some(HandlerKind::Mutate);
+            retention::after(&self.env, caller, writes);
+        }
+        result
     }
 
     /// Same pipeline with a handler supplied by the caller instead of the registry. For

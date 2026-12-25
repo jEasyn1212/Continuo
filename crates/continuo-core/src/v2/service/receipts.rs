@@ -8,7 +8,7 @@
 //! leaves a trace in [`Moment`]; a list that was read across one is dropped and read again.
 use super::{
     effective_ops::{switch_owner, SwitchOwner},
-    native_ops::{applied, candidates, inverse, live_record, newest},
+    native_ops::{applied, candidates, cleared, inverse, live_record, newest, records},
     repo_ops::text,
     state::active,
     unchanged::identity,
@@ -116,12 +116,14 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
         let at = &ledger.landings.get(target)?.instance;
         Some(Standing::of(&ledger, &takeover, target, at) == Standing::Open)
     };
-    let latest = newest(&all, &switches, &ledger, target, &repo, config);
+    let stored = writer.stored_at()?;
+    let kept = records(ctx.env.paths());
+    let cleared = |r: &Receipt| cleared(writer, &all, r, &kept, &stored);
+    let latest = newest(&all, &switches, &ledger, target, &repo, config, &cleared);
     let latest = latest.as_ref().map(|chosen| chosen.receipt());
     let live: BTreeSet<&str> = candidates(&all, &repo, config)
         .map(|r| r.id.as_str())
         .collect();
-    let stored = writer.stored_at()?;
     let records = Records::new(ctx, writer, &all, config);
     let mut rows = Vec::new();
     for (i, r) in all.iter().enumerate().rev() {
@@ -190,7 +192,7 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                         now == e.after || now == tightened(&all[i + 1..], &e.path, &e.after)
                     })
                 });
-                if !intact {
+                if !intact || cleared(r) {
                     continue;
                 }
                 // Whose apply it was, or who reads what it wrote when the record does not say. One

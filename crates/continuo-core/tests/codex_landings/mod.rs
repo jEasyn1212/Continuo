@@ -5,9 +5,11 @@
 use super::*;
 
 mod at_once;
+mod away;
 mod copies;
 mod decide;
 mod doors;
+mod first;
 mod halfway;
 mod heads;
 mod hints;

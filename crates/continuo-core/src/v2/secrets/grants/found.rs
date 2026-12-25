@@ -152,8 +152,18 @@ pub(super) fn holds(op: &FileOp, node: Option<&NodeState>) -> bool {
     all.0.iter().any(|(_, value)| !variable(value))
 }
 
+/// The stored copies that say which values may be in a file: (receipt, file).
+#[derive(Default)]
+pub(crate) struct Copies {
+    /// Read now. Without one, a value that is still there would count as gone.
+    pub now: BTreeSet<(String, PathBuf)>,
+    /// Read once no landing has the connection any more.
+    pub later: BTreeSet<(String, PathBuf)>,
+}
+
 /// A file this machine wrote with a value in it.
 struct Was {
+    receipt: String,
     file: private::Json,
     member: private::Json,
 }
@@ -185,7 +195,7 @@ impl Released<'_> {
             Err(_) => return Found::Unsure(unsure),
         };
         let Some(op) = op else {
-            let Some(op) = self.remembered(path, f) else {
+            let Some((op, _)) = self.remembered(path, f) else {
                 return Found::Unsure(unsure);
             };
             let mut found = self.look(&op, f, node, unsure);
@@ -238,15 +248,50 @@ impl Released<'_> {
         }
     }
 
-    /// The connection of a landing that has none any more, from the last copy with names in it.
-    fn remembered(&self, path: &Path, f: &Fragment) -> Option<FileOp> {
+    /// The copies [`Self::found`] reads for the places of `owned`.
+    pub fn copies(&self, owned: &Ownership) -> Copies {
+        let mut out = Copies::default();
+        for (path, f) in self.places(owned) {
+            let approved = self.op(&path, &f).map(|p| p.op);
+            let remembered = self.remembered(&path, &f);
+            if let Some((_, receipt)) = &remembered {
+                let list = match approved {
+                    Some(_) => &mut out.later,
+                    None => &mut out.now,
+                };
+                list.insert((receipt.clone(), path.clone()));
+            }
+            let Some(op) = approved.or(remembered.map(|(op, _)| op)) else {
+                continue;
+            };
+            out.now
+                .extend(self.wrote(&op, &f).map(|was| (was.receipt, path)));
+        }
+        out
+    }
+
+    /// The connection of a landing that has none any more, from the last copy with names in it,
+    /// and the receipt of that one.
+    fn remembered(&self, path: &Path, f: &Fragment) -> Option<(FileOp, String)> {
         let mut op = removal(path, f.locator.as_deref(), &self.fields())?;
         let handles = |_: &str, member: &Value| !mcp_codec::find_secret_handles(member).is_empty();
-        let named = self.copy(&op, f, &handles)?.member;
+        let named = self.copy(&op, f, &handles)?;
         if let FileOp::StructKey { value, .. } = &mut op {
-            *value = Some(named.0.clone());
+            *value = Some(named.member.0.clone());
         }
-        Some(op)
+        Some((op, named.receipt))
+    }
+
+    /// The last copy with something else than the names of `op` in the connection.
+    fn wrote(&self, op: &FileOp, f: &Fragment) -> Option<Was> {
+        let FileOp::StructKey {
+            value: Some(named), ..
+        } = op
+        else {
+            return None;
+        };
+        let symbolic = transforms::structured::canonical_digest(named).ok()?;
+        self.copy(op, f, &|sha256, _| sha256 != symbolic)
     }
 
     fn look(&self, op: &FileOp, f: &Fragment, node: &NodeState, mut unsure: Unsure) -> Found {
@@ -270,8 +315,7 @@ impl Released<'_> {
         let Ok(symbolic) = transforms::structured::canonical_digest(named) else {
             return Found::Unsure(unsure);
         };
-        let wrote = |sha256: &str, _: &Value| sha256 != symbolic;
-        let Some(was) = self.copy(op, f, &wrote) else {
+        let Some(was) = self.wrote(op, f) else {
             // No copy with a value is known. Only the name says for certain that there is none,
             // and that the connection is gone.
             return match transforms::fragment_sha256(op, Some(node)) {
@@ -374,7 +418,12 @@ impl Released<'_> {
                 if wanted(wrote, &member.0) {
                     let file = transforms::structured::parse_document(*format, Some(text)).ok()?;
                     let file = private::Json(file);
-                    return Some(Was { file, member });
+                    let receipt = receipt.id.clone();
+                    return Some(Was {
+                        receipt,
+                        file,
+                        member,
+                    });
                 }
             }
         }

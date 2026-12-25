@@ -78,8 +78,12 @@ pub(super) struct Ledger {
     /// This one takes the place of a record that is lost ([`Self::or_afresh`]).
     afresh: bool,
 }
+/// The record of what is released where.
+pub fn record_path(paths: &crate::v2::contract::LocalPaths) -> PathBuf {
+    paths.config_dir().join("grants.json")
+}
 fn path(env: &ServiceEnv) -> PathBuf {
-    env.paths().config_dir().join("grants.json")
+    record_path(env.paths())
 }
 impl Ledger {
     pub fn load(env: &ServiceEnv) -> Result<Self> {
