@@ -1985,6 +1985,11 @@ impl Engine<'_> {
             }
         }
         // Every managed link into the worktree after the switch must be one this plan serves.
+        let worktree_sources: BTreeSet<PathBuf> = served
+            .iter()
+            .flat_map(|s| s.rendered.skills.iter().map(|k| k.source.clone()))
+            .filter(|p| p.starts_with(self.worktree))
+            .collect();
         unserved.clear();
         let mut links = links_into(self.worktree, &changed, owned, self.lock.guard().home());
         for c in &r.native.changes {

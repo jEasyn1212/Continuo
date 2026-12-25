@@ -60,7 +60,7 @@ impl Row {
         Self {
             path: place.0,
             locator: place.1,
-            items,
+            items: BTreeSet::new(),
             returned,
             stuck,
             state,
