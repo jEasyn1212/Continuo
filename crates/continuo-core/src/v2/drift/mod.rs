@@ -32,6 +32,7 @@ use crate::Result;
 pub(crate) use connection::digest as connection_digest;
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -136,6 +137,45 @@ pub struct Drift<'a> {
     pub staging: &'a Staging,
     pub targets: &'a [(Instance, ResolvedTarget)],
     pub lock: &'a TxLock,
+    /// What was read of the receipts already, by somebody who only looks at several landings
+    /// under this one lock. Whoever writes leaves it out: then each question reads them again.
+    pub records: Option<&'a Records>,
+}
+
+/// All receipts and what they say together, read once.
+pub struct Records {
+    pub receipts: Vec<Receipt>,
+    pub owned: Ownership,
+    latest: BTreeMap<PathBuf, Receipt>,
+}
+
+impl Records {
+    pub fn read(writer: &Writer, _: &TxLock) -> Result<Self> {
+        let receipts = writer.receipts()?;
+        Ok(Self {
+            owned: Writer::owned(receipts.iter().cloned()),
+            latest: latest(receipts.iter().cloned()),
+            receipts,
+        })
+    }
+}
+
+// Same order and path replacement semantics as Writer::ownership, including
+// ownership-only and rollback receipts. Never resurrect an older fragment.
+fn latest(receipts: impl IntoIterator<Item = Receipt>) -> BTreeMap<PathBuf, Receipt> {
+    let mut latest = BTreeMap::new();
+    for mut receipt in receipts {
+        for entry in std::mem::take(&mut receipt.entries) {
+            latest.insert(
+                entry.path.clone(),
+                Receipt {
+                    entries: vec![entry],
+                    ..receipt.clone()
+                },
+            );
+        }
+    }
+    latest
 }
 
 // These internal values can contain unfiltered bytes. No Debug or Serialize.
@@ -240,29 +280,33 @@ impl Drift<'_> {
         Ok(pair)
     }
 
-    // Same order and path replacement semantics as Writer::ownership, including
-    // ownership-only and rollback receipts. Never resurrect an older fragment.
-    fn latest(&self) -> Result<BTreeMap<PathBuf, Receipt>> {
-        let mut latest = BTreeMap::new();
-        for mut receipt in self.writer.receipts()? {
-            for entry in std::mem::take(&mut receipt.entries) {
-                latest.insert(
-                    entry.path.clone(),
-                    Receipt {
-                        entries: vec![entry],
-                        ..receipt.clone()
-                    },
-                );
-            }
-        }
-        Ok(latest)
+    /// All receipts, oldest first.
+    pub fn receipts(&self) -> Result<Cow<'_, [Receipt]>> {
+        Ok(match self.records {
+            Some(read) => Cow::Borrowed(&read.receipts[..]),
+            None => Cow::Owned(self.writer.receipts()?),
+        })
+    }
+
+    pub fn ownership(&self) -> Result<Cow<'_, Ownership>> {
+        Ok(match self.records {
+            Some(read) => Cow::Borrowed(&read.owned),
+            None => Cow::Owned(self.writer.ownership()?),
+        })
+    }
+
+    fn latest(&self) -> Result<Cow<'_, BTreeMap<PathBuf, Receipt>>> {
+        Ok(match self.records {
+            Some(read) => Cow::Borrowed(&read.latest),
+            None => Cow::Owned(latest(self.writer.receipts()?)),
+        })
     }
 
     /// D1 calls this before handing a freshly rendered plan to the planner.
     /// A zero-write removal of ownership is an explicit local opt-out. It survives
     /// even a missing native file, until rollback or a new approved takeover.
     pub fn exclude_unmanaged(&self, plan: &mut Plan, copies: &mut [ResolvedSkill]) -> Result<()> {
-        let detached = unmanaged(&self.writer.receipts()?);
+        let detached = unmanaged(&self.receipts()?);
         let detached: BTreeSet<_> = detached.into_keys().collect();
         // The planner expands copy directories after render, using its own
         // copy of the approved file list. Filter those child operations too.
@@ -293,7 +337,7 @@ impl Drift<'_> {
         let now = now.unwrap_or_default();
         let owned = || (latest.iter()).map(|(p, r)| (p, r.entries[0].fragments.as_slice()));
         let mut rows = Vec::new();
-        for (path, receipt) in &latest {
+        for (path, receipt) in latest.iter() {
             for fragment in &receipt.entries[0].fragments {
                 if fragment.sha256.is_none() || !fragment.readers.iter().any(|r| r == target) {
                     continue;
@@ -327,7 +371,7 @@ impl Drift<'_> {
         let (instance, _) = self.target(target)?;
         let scope = self.host.scope(instance)?;
         let view = HostView::open_each(&scope.write, &scope.fields)?;
-        let owned = self.writer.ownership()?;
+        let owned = self.ownership()?;
         let mut out = Vec::new();
         for r in reviews.iter().filter(|r| leaves(r)) {
             let Some(f) = whole(&owned, &r.region.path) else {
@@ -355,7 +399,7 @@ impl Drift<'_> {
         if review.status != Status::Blocked {
             return Ok(None);
         }
-        Ok(self.snapshot(&review.region, &self.latest()?)?.obstacle)
+        Ok(self.snapshot(&review.region, &*self.latest()?)?.obstacle)
     }
 
     /// No other of `readers` renders this region any more.
