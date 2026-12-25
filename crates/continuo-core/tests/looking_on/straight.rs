@@ -266,6 +266,58 @@ fn its_whole_folder_is_the_librarys() {
     house.follows();
 }
 
+/// A new skill imported here waits like one another device sent, whoever had it.
+#[test]
+fn an_imported_script_waits_as_well() {
+    for (agent, root) in [("claude-code", "paper/cc"), ("hermes", "paper/hm")] {
+        let house = beside_it("paper/cx/skills", "library/skills");
+        let crane = format!("{root}/skills/crane");
+        house.put(&format!("{crane}/SKILL.md"), &FOLD.replace("fold", "crane"));
+        house.put(&format!("{crane}/run.sh"), RUN);
+        let from = json!([{"agent": agent, "root": format!("~/{root}")}]);
+        let found = house.ok("import.batch_preview", json!({"sources": from}));
+        house.import(from, house.suggested(&found));
+
+        let (mine, item) = (
+            "paper/cx/skills/crane/run.sh",
+            format!("{agent}:skill:crane"),
+        );
+        for _ in 0..2 {
+            assert!(!house.has(mine) && !house.is_there(), "{agent}");
+            house.has_already(&item, "paper/cx/skills", THEN);
+            house.round();
+        }
+        house.revokes(&item);
+        house.round();
+        assert!(!house.has(mine), "{agent}");
+        house.ok("sync.unpin", json!({"item": item}));
+        house.round();
+        // The folder there is the agent's own until it is taken over once more.
+        let accept = json!({"item": item, "decision": "accept"});
+        let e = house.call("sync.decide", accept).unwrap_err();
+        assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
+        assert!(!house.has(mine), "{agent}");
+        if agent == "claude-code" {
+            // Either way goes on: its own folder is put away,
+            fs::remove_dir_all(house.home.join(&crane)).unwrap();
+            house.accepts_for_both(&item, "paper/cx/skills");
+            assert_eq!(house.read(mine), RUN);
+        } else {
+            // or the link is.
+            fs::remove_file(house.home.join("paper/cx/skills")).unwrap();
+            house.round();
+            let plan = house.without("codex");
+            assert_eq!(plan["ready"], true, "{:#}", plan["blockers"]);
+            let with = json!({"plan": plan["plan"], "skip": ["codex"]});
+            house.ok("local.takeover", with);
+            assert!(!house.has(mine));
+        }
+        house.follows();
+        assert_eq!(house.waiting(), Vec::<Value>::new(), "{agent}");
+        assert_eq!(house.read(&format!("{crane}/run.sh")), RUN);
+    }
+}
+
 /// One of two goes back to where the other was not there yet. What Codex would lose then nobody
 /// took back, so the last one goes first.
 #[test]

@@ -20,7 +20,8 @@ use super::{
 use crate::{
     format_v1::nfc,
     v2::{
-        contract::{EntryKind, Fragment, Ownership},
+        adapter::onlookers::straight,
+        contract::{paths::physical_path, EntryKind, Fragment, Ownership},
         effective::{slot_key, Item, Ledger, Pin},
         effects::{EntryKey, Slot},
         git::publish::Staging,
@@ -162,8 +163,8 @@ impl Engine<'_> {
     }
 
     /// Whether the checkout may simply go to `to`: nothing this machine approved reads something
-    /// else there, neither a connection nor a link to a skill or a note, and no link that stayed
-    /// where nobody writes any more.
+    /// else there, neither a connection nor a link to a skill or a note, no link that stayed
+    /// where nobody writes any more, and no agent through a link of the person's.
     pub fn may_follow(&self, to: &str) -> Result<bool> {
         let l = Ledger::load(self.lock.paths(), self.writer)?.ledger;
         let owned = self.writer.ownership()?;
@@ -179,10 +180,18 @@ impl Engine<'_> {
         });
         let mut linked = linked.filter_map(|path| path.strip_prefix(self.worktree).ok());
         let changed = self.staging.changed(&from, to)?;
-        Ok(
-            !linked.any(|rel| changed.iter().any(|path| Path::new(path).starts_with(rel)))
-                && links_into(self.worktree, &changed, &owned, self.home()).is_empty(),
-        )
+        if linked.any(|rel| changed.iter().any(|path| Path::new(path).starts_with(rel)))
+            || !links_into(self.worktree, &changed, &owned, self.home()).is_empty()
+        {
+            return Ok(false);
+        }
+        // Without a landing there is no entry to ask about.
+        if changed.is_empty() || l.landings.is_empty() {
+            return Ok(true);
+        }
+        let looking = self.hooks.onlookers(Some(to), &l, &owned)?;
+        let files = changed.iter().map(String::as_str);
+        Ok(straight(&looking, &physical_path(self.worktree), files).is_empty())
     }
 
     /// The library code that `v`, a connection, would load at `to`, as [`Pin::code`] keeps it.
