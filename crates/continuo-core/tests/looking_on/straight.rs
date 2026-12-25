@@ -296,6 +296,19 @@ fn an_imported_script_waits_as_well() {
         let accept = json!({"item": item, "decision": "accept"});
         let e = house.call("sync.decide", accept).unwrap_err();
         assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
+        let details = e.details.unwrap();
+        for said in [&details["next"], &details["holding"][0]["reason"]] {
+            let said = said.as_str().unwrap();
+            assert!(
+                said.contains(&format!("把 ~/{crane} 移到别处，再接受")),
+                "{said}"
+            );
+            assert!(
+                said.contains("移开链接 ~/paper/cx/skills，同步一次"),
+                "{said}"
+            );
+            assert!(said.contains("接管一次"), "{said}");
+        }
         assert!(!house.has(mine), "{agent}");
         if agent == "claude-code" {
             // Either way goes on: its own folder is put away,

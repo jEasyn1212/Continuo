@@ -10,12 +10,14 @@ use super::{checkout::Holding, compute::Entries, readers::code_path, Engine};
 use crate::{
     v2::{
         adapter::onlookers::{self, How, Onlooker, Seen},
+        contract::{paths::physical_path, Code},
         effective::Ledger,
         effects::{self as fx, EntryKey, Slot},
         takeover::agent_name,
     },
-    Result,
+    Error, Result,
 };
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -178,5 +180,62 @@ impl Engine<'_> {
             .iter()
             .flat_map(|r| r.keys.iter().map(move |k| (r, k)));
         each.map(|(r, k)| Holding::item(k, why(r, k))).collect()
+    }
+
+    /// Accepting `keys` was refused with `e`. When that is because the agent still has a folder
+    /// of its own there, as after an import, a takeover would help, but that waits for this very
+    /// decision as long as somebody reads the checkout itself: say what does go on.
+    pub(super) fn way_out(&self, keys: &[EntryKey], e: Error) -> Error {
+        match self.own_folder(keys, &e) {
+            Ok(Some((place, links))) => {
+                let mut details = e.details.unwrap_or_default();
+                let ways = format!(
+                    "把 {place} 移到别处，再接受；或者先移开链接 {links}，同步一次，再到「本机应用」接管一次"
+                );
+                details["holding"] = json!([{
+                    "path": place,
+                    "reason": format!("这里还是 agent 自己的一份。两条路选一条：{ways}"),
+                }]);
+                details["next"] = json!(ways);
+                Code::Blocked
+                    .err("要写的位置已经有 agent 自己的一份，没有做任何改动")
+                    .details(details)
+            }
+            _ => e,
+        }
+    }
+
+    /// The folder in the way, and the links through which others read what is accepted.
+    fn own_folder(&self, keys: &[EntryKey], e: &Error) -> Result<Option<(String, String)>> {
+        let details = e.details.as_ref().filter(|_| Code::Blocked.is(e));
+        let place = details.filter(|d| d.get("locator").is_some_and(Value::is_null));
+        let Some(place) = place.and_then(|d| d["path"].as_str()).map(Path::new) else {
+            return Ok(None);
+        };
+        let (from, to) = (
+            self.staging.worktree_head(self.worktree)?,
+            self.staging.head()?,
+        );
+        let (Some(from), Some(to)) = (from, to) else {
+            return Ok(None);
+        };
+        let l = Ledger::load(self.lock.paths(), self.writer)?.ledger;
+        let owned = self.writer.ownership()?;
+        let landings = self.hooks.landings(&to)?;
+        let skills = landings.iter().flat_map(|(_, t)| {
+            let chosen = |id: &str| keys.contains(&EntryKey::new(&t.id, Slot::Skill, id));
+            t.skills.iter().filter(move |s| chosen(&s.id))
+        });
+        let roots: Vec<&str> = skills.map(|s| s.root.as_str()).collect();
+        let mut changed = self.staging.changed(&from, &to)?;
+        changed.retain(|file| roots.iter().any(|root| inside(root, file)));
+        let looking = self.hooks.onlookers(Some(&to), &l, &owned)?;
+        let root = physical_path(self.worktree);
+        let readers = onlookers::straight(&looking, &root, changed.iter().map(String::as_str));
+        let links = readers
+            .iter()
+            .map(|(_, _, seen)| self.host.shown(&seen.through));
+        let links = Vec::from_iter(links.collect::<BTreeSet<_>>()).join("、");
+        Ok((!links.is_empty()).then(|| (self.host.shown(place), links)))
     }
 }
