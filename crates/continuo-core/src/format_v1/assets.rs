@@ -1,6 +1,9 @@
 //! Cross-file checks for skill packages, snapshots, secrets and MCP.
 use super::{id, invalid, Error, Map, Names, Result, SkillMetadata, Tree};
-use super::{SnapshotFile, SnapshotVerifier};
+use super::{
+    slips::{Fault, Slips},
+    SnapshotFile, SnapshotVerifier,
+};
 use crate::v2::contract::redact;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -505,6 +508,7 @@ pub(super) fn check(
     skills: &mut Names,
     connections: &Names,
     verifier: &dyn SnapshotVerifier,
+    slips: &mut Slips,
 ) -> Result<(Map<SnapshotFile>, Names)> {
     let needs_attrs = tree.paths.contains(".gitattributes")
         || tree
@@ -576,10 +580,8 @@ pub(super) fn check(
                 .iter()
                 .any(|r| !skills.contains(r) || r == name)
         {
-            return Err(invalid(
-                path,
-                format!("missing skill or invalid requires for {name}"),
-            ));
+            let reason = format!("missing skill or invalid requires for {name}");
+            slips.past::<()>(path, Fault::Skill, Err(invalid(path, reason)))?;
         }
         meta.check_fields(path)?;
         for variant in meta.variants.values() {

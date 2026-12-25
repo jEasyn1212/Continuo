@@ -45,6 +45,7 @@ import {
   type Unfinished,
   waitingCounts,
 } from "./model";
+import { NotSkipped, Slips } from "./history";
 import { runText, settledText } from "./runText";
 
 export type TabId = "overview" | "waiting" | "records" | "devices";
@@ -172,6 +173,7 @@ export function Overview({
       <Repair
         status={status}
         failure={failure}
+        unattended={sync.result ? null : last?.error}
         reread={() => {
           sync.clear();
           reread();
@@ -662,19 +664,10 @@ function Reason({ error, openTab }: Stop) {
   const details = error instanceof ServiceError ? error.details : {};
   const code = error instanceof ServiceError ? error.code : "";
   const findings = findingsOf(error);
-  if (details.reason === "note_head" && details.from === "remote")
-    return (
-      <div className="notice error" role="alert">
-        <strong>取回来的改动里有一篇笔记读不了，没有合进来</strong>
-        <p>
-          <Said text={(error as Error).message} />。
-        </p>
-        <p>
-          它是在别的电脑上直接用 Git
-          推上去的。历史里的每次提交都要检查，所以在那边改好再推，这里还是会停下，这一版还没有办法跳过那一次。这台电脑上的内容没有变，照常能用。
-        </p>
-      </div>
-    );
+  if (Array.isArray(details.slips))
+    return <Slips error={error as ServiceError} />;
+  if (Array.isArray(details.refused))
+    return <NotSkipped error={error as ServiceError} />;
   if (findings.length)
     return (
       <div className="notice error" role="alert">
@@ -838,7 +831,7 @@ function Findings({ findings }: { findings: Finding[] }) {
 }
 
 const REPAIRS: Record<
-  "review_main" | "resume_import" | "normalize_paths",
+  "review_main" | "resume_import" | "normalize_paths" | "skip_history",
   { title: string; what: string; button: string; done: string }
 > = {
   review_main: {
@@ -859,7 +852,17 @@ const REPAIRS: Record<
     button: "统一文件名",
     done: "文件名改好了。再点一次「立即同步」。",
   },
+  skip_history: {
+    title: "历史里有写坏过、已经改好的内容",
+    what: "确认以后，这台电脑同步时跳过列出来的那几处，别的照样检查。不改写仓库的历史，本机的内容也不变。以后又出现新的，或者有人改写了仓库的历史，会重新问你。别的电脑要各自确认一次。",
+    button: "跳过这几处",
+    done: "记下了。再点一次「立即同步」。",
+  },
 };
+
+/** Repairs that throw nothing of this machine away: there is nothing to give up instead. */
+const GIVES_UP = (action: RepairAction | null) =>
+  action !== "normalize_paths" && action !== "skip_history";
 
 /** What a person can do about an operation whose push was interrupted, by why it waits. */
 const UNFINISHED: Record<
@@ -986,18 +989,24 @@ function Record({ change }: { change: Change }) {
 function Repair({
   status,
   failure,
+  unattended,
   reread,
 }: {
   status: Status;
   failure: unknown;
+  /** Why the last look the App took by itself stopped. */
+  unattended: unknown;
   reread: () => void;
 }) {
   const { openEntry } = useShell();
-  const action = repairOf(status, failure);
+  const asked = repairOf(status, failure ?? unattended);
   const stuck = findingsOf(failure).filter((finding) => finding.commit);
   const backups = status.path_backups ?? [];
   const unfinished = status.publication;
-  const change = useChange(reread, [action, unfinished, stuck, backups]);
+  const change = useChange(reread, [asked, unfinished, stuck, backups]);
+  // That a look stopped stays known until the next one.
+  const over = change.result?.kind === "done" && !status.repair && !failure;
+  const action = over ? null : asked;
   if (!action && !unfinished && !stuck.length && !backups.length)
     return change.result ? <Outcome of={change} /> : null;
   const repair =
@@ -1018,14 +1027,14 @@ function Repair({
                 <p>{repair.what}</p>
               </>
             )}
-            {action !== "normalize_paths" && (
+            {GIVES_UP(action) && (
               <p>
                 {repair ? "不想要这些内容，可以放弃" : "可以放弃这些内容"}
                 ：它们会移到本机的隔离区，不再使用也不推送；已经推到私有仓的内容不受影响。
               </p>
             )}
             <div className="actions">
-              {action !== "normalize_paths" && (
+              {GIVES_UP(action) && (
                 <button
                   type="button"
                   className="danger"

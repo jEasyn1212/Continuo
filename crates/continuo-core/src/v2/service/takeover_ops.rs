@@ -153,10 +153,13 @@ impl takeover::Hooks for ServiceHooks<'_> {
             .map(|mut r| {
                 let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
                 r.keep(&ledger, standing == Standing::GivenBack);
+                let readiness = match r.incomplete() {
+                    Some(reason) => LandingReadiness::Blocked { reason },
+                    None => LandingReadiness::Ready,
+                };
                 TakeoverLanding {
-                    unreadable: (r.unreadable.iter())
-                        .map(|(id, skill)| format!("{}；agent 里现有的那份不动", skill.words(id)))
-                        .collect(),
+                    readiness,
+                    unreadable: r.left_out(),
                     kept: r.kept,
                     ..TakeoverLanding::ready(r.instance, r.target)
                 }

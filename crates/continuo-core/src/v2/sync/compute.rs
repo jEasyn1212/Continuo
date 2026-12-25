@@ -26,6 +26,7 @@ use crate::{
             },
             transforms,
         },
+        compose::lacking,
         contract::{
             api::KeptPackage,
             digest_json,
@@ -254,6 +255,14 @@ struct Asked {
 
 fn key_of(target: &str, slot: Slot, id: &str) -> EntryKey {
     EntryKey::new(target, slot, id)
+}
+
+/// How the person lets `items` follow the library again, in the App and to copy to a terminal.
+pub(crate) fn follow_again<T: std::fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
+    let each = items.into_iter();
+    let each = each.map(|item| format!("continuo unpin --item {item}；"));
+    let each: String = each.collect();
+    format!("在 App 里是同步页的「记录」；在终端里依次运行：{each}continuo sync")
 }
 
 /// Entries the person said no to on this machine that are the same version already: what they
@@ -901,6 +910,47 @@ pub(crate) fn between(
         }
     }
     Ok(effects.dedup())
+}
+
+/// A note that cannot be read stays where this machine has it, also when the library uses it in
+/// another way by now: that is not a removal.
+fn placed(unread: &Unreadable, approved: &Entries) -> Unreadable {
+    let moved = |mut key: EntryKey| {
+        let other = match key.slot {
+            Slot::Always => Slot::OnDemand,
+            Slot::OnDemand => Slot::Always,
+            _ => return key,
+        };
+        let there = EntryKey::new(&key.target, other, &key.id);
+        if !approved.contains_key(&key) && approved.contains_key(&there) {
+            key = there;
+        }
+        key
+    };
+    let unread = unread.clone().into_iter();
+    unread.map(|(key, why)| (moved(key), why)).collect()
+}
+
+/// `pairs` with the version this machine has of what cannot be read: what a round leaves behind.
+fn with_kept(
+    pairs: &[(Instance, ResolvedTarget)],
+    approved: &[(Instance, ResolvedTarget)],
+    unreadable: &Unreadable,
+) -> Vec<(Instance, ResolvedTarget)> {
+    let mut out = pairs.to_vec();
+    for (_, t) in &mut out {
+        let Some((_, live)) = approved.iter().find(|(_, live)| live.id == t.id) else {
+            continue;
+        };
+        let mut chosen = effective::items(t);
+        let mut kept = effective::items(live);
+        kept.retain(|(slot, id), _| unreadable.contains_key(&key_of(&t.id, *slot, id)));
+        if !kept.is_empty() {
+            chosen.append(&mut kept);
+            *t = effective::with_items(t, &[t.clone(), live.clone()], &chosen);
+        }
+    }
+    out
 }
 
 impl Engine<'_> {
@@ -2064,10 +2114,11 @@ impl Engine<'_> {
             Some(c) => self.hooks.unopened(c)?,
             None => BTreeMap::new(),
         };
-        let unreadable = match &commit {
+        let unread = match &commit {
             Some(c) => self.hooks.unreadable(c)?,
-            None => Default::default(),
+            None => Unreadable::new(),
         };
+        let unreadable = placed(&unread, &approved);
         let mut absent = match &commit {
             Some(c) => self.hooks.absent(c)?,
             None => Absent::new(),
@@ -2171,16 +2222,19 @@ impl Engine<'_> {
             detail: "这个落点换了目录：写到新的目录，这里的移除".into(),
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
-        // The library has it no more, or the layout the landing: not one that is only missing now.
+        // The library has it no more, or the layout the landing: not one that is only missing now
+        // or cannot be read.
         let leaves = |k: &EntryKey| {
-            commit.is_some() && !desired.contains_key(k) && !missing.contains(&k.target)
+            let gone = commit.is_some() && !desired.contains_key(k);
+            gone && !missing.contains(&k.target) && !unreadable.contains_key(k)
         };
         // The layout has the landing no more, nor another one in its place.
         let dropped = |id: &str, at: &Instance| {
             let here = |(i, t): &(Instance, ResolvedTarget)| t.id == id || i.home == at.home;
             commit.is_some() && !missing.contains(id) && !pairs.iter().any(here)
         };
-        let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &owned, &known, &leaves)?;
+        let then = with_kept(&pairs, &approved_rendered, &unreadable);
+        let hand = self.hand_edits(&approved_rendered, &then, &behind, &owned, &known, &leaves)?;
 
         // Classify.
         let mut tiers = Tiers::default();
@@ -2370,6 +2424,18 @@ impl Engine<'_> {
                         let first = its.clone().find(|k| stand.asks(k)).or_else(|| its.next());
                         first.map_or(e.clone(), |k| named(k, e))
                     })?;
+                }
+                // Where this machine has no version of the text, accepting writes all of it.
+                let anew = |id: &str| {
+                    let named = whole.contains(id) || all.iter().any(|k| k.target == id);
+                    let first = moved(id) || !l.landings.contains_key(id);
+                    named && first && !by_hand.contains(id)
+                };
+                let mut texts = unread.iter().filter(|(u, _)| u.slot == Slot::Always);
+                if let Some((u, (why, _))) = texts.find(|(u, _)| anew(&u.target)) {
+                    return Err(Code::Blocked.err(lacking(why)).details(
+                        serde_json::json!({ "target": u.target, "item": u.to_string() }),
+                    ));
                 }
                 // Nobody can say what an agent has of the ones whose file is not there. One of a
                 // landing that is in the layout no more may leave all the same.
@@ -2736,7 +2802,9 @@ impl Engine<'_> {
                 let moving_keys: BTreeSet<EntryKey> = moving.keys().cloned().collect();
                 let waits = |k: &EntryKey| -> Result<bool> {
                     let version = |e: &Entries| e.get(k).map(Versioned::version).transpose();
-                    Ok(!moving.contains_key(k) && version(&approved)? != version(&desired)?)
+                    // What cannot be read stays as it is, and converged as it is.
+                    let stays = moving.contains_key(k) || unreadable.contains_key(k);
+                    Ok(!stays && version(&approved)? != version(&desired)?)
                 };
                 let mut regions = hand.regions.clone();
                 for (region, keys) in &hand.converged {
@@ -2999,14 +3067,11 @@ impl Engine<'_> {
                             let kept = others.iter().filter(|o| o["state"] == "kept");
                             let kept: Vec<_> = kept.filter_map(|o| o["item"].as_str()).collect();
                             if !kept.is_empty() {
-                                let back = kept.iter();
-                                let back = back.map(|item| format!("continuo unpin --item {item}"));
-                                let back = back.collect::<Vec<_>>().join("；");
+                                let back = follow_again(&kept);
                                 let kept = kept.join("、");
                                 said = format!("你在这台电脑上选过不要 {kept} 的改动，它和这一项用同一个位置，只能一起换。什么都没写");
-                                next = format!(
-                                    "先对 {kept} 恢复跟随，同步一次，再接受这一项。在 App 里是同步页的「记录」；在终端里依次运行：{back}；continuo sync"
-                                );
+                                next =
+                                    format!("先对 {kept} 恢复跟随，同步一次，再接受这一项。{back}");
                             }
                             details["others"] = serde_json::json!(others);
                             details["next"] = next.into();

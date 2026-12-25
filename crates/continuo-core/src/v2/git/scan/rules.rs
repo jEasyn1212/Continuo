@@ -46,7 +46,7 @@ pub(super) fn shape(path: &str) -> Option<&'static str> {
 
 /// The format-1 path whitelist (`format_v1::validate` path table, `docs/sync.md` whitelist).
 /// Cross-file rules (references, locks, manifests) stay with `format_v1::validate`.
-pub(super) fn known(path: &str) -> bool {
+pub(crate) fn known(path: &str) -> bool {
     let (dir, file) = path.split_once('/').unwrap_or(("", path));
     let name = file.split('.').next().unwrap_or_default();
     match dir {

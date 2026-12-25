@@ -57,7 +57,8 @@ use crate::{
             sealed::{Confidential, Reach},
         },
         sync::{
-            between, fresh_effects, graded, not_as_approved, noticed, standing, Engine, Holding,
+            between, follow_again, fresh_effects, graded, not_as_approved, noticed, standing,
+            Engine, Holding,
         },
         takeover::{
             agent_name,
@@ -216,6 +217,7 @@ fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Re
             target: landing.target.clone(),
             unreadable: Default::default(),
             kept: BTreeMap::new(),
+            first: false,
         },
         head: live.back.head.clone(),
         expansion: None,
@@ -231,7 +233,7 @@ fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Re
 /// is no version of an entry that would have to stay.
 fn refuse_waiting(ctx: &Ctx, ledger: &Ledger, target: &str) -> Result<()> {
     let mut waiting = ledger.waiting(Some(target));
-    // Nobody can decide about a skill that cannot be read; the plan leaves it as it is. What
+    // Nobody can decide about an entry that cannot be read; the plan leaves it as it is. What
     // only waits for a place the agent has something of its own at is decided by applying: the
     // plan says what of the agent's goes.
     let undecidable = (ledger.held.iter()).filter(|h| h.unreadable() || h.only_own());
@@ -256,10 +258,15 @@ fn refuse_waiting(ctx: &Ctx, ledger: &Ledger, target: &str) -> Result<()> {
     }
     // Only a hint: when it cannot be worked out now, deciding one by one works as well.
     let changes = effective_ops::code_changes_of(ctx, ledger, target).unwrap_or_default();
+    let only_kept = ledger.held.iter().all(|h| h.key.target != target);
     let next = match changes.is_empty() {
-        true => ledger.settle(Some(target)),
+        true if only_kept => format!(
+            "这几条你在这台电脑上选过保持不变。先恢复跟随，同步一次，再应用；同步以后又列在「等你处理」里的，先接受。{}",
+            follow_again(&waiting)
+        ),
+        true => ledger.settle(Some(target)).to_owned(),
         false => {
-            "`code_changes` 里是同一处代码改动停下的，别的落点也有：带上那些 `items` 一次接受或拒绝（sync.decide）；其余的先看等着决定的改动（sync.held），逐条决定"
+            "`code_changes` 里是同一处代码改动停下的，别的落点也有：带上那些 `items` 一次接受或拒绝（sync.decide）；其余的先看等着决定的改动（sync.held），逐条决定".to_owned()
         }
     };
     Err(Code::Blocked
@@ -299,7 +306,7 @@ fn recorded(
     let commits = effective::items(&resolved.target)
         .keys()
         .map(|(slot, id)| {
-            let kept = resolved.kept.get(id).filter(|_| *slot == fx::Slot::Skill);
+            let kept = resolved.kept.get(&(*slot, id.clone()));
             let commit = kept.map_or(head, String::as_str);
             (effective::slot_key(*slot, id), commit.to_owned())
         })
@@ -357,8 +364,8 @@ fn recorded(
 }
 
 /// Entries that are never read from the worktree are served from verified local copies (C4
-/// `held`): skills installed as copies, and encrypted on-demand notes, whose text exists on
-/// disk only there. Points `target` at them and returns the copies still to write.
+/// `held`): skills installed as copies, encrypted on-demand notes, whose text exists on disk only
+/// there, and older versions that stay. Points `target` at them and returns the copies still to write.
 fn serve_copies(
     ctx: &Ctx,
     resolved: &mut targets::Resolved,
@@ -371,7 +378,7 @@ fn serve_copies(
     let staging = trusted_staging(ctx.env, &state);
     let mut changes = Vec::new();
     for skill in &mut target.skills {
-        let older = kept.get(&skill.id);
+        let older = kept.get(&(fx::Slot::Skill, skill.id.clone()));
         if skill.install == SkillInstall::Copy || older.is_some() {
             let commit = older.map_or(head, String::as_str);
             let copy = held::skill(paths, &staging, commit, skill)?;
@@ -380,8 +387,10 @@ fn serve_copies(
         }
     }
     for note in &mut target.on_demand {
-        if note.path.starts_with(&root) {
-            let copy = held::note(paths, &staging, head, note)?;
+        let older = kept.get(&(fx::Slot::OnDemand, note.id.clone()));
+        if note.path.starts_with(&root) || older.is_some() {
+            let commit = older.map_or(head, String::as_str);
+            let copy = held::note(paths, &staging, commit, note)?;
             note.path = copy.path;
             changes.extend(copy.changes);
         }
@@ -421,7 +430,8 @@ fn bind_skill_dirs(
         let mut list = Vec::new();
         for id in fx::skill_dir_ids(&m.fields) {
             let skill = target.skills.iter().find(|s| s.id == id).ok_or_else(|| {
-                if let Some(skill) = resolved.unreadable.get(&id) {
+                let key = (fx::Slot::Skill, id.clone());
+                if let Some(skill) = resolved.unreadable.get(&key) {
                     return Code::Blocked
                         .err(format!("连接「{}」要用的{}", m.id, skill.words(&id)))
                         .details(json!({"mcp": m.id, "skill": id}));
@@ -432,7 +442,8 @@ fn bind_skill_dirs(
             })?;
             list.push(effective::Bound {
                 skill: skill.clone(),
-                commit: resolved.kept.get(&id).cloned().unwrap_or(head.to_owned()),
+                commit: (resolved.kept.get(&(fx::Slot::Skill, id.clone())).cloned())
+                    .unwrap_or(head.to_owned()),
             });
         }
         if list.is_empty() {
@@ -1064,6 +1075,10 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     if !held_back && open {
         refuse_waiting(ctx, &ledger, &resolved.target.id)?;
     }
+    if let Some(why) = resolved.incomplete() {
+        let target = &resolved.target.id;
+        return Err(Code::Blocked.err(why).details(json!({ "target": target })));
+    }
     let (shown, bound, copies) = match source.live {
         Some((shown, bound)) => (shown, bound, Vec::new()),
         None => {
@@ -1188,12 +1203,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     }
     let mut manual_steps = plan.manual_steps;
     manual_steps.extend(left_out.iter().map(Own::words));
-    manual_steps.extend(
-        resolved
-            .unreadable
-            .iter()
-            .map(|(id, skill)| format!("{}；agent 里现有的那份不动", skill.words(id))),
-    );
+    manual_steps.extend(resolved.left_out());
     let linked = changes.linked(env.home());
     manual_steps.extend(linked.iter().cloned());
     manual_steps.extend(tightened.iter().cloned());

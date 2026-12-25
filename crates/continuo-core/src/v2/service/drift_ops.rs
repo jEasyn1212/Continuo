@@ -14,7 +14,7 @@ use super::{
     native_ops, own_places,
     releases::Releases,
     repo_ops::{downcast, text},
-    state::{expand_path, trusted_staging, Active},
+    state::{active, expand_path, trusted_staging, Active},
     targets::{self, Approved, Live},
     Ctx, Prepared, Tx,
 };
@@ -30,6 +30,7 @@ use crate::{
             Action, Drift, Review, Status,
         },
         effective::{standing::Standing, Landing, Ledger},
+        effects::EntryKey,
         secrets::sealed::Confidential,
         takeover::store::load_state,
         writer::Writer,
@@ -49,23 +50,33 @@ struct Inputs {
     pairs: Pairs,
     /// Landings of the layout that cannot be judged now, with why.
     unavailable: Vec<(String, Error)>,
-    /// By landing, the skills left out because the library's version cannot be read.
+    /// By landing, the entries left out because the library's version cannot be read.
     unreadable: BTreeMap<String, Vec<Value>>,
     /// While C4 holds the active worktree back, what it waits on: the fragments are judged
     /// against what this machine has live, the effective ledger's landings (review B N2).
     held_back: Option<Value>,
 }
 
-/// The skills no version of the library can be read of, as the last round left them waiting:
+/// The entries whose version of the library cannot be read, as the last round left them waiting:
 /// by landing, like [`Inputs::unreadable`].
-fn waiting_unread(ledger: &Ledger) -> BTreeMap<String, Vec<Value>> {
+fn waiting_unread(ctx: &Ctx, ledger: &Ledger) -> Result<BTreeMap<String, Vec<Value>>> {
     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for h in ledger.held.iter().filter(|h| h.unreadable()) {
         let why = h.effects.0.iter().find(|e| e.kind == EffectKind::Unknown);
-        let skill = json!({"id": h.key.id, "why": why.map(|e| &e.detail)});
-        out.entry(h.key.target.clone()).or_default().push(skill);
+        let row = unread(ctx, ledger, &h.key, why.map(|e| e.detail.as_str()))?;
+        out.entry(h.key.target.clone()).or_default().push(row);
     }
-    out
+    Ok(out)
+}
+
+/// An entry that waits because it cannot be read: why, when the library got that version, and
+/// the version this machine goes on with.
+fn unread(ctx: &Ctx, ledger: &Ledger, key: &EntryKey, why: Option<&str>) -> Result<Value> {
+    let state = active(ctx.env)?.state;
+    let versions = effective_ops::versions(&trusted_staging(ctx.env, &state), ledger, key)?;
+    let mut row = json!({"kind": key.slot.kind(), "id": key.id, "why": why});
+    effective_ops::merge(&mut row, versions);
+    Ok(row)
 }
 
 impl Inputs {
@@ -84,7 +95,7 @@ impl Inputs {
             let meanwhile = "在那以前，知识库停在这台电脑确认过的版本，别的内容按现在生效的显示";
             return Ok(Self {
                 held_back: Some(live.back.told(ctx.env, &links, meanwhile)),
-                unreadable: waiting_unread(&live.back.ledger),
+                unreadable: waiting_unread(ctx, &live.back.ledger)?,
                 active: live.active,
                 host,
                 writer,
@@ -103,13 +114,14 @@ impl Inputs {
                 let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
                 r.keep(&ledger, standing == Standing::GivenBack);
             }
-            let unreadable = resolved.iter().filter(|r| !r.unreadable.is_empty());
-            let unreadable = unreadable.map(|r| {
-                let skills = r.unreadable.iter();
-                let skills = skills.map(|(id, s)| json!({"id": id, "why": s.words(id)}));
-                (r.target.id.clone(), skills.collect())
-            });
-            let unreadable = unreadable.collect();
+            let mut unreadable = BTreeMap::new();
+            for r in resolved.iter().filter(|r| !r.unreadable.is_empty()) {
+                let rows = r.unreadable.iter().map(|((slot, id), one)| {
+                    let key = EntryKey::new(&r.target.id, *slot, id);
+                    unread(ctx, &ledger, &key, Some(&one.words(id)))
+                });
+                unreadable.insert(r.target.id.clone(), rows.collect::<Result<Vec<_>>>()?);
+            }
             (
                 resolved
                     .into_iter()
@@ -269,8 +281,8 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
                 row["own"] = json!(own);
             }
         }
-        if let Some(skills) = inputs.unreadable.get(&target.id) {
-            row["unreadable"] = json!(skills);
+        if let Some(entries) = inputs.unreadable.get(&target.id) {
+            row["unreadable"] = json!(entries);
         }
         rows.push(row);
     }

@@ -71,6 +71,12 @@ impl House {
         assert_eq!(everything(self), before);
         let details = e.details.clone().unwrap();
         assert!(details["beside"].is_array(), "{e} {details:#}");
+        for row in details["beside"].as_array().unwrap() {
+            let item = row["items"][0].as_str().unwrap();
+            let command = format!("continuo unpin --item {item}；continuo sync");
+            let next = row["next"].as_str().unwrap();
+            assert_eq!(next.contains(&command), row["why"] == "kept", "{next}");
+        }
         apart(&details["beside"])
     }
 

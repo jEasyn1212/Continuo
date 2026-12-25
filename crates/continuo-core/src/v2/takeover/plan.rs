@@ -65,11 +65,11 @@ pub struct TakeoverLanding {
     pub instance: Instance,
     pub target: ResolvedTarget,
     pub readiness: LandingReadiness,
-    /// Skills of the library left out of `target` because their `SKILL.md` cannot be read, in
-    /// words. What the agent has of them stays.
+    /// Entries of the library left out of `target` because their head cannot be read, in words.
+    /// What the agent has of them stays.
     pub unreadable: Vec<String>,
     /// Those of them this machine installed at an earlier commit: they are in `target`.
-    pub kept: BTreeMap<String, String>,
+    pub kept: BTreeMap<(Slot, String), String>,
 }
 
 impl TakeoverLanding {
@@ -575,10 +575,10 @@ impl Takeover<'_> {
                     ),
                 ));
             }
-            // If worktree is already at `commit` and clean, run full format_v1::validate
+            // If worktree is already at `commit` and clean, run full format_v1::validate_found
             // (which runs B9's vendor::Verifier over all vendor locks, snapshots, and chunks).
             if wt_head == &commit && unreviewed.is_empty() && conflicts.is_empty() {
-                if let Err(err) = format_v1::validate(self.worktree, None) {
+                if let Err(err) = format_v1::validate_found(self.worktree, None) {
                     blockers.push(blocker(
                         BlockerKind::InvalidLibrary,
                         None,
@@ -719,11 +719,13 @@ impl Takeover<'_> {
         // Several landings of one agent install the same copy: it is read once.
         let mut copies: BTreeSet<PathBuf> = BTreeSet::new();
 
-        // The commit a skill is taken from.
-        let commit_of = |id: &str| {
-            let kept = landings.iter().find_map(|l| l.kept.get(id));
+        // The commit an entry is taken from.
+        let from = |slot, id: &str| {
+            let key = (slot, id.to_owned());
+            let kept = landings.iter().find_map(|l| l.kept.get(&key));
             kept.unwrap_or(&commit)
         };
+        let commit_of = |id: &str| from(Slot::Skill, id);
 
         // First collect all skills across landings so `${skill_dir:ID}` can resolve them.
         for l in &landings {
@@ -894,10 +896,12 @@ impl Takeover<'_> {
             let mut target_bound: BTreeMap<String, Vec<Bound>> = BTreeMap::new();
 
             for n in &logical_target.always {
-                target_commits.insert(effective::slot_key(Slot::Always, &n.id), commit.clone());
+                let at = from(Slot::Always, &n.id).clone();
+                target_commits.insert(effective::slot_key(Slot::Always, &n.id), at);
             }
             for n in &logical_target.on_demand {
-                target_commits.insert(effective::slot_key(Slot::OnDemand, &n.id), commit.clone());
+                let at = from(Slot::OnDemand, &n.id).clone();
+                target_commits.insert(effective::slot_key(Slot::OnDemand, &n.id), at);
             }
             for s in &logical_target.skills {
                 target_commits.insert(
@@ -916,7 +920,9 @@ impl Takeover<'_> {
                 .iter_mut()
                 .zip(logical_target.skills.iter_mut())
             {
-                let kept = landing.kept.contains_key(&r_skill.id);
+                let kept = landing
+                    .kept
+                    .contains_key(&(Slot::Skill, r_skill.id.clone()));
                 if r_skill.root.starts_with("vendor/") && !kept {
                     let lock_path = format!("vendor/{}/lock.toml", r_skill.id);
                     if !commit_files.contains_key(&lock_path) {
@@ -1011,14 +1017,19 @@ impl Takeover<'_> {
                     l_skill.source = expected_source;
                 }
             }
-            // The text of an encrypted on-demand note exists on disk only as a private held copy.
+            // The text of an encrypted on-demand note exists on disk only as a private held copy,
+            // and so does an older version that stays.
             for (r_note, l_note) in rendered_target
                 .on_demand
                 .iter_mut()
                 .zip(logical_target.on_demand.iter_mut())
-                .filter(|(n, _)| n.path.starts_with(held::root(self.paths)))
+                .filter(|(n, _)| {
+                    n.path.starts_with(held::root(self.paths))
+                        || landing.kept.contains_key(&(Slot::OnDemand, n.id.clone()))
+                })
             {
-                match held::note(self.paths, self.staging, &commit, r_note) {
+                let at = from(Slot::OnDemand, &r_note.id);
+                match held::note(self.paths, self.staging, at, r_note) {
                     Ok(copy) => {
                         for c in copy.changes {
                             held_copy_changes.insert(c.path.clone(), c);
