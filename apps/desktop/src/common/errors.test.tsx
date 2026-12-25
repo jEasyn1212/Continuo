@@ -162,6 +162,19 @@ test("Landings that want something else at one place are named with what they wa
   expect(text({ conflicts: other }).title).toBe(ERRORS.blocked[0]);
 });
 
+test("A write that other landings came to use says whose writes go back first", () => {
+  const { title, next } = describeError(
+    new ServiceError("blocked", "other targets need what this receipt wrote", {
+      targets: ["codex/work"],
+      paths: ["~/.agents/skills/fold"],
+    }),
+  );
+  expect(title).toBe(
+    "codex/work 也在用那次写入的内容，不能单独退回，没有做任何改动",
+  );
+  expect(next).toContain("先把 codex/work 后来的写入退回，再退这一次");
+});
+
 test("What keeps the library folder at its code is named, and so is what has to come along", () => {
   const named = (landing: string) => ({ codex: "Codex" })[landing] ?? landing;
   const said = (code: string, message: string, details: object) =>
@@ -191,6 +204,19 @@ test("What keeps the library folder at its code is named, and so is what has to 
   expect(part.next).toBe(
     "还要一起选上：Codex 的 press、claude-desk 的 press。",
   );
+});
+
+test("A step that needs the latest code leads to what keeps the old one", () => {
+  const { title, next } = describeError(
+    new ServiceError("blocked", "raw", {
+      commit: "b",
+      checkout: "a",
+      items: ["codex:mcp:crane"],
+      next: "sync.unpin",
+    }),
+  );
+  expect(title).toContain("要用知识库里最新的代码，没有做任何改动");
+  expect(next).toContain("重新决定");
 });
 
 test("Why a landing is not written has its own words, and what to do", () => {
@@ -241,6 +267,19 @@ test("What stands in the way of a release or of taking it back is told in plain 
     const { title, next } = said("blocked", own, { reason });
     expect(title).toContain("要先手工改");
     expect(next).toBe(`${own}。`);
+  }
+  // It names the line, also where it stops a landing that would read the file from now on.
+  const where =
+    "连接「press」写在 /tmp/config.toml，被手工改过，第 7 行还有密钥";
+  for (const [code, reason] of [
+    ["blocked", "native_changed"],
+    ["external_change", undefined],
+  ] as const) {
+    const { title, next } = said(code, `${where}（命令行是 secret.revoke）`, {
+      ...{ reason, entry: "press", lines: [7] },
+    });
+    expect(title).toContain("press");
+    expect(next).toBe(`${where}。`);
   }
   const special = said("blocked", "raw words", {
     ...{ reason: "special_permissions", path: "~/.codex/run" },
@@ -385,4 +424,26 @@ test("Why no system dialog appears is told apart, and nobody is sent to pass one
   expect(busy.next).toBe("看是谁占着。");
   const lock = { reason: "owner_count_unreadable", file: "~/x.lock" };
   expect(about(lock).next).toContain("~/x.lock");
+});
+
+test("One place that is in the way is named with what helps there", () => {
+  const details = {
+    target: "hermes",
+    path: "~/.hermes/skills",
+    reason: "没有权限读这个目录；改回权限就能继续",
+  };
+  const said = (code: string, more = {}) =>
+    describeError(new ServiceError(code, "raw", { ...details, ...more }));
+  expect(said("blocked")).toMatchObject({
+    title: "hermes 现在停着，没有写",
+    next: `${details.path}：${details.reason}。`,
+  });
+  expect(said("io_error", { rolled_back: true })).toMatchObject({
+    title: "写到一半没有成功，已经全部退回原样",
+    next: `${details.path}：${details.reason}。`,
+  });
+  // A code is nothing to show.
+  expect(said("blocked", { reason: "install_mode" }).next).not.toContain(
+    "install_mode",
+  );
 });

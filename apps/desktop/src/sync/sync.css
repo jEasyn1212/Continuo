@@ -184,3 +184,18 @@ details > .muted {
   display: grid;
   gap: 8px;
 }
+.sync-pick > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 6px 0 0 24px;
+}
+.sync-pick {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.sync-pick + .sync-pick {
+  margin-top: 12px;
+}

@@ -375,9 +375,9 @@ export class Lab {
   }
   /**
    * The seven landings of the daily layout, all applied: two Claude Code homes, Codex with a
-   * work and a personal profile, and two Hermes homes.
+   * work and a personal profile, and two Hermes homes. `more` is in the library from the start.
    */
-  sevenLandings() {
+  sevenLandings(more: Record<string, string> = {}) {
     this.codex();
     this.put(".claude-personal/CLAUDE.md", "# Home\n");
     for (const profile of ["work", "personal"])
@@ -394,6 +394,7 @@ export class Lab {
       "sets/work.toml": 'title = "工作"\nalways = ["catalog"]\n',
       "sets/personal.toml": 'title = "个人"\nalways = ["scrapbook"]\n',
       "layouts/default.toml": SEVEN,
+      ...more,
     });
     for (const target of [
       ...["claude-code", "claude-personal", "codex", "codex/work"],

@@ -13,6 +13,7 @@ import {
   useNames,
   useShell,
 } from "../common";
+import { StillPlain } from "./StillPlain";
 import { Unfinished, useActing, type Acting, type Done } from "./acting";
 import { reached, SealedFiles } from "./Impact";
 import { Proposal } from "./Proposal";
@@ -247,6 +248,8 @@ function Encrypt({
       : undefined;
   const readers = preview?.readers ?? [];
   const changed = preview ? reached(preview).length : 0;
+  const closing = preview?.tightens?.filter((f) => !f.why) ?? [];
+  const open = preview?.tightens?.filter((f) => f.why) ?? [];
   return (
     <div className="inset library-proposal">
       <p>
@@ -295,15 +298,29 @@ function Encrypt({
               </p>
             )
           )}
-          {!!preview.tightens?.length && (
+          {closing.length > 0 && (
             <section>
               <p>
                 这些文件现在别的账户也能读，加密成功以后会一起改成只有你的账户能读：
               </p>
               <ul className="bullets" aria-label="会改成只有你能读的文件">
-                {preview.tightens.map(({ path }) => (
+                {closing.map(({ path }) => (
                   <li key={path}>
                     <PathText path={path} />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {open.length > 0 && (
+            <section>
+              <p className="warn-text">
+                这些文件收不紧，加密以后别的账户还是能读：
+              </p>
+              <ul className="bullets" aria-label="收不紧的文件">
+                {open.map(({ path, why = "" }) => (
+                  <li key={path}>
+                    <PathText path={path} /> <small>{oneLine(why)}</small>
                   </li>
                 ))}
               </ul>
@@ -312,15 +329,10 @@ function Encrypt({
           <UnresolvedList items={preview.unresolved} />
         </>
       )}
+      {preview?.notice && <StillPlain text={preview.notice} />}
       <section>
         <p>加密前要知道：</p>
         <ul className="bullets" aria-label="加密前要知道">
-          {preview?.notice && (
-            <li className="warn-text">
-              <strong>{oneLine(preview.notice)}</strong>
-              ：加密只管以后的提交，以前提交过的版本还在 Git 历史里。
-            </li>
-          )}
           <li>加密后不能在这里改、删除，或者改回明文。</li>
           <li>其他电脑要先在设备名单里，才能继续收到它的更新。</li>
           <li>设备钥匙和恢复口令都丢了，就再也打不开。</li>
@@ -332,12 +344,6 @@ function Encrypt({
               <li>
                 用到它的布局：
                 {row.layouts.map((l) => nameOf("layout", l)).join("、")}。
-              </li>
-            )}
-            {readers.length > 0 && (
-              <li>
-                写给 agent 的文件必须是明文，agent
-                才读得懂。备份里也可能留着明文。
               </li>
             )}
             <li>要连上私有仓，加密后的文件会马上推送上去。</li>
@@ -372,16 +378,8 @@ function Encrypt({
               if (outcome.status === "done")
                 onDone({
                   what: `${name}已经加密，并推送到私有仓`,
-                  note:
-                    "以前的明文还留在 Git 历史里。" +
-                    (readers.length
-                      ? "还差一步：到同步页同步一次，这台电脑才会换成加密后的版本。"
-                      : "") +
-                    (changed
-                      ? `同步以后有 ${changed} 个落点的文件要换，先等你在那里确认。`
-                      : ""),
+                  note: outcome.data?.notice,
                   encrypted: outcome.data ?? undefined,
-                  sync: readers.length > 0,
                 });
             }}
           >

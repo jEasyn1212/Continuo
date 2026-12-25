@@ -1,16 +1,20 @@
 import {
   type Beside,
-  byWaiting,
+  countsOf,
   call,
   patient,
   ServiceError,
   useNames,
   visible,
+  type CodeChange,
   type ConfirmationRequest,
+  type Declined,
   type HeldEntry,
-  type LocalStatus,
   type Stopped,
   type SyncStatus,
+  type Counts,
+  type Waits,
+  type Unreached,
 } from "../common";
 
 /*
@@ -25,6 +29,8 @@ export interface FileChange {
   diff?: string;
   unavailable?: Unavailable;
 }
+/** `defer`: it goes on waiting; `revoke`: this version is not wanted. */
+export type Decision = "accept" | "defer" | "revoke";
 export type Unavailable = "encrypted" | "binary" | "too_large";
 export interface Held extends HeldEntry {
   key: { target: string; slot: Slot; id: string };
@@ -91,6 +97,10 @@ export interface HeldList {
   pins: Pin[];
   records: ApplyRecord[];
   conflicts?: Conflict[];
+  /** What one change of library code stopped, to be decided at once. */
+  code_changes?: CodeChange[];
+  /** What was turned down or undone of that, until it changes again. */
+  declined?: Declined[];
 }
 export type RepairAction =
   | "review_main"
@@ -142,9 +152,13 @@ export interface RunReport {
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];
-    held?: { reasons?: { reason: string }[] }[];
+    held?: (Pick<Held, "unreachable"> & Waits)[];
+    /** `null`: could not be worked out this time. */
+    code_changes?: CodeChange[] | null;
     /** Agents that were not written although there is something new for them. */
     stopped?: (Stopped & { target: string })[];
+    /** Landings left out because of one place; also `last_error.landings` of `sync.status`. */
+    unreachable?: Unreached[];
     /** Folders a landing left with something still in them. */
     left?: { target: string; home: string; removable: boolean }[];
     disclosure?: string[] | null;
@@ -195,6 +209,8 @@ export interface SecretList {
     /** Other landings that read the same file, also those without this connection. The ones with
      * it have their own row, and are released and taken back together with this one. */
     with?: string[];
+    /** Where the value still stands and what to do; empty where a waiting change explains it. */
+    manual_steps?: string[];
   }[];
 }
 
@@ -317,26 +333,13 @@ export function findingsOf(error: unknown): Finding[] {
   return Array.isArray(found) ? (found as Finding[]) : [];
 }
 
-/**
- * How many entries wait for a decision, and how many for the version of their agent. Until the
- * list is read, the latter are those of the landings the machine's status says it about.
- */
-export function waitingCounts(
+/** Only the list says what each entry waits for, so nothing is known before it is read. */
+export const waitingCounts = (
   status: Status,
   held: HeldList | undefined,
-  local: LocalStatus | undefined,
-): { decide: number; version: number } {
-  if (held) {
-    const { decide, version } = byWaiting(held.held);
-    return { decide: decide.length, version: version.length };
-  }
-  const stopped =
-    local?.targets.filter((t) => t.stopped && t.stopped.reason !== "asking") ??
-    [];
-  const version = status.held.filter((item) =>
-    stopped.some((t) => item.startsWith(`${t.target}:`)),
-  ).length;
-  return { decide: status.held.length - version, version };
-}
+): Counts | undefined =>
+  held || !status.held.length
+    ? countsOf(held?.held ?? [], held?.code_changes)
+    : undefined;
 
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));

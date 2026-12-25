@@ -134,7 +134,7 @@ test.runIf(ownerDouble())(
 
     program("other");
     const third = await row();
-    expect(third.textContent).toContain("原来的密钥还在");
+    expect(third.textContent).toMatch(/密钥还在里面.*放行已失效/);
     within(third).getByRole("button", { name: "重新放行" });
     await click("现在就收回", third);
     await answer("去确认");
@@ -177,5 +177,22 @@ test.runIf(ownerDouble())(
     await says(/work.* 用不了 crane 了/);
     expect(held()).toBe(1);
     within(await row("fold")).getByText("已放行");
+
+    // Edited by hand: the page names the line, and only the secret is taken out.
+    lab.put(
+      CONFIG,
+      lab
+        .read(CONFIG)
+        .replace(/(\[mcp_servers\.fold\]\n)/, '$1args = ["--mine"]\n'),
+    );
+    const edited = await row("fold");
+    expect(edited.textContent).toMatch(/被手工改过，第 \d+ 行还有放行过的密钥/);
+    expect(edited.textContent).not.toMatch(/命令行|在等决定/);
+    within(edited).getByText("被手工改过，密钥还在");
+    await click("收回", edited);
+    await answer("去确认");
+    await says(/备份里还有旧的密钥/);
+    expect(held()).toBe(0);
+    expect(lab.read(CONFIG)).toContain("--mine");
   },
 );

@@ -37,6 +37,12 @@ export interface Instance {
   /** It cannot be imported, and why; the others can. */
   refused?: { path: string; reason: string };
 }
+/** A place where nobody could look for agents this time. */
+export interface Unseen {
+  agent?: string;
+  path: string;
+  reason: string;
+}
 /** One landing (落点) of a layout, as `layout.list` describes it. */
 export interface Landing {
   id: string;
@@ -63,6 +69,8 @@ export interface Registry {
   /** Every agent the service knows here, in the service's order. Never a fixed list. */
   agents: string[];
   instances: Instance[];
+  /** Not looked at; the agents elsewhere are all listed. */
+  unseen: Unseen[];
   layouts: Layout[];
   /** The layout this machine follows. */
   layout: Layout | undefined;
@@ -92,7 +100,7 @@ export function AgentRegistry({
 }) {
   const { can } = useConnection();
   const scan = useLoad(can("local.scan") === "ready" ? "scan" : null, () =>
-    call<{ instances: Instance[] }>("local.scan"),
+    call<{ instances: Instance[]; unreachable?: Unseen[] }>("local.scan"),
   );
   const list = useLoad(library ? "layouts" : null, () =>
     call<{ layouts: Layout[] }>("layout.list"),
@@ -145,6 +153,7 @@ export function AgentRegistry({
         ]),
       ],
       instances,
+      unseen: found?.unreachable ?? [],
       layouts,
       layout: layouts.find((l) => l.selected),
       titles,

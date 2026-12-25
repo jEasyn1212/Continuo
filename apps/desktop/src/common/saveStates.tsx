@@ -1,3 +1,9 @@
+import {
+  standStill,
+  type DeclinedHere,
+  type HeldEntry,
+  type Unreached,
+} from "./held";
 import type { Stopped } from "./stopped";
 
 /** `sync.status`. Times are seconds since 1970. */
@@ -12,6 +18,8 @@ export interface SyncStatus {
   external_changes: number;
   held: string[];
   pins: string[];
+  /** Changes of code this machine goes without; nobody is asked about them. */
+  declined?: DeclinedHere[];
   conflicts: string[];
   notices: { record: string; at: number; entries: string[] }[];
   summary: { offline: number; entries: string[]; at: number } | null;
@@ -24,6 +32,18 @@ export interface SyncStatus {
       message: string;
       details?: Record<string, unknown>;
     } | null;
+  } | null;
+  /**
+   * What the last round could not write. With `landings` it is only these, and everything else
+   * is fine; without, the whole round stopped.
+   */
+  last_error?: {
+    /** Since when it is like this. */
+    at: number;
+    code: string;
+    message: string;
+    details?: Record<string, unknown> | null;
+    landings: Unreached[];
   } | null;
   remote_configured?: boolean;
   /** What is applied without asking, until the person has acknowledged it once. */
@@ -148,13 +168,14 @@ export interface SaveStateSet {
 /**
  * The four states, each from its own source and never one from another. Without `local`
  * (`local.status` needs more permission) the native files are judged by what the last sync
- * round applied.
+ * round applied. `held`: what waits, for the landings that share a place nobody can read.
  */
 export function saveStates(
   sync: SyncStatus,
   local?: LocalStatus,
+  held?: HeldEntry[],
 ): SaveStateSet {
-  const written = native(sync, local);
+  const written = native(sync, local, held);
   return {
     saved: sync.external_changes
       ? {
@@ -181,7 +202,11 @@ export function saveStates(
   };
 }
 
-function native(sync: SyncStatus, local?: LocalStatus): SaveState {
+function native(
+  sync: SyncStatus,
+  local?: LocalStatus,
+  held?: HeldEntry[],
+): SaveState {
   if (!local) {
     if (!sync.applied) return { tone: "unknown", text: "还没有写入记录" };
     return sync.applied === sync.head && !sync.held.length
@@ -198,6 +223,12 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
       text: local.targets.some((t) => t.given_back)
         ? "你退回了接管，先不自动写"
         : "还没有写进 agent，应用或接管以后才会自动更新",
+    };
+  const barred = standStill(sync.last_error?.landings, held);
+  if (barred.size && local.unavailable.every((u) => barred.has(u.target)))
+    return {
+      tone: "warn",
+      text: `有${held ? ` ${barred.size} 个` : ""}落点停着，没有写`,
     };
   const stopped = targets.filter((t) => t.stopped);
   const regions = targets

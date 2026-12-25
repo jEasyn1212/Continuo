@@ -509,6 +509,12 @@ export function describeError(
       next: `${plainText(message)}。`,
       detail: detailOf(code, message, details),
     };
+  if (Array.isArray(details.lines))
+    return {
+      title: `连接「${String(details.entry)}」在文件里可能还有放行过的密钥，没有写入`,
+      next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
   if (details.reason === "special_permissions")
     return {
       title:
@@ -533,11 +539,23 @@ export function describeError(
       title: "没有可收回的，没有做任何改动",
       next: "这条连接现在没有放行，文件里也没有它的密钥。",
     };
+  // One place on this machine: which one and what helps is a sentence, not a code.
+  const place =
+    typeof details.path === "string" &&
+    /[\u4e00-\u9fff]/.test(String(details.reason))
+      ? `${details.path}：${plainText(String(details.reason))}。`
+      : "";
+  if (place && code === "blocked")
+    return {
+      title: `${details.target ? title(String(details.target)) : "这个落点"} 现在停着，没有写`,
+      next: place,
+      detail: detailOf(code, message, details),
+    };
   // The write itself went wrong; the files are fine again.
   if (details.rolled_back === true)
     return {
       title: "写到一半没有成功，已经全部退回原样",
-      next: ERRORS[code]?.[1] ?? RELOAD,
+      next: place || (ERRORS[code]?.[1] ?? RELOAD),
       detail: detailOf(code, message, details),
     };
   if (details.finished === true)
@@ -559,12 +577,34 @@ export function describeError(
         .join("；")}。先处理这些，再试一次。`,
       detail: detailOf(code, message, details),
     };
+  // What waits, or was turned down, keeps the library folder of this machine where it is.
+  if (code === "blocked" && details.checkout && details.commit)
+    return {
+      title: "这一步要用知识库里最新的代码，没有做任何改动",
+      next: "到同步页的「等你处理」里，先决定还在等的改动；选过不要的代码，要点「重新决定」再接受。然后再试一次。",
+      detail: detailOf(code, message, details),
+    };
+  // Only the commit is named: a sync or an import stopped between it and the library folder.
+  if (code === "blocked" && Object.keys(details).join() === "commit")
+    return {
+      title: "上一次同步或导入还没有做完，没有做任何改动",
+      next: "到「同步」页点「立即同步」，会接着做完。上次停在导入的话，照原来的选择再导入一次。",
+      detail: detailOf(code, message, details),
+    };
   // Connections that load the same code were not all named.
   const missing = names(details.missing);
   if (Array.isArray(details.together) && missing.length)
     return {
       title: "这些连接跑的是同一份代码，只能一起决定，没有做任何改动",
       next: `还要一起选上：${missing.map((item) => entryText(item, title)).join("、")}。`,
+      detail: detailOf(code, message, details),
+    };
+  // Landings that came to use what an earlier write left there.
+  const users = names(details.targets).map(title).join("、");
+  if (code === "blocked" && users && Array.isArray(details.paths))
+    return {
+      title: `${users} 也在用那次写入的内容，不能单独退回，没有做任何改动`,
+      next: `先把 ${users} 后来的写入退回，再退这一次；或者在知识库里改成要的样子，再写入。`,
       detail: detailOf(code, message, details),
     };
   const conflicts = details.conflicts as

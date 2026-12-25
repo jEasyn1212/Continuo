@@ -1,4 +1,4 @@
-import type { Unresolved } from "../common";
+import type { CodeChange, Unresolved } from "../common";
 
 /** What the page lists; `set` and `layout` only say where these are used. */
 export type Kind = "note" | "skill" | "mcp";
@@ -107,12 +107,16 @@ export interface Preview {
   notice?: string;
   readers?: string[];
   /** Files other accounts may read now, which the encryption makes private; text unchanged. */
-  tightens?: { path: string; from: string }[];
+  tightens?: { path: string; from: string; why?: string }[];
 }
 /** `library.encrypt`. Both lists are absent where the service leaves the files as they are. */
 export interface Encrypted {
   tightened?: string[];
-  not_tightened?: { path: string; reason: string }[];
+  not_tightened?: { path: string; reason: string; why?: string }[];
+  /** Where the plain text still is, and what could not be cleared. */
+  notice?: string;
+  /** The round on this machine right after it. */
+  apply?: Written["apply"];
 }
 
 /** `vendor.preview_update`: the same for the snapshot of a newer commit. */
@@ -137,10 +141,13 @@ export interface Written {
     applied?: { target: string; slot: string; id: string }[];
     /** Everything that waits on this machine; `new`: only since this change. */
     held?: {
+      item: string;
       key: { target: string; slot: string; id: string };
       new?: boolean;
       reasons?: { reason: string }[];
+      unreachable?: object;
     }[];
+    code_changes?: CodeChange[] | null;
     /** Landings nobody applied or took over on this computer yet: left alone. */
     not_started?: string[];
     error?: { code: string; message: string };

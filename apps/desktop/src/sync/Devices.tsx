@@ -4,6 +4,7 @@ import {
   type Loaded,
   oneLine,
   Panel,
+  Said,
   secretName,
   useAgents,
   useConnection,
@@ -510,7 +511,9 @@ function Release({
   const takes = (target: string) => having.some((u) => u.target === target);
   const shared = (use.with ?? []).filter(takes);
   const readers = (use.with ?? []).filter((target) => !takes(target));
-  const { status } = use;
+  const { status, manual_steps: steps = [] } = use;
+  // The line is only named where the value was found.
+  const stands = steps.find((step) => /第 [\d、 ]+ 行还有/.test(step));
   return (
     <li>
       <span>
@@ -520,21 +523,30 @@ function Release({
         {readers.length > 0 && (
           <small>{readers.map(title).join("、")} 也读得到这个文件</small>
         )}
-        {status === "lapsed" && (
-          <small className="warn-text">
-            换了布局，或者连接、读它的 agent
-            有了变化，要重新放行；在那之前，agent 文件里原来的密钥还在
-          </small>
-        )}
-        {status === "unknown" && (
+        {status === "unknown" && !steps.length && (
           <small>
             这条连接有改动在等决定，或者还没推送。文件里可能还留着以前放行的密钥
           </small>
         )}
+        {steps.map((step) => (
+          <small key={step} className="warn-text">
+            <Said text={step} />
+          </small>
+        ))}
       </span>
       <span className="actions">
         {status === "granted" && <span className="tag done">已放行</span>}
-        {status === "unknown" && <span className="tag">现在说不准</span>}
+        {status === "lapsed" && <span className="tag warn">放行已失效</span>}
+        {status === "unknown" &&
+          (stands ? (
+            <span className="tag warn">
+              {stands.includes("被手工改过")
+                ? "被手工改过，密钥还在"
+                : "密钥还在"}
+            </span>
+          ) : (
+            <span className="tag">现在说不准</span>
+          ))}
         {(status === "pending" || status === "lapsed") && (
           <button type="button" disabled={busy} onClick={grant}>
             {status === "lapsed" ? "重新放行" : "放行"}
@@ -586,13 +598,16 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const revoke = (use: Use) =>
     void change.change(
       () =>
-        change.run<{ targets?: string[] } | null>("secret.revoke", {
-          id: use.id,
-          target: use.target,
-          ...(use.entry && { entry: use.entry }),
-        }),
+        change.run<{ targets?: string[]; notice?: string } | null>(
+          "secret.revoke",
+          {
+            id: use.id,
+            target: use.target,
+            ...(use.entry && { entry: use.entry }),
+          },
+        ),
       (done) =>
-        `收回了，配置文件里不再有它的密钥。${users(use, done?.targets)} 用不了${use.entry ? ` ${nameOf("mcp", use.entry)} ` : "这条连接"}了，要再用就重新放行。`,
+        `收回了，配置文件里不再有它的密钥。${users(use, done?.targets)} 用不了${use.entry ? ` ${nameOf("mcp", use.entry)} ` : "这条连接"}了，要再用就重新放行。${done?.notice ? `${done.notice}。` : ""}`,
     );
   return (
     <Panel title="密钥" aside={<span className="muted">{ids.length} 个</span>}>

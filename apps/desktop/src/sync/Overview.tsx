@@ -3,8 +3,8 @@ import {
   type Beside,
   besideStep,
   besideText,
-  byWaiting,
   call,
+  countsOf,
   describeError,
   ErrorNotice,
   mergedText,
@@ -15,6 +15,7 @@ import {
   PathText,
   patient,
   SaveStates,
+  StillOld,
   saveStates,
   ServiceError,
   SYNCS_ITSELF,
@@ -23,6 +24,7 @@ import {
   visible,
   type LastCheck,
   type LocalStatus,
+  UnreachedLandings,
 } from "../common";
 import { Can, Outcome, useChange, type Change } from "./change";
 import {
@@ -49,6 +51,7 @@ export function Overview({
   status,
   local,
   held,
+  loading,
   devices,
   last,
   openTab,
@@ -57,6 +60,8 @@ export function Overview({
   status: Status;
   local?: LocalStatus;
   held?: HeldList;
+  /** `held` is still being read. */
+  loading: boolean;
   devices?: DeviceList;
   /** The last look the App took by itself. */
   last: LastCheck | null;
@@ -96,18 +101,30 @@ export function Overview({
     );
   };
 
+  const waits = held?.held ?? (status.held.length ? undefined : []);
+  // Why the last round wrote nothing, unless an answer below says it already.
+  const whole =
+    !status.last_error?.landings.length &&
+    !failure &&
+    !last?.error &&
+    !report?.apply.error &&
+    status.last_error;
   return (
     <>
-      <SaveStates states={saveStates(status, local)} />
+      <SaveStates states={saveStates(status, local, waits)} />
       <Todos
         status={status}
-        local={local}
         held={held}
+        loading={loading}
         devices={devices}
         openTab={openTab}
         failure={failure}
+        told={!!whole}
         start={() => void start()}
       />
+      <StillOld changes={status.declined} />
+      <UnreachedLandings items={status.last_error?.landings} held={waits} />
+      {whole && <WholeRound error={whole} />}
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
         {last?.error && !sync.result && (
@@ -196,7 +213,7 @@ function After({
   openTab: (tab: TabId) => void;
 }) {
   const { openPage } = useShell();
-  const { decide } = byWaiting(apply.held);
+  const { times, decide } = countsOf(apply.held ?? [], apply.code_changes);
   return (
     <>
       {apply.error && (
@@ -215,9 +232,13 @@ function After({
           />
         </>
       )}
-      {decide.length > 0 && (
+      {decide > 0 && (
         <Todo
-          text={`${decide.length} 项改动没有自动应用，等你确认`}
+          text={
+            times < decide
+              ? `有 ${times} 处改动没有自动应用（共 ${decide} 项），等你决定`
+              : `${decide} 项改动没有自动应用，等你确认`
+          }
           action="去看看"
           onClick={() => openTab("waiting")}
         />
@@ -251,14 +272,17 @@ function Todo({
 }: {
   text: string;
   action: string;
-  onClick: () => void;
+  /** None where it may not be done here; the page says why below. */
+  onClick?: () => void;
 }) {
   return (
     <div className="sync-todo">
       <span>{text}</span>
-      <button type="button" onClick={onClick}>
-        {action}
-      </button>
+      {onClick && (
+        <button type="button" onClick={onClick}>
+          {action}
+        </button>
+      )}
     </div>
   );
 }
@@ -266,24 +290,29 @@ function Todo({
 /** Everything that waits for the person, each with the place where it is handled. */
 function Todos({
   status,
-  local,
   held,
+  loading,
   devices,
   openTab,
   failure,
+  told,
   start,
 }: {
   status: Status;
-  local?: LocalStatus;
   held?: HeldList;
+  loading: boolean;
   devices?: DeviceList;
   openTab: (tab: TabId) => void;
   failure: unknown;
+  /** Why nothing was written stands below. */
+  told: boolean;
   /** Sync now: what failed twice is only tried again when the person asks. */
   start: () => void;
 }) {
-  const { decide, version } = waitingCounts(status, held, local);
-  const rows: [text: string, action: string, go: () => void][] = [];
+  const counts = waitingCounts(status, held);
+  const { times = 0, decide = 0, version = 0 } = counts ?? {};
+  const { can } = useConnection();
+  const rows: [text: string, action: string, go?: () => void][] = [];
   if (status.conflicts.length)
     rows.push([
       `${status.conflicts.length} 项两边都改了，选完才能继续同步`,
@@ -298,8 +327,16 @@ function Todos({
     ]);
   if (decide)
     rows.push([
-      `${decide} 项改动等你确认，本机还在用原来的版本`,
+      times < decide
+        ? `有 ${times} 处改动等你决定（共 ${decide} 项），本机还在用原来的版本`
+        : `${decide} 项改动等你确认，本机还在用原来的版本`,
       "去确认",
+      () => openTab("waiting"),
+    ]);
+  if (!counts && !loading)
+    rows.push([
+      "有改动还没有写进 agent，是什么原因现在读不到",
+      "去看看",
       () => openTab("waiting"),
     ]);
   if (version)
@@ -329,13 +366,13 @@ function Todos({
   if (status.failure && !failure) {
     const { error } = status.failure;
     rows.push([
-      error
+      error && !told
         ? describeError(
             new ServiceError(error.code, error.message, error.details),
           ).title
         : "上次写入本机没有写成，已经退回原样",
       "立即同步",
-      start,
+      can("sync.run") === "ready" ? start : undefined,
     ]);
   }
   const apart = status.disagreeing ?? [];
@@ -584,6 +621,21 @@ function Unattended({
       ) : (
         <Stopped error={error} openTab={openTab} />
       )}
+    </section>
+  );
+}
+
+/** The last round wrote nothing here, for a reason that is not of one landing. */
+function WholeRound({ error }: { error: NonNullable<Status["last_error"]> }) {
+  return (
+    <section className="sync-last" aria-label="上一轮没有写进 agent">
+      <p>
+        <strong>上一轮同步没有写进这台电脑的 agent</strong>（{time(error.at)}{" "}
+        起）。处理好以后再同步一次。
+      </p>
+      <ErrorNotice
+        error={new ServiceError(error.code, error.message, error.details ?? {})}
+      />
     </section>
   );
 }
