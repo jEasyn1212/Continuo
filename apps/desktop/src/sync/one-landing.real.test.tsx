@@ -117,7 +117,8 @@ test.runIf(ownerDouble())(
     await click("同步");
     await click("立即同步");
     await says("2 个落点这次没有更新，别的都正常");
-    expect(page()).toMatch(/Codex( \(codex\))?：用的是同一个位置，一起停着/);
+    // The names of the landings are read again after the round.
+    await says(/Codex( \(codex\))?：用的是同一个位置，一起停着/);
     // The result of the round and the state of the files count them the same.
     await says(/有 2 个落点没有更新，原因写在上面/);
     await says("有 2 个落点停着，没有写");
