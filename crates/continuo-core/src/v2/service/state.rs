@@ -269,10 +269,10 @@ impl HeldBack {
         steps.extend(match why.refused.len() {
             0 => None,
             1 => Some(format!(
-                "你不要或者撤回过知识库文件夹里的新代码：在同步页的「记录」里点「恢复跟随」（sync.held 的 `declined`、sync.unpin），就会再来问你，{then}"
+                "你不要或者撤回过知识库文件夹里的新代码：在同步页「等你处理」的「还在用旧代码」里点「重新决定」（sync.held 的 `declined`、sync.unpin），就会再来问你，{then}"
             )),
             n => Some(format!(
-                "你不要或者撤回过知识库文件夹里的新代码，`items` 里有 {n} 个连接跑的是那同一份：在同步页的「记录」里把它们一起恢复跟随（sync.held 的 `declined`、sync.unpin），就会再来问你，{then}"
+                "你不要或者撤回过知识库文件夹里的新代码，`items` 里有 {n} 个连接跑的是那同一份：在同步页「等你处理」的「还在用旧代码」里点「重新决定」，它们会一起再来问你（sync.held 的 `declined`、sync.unpin），{then}"
             )),
         });
         if !why.places.is_empty() {
