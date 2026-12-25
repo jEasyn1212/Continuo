@@ -37,7 +37,7 @@ pub(super) struct Places {
 }
 
 /// The file of the record.
-const FILE: &str = "places.json";
+pub(super) const FILE: &str = "places.json";
 
 #[derive(Serialize, Deserialize)]
 struct Recorded {

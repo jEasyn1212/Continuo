@@ -18,7 +18,7 @@ use crate::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
 
-const JOURNAL: &str = "switch.json";
+pub(super) const JOURNAL: &str = "switch.json";
 const RECEIPT_PREFIX: &str = "switch-receipt-";
 
 /// A managed node of the round with its digests (`NodeState::sha256`) before and after.

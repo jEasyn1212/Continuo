@@ -296,6 +296,22 @@ impl Writer {
             .collect())
     }
 
+    /// The record of an unfinished write that cannot be read, if it is one of those that say
+    /// how far the write got.
+    pub fn damaged(&self) -> Option<PathBuf> {
+        let at = |name: &str| Some(self.dir.join(name));
+        let Ok(journal) = self.journal() else {
+            return at("journal.json");
+        };
+        if self.switch_pending().is_err() {
+            return at(super::switch::JOURNAL);
+        }
+        match self.saved_places(&journal?) {
+            Err(_) => at(super::places::FILE),
+            Ok(_) => None,
+        }
+    }
+
     // A sequence assigned under TxLock gives a stable order even across clock changes.
     pub(super) fn receipt_files(&self) -> Result<Vec<(u64, String)>> {
         let mut files = Vec::new();

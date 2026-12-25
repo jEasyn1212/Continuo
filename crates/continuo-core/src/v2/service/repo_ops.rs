@@ -617,9 +617,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "last_error": status.last_error,
         "disagreeing": super::beside::status(ctx, &ledger),
     });
-    if let Some(write) = super::interrupted::seen(ctx.env)? {
-        out["interrupted"] = write;
-    }
+    super::interrupted::overview(ctx.env, &mut out);
     Ok(out)
 }
 

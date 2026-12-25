@@ -1279,6 +1279,65 @@ fn an_interrupted_write_is_taken_back_around_what_somebody_changed() {
     assert_eq!(lab.first_apply()["writes"], 1);
 }
 
+/// A record of the write that cannot be read is named, with what to do about it. The rest of the
+/// overview is there as ever, and once the file is back the write is closed like any other.
+#[test]
+fn a_record_that_cannot_be_read_does_not_close_the_overview() {
+    let lab = Lab::new(ORIGINAL);
+    lab.init();
+    lab.import();
+    lab.first_apply();
+    fs::write(lab.home.join(".claude/last.md"), "Last.\n").unwrap();
+    let overview = || {
+        let mut all = lab.ok("sync.status", json!({}));
+        let all = all.as_object_mut().unwrap();
+        // The only one that goes by the clock.
+        all.remove("backlog_seconds");
+        let (stopped, damaged) = (all.remove("interrupted"), all.remove("damaged"));
+        (stopped, damaged, all.clone())
+    };
+    let state = lab.env().paths().config_dir().join("state");
+    for (name, way) in [
+        ("writer/journal.json", "不要删"),
+        ("writer/switch.json", "不要删"),
+        ("writer/places.json", "不要删"),
+        ("takeover/state.json", "重新接管"),
+    ] {
+        let text = lab.native("CLAUDE.md");
+        lab.dies_after(1, &[("CLAUDE.md", "new\n"), ("last.md", "new\n")]);
+        let (stopped, damaged, rest) = overview();
+        let halfway = json!({"method": "local.apply", "changed": 0});
+        assert_eq!((stopped, damaged), (Some(halfway), None), "{name}");
+
+        let path = state.join(name);
+        let was = fs::read(&path).ok();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (stopped, damaged, all) = overview();
+        assert_eq!((stopped, all), (None, rest), "{name}");
+        let damaged = damaged.unwrap();
+        let file = format!("~/.config/continuo/state/{name}");
+        assert_eq!(damaged["file"], file, "{damaged}");
+        let said = |key: &str| damaged[key].as_str().unwrap();
+        assert!(said("message").contains(&file), "{damaged}");
+        assert!(said("next").contains("从备份放回"), "{damaged}");
+        assert!(said("next").contains(way), "{damaged}");
+        lab.confirmed("local.apply", json!({})).unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), b"{", "{name}");
+
+        match was {
+            Some(was) => fs::write(&path, was).unwrap(),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        lab.confirmed("local.apply", json!({})).unwrap();
+        assert_eq!(lab.native("CLAUDE.md"), text, "{name}");
+        assert_eq!(lab.native("last.md"), "Last.\n", "{name}");
+        let (stopped, damaged, _) = overview();
+        assert_eq!((stopped, damaged), (None, None), "{name}");
+    }
+}
+
 /// The folder it wrote in was moved away for good: the write is closed without it.
 #[test]
 fn an_interrupted_write_in_a_folder_that_is_gone_can_be_closed() {

@@ -714,7 +714,7 @@ sequenceDiagram
 - **确认文本是转义过的**（§12.12）：名字里的控制字符、换行、方向和不可见字符都显示成 `\x1b`、`\n`、`\u{202e}` 这样的转义，过长截断。看起来怪的名字就是名字本身怪，不要当成 Continuo 自己的提示。预览和列表这类读接口（如 `sync.held`、接管预览）的 JSON 仍是原文，网页按文本显示，不是确认面。
 - **GitHub 仓库的身份每次都重新核实**：按仓库 ID 批准的远端，每次取回和推送前都用 `gh` 查一遍，查不成就不取回、不应用、不推送，也不沿用上一次的结论。`details.reason` 说明原因：`remote_unreachable`（连不上、超时、限流或 GitHub 出错，`git_failed`，稍后重试）、`remote_unverified`（回答无法识别，`git_failed`；没有 HTTP 状态、也看不出是连接失败的都算这一类）、`github_cli_missing`（没有找到能用的 `gh`，`blocked`，去安装）、`github_login`（没登录或登录失效，`blocked`，去登录）、`repository_not_visible`（仓库不存在，或当前账号看不到，`blocked`）。变成公开或换了 ID 仍是 `blocked`。批准时查不到、由人声明是私有仓的远端没有 ID 可比，只在 `gh` 明确说它是公开仓或给出了 ID 时停下，其余情况由后面的 Git 访问决定成败。请人声明时，确认文本写出查不到的原因。
 - **到哪里找 `git` 和 `gh`**：都由 `V/programs.rs` 找，不要直接写程序名去起。先按 PATH，再看 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`，因为从 Finder 打开的 App 和 launchd 任务的 PATH 里只有系统目录。不启动登录 shell，不读 shell 配置。找到后用绝对路径起，子进程的 PATH 带上同样的目录，写成 `!gh …` 的 Git 凭据助手也就找得到。程序、它所在的目录、链接指向的目录，必须属于本人或 root，别人不能写；不合格的跳过，接着找下一处。macOS 的 `admin` 组可写不算别人，Homebrew 的目录就是这样。
-- **读操作会排队**（等 agent 说版本不算，那时不占锁）：`library.list / read / preview`、`adapter.list`、`sync.held`、`compose.preview`、`layout.list / vars / preview_switch / preview_vars`、`local.plan / status / rollback_preview / reclaim_preview / takeover_preview / takeover_revert_preview` 要拿全机唯一的独占锁，同时发起时一个接一个跑，负载高时后面的要等几秒。读之间共享锁暂不做：很多写入函数靠 `&TxLock` 证明自己是唯一的写入者，要逐个核对。
+- **读操作会排队**（等 agent 说版本不算，那时不占锁）：`library.list / read / preview`、`adapter.list`、`sync.held`、`compose.preview`、`layout.list / vars / preview_switch / preview_vars`、`local.plan / status / rollback_preview / reclaim_preview / takeover_preview / takeover_revert_preview` 要拿全机唯一的独占锁，同时发起时一个接一个跑，负载高时后面的要等几秒。下一条列出的操作联网时也拿着这把锁，这期间打开布局页、知识库页和本机应用页一样要等，最多 10 秒后报 `busy`；平常的同步不会这样。读之间共享锁暂不做：很多写入函数靠 `&TxLock` 证明自己是唯一的写入者，要逐个核对。
 - **联网时持数据锁的操作**：`sync.run` 联网时不持 `TxLock`（见下一条）。冻结项的 `sync.decide` 不联网，只拿数据锁，和一轮同步的联网部分可以同时进行。源冲突的 `sync.resolve` 不同，它拿两把锁，并且持着数据锁核对远端、推送；这一轮不拆。仍然全程持锁的有 `repo.remote`、`repo.join`、`sync.resolve`、`sync.rebuild`、`sync.repair`、`import.batch_commit`，以及发布或删除密钥、申请或批准或撤销设备、建恢复口令、`library.encrypt`。它们先写待发布记录或改写基线和 `main`，再提交、推送、收尾，中间不能插进别的提交。单条 git 命令最长 60 秒（问远端头 20 秒），网络慢时读操作会等满 10 秒后报 `busy`。上次的发布（加密、密钥、设备、恢复口令、批量导入）推送时断了，`sync.run` 会先持锁核对并了结它（§12.41），这是它唯一持锁联网的情况。`recovery.create` 请人输入口令之前那次取回（§12.23）也拿两把锁，问口令时两把都放开。`vendor.update` 不联系知识库的私有仓，只拿数据锁，不等同步；没有预览过就直接更新时，会持着数据锁下载。
 - **`sync.run` 的五步**（`service/round_ops.rs`，全程持轮次锁）：①持数据锁，恢复、前置检查，记下已批准的远端和可信基线；②不持锁，核实仓库身份、问远端头、把新提交取到 `refs/continuo/fetched`，有新提交时再核实一次身份和远端头，变了就丢弃；③持数据锁（等锁超过 3 秒就放开锁，回到②末尾再核实一次，连续三次都等太久则报 `busy`）、不联网，按这时的本机头和基线重新判断，合并、应用，定下要推的提交；④不持锁，再问远端头、核实身份，核对本机 Git 设置，紧接着推送 `<提交号>^{commit}`，并用 `--force-with-lease=refs/heads/main:<基线>`（首推为空）让推送自己核对旧值；⑤持数据锁，把基线推进到推送的那个提交。②期间基线或批准变了 → `plan_changed`；③④之间远端被推进、倒退、删除或抢先新建 → `push_rejected`，远端保持原样，下一轮再判断。Git 的回报要正好是这一个来源、目标的一条更新才算数，否则去查远端头，不直接写基线。推送已经开始、又没得到明确回答的（取消、超时、断线），查到已推才算推了，其余一律报 `details.publication = "unknown"`，因为远端可能收完了还没移动 `main`，下一轮从远端头认出来，不重推；只有推送没开始或远端明确拒绝才报 `not_published`。`sync.resolve` 同样。
 - **传输进程和轮次锁**：和远端通信的 Git 由一段很短的 `/bin/sh` 看护启动。看护进程拿着 `sync-round.lock` 的描述符等 Git 结束，Git 和它启动的程序（HTTP、ssh、凭据程序）都拿不到；数据锁从不外传。服务活着时照旧在回收子进程后显式解锁；服务被杀后，锁随 Git 结束而放开，比原时限多 5 秒还没结束，看护就清理整个传输进程组并放开锁。Git 自己也带同样的时限（`/usr/bin/perl` 在启动它之前设好闹钟；HTTP 的下级程序另有同样长的无数据时限），服务和看护都被强杀时它到点自己结束，这段时间锁已经放开。传输途中新启动的凭据缓存进程不占锁，正常结束时留着，只有到时限或 Git 被信号终止时随进程组一起清掉；用户原本就在跑的不在这个组里，不受影响。`gh` 不继承，它和 Git 共用同一套有上限的执行：边跑边读输出，读到结尾也算在 10 秒里，超时清理整个进程组；没有剩余时间或已取消时不启动。
@@ -1690,6 +1690,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `declined` | 和 `sync.held` 的 `declined` 一样，只是没有 `files` 和每条的 `version`（这个操作不需要读知识库的权限）。没有就是 `[]`，这次算不出来是 `null` |
 | `last_error` | `null`，或上一轮没写成的内容和原因，见 §12.42 |
 | `interrupted` | `{method, changed}`，和 `local.status` 的一样（§12.39）：写到一半停了、还没收好。没有中断就没有这一项；另一个操作正拿着锁时也没有，因为那可能就是它正在写，下次刷新再看 |
+| `damaged` | `{message, file, next}`，只在接管记录或写入记录读不了时有，这时没有 `interrupted`。`file` 是 `~/…` 的写法，说不出是哪个文件时是 `null`；`message` 和 `next` 是中文，可以直接显示（§12.39） |
 
 **`sync.run`** 因为本机历史没审过而返回 `blocked` 时，`details.findings` 和 `sync.check` 列的一样：`[{path, rule, commit}]`；检查没发现问题就是空数组。
 
@@ -1868,10 +1869,10 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 |---|---|
 | agent 读不到，或者版本认不出 | 怎么让它恢复，然后再同步一次；不用先决定什么 |
 | 等决定的共用代码 | 在同步页接受或者不要；不止一个连接时，一起接受或者一起不要 |
-| 不要过、撤回过的共用代码 | 恢复跟随，就会再来问；不止一个连接时要一起恢复 |
+| 不要过、撤回过的共用代码 | 在同步页「等你处理」的「还在用旧代码」里点「重新决定」，就会再来问；不止一个连接时一起来问 |
 | 位置（`unreachable`）、链接（`links`） | 处理好，再同步一次 |
 
-恢复跟随本身不会让知识库跟上，接受以后才会。必须一起恢复的看 `declined` 每一行的 `together`（§12.17），和一起决定用的是同一个字段。`layout.preview_switch` 和 `layout.select` 照旧返回 `blocked`。
+「重新决定」就是 `sync.unpin`，它本身不会让知识库跟上，接受以后才会。必须一起恢复的看 `declined` 每一行的 `together`（§12.17），和一起决定用的是同一个字段。`layout.preview_switch` 和 `layout.select` 照旧返回 `blocked`。
 
 **限制**
 
@@ -2078,7 +2079,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
   代码再变、重新在问了，或者代码改回去以后，自己消失。
 - **重新决定**：把这一项的 `items` 原样传给 `sync.unpin`，只确认一次。只传 `together` 的一部分是 `invalid_params`，和 `sync.decide` 一样；`version` 对不上是 `plan_changed`；哪条没被钉住是 `not_found`；后两种 `details.item` 点名。做完马上回到 `code_changes` 里等决定，新代码不会因此生效。返回 `{method, scope, items, code_changes}`；`code_changes` 是 `null` 时（当场算不出来，或者解除的和代码无关），以 `sync.held` 为准，再不行先同步一次。
-- 目录留在旧代码期间，第一次应用新落点、导入、换布局需要知识库里最新的那一版，会返回 `blocked`，`details.next` 写明有几个连接要一起恢复跟随、之后会再来问，`details.items` 是这几个连接。页面照 `declined` 那一行的 `items` 整行传给 `sync.unpin`。
+- 目录留在旧代码期间，第一次应用新落点、导入、换布局需要知识库里最新的那一版，会返回 `blocked`，`details.next` 写明有几个连接、在哪里点「重新决定」、之后会一起再来问，`details.items` 是这几个连接。页面照 `declined` 那一行的 `items` 整行传给 `sync.unpin`。
 
 **撤回也按整体**：`sync.undo_apply` 撤回接受代码的那一次时，连接的定义、批准记录和知识库目录在一个事务里一起回到写入前，目录退回到旧提交。后来又有别的条目用上了新代码、旧提交在 `main` 里已经找不到、目录里有没提交的改动，都会退不回去：返回 `blocked`，`details.holding` 点名，什么都不改。`local.rollback` 选中同步轮次时走的也是这一套；选中普通应用时不动目录，见 §12.16。
 
@@ -2661,7 +2662,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 
 | 操作 | 权限 | 确认 | 做什么 |
 |---|---|---|---|
-| `layout.vars` `{layout?}` | read + admin | 不需要 | 列出布局的变量、现在的值、谁在用。不拿锁 |
+| `layout.vars` `{layout?}` | read + admin | 不需要 | 列出布局的变量、现在的值、谁在用 |
 | `layout.preview_vars` `{vars}` | read + admin | 不需要 | 预览改了以后的影响，不写任何东西 |
 | `layout.set_vars` `{vars, plan}` | write + admin | 本机确认（和 `layout.select` 同档） | 只改 `local.toml`，保留注释和顺序 |
 
@@ -3428,6 +3429,15 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 `interrupted` 是 `{method, changed}`：是哪一步中断的，`changed` 是被改过的文件数。写入还停在半路时在 `local.status` 报错的 `details` 里，因为这时列出来的落点说不准；文件都收好了、只差接管的记录时，状态照常列出，`interrupted` 在里面。没有中断就没有这一项。
 
 `sync.status` 也带同一个 `interrupted`，而且从不因为中断报错，概览看它就够了。`method` 是 `local.takeover` 或 `local.takeover_revert` 时，是接管或整批退回没做完。`changed` 是 0 时不用人管，下一次同步自己收好；大于 0 时要人到本机应用页看过再决定（上表的两个操作）。
+
+记录本身坏了也一样照常返回，其他字段不受影响，另有 `damaged: {message, file, next}` 写明是哪个文件、怎么办。看这四个文件，都在 `~/.config/continuo/state/` 下面：
+
+| `file` | 坏了以后 |
+|---|---|
+| `takeover/state.json` | 从备份放回；没有备份就移到别的文件夹，再重新接管一次（移走以后和「记录不见」一样，§12.38） |
+| `writer/journal.json`、`writer/switch.json`、`writer/places.json` | 从备份放回，再同步一次；没有备份就先留着，不要删 |
+
+记录读不了的时候，会写的操作和 `local.status` 照旧报错，不写新内容；`switch.json` 坏了时，那次写到一半的文件可能已经先退回原样。
 
 **用例**：`v2_writer` 的 `writer_keeping`（子进程在每个写入步骤真的退出，每次再配上几种外部改动）；`v2_c5` 的 `a_revert_stopped_after_any_write_goes_on`、`a_takeover_stopped_after_any_write_can_be_given_back`（每写完一个文件断一次，有外部改动和没有的各一遍，改的是写过的和还没写到的都有，改过的文件轮流留着和换回）、`a_takeover_stopped_before_its_batch_is_on_record_is_in_force`、`a_revert_stopped_before_it_is_on_record_is_through`（文件写完到批次记下之间，每个写入点断一次，回执以后再各加一遍手改）、`a_failed_takeover_stopped_while_going_back_is_undone`、`a_failed_revert_stopped_while_going_back_leaves_the_takeover_in_force`（没做成、复原的最后一段每个写入点断一次，有手改和没有的各一遍）、`a_batch_marked_with_a_closed_attempt_is_given_back`、`only_a_damaged_receipt_of_its_own_stops_the_recovery`、`the_journal_of_another_switch_is_left_alone`、`a_changed_file_goes_back_when_the_person_says_so`（换回的那次自己也在每次写入后断一遍）；`v2_service` 的 `an_interrupted_write_…` 两条（谁能确认、摘要过期、目录被挪走）；`v2_c4::exit_11_…` 的 c 段。界面用例用 `CONTINUO_TEST_HALFWAY=<第几次写入>:<文件>` 让 CLI 固定停在那一次写入之后，等文件被删掉再继续；这个变量只在带 `test-halfway` 特性的构建里有，发布构建编译不了这个特性。
 
