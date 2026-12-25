@@ -61,8 +61,6 @@ fn way_back(case: Case, as_well: impl Fn(&Path, &Path), one_place: bool) {
     // is still in the file, is released once more.
     if from.is_symlink() {
         fs::remove_file(&from).unwrap();
-    } else if emptied {
-        fs::rename(&from, desk.d.home.join("made-again")).unwrap();
     }
     fs::rename(&to, &from).unwrap();
     point(&desk, new, old);
@@ -130,7 +128,7 @@ fn a_directory_whose_old_name_was_made_again_is_told_and_goes_back() {
         &format!("先把现在的 ~/{old} 挪开，再把目录和布局都改回 ~/{old} 就能继续"),
         "手改",
     ];
-    says(&e.message, &way.map(String::as_str));
+    says(&e.message, &way);
     let next = e.details.as_ref().unwrap()["next"].to_string();
     says(&next, &["local.reclaim"]);
     assert_eq!(fs::read_to_string(to.join(file)).unwrap(), whole);
