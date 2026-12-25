@@ -199,6 +199,9 @@ fn only_the_note_waits_and_its_old_version_stays_until_it_is_corrected() {
         e.message.contains("「habits」") && e.message.contains("第 2 行"),
         "{e}"
     );
+    let restore =
+        json!({"target": "claude-code", "path": "~/.claude/CLAUDE.md", "action": "restore"});
+    c.call("local.reclaim", restore).unwrap_err();
     let preview = c.ok("local.takeover_preview", json!({}));
     assert_eq!(preview["ready"], false);
     assert!(preview["blockers"].to_string().contains("「habits」"));
@@ -226,6 +229,52 @@ fn a_slip_that_was_corrected_already_is_no_news() {
     b.timed().unwrap();
     assert_eq!(b.says(), ["thrice", "pencil"]);
     assert_eq!(b.waits(), Vec::<String>::new());
+}
+
+/// A mark in front of the first line, or lines that end the way old Macs ended them: it is a head
+/// all the same, and not the text of a note that has none.
+#[test]
+fn a_head_that_only_looks_like_text_waits_too() {
+    let mark = "\u{feff}";
+    let old_mac = |text: &str| text.replace('\n', "\r");
+    let cases = [
+        (format!("{mark}{BAD}"), "BOM"),
+        (format!("{mark}{FIXED}"), "BOM"),
+        (format!("{mark}{}", BAD.replace('\n', "\r\n")), "BOM"),
+        (old_mac(BAD), "换行"),
+        (old_mac(FIXED), "换行"),
+        (format!("{mark}{}", old_mac(BAD)), "BOM"),
+    ];
+    let (a, b) = pair();
+    for (text, what) in &cases {
+        web(&a, &[(HABITS, Some(text))]);
+        b.timed().unwrap();
+        assert_eq!(b.says(), ["twice", "pencil"], "{text:?}");
+        assert!(!b.instructions().contains("title"), "{text:?}");
+        assert_eq!(b.waits(), [ITEM], "{text:?}");
+        let why = b.held()[0]["effects"][0]["detail"].to_string();
+        assert!(why.contains("第 1 行") && why.contains(what), "{why}");
+    }
+    // Neither is it written or sent from here.
+    let (main, had) = (a.published(), b.head());
+    for (text, _) in &cases {
+        let e = b.write_habits(text).unwrap_err();
+        assert_eq!(e.details.as_ref().unwrap()["reason"], "note_head", "{e:?}");
+        assert_eq!(b.head(), had);
+    }
+    b.reviewed(HABITS, &cases[0].0);
+    let e = b.timed().unwrap_err();
+    assert_eq!(e.details.as_ref().unwrap()["reason"], "note_head", "{e:?}");
+    assert_eq!(a.published(), main);
+
+    // A note without a head has nothing that could be missed.
+    let (a, b) = pair();
+    for text in ["\u{feff}Fold thrice.\n", "Fold thrice.\rFlat.\r"] {
+        web(&a, &[(HABITS, Some(text))]);
+        b.timed().unwrap();
+        assert_eq!(b.says(), ["thrice", "pencil"], "{text:?}");
+        assert_eq!(b.waits(), Vec::<String>::new());
+    }
 }
 
 /// Its head cannot be read, and everything a file is checked for still is.
@@ -435,4 +484,108 @@ fn a_note_read_on_demand_keeps_its_old_text() {
     assert_eq!(leads(), "twice.\n");
     assert_eq!(b.waits(), ["claude-code:on_demand:habits"]);
     assert_eq!(b.held()[0]["reasons"], json!([{"reason": "unreadable"}]));
+}
+
+/// Another note of the same file is edited by hand and taken into the library meanwhile. What
+/// the file has then is the old version of one and the new version of the other, and that is it.
+#[test]
+fn a_hand_edit_of_another_note_is_taken_in_while_one_waits() {
+    let (a, b) = pair();
+    web(&a, &[(HABITS, Some(BAD))]);
+    b.timed().unwrap();
+    let file = b.home.join(".claude/CLAUDE.md");
+    fs::write(&file, b.instructions().replace("pencil", "ink")).unwrap();
+    let edited = b.instructions();
+    let take = json!({"target": "claude-code", "path": "~/.claude/CLAUDE.md", "action": "reclaim"});
+    b.ok("local.reclaim", take);
+    for _ in 0..2 {
+        b.only_habits_waits();
+        assert_eq!(b.instructions(), edited);
+        let status = b.ok("local.status", json!({}));
+        for region in status["targets"][0]["regions"].as_array().unwrap() {
+            assert_eq!(region["status"], "clean", "{region:#}");
+        }
+        b.timed().unwrap();
+    }
+    assert_eq!(a.published(), b.head());
+    // The next text of that note arrives as always, and so does the corrected one.
+    web(&a, &[(PAPER, Some("Quietly.\n"))]);
+    b.timed().unwrap();
+    assert_eq!(b.says(), ["twice", "Quietly"]);
+    web(&a, &[(HABITS, Some(FIXED))]);
+    b.timed().unwrap();
+    assert_eq!(b.says(), ["thrice", "Quietly"]);
+    assert_eq!(b.waits(), Vec::<String>::new());
+}
+
+/// At another directory, and at the same one under another name, the whole text is written anew:
+/// not without a note, and not until it is corrected. Nothing of the old place goes either.
+#[test]
+fn a_landing_that_moves_waits_for_every_note() {
+    let fresh = "always = [\"fresh\", \"habits\", \"claude-code-instructions\"]\n";
+    let elsewhere = ("\"~/.claude\"", "\"~/.claude-new\"", "claude-code");
+    let renamed = ("id = \"claude-code\"", "id = \"desk\"", "desk");
+    for ((from, to, id), new_note) in [(elsewhere, true), (elsewhere, false), (renamed, false)] {
+        let (a, b) = pair();
+        fs::create_dir(b.home.join(".claude-new")).unwrap();
+        let there = b.home.join(".claude-new/CLAUDE.md");
+        fs::write(&there, "My own.\n").unwrap();
+        let layout = json!({"kind": "layout", "id": "default"});
+        let layout = b.ok("library.read", layout)["content"].clone();
+        let layout = layout.as_str().unwrap();
+        let moved = layout.replace(from, to);
+        assert_ne!(moved, layout);
+        let had = b.instructions();
+        let mut edits = vec![("layouts/default.toml", Some(moved.as_str()))];
+        match new_note {
+            true => edits.extend([("notes/fresh.md", Some(BAD)), (COMMON, Some(fresh))]),
+            false => edits.push((HABITS, Some(BAD))),
+        }
+        let bad = if new_note { "fresh" } else { "habits" };
+        web(&a, &edits);
+        b.timed().unwrap();
+        let paper = format!("{id}:always:claude-code-instructions");
+        assert!(b.waits().contains(&paper), "{:?}", b.waits());
+        let accept = json!({"item": paper, "decision": "accept"});
+        let same = |b: &Device| {
+            assert_eq!(b.instructions(), had);
+            assert_eq!(fs::read_to_string(&there).unwrap(), "My own.\n");
+        };
+        for _ in 0..2 {
+            let e = b.call("sync.decide", accept.clone()).unwrap_err();
+            assert_eq!(e.code, "blocked", "{e:?}");
+            let named = format!("「{bad}」");
+            assert!(
+                e.message.contains(&named) && e.message.contains("改好这一篇再试"),
+                "{e}"
+            );
+            same(&b);
+            b.call("local.apply", json!({})).unwrap_err();
+            same(&b);
+            for at in ["~/.claude/CLAUDE.md", "~/.claude-new/CLAUDE.md"] {
+                let restore = json!({"target": id, "path": at, "action": "restore"});
+                // Where it finds the text this machine approved, that is what there is already.
+                let _ = b.call("local.reclaim", restore);
+                same(&b);
+            }
+            b.timed().unwrap();
+            same(&b);
+        }
+        let path = format!("notes/{bad}.md");
+        web(&a, &[(path.as_str(), Some(FIXED))]);
+        b.timed().unwrap();
+        same(&b);
+        b.ok("sync.decide", accept);
+        b.accept_all();
+        assert_eq!(b.waits(), Vec::<String>::new());
+        let text = match id {
+            "desk" => b.instructions(),
+            _ => fs::read_to_string(&there).unwrap(),
+        };
+        assert!(
+            text.contains("Fold thrice.") && text.contains("pencil"),
+            "{text}"
+        );
+        assert_eq!(text.contains("Fold twice."), new_note, "{text}");
+    }
 }

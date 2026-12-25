@@ -2166,7 +2166,14 @@ fn an_encrypted_note_does_not_come_back_as_plain_text_nobody_can_read() {
     files.retain(|row| row["path"].as_str() != Some(sealed));
     let list = toml_edit::ser::to_string(&list).unwrap().into_bytes();
     let bad = "---\ntitle: a: b\n---\nPlain.\n";
-    for (text, listed) in [("Plain.\n", false), (bad, false), (bad, true)] {
+    let (marked, old_mac) = (format!("\u{feff}{bad}"), bad.replace('\n', "\r"));
+    for (text, listed) in [
+        ("Plain.\n", false),
+        (bad, false),
+        (bad, true),
+        (&marked, true),
+        (&old_mac, true),
+    ] {
         let plain = ("notes/claude-code.md", Some(text.as_bytes().to_vec()));
         let mut edits = vec![(sealed, None), plain];
         if listed {

@@ -252,7 +252,7 @@ fn secrets(tree: &Tree) -> Result<Names> {
     Ok(names)
 }
 
-pub(super) fn sensitive(key: &str) -> bool {
+fn sensitive(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     ["TOKEN", "KEY", "SECRET", "PASSWORD", "AUTH"]
         .iter()
@@ -581,7 +581,7 @@ pub(super) fn check(
                 .any(|r| !skills.contains(r) || r == name)
         {
             let reason = format!("missing skill or invalid requires for {name}");
-            slips.past::<()>(tree, path, Fault::Skill, Err(invalid(path, reason)))?;
+            slips.past::<()>(path, Fault::Skill, Err(invalid(path, reason)))?;
         }
         meta.check_fields(path)?;
         for variant in meta.variants.values() {
@@ -604,9 +604,7 @@ pub(super) fn check(
     let names = secrets(tree)?;
     for name in connections {
         let path = format!("mcp/{name}.toml");
-        let read = tree.toml(&path);
-        let read = read.and_then(|table| check_mcp(&path, table, &names));
-        slips.past(tree, &path, Fault::Connection, read)?;
+        check_mcp(&path, tree.toml(&path)?, &names)?;
     }
     Ok((vendor, names))
 }

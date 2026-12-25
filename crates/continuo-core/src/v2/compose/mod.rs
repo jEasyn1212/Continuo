@@ -50,6 +50,12 @@ pub enum Why {
     Note(BadNote),
 }
 
+/// Why the text of a landing is not written where it would replace what is there: `unread`, one
+/// of its notes, would be missing.
+pub(crate) fn lacking(unread: &str) -> String {
+    format!("{unread}。少了这一篇就把说明文件写进去，agent 里原来的文字会少一段，所以先不写。改好这一篇再试")
+}
+
 impl Unread {
     pub fn words(&self, id: &str) -> String {
         match &self.why {
