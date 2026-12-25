@@ -253,9 +253,10 @@ impl Due {
             self.ledger
                 .written(route, readers, opening, asleep, &installed, basis)?;
             let evidence = digest_json(&(&route.asks.op, &installed))?;
+            let secrets = route.asks.slots.iter().map(|s| s.id.clone()).collect();
             for reader in readers {
                 let key = EntryKey::new(reader, EntrySlot::Mcp, &route.server);
-                live.released.insert(key.to_string(), evidence.clone());
+                live.release(key.to_string(), evidence.clone(), &secrets);
             }
         }
         changes.push(live.change(paths, &node)?);

@@ -495,6 +495,11 @@ pub struct Ledger {
     /// to release a value. C3 still requires a fresh destination grant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub released: BTreeMap<String, String>,
+    /// The secrets behind each of [`Self::released`], by name alone: everything released there
+    /// since it was last taken back, also what the library gave the connection something else
+    /// for. Missing for a key only where the release is older than this record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub released_secrets: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub held: Vec<Held>,
     #[serde(default)]
@@ -743,6 +748,24 @@ impl Ledger {
                 }
             }
         }
+    }
+
+    /// `secrets` are released for `key`, with `evidence` of what was written. Those released
+    /// there before may still be in the file.
+    pub fn release(&mut self, key: String, evidence: String, secrets: &BTreeSet<String>) {
+        if self.released.insert(key.clone(), evidence).is_none() {
+            self.released_secrets.insert(key, secrets.clone());
+        } else if let Some(all) = self.released_secrets.get_mut(&key) {
+            all.extend(secrets.iter().cloned());
+        }
+    }
+
+    /// Every release but those `stays` is true for is over.
+    pub fn keep_released(&mut self, mut stays: impl FnMut(&str) -> bool) {
+        self.released.retain(|key, _| stays(key));
+        let released = &self.released;
+        self.released_secrets
+            .retain(|key, _| released.contains_key(key));
     }
 
     pub fn node(&self) -> Result<NodeState> {

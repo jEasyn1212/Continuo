@@ -679,10 +679,10 @@ fn release(
         let installed = batch.materialize(lock, route, &mut change)?;
         next.installed(route, installed.clone(), batch.basis(route)?)?;
         let evidence = digest_json(&(&route.asks.op, installed))?;
+        let secrets = route.asks.slots.iter().map(|s| s.id.clone()).collect();
         for target in route.readers() {
-            live.ledger
-                .released
-                .insert(keep::released_as(target, &route.server), evidence.clone());
+            let key = keep::released_as(target, &route.server);
+            live.ledger.release(key, evidence.clone(), &secrets);
         }
         let known = live.ledger.change(env.paths(), &live.node)?;
         live.node.clone_from(&known.after);

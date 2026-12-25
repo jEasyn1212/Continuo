@@ -3543,7 +3543,7 @@ impl Engine<'_> {
         let readers = grants::Readers::live(self.host, &next);
         let read = |path: &Path| verify::read_node(self.lock.guard(), path);
         let moving_away: BTreeSet<String> = moving.keys().map(EntryKey::to_string).collect();
-        next.released.retain(|key, _| {
+        next.keep_released(|key| {
             let here = |(target, id): (&str, &str)| {
                 let mut all = recorded
                     .iter()

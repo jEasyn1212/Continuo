@@ -6,7 +6,7 @@
 //! Kept in memory for one operation; none of it leaves this module but as a place in a file.
 use super::{
     found::variable,
-    keep::{connection, values, Released},
+    keep::{connection, released_as, values, Released},
     spots::{spots, Key, Spot},
     *,
 };
@@ -69,16 +69,18 @@ pub(super) struct Known {
 struct Kept {
     /// Which of the receipts it is.
     at: usize,
-    /// The file before it, and where in it Continuo's own members are.
-    text: Zeroizing<String>,
+    /// The file before it, and where in it Continuo's own members are. `None` when no copy says
+    /// what the person had there.
+    text: Option<Zeroizing<String>>,
     ours: Vec<String>,
     values: private::Pairs,
 }
 
 impl Kept {
-    /// The settings of the person that had `value` then.
+    /// The settings of the person that had `value` then, as far as a copy says.
     fn own(&self, format: StructFormat, value: &str) -> BTreeSet<Key> {
-        let keys = spots(format, &self.text, value).into_iter();
+        let text = self.text.as_ref().map_or("", |text| text.as_str());
+        let keys = spots(format, text, value).into_iter();
         keys.flat_map(|spot| spot.keys)
             .filter(|key| !self.ours.iter().any(|at| key.within(at)))
             .collect()
@@ -216,13 +218,14 @@ impl Released<'_> {
             let before = private::Node(before.0.clone().or_else(after));
             let text = match &before.0 {
                 Some(NodeState::File { content, .. }) => String::from_utf8(content.clone()).ok(),
-                _ => None,
+                // There was no file, or its copy is gone.
+                _ => release.entry.before.is_none().then(String::new),
             };
             let ours = release.entry.fragments.iter();
             let ours = ours.filter(|g| g.sha256.is_some());
             kept.push(Kept {
                 at: release.at,
-                text: Zeroizing::new(text.unwrap_or_default()),
+                text: text.map(Zeroizing::new),
                 ours: ours.filter_map(|g| g.locator.clone()).collect(),
                 values: all,
             });
@@ -241,12 +244,13 @@ impl Released<'_> {
                 if known.any(|t| &t.name == name && *t.text == *value) {
                     continue;
                 }
+                let (own, guessed) = self.own(path, format, &kept[n..], value);
                 out.tokens.push(Token {
                     name: name.clone(),
                     text: Zeroizing::new(value.clone()),
-                    own: self.own(path, format, &kept[n..], value),
+                    own,
                     times,
-                    guessed: false,
+                    guessed,
                     ahead: false,
                     draft: false,
                     vague: false,
@@ -259,6 +263,15 @@ impl Released<'_> {
         let mut ids = symbolic.map(secret_ids).unwrap_or_default();
         ids.extend(self.uses(f));
         ids.extend(out.tokens.iter().map(|t| t.name.clone()));
+        // The connection may have been given another secret since. One nobody can look for any
+        // more may still be there, however the connection itself stands.
+        let released = self.released_for(f);
+        let named = released.is_some();
+        out.closed = lost && !named;
+        let earlier: BTreeSet<String> = (released.unwrap_or_default().into_iter())
+            .filter(|id| !ids.contains(id))
+            .collect();
+        ids.extend(earlier.iter().cloned());
         let open = || self.env.and_then(Library::open);
         let library = self.library.get_or_init(open);
         let mut whole = !ids.is_empty();
@@ -276,7 +289,7 @@ impl Released<'_> {
             let values = (all.as_ref()).and_then(|all| library.as_ref()?.values(all));
             if values.is_none() {
                 whole = false;
-                out.closed |= changed;
+                out.closed |= changed || earlier.contains(id);
             }
             if draft.is_err() {
                 whole = false;
@@ -299,8 +312,8 @@ impl Released<'_> {
                 if out.tokens.iter().any(|t| t.text == value) {
                     continue;
                 }
-                let own = match lost {
-                    true => BTreeSet::new(),
+                let (own, guessed) = match lost {
+                    true => (BTreeSet::new(), true),
                     false => self.own(path, format, &kept, &value),
                 };
                 let vague = draft && common([&around, &at], &value);
@@ -309,7 +322,7 @@ impl Released<'_> {
                     text: value,
                     own,
                     times,
-                    guessed: lost,
+                    guessed,
                     ahead,
                     draft,
                     vague,
@@ -317,18 +330,28 @@ impl Released<'_> {
             }
         }
         if lost {
-            out.sure = whole;
+            out.sure = whole && named;
         }
         out
     }
 
     /// The settings that had `value` before the first of the releases `kept`, newest first: what
     /// is put there while one of them stands is none of the person's own. Once Continuo wrote
-    /// the file without any of it, whatever has it later is theirs.
-    fn own(&self, path: &Path, format: StructFormat, kept: &[Kept], value: &str) -> BTreeSet<Key> {
+    /// the file without any of it, whatever has it later is theirs. Whether nobody can say it,
+    /// because a copy that would is gone, is the second: then none is called theirs.
+    fn own(
+        &self,
+        path: &Path,
+        format: StructFormat,
+        kept: &[Kept],
+        value: &str,
+    ) -> (BTreeSet<Key>, bool) {
         let Some(last) = kept.first() else {
-            return BTreeSet::new();
+            return (BTreeSet::new(), false);
         };
+        if last.text.is_none() {
+            return (BTreeSet::new(), true);
+        }
         let (mut own, mut since) = (last.own(format, value), last.at);
         for one in &kept[1..] {
             if own.is_empty() {
@@ -338,11 +361,14 @@ impl Released<'_> {
             if later.any(|r| self.gone(r, path, format, one, value)) {
                 break;
             }
+            if one.text.is_none() {
+                return (BTreeSet::new(), true);
+            }
             let had = one.own(format, value);
             own.retain(|key| had.contains(key));
             since = one.at;
         }
-        own
+        (own, false)
     }
 
     /// `receipt` left neither a value of the release `one` nor `value` in the file.
@@ -383,6 +409,18 @@ impl Released<'_> {
         mine.filter(|m| Some(&m.id) == server.as_ref())
             .flat_map(|m| secret_ids(&m.fields))
             .collect()
+    }
+
+    /// The secrets released for the connection `f` and not taken back since, as the releases
+    /// recorded them. `None` when one of them is older than that record.
+    fn released_for(&self, f: &Fragment) -> Option<BTreeSet<String>> {
+        let server = connection(f)?;
+        let keys = f.readers.iter().map(|r| released_as(r, &server));
+        let mut all = BTreeSet::new();
+        for key in keys.filter(|key| self.live.released.contains_key(key)) {
+            all.extend(self.live.released_secrets.get(&key)?.iter().cloned());
+        }
+        Some(all)
     }
 
     /// The times a value was written at `pointer`, oldest first. Only a release writes there and

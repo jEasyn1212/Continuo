@@ -328,7 +328,7 @@ fn recorded(
             if id != &resolved.target.id || !stays.contains_key(&(slot, entry.clone())) {
                 let key = fx::EntryKey::new(id, slot, &entry).to_string();
                 if !released.lingers(&key, &m.owned, &m.changes, &read) {
-                    next.released.remove(&key);
+                    next.keep_released(|k| k != key);
                 }
             }
         }

@@ -407,7 +407,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
     let mut writes = private::Writes::default();
     writes.0.changes.extend(change);
     let mut next = effective.ledger.clone();
-    next.released.retain(|key, _| !over.contains(key));
+    next.keep_released(|key| !over.contains(key));
     if next != effective.ledger {
         let change = next.change(ctx.env.paths(), &effective.node)?;
         writes.0.changes.push(change);

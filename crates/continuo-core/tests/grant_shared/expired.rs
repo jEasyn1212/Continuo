@@ -3,7 +3,7 @@
 //! rolled back. What a hand edit is compared with stays, and so does everything else.
 use super::{
     by_hand::lose_copies,
-    known::{at, renew},
+    known::{at, draft_as, publish, renew},
     new_value::Kept,
     taken_back::{row, says, solo, steps},
     *,
@@ -281,8 +281,8 @@ fn what_a_person_changed_is_found_without_the_old_copies() {
 
 /// Somebody gave the connection another name, and the library's was put back beside it: no
 /// record says where the value is, so no copy of this file since the release is older than a
-/// month. Nor is one once no landing has the connection: what to look for is not known then,
-/// and the value counts as there until the person says that it is gone.
+/// month. Nor is one once no landing has the connection: the record names what was released, and
+/// the value counts as there until it is gone.
 #[test]
 fn a_value_that_may_be_somewhere_else_in_the_file_counts_as_there() {
     let desk = solo();
@@ -323,17 +323,167 @@ fn a_value_that_may_be_somewhere_else_in_the_file_counts_as_there() {
     clear(&desk);
     let said = steps(&desk, TARGET);
     println!("{said}");
-    says(&said, &["「press」", "本机查不了", "secret.revoke"]);
+    says(&said, &["「press」", &line]);
     desk.spare();
     let comes = || desk.call("local.apply", json!({ "target": "codex/spare" }));
     let e = comes().unwrap_err();
     assert_eq!(e.code, "blocked", "{e}");
-    says(&e.message, &["codex/spare", "本机查不了"]);
-    // The way out: the person looks.
+    says(&e.message, &["codex/spare", &line]);
     let clean = desk.text(CONFIG).replace(PRIVATE, "mine");
     fs::write(&path, &clean).unwrap();
-    let params = json!({"target": TARGET, "id": desk.press, "entry": "press"});
-    desk.ok("secret.revoke", params);
     comes().unwrap();
     assert_eq!(desk.text(CONFIG), clean);
+}
+
+/// The library gave the connection another secret since, and the person kept the old value
+/// somewhere else in the file. What was released is looked for all the same, by its name alone:
+/// before and after the new secret is released, and also once the library has no version of the
+/// old one that says what it was.
+#[test]
+fn a_released_secret_the_connection_has_no_more_is_looked_for() {
+    let desk = solo();
+    desk.beside("--third");
+    // A release needs what is published.
+    desk.d.timed().unwrap();
+    desk.release(TARGET, "press");
+    let path = desk.d.home.join(CONFIG);
+    let mine = desk
+        .text(CONFIG)
+        .replace("mcp_servers.press", "mcp_servers.mine");
+    fs::write(&path, &mine).unwrap();
+    desk.ok(
+        "local.reclaim",
+        json!({"target": TARGET, "path": path, "locator": "/mcp_servers/press",
+            "action": "restore"}),
+    );
+    let was = format!("${{secret:{}}}", desk.press);
+    let new = "press-second";
+    draft_as(&desk, new, NEW);
+    publish(&desk);
+    let press = fs::read_to_string(desk.d.root().join("mcp/press.toml")).unwrap();
+    assert!(press.contains(&was), "{press}");
+    let press = press.replace(&was, &format!("${{secret:{new}}}"));
+    desk.d.reviewed("mcp/press.toml", &press);
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    desk.beside("--odd");
+    desk.beside("--both");
+    desk.d.timed().unwrap();
+    let start = Kept::of(&desk);
+    for released in [false, true] {
+        println!("released: {released}");
+        start.back(&desk);
+        if released {
+            let params = json!({"target": TARGET, "id": new});
+            desk.ok("secret.grant", params);
+            desk.beside("--odd");
+            desk.beside("--both");
+        }
+        desk.after(30);
+        let left = desk.with_value();
+        assert!(left.is_subset(&desk.compared()), "{left:?}");
+        desk.spare();
+        assert!(lose_copies(&desk.d.home) > 0);
+        let text = desk.text(CONFIG);
+        let line = at(&text, PRIVATE);
+        let comes = || desk.call("local.apply", json!({ "target": "codex/spare" }));
+        let revoke = || {
+            let params = json!({"target": TARGET, "id": new, "entry": "press"});
+            desk.call("secret.revoke", params)
+        };
+        let (state, said) = row(&desk, TARGET, "press");
+        println!("{state}: {said}");
+        // The connection itself is as it was released: what stands beside it is said to those
+        // who come.
+        if released {
+            assert_eq!(state, "granted");
+        } else {
+            assert_ne!(state, "pending");
+            says(&said, &["「press」", &line]);
+        }
+        let e = comes().expect_err("reads the old value");
+        assert_eq!(e.code, "blocked", "{e}");
+        says(&e.message, &["codex/spare", &line]);
+        let e = revoke().expect_err("the old value is still there");
+        says(&e.message, &[&line]);
+        assert!(desk.text(CONFIG).contains(PRIVATE));
+        assert!(comes().is_err(), "the refusal keeps what is on record");
+
+        // Nobody can open what it was: it is not called gone, although nothing is found.
+        let clean = text.replace(PRIVATE, "mine");
+        fs::write(&path, &clean).unwrap();
+        let cut = Kept::of(&desk);
+        unnamed(&desk);
+        let (state, said) = row(&desk, TARGET, "press");
+        if !released {
+            assert_ne!(state, "pending");
+            says(&said, &["「press」", "本机查不了"]);
+        }
+        let e = comes().expect_err("nobody can say that it is gone");
+        assert_eq!(e.code, "blocked", "{e}");
+        says(&e.message, &["codex/spare", "本机"]);
+        cut.back(&desk);
+
+        // With its name and value it is known to be gone.
+        if released {
+            assert_eq!(row(&desk, TARGET, "press").0, "granted");
+            revoke().unwrap();
+        } else {
+            assert_eq!(row(&desk, TARGET, "press").0, "pending");
+        }
+        comes().unwrap();
+        assert!(!desk.text(CONFIG).contains(PRIVATE));
+    }
+}
+
+/// The record names a secret the library never had, as after its history was written anew.
+fn unnamed(desk: &Desk) {
+    use continuo_core::v2::effective::Ledger;
+    let env = desk.d.svc.env();
+    let paths = env.paths();
+    let lock = continuo_core::v2::contract::TxLock::acquire(env.guard(), paths).unwrap();
+    let writer = Writer::new(paths);
+    let mut now = Ledger::load(paths, &writer).unwrap();
+    for ids in now.ledger.released_secrets.values_mut() {
+        assert!(ids.remove(&desk.press), "{ids:?}");
+        ids.insert("no-such-secret".into());
+    }
+    let changes = continuo_core::v2::contract::Changeset {
+        changes: vec![now.ledger.change(paths, &now.node).unwrap()],
+        reverts: None,
+        links: vec![],
+    };
+    writer.apply(&lock, &changes).unwrap();
+}
+
+/// The copies that say what the person had before the release are gone, and one that is there
+/// yet says what was released: a setting of their own with the same value is not taken for the
+/// released one. The person is told where it is, and nothing is written.
+#[test]
+fn a_setting_from_before_a_release_is_never_changed_without_the_copy_that_shows_it() {
+    let desk = solo();
+    desk.beside("--third");
+    desk.d.timed().unwrap();
+    // Two of them: what is before the second has a released value, so it goes after a month.
+    desk.release(TARGET, "fold");
+    let path = desk.d.home.join(CONFIG);
+    let own = format!(
+        "{}\n[mcp_servers.own]\nurl = \"https://own.paper.invalid\"\n\n[mcp_servers.own.http_headers]\nX-Token = \"{PRIVATE}\"\n",
+        desk.text(CONFIG)
+    );
+    fs::write(&path, &own).unwrap();
+    desk.release(TARGET, "press");
+    desk.beside("--odd");
+    desk.beside("--both");
+    desk.after(30);
+    let was = format!("Authorization = \"Bearer {PRIVATE}\"");
+    let text = desk.text(CONFIG);
+    assert!(text.contains(&was), "{text}");
+    let edited = text.replace(&was, "Authorization = \"Bearer mine\"");
+    fs::write(&path, &edited).unwrap();
+    let line = at(&edited, "X-Token");
+    let params = json!({"target": TARGET, "id": desk.press});
+    let e = desk.call("secret.revoke", params).unwrap_err();
+    says(&e.message, &[&line, "分不清是不是你原来就有的"]);
+    assert_eq!(desk.text(CONFIG), edited);
 }
