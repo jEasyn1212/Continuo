@@ -72,7 +72,9 @@ pub struct Reads {
 pub struct Onlooker {
     pub agent: String,
     pub home: PathBuf,
-    /// Continuo writes it now, at other places.
+    /// Continuo writes it now, at other places. That it reads along asks nothing by itself then,
+    /// it is only said where something asks anyway. About any other the person is asked, once
+    /// ([`Told`]).
     pub written: bool,
     scopes: Vec<PathScope>,
     reads: Reads,
@@ -336,11 +338,13 @@ impl Onlooker {
         self.reads.meets(path).or_else(unsure)
     }
 
-    /// Whether what the person was told of this agent is still so.
+    /// Whether what the person was told of this agent is still so. One that is written now is asked
+    /// about again once it is not any more.
     pub fn still(&self, told: &Told) -> bool {
         let same = |seen: &Seen| (&seen.through, &seen.place) == (&told.through, &told.place);
         let mut waiting = self.reads.missing.iter().map(|(_, _, seen)| seen);
-        self.agent == told.agent
+        !self.written
+            && self.agent == told.agent
             && (self.reads.at.values().any(same)
                 || self.reads.above.values().any(same)
                 || waiting.any(same)

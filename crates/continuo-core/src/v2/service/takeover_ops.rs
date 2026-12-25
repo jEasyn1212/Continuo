@@ -277,6 +277,7 @@ impl takeover::Hooks for ServiceHooks<'_> {
         grants::undone(self.env, receipt, &mut plan)?;
         Ok(plan)
     }
+
     fn restore(&self) -> BTreeSet<PathBuf> {
         self.chosen.restore.clone()
     }

@@ -73,21 +73,14 @@ pub(crate) fn besides(
         let at = open.get(id);
         at.is_some_and(|at| targets::stopped(env, at).is_none())
     };
-    everybody(env, places(&listed(expansion), ledger, writes), owned)
+    onlookers(env, places(&listed(expansion), ledger, writes), owned)
 }
 
-/// Those that are not written.
 pub(super) fn onlookers(
     env: &ServiceEnv,
-    places: Vec<Place>,
+    mut places: Vec<Place>,
     owned: &Ownership,
 ) -> Result<Vec<Onlooker>> {
-    let mut out = everybody(env, places, owned)?;
-    out.retain(|o| !o.written);
-    Ok(out)
-}
-
-fn everybody(env: &ServiceEnv, mut places: Vec<Place>, owned: &Ownership) -> Result<Vec<Onlooker>> {
     let host = env.adapters();
     for agent in adapter::builtin_ids() {
         // One that is written elsewhere does not run in a usual folder nobody has made.

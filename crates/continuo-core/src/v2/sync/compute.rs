@@ -2649,9 +2649,12 @@ impl Engine<'_> {
             let known = now.or_else(|| Some(&l.landings.get(id)?.instance));
             known.map(|i| i.agent.clone())
         };
+        // What a try with one commit found is no matter for the next.
+        let before = (tiers.clone(), content.clone(), changed.clone());
         let (served, rendered, moving, derived, beside, copies, w, then) = loop {
             let w = ways.pop_front().unwrap_or_else(|| head.clone());
             let advance = !ways.is_empty();
+            (tiers, content, changed) = before.clone();
             let at_w = match (&w, &commit) {
                 (Some(w), Some(c)) if w == c => {
                     let mut at_w = desired.clone();
@@ -2810,7 +2813,7 @@ impl Engine<'_> {
                     }
                 };
                 let news = |list: &[Noticed]| -> Vec<Effect> {
-                    let new = list.iter().filter(|n| !l.told.contains(&n.told));
+                    let new = list.iter().filter(|n| n.asks(&l.told));
                     new.map(|n| n.effect.clone()).collect()
                 };
                 if let Request::Round { .. } = request {
@@ -3014,8 +3017,8 @@ impl Engine<'_> {
                     let all = matches!(request, Request::Decide { .. });
                     for (k, list) in &beside {
                         let of = derived.entry(k.clone()).or_default();
-                        // Known readers ask nothing again, but where something asks, or the
-                        // person decides anyway, they are named.
+                        // Known readers ask nothing again, nor do those that are written anyway,
+                        // but where something asks, or the person decides anyway, they are named.
                         let asks = all
                             || !of.0.is_empty()
                             || content.get(k).is_some_and(|e| !e.0.is_empty());
@@ -3271,7 +3274,7 @@ impl Engine<'_> {
             next.told
                 .retain(|told| onlookers.iter().any(|o| o.still(told)));
             next.told
-                .extend(beside.values().flatten().map(|n| n.told.clone()));
+                .extend(beside.values().flatten().filter_map(Noticed::tells));
         }
         let recorded = left::after(owned, &rendered.native);
         left::keep(&mut next, left.iter().cloned(), &recorded, self.host);
