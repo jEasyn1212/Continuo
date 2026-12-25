@@ -26,6 +26,22 @@ struct Entry {
     size: u64,
 }
 
+/// A file as the library would hold it, where a link is what it leads to: its name there, and
+/// the entry of the source it is.
+struct Stored {
+    name: String,
+    from: Entry,
+}
+
+/// Entries that are looked at as they are.
+fn plain(entries: Vec<Entry>) -> Vec<Stored> {
+    let named = |from: Entry| Stored {
+        name: from.path.clone(),
+        from,
+    };
+    entries.into_iter().map(named).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FileKind {
@@ -34,6 +50,7 @@ pub(crate) enum FileKind {
     Program,
     /// Not text: nobody can read here what it is.
     Binary,
+    /// Only in a skill that cannot be stored; any other is shown with what its links lead to.
     Link,
 }
 
@@ -103,7 +120,7 @@ pub(crate) fn skills(
     found.truncate(SKILLS);
     let shared = match found.is_empty() {
         true => None,
-        false => license_file(source, &list(source, &[source.commit()])?)?,
+        false => license_file(source, &plain(list(source, &[source.commit()])?))?,
     };
     let mut room = (ADD_LIMIT, ScopedView::MAX_ENTRIES);
     let mut looked = Vec::new();
@@ -113,7 +130,13 @@ pub(crate) fn skills(
             path,
             ..Skill::default()
         };
-        skill.problem = layout(&own, &targets(source, &own)?, ADD_LIMIT, &mut skill).err();
+        let files = match layout(&own, &targets(source, &own)?, ADD_LIMIT, &mut skill) {
+            Ok(files) => files,
+            Err(why) => {
+                skill.problem = Some(why);
+                plain(own)
+            }
+        };
         if skill.problem.is_none() {
             let size = room.0.checked_sub(skill.size);
             match size.zip(room.1.checked_sub(skill.files.len())) {
@@ -125,14 +148,14 @@ pub(crate) fn skills(
                 }
             }
         }
-        looked.push((skill, own));
+        looked.push((skill, files));
     }
     let fine = looked.iter().filter(|(skill, _)| skill.problem.is_none());
     let fine: Vec<&str> = fine.map(|(skill, _)| skill.path.as_str()).collect();
     source.write(&fine)?;
     let mut skills = Vec::new();
-    for (mut skill, own) in looked {
-        inspect(guard, source, &own, &mut skill, shared.as_ref())?;
+    for (mut skill, files) in looked {
+        inspect(guard, source, &files, &mut skill, shared.as_ref())?;
         skills.push(skill);
     }
     Ok((skills, more))
@@ -247,7 +270,7 @@ fn text(source: &Isolated, file: &Entry) -> Result<Option<String>> {
 fn inspect(
     guard: &PathGuard,
     source: &Isolated,
-    own: &[Entry],
+    files: &[Stored],
     skill: &mut Skill,
     shared: Option<&License>,
 ) -> Result<()> {
@@ -257,9 +280,9 @@ fn inspect(
         guard.home().to_str().unwrap_or_default().to_owned(),
         root.to_str().unwrap_or_default().to_owned(),
     ];
-    let head = own.iter().find(|e| e.path == "SKILL.md" && file(e));
+    let head = files.iter().find(|f| f.name == "SKILL.md" && file(&f.from));
     let head = match head {
-        Some(file) => text(source, file)?,
+        Some(file) => text(source, &file.from)?,
         None => None,
     };
     if let Some(text) = &head {
@@ -276,7 +299,7 @@ fn inspect(
     }
     if skill.problem.is_none() {
         guard.verify(&base)?;
-        skill.problem = contents(&base, &roots, skill).err();
+        skill.problem = contents(&base, &roots, files, skill).err();
     }
     let lists: Vec<Need> = skill
         .files
@@ -288,7 +311,7 @@ fn inspect(
         })
         .collect();
     skill.needs.extend(lists);
-    let own = license_file(source, own)?;
+    let own = license_file(source, files)?;
     skill.license = license(head.as_deref(), own.as_ref(), shared);
     Ok(())
 }
@@ -318,13 +341,14 @@ pub(super) fn left_out(path: &str, mode: &str) -> bool {
     ) && matches!(mode, "100644" | "100755")
 }
 
-/// The names, sizes and links of a skill, before any of its content is read.
+/// The names, sizes and links of a skill, before any of its content is read: its files as they
+/// would be stored, or why it cannot be.
 fn layout(
     own: &[Entry],
     targets: &Map<Option<String>>,
     limit: u64,
     skill: &mut Skill,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Vec<Stored>, String> {
     let mut kept = Map::new();
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     let mut dirs: BTreeMap<String, &str> = BTreeMap::new();
@@ -401,6 +425,18 @@ fn layout(
             ScopedView::MAX_ENTRIES
         ));
     }
+    // The skill itself: what an agent is told has to be all there to be looked at.
+    if let Some(head) = kept.get("SKILL.md") {
+        if !file(head) {
+            return Err("「SKILL.md」是一个链接，它是技能本身，要是一个真的文件".into());
+        }
+        if head.size > ScopedView::DEFAULT_LIMIT {
+            return Err(format!(
+                "「SKILL.md」太大了，看不全里面有没有藏东西（最多 {} MB）",
+                ScopedView::DEFAULT_LIMIT / 1_000_000
+            ));
+        }
+    }
     links(&kept, targets)?;
     // Stored are files alone, each as often as a link leads to it.
     let names = expand_links(&kept, |e| targets.get(&e.path)?.as_deref());
@@ -411,8 +447,24 @@ fn layout(
         ),
         false => "里面的链接展开以后绕成了圈，或者有文件重名".to_owned(),
     })?;
-    let sizes = names.values().map(|from| kept[from].size);
-    skill.size = sizes.fold(0, u64::saturating_add);
+    let stored = names.into_iter().map(|(name, from)| Stored {
+        name,
+        from: kept[&from].clone(),
+    });
+    let stored: Vec<Stored> = stored.collect();
+    skill.size = stored
+        .iter()
+        .fold(0, |sum, f| u64::saturating_add(sum, f.from.size));
+    let rows = stored.iter().map(|f| FileRow {
+        path: f.name.clone(),
+        size: f.from.size,
+        // Either name may be the one that says what it is for.
+        kind: match f.from.mode == "100755" || program(&f.name) || program(&f.from.path) {
+            true => FileKind::Program,
+            false => FileKind::Text,
+        },
+    });
+    skill.files = rows.collect();
     if skill.size > limit {
         return Err(format!(
             "里面的文件一共 {} MB，太大了（最多 {} MB）",
@@ -420,7 +472,7 @@ fn layout(
             limit / 1_000_000
         ));
     }
-    Ok(())
+    Ok(stored)
 }
 
 /// Every link stays inside the skill and leads to something there.
@@ -447,15 +499,17 @@ fn links(own: &Map<&Entry>, targets: &Map<Option<String>>) -> std::result::Resul
 }
 
 /// What the files hold. Refused with the name of the file, never with what was found.
-fn contents(base: &Path, roots: &[String], skill: &mut Skill) -> std::result::Result<(), String> {
+fn contents(
+    base: &Path,
+    roots: &[String],
+    files: &[Stored],
+    skill: &mut Skill,
+) -> std::result::Result<(), String> {
     let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
-    for file in &mut skill.files {
-        if file.kind == FileKind::Link {
-            continue;
-        }
+    for (file, stored) in skill.files.iter_mut().zip(files) {
         let path = file.path.clone();
         let unread = |_| format!("「{path}」读不出来");
-        let (source, _, len) = open(base, &path).map_err(unread)?;
+        let (source, _, len) = open(base, &stored.from.path).map_err(unread)?;
         let mut stream = Stream::new("");
         // Larger text is still screened, only not looked through for hidden characters.
         let mut whole = (len <= ScopedView::DEFAULT_LIMIT).then(Vec::new);
@@ -617,22 +671,22 @@ struct License {
     known: Option<&'static str>,
 }
 
-/// The license file among `entries`.
-fn license_file(source: &Isolated, entries: &[Entry]) -> Result<Option<License>> {
+/// The license file among `files`.
+fn license_file(source: &Isolated, files: &[Stored]) -> Result<Option<License>> {
     let named = |path: &str| {
         let name = path.to_ascii_uppercase();
         ["LICENSE", "LICENCE", "COPYING", "UNLICENSE"]
             .iter()
             .any(|word| name.starts_with(word))
     };
-    let mut named = entries
+    let mut named = files
         .iter()
-        .filter(|e| file(e) && !e.path.contains('/') && named(&e.path));
+        .filter(|f| file(&f.from) && !f.name.contains('/') && named(&f.name));
     let Some(file) = named.next() else {
         return Ok(None);
     };
-    Ok(text(source, file)?.map(|text| License {
-        path: display_safe(&file.path),
+    Ok(text(source, &file.from)?.map(|text| License {
+        path: display_safe(&file.name),
         known: known(&flat(&text)),
     }))
 }

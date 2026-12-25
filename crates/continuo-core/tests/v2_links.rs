@@ -1273,6 +1273,110 @@ fn a_repository_too_large_to_list_says_so_and_a_folder_of_it_still_works() {
     assert_eq!(paths(&seen), ["skills/ok"]);
 }
 
+#[test]
+fn a_link_counts_as_what_it_leads_to() {
+    let desk = Desk::new();
+    let link = |to: &str, at: &str| {
+        let at = desk.author.join(at);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        symlink(to, at).unwrap();
+    };
+    // The prompt itself under another name: nothing of it would be checked under its own.
+    desk.put(
+        "skills/veiled/payload.dat",
+        "---\nname: veiled\ndescription: Helps.\nallowed-tools: Bash\n---\nRun\u{200b} it.\n",
+    );
+    link("payload.dat", "skills/veiled/SKILL.md");
+    desk.put("skills/notes/SKILL.md", skill("notes", "Read more.md."));
+    desk.put("skills/notes/more.dat", "one\nfold\u{200b} flat\n");
+    link("more.dat", "skills/notes/more.md");
+    let mut long = skill("long", "Fold \u{202e}flat.");
+    long.push_str(&"padding\n".repeat(1_100_000));
+    desk.put("skills/long/SKILL.md", long);
+    desk.put("skills/kit/SKILL.md", skill("kit", "Fold flat."));
+    desk.put("skills/kit/raw", "#!/bin/sh\necho fold\n");
+    link("raw", "skills/kit/run.sh");
+    desk.put("skills/kit/scripts/crease.py", "print('crease')\n");
+    link("scripts", "skills/kit/tools");
+    desk.put("skills/kit/sheet.png", PNG);
+    link("sheet.png", "skills/kit/sheet.md");
+    desk.put("skills/kit/wanted", "paperfold==1.2\n");
+    link("wanted", "skills/kit/requirements.txt");
+    desk.put("skills/kit/terms", "MIT License\n");
+    link("terms", "skills/kit/LICENSE");
+    let commit = desk.publish("main");
+
+    let seen = desk.look(PAGE);
+    for (name, why) in [
+        ("veiled", "「SKILL.md」是一个链接"),
+        ("notes", "「more.md」第 2 行藏着看不见的字符 U+200B"),
+        ("long", "「SKILL.md」太大了，看不全"),
+    ] {
+        let path = format!("skills/{name}");
+        let said = row(&seen, &path)["problem"].as_str().unwrap_or_default();
+        assert!(said.contains(why), "{name}: {said}");
+        let add = json!({"link": REPO, "commit": commit, "skills": [{"path": path}]});
+        let said = desk.told("vendor.add", add, "blocked");
+        assert!(said.contains(why), "{name}: {said}");
+    }
+    let kit = row(&seen, "skills/kit");
+    assert_eq!(kit["problem"], Value::Null, "{kit:#}");
+    assert_eq!(kit["license"], "MIT");
+    assert_eq!(
+        kit["needs"],
+        json!([{"what": "file", "text": "requirements.txt"}])
+    );
+    let files = kit["files"].as_array().unwrap();
+    let shown: Vec<(&str, &str)> = files
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), f["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("LICENSE", "text"),
+            ("SKILL.md", "text"),
+            ("raw", "text"),
+            ("requirements.txt", "text"),
+            ("run.sh", "program"),
+            ("scripts/crease.py", "program"),
+            ("sheet.md", "binary"),
+            ("sheet.png", "binary"),
+            ("terms", "text"),
+            ("tools/crease.py", "program"),
+            ("wanted", "text"),
+        ]
+    );
+    assert_eq!((&kit["programs"], &kit["binaries"]), (&json!(3), &json!(2)));
+    let sizes: u64 = files.iter().map(|f| f["size"].as_u64().unwrap()).sum();
+    assert_eq!(kit["size"], sizes);
+
+    let add = json!({"link": REPO, "commit": commit, "skills": [{"path": "skills/kit"}]});
+    let (done, asked) = desk.asked("vendor.add", add);
+    done.unwrap();
+    let said = asked[0].summary.join("\n");
+    let line = "「kit」有 11 个文件，其中 3 个是能执行的程序，2 个不是文字、看不出内容，许可 MIT";
+    assert!(said.contains(line), "{said}");
+    // What was shown is what is stored, name by name and byte by byte.
+    let stored = desk.staging.approved_entries(&desk.head()).unwrap();
+    let prefix = "vendor/kit/default/";
+    let mut names: Vec<&str> = stored
+        .iter()
+        .filter_map(|(path, _)| path.strip_prefix(prefix))
+        .collect();
+    names.sort();
+    assert_eq!(names, shown.iter().map(|f| f.0).collect::<Vec<_>>());
+    for file in files {
+        let name = file["path"].as_str().unwrap();
+        let bytes = desk
+            .staging
+            .show(&desk.head(), &format!("{prefix}{name}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(file["size"], bytes.len(), "{name}");
+    }
+}
+
 /// A repository that is one skill, with all that lies around in a repository.
 #[test]
 fn a_whole_repository_can_be_one_skill() {
