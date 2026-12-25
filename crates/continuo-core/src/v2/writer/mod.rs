@@ -28,12 +28,14 @@ mod nodes;
 #[path = "unsupported.rs"]
 mod nodes;
 mod places;
+mod progress;
 mod recovery;
 mod state;
 mod switch;
 
 pub use recovery::{Found, Unfinished};
 pub use state::is_lost;
+pub use state::Earlier;
 pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
@@ -51,6 +53,9 @@ use std::{
 };
 use uuid::Uuid;
 
+/// What a simulated interruption says: unlike a write that failed, nothing runs after it.
+const INTERRUPTED: &str = "injected writer interruption";
+
 fn changed() -> crate::Error {
     Code::ExternalChange
         .err("a native node changed; preserve the current files and review the plan")
@@ -59,6 +64,14 @@ fn changed() -> crate::Error {
 // `NodeState` equality compares file modes and raw link target bytes (`demo` != `demo/`).
 fn same(left: &Option<NodeState>, right: &Option<NodeState>) -> bool {
     left == right
+}
+
+/// One node of the pending transaction, as [`Writer::replace`] has to know it.
+struct Step<'a> {
+    /// Where the transaction writes.
+    places: &'a Places,
+    /// The node its write is recorded for ([`progress`]); `None` on the way back.
+    begins: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +106,9 @@ impl Writer {
 
     fn checkpoint(&self, phase: &str, step: &str) -> Result<()> {
         if self.fault.is_some_and(|inject| inject(phase, step)) {
-            return Err(Code::Io.err("injected writer interruption"));
+            return Err(Code::Io
+                .err(INTERRUPTED)
+                .details(serde_json::json!({ "step": step })));
         }
         Ok(())
     }
@@ -150,17 +165,14 @@ impl Writer {
         let mut paths = BTreeSet::new();
         let managed = managed(changes);
         for c in &changes.changes {
-            self.validate_path(lock.guard(), &managed, &c.path)?;
+            self.validate_path(lock.guard(), &managed, &c.path)
+                .map_err(|e| at_node(&c.path, e))?;
             if !paths.insert(&c.path) {
                 return Err(Code::Blocked.err("multiple changes for one native path"));
             }
-            if !same(&nodes::read_among(&managed, &c.path)?, &c.before) {
+            let now = nodes::read_among(&managed, &c.path).map_err(|e| at_node(&c.path, e))?;
+            if !same(&now, &c.before) {
                 return Err(changed());
-            }
-            if let Some(NodeState::File { mode, .. } | NodeState::DirMode { mode }) = &c.after {
-                if mode & 0o7000 != 0 {
-                    return Err(Code::Blocked.err("setuid, setgid and sticky bits are not written"));
-                }
             }
             for node in [&c.before, &c.after] {
                 if let Some(NodeState::Symlink { target }) = node {
@@ -172,7 +184,11 @@ impl Writer {
                     }
                 }
             }
-            check_directory(c)?;
+            // What plans a write names what is in the way there (see `transforms::check_owned`).
+            if c.swaps_kind() && !c.checked_swap() {
+                return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
+            }
+            check_permissions(c)?;
         }
         validate_tree(changes)?;
         crate::v2::effective::standing::guard(lock, self, changes)?;
@@ -198,16 +214,51 @@ impl Writer {
             seq,
             receipt,
             changes: changes.clone(),
-            places: Some(places.clone()),
+            places: None,
         };
-        self.prepare(&j)?;
-        for i in execution_order(changes) {
-            self.write_node(&j, i, None, &places)?;
+        self.prepare(&j, &places)?;
+        let order = execution_order(changes);
+        // The directories to be made or kept come first.
+        let dirs = order.partition_point(|&i| is_dir(&changes.changes[i].after));
+        for &i in &order[..dirs] {
+            self.write_node(&j, i, None, &places)
+                .map_err(|e| at_node(&changes.changes[i].path, e))?;
+        }
+        for &i in &order[dirs..] {
+            let c = &changes.changes[i];
+            if c.before.is_none() && c.after.is_some() {
+                nodes::make_parent(&c.path).map_err(|e| at_node(&c.path, e))?;
+            }
+        }
+        self.checkpoint("apply", "directories")?;
+        let made = places.with_made(changes)?;
+        if made != places {
+            self.save_places(&j, &made)?;
+        }
+        for &i in &order[dirs..] {
+            self.write_node(&j, i, None, &made)
+                .map_err(|e| at_node(&changes.changes[i].path, e))?;
         }
         verify(changes, false, &[])?;
         self.checkpoint("apply", "readback")?;
         self.finish(&j, true)?;
         Ok(Some(j.receipt))
+    }
+
+    /// The first node of an unfinished write that is not at its new state. `None` when none is
+    /// unfinished, or all of them are written.
+    pub fn stopped_at(&self) -> Result<Option<PathBuf>> {
+        let Some(j) = self.journal()? else {
+            return Ok(None);
+        };
+        let managed = managed(&j.changes);
+        for i in execution_order(&j.changes) {
+            let c = &j.changes.changes[i];
+            if !same(&nodes::read_among(&managed, &c.path)?, &c.after) {
+                return Ok(Some(c.path.clone()));
+            }
+        }
+        Ok(None)
     }
 
     fn next_seq(&self) -> Result<u64> {
@@ -236,7 +287,11 @@ impl Writer {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| Code::Internal.err("invalid staging name"))?;
-        self.replace(phase, &c.path, from, to, name, Some(places))
+        let step = Step {
+            places,
+            begins: undo.is_none().then_some(index),
+        };
+        self.replace(phase, &c.path, from, to, name, Some(step))
     }
 
     /// Read-only inverse of receipt `id`. Every node it wrote must still be at the receipt's
@@ -442,22 +497,23 @@ impl Writer {
     }
 }
 
-/// A temporary file this transaction was still filling when the process ended: created
-/// private (at most 0600) or already at the final mode, holding a prefix of the journaled
-/// bytes. Its bytes are known, so recovery may remove it; anything else stays and blocks.
-fn partial(temp: &Option<NodeState>, journaled: &Option<NodeState>) -> bool {
-    match (temp, journaled) {
-        (
-            Some(NodeState::File { content, mode }),
-            Some(NodeState::File {
-                content: full,
-                mode: target,
-            }),
-        ) => full.starts_with(content) && (mode == target || mode & !0o600 == 0),
-        // Created private, not yet at the final permissions, and nothing is put in it.
-        (Some(NodeState::DirMode { mode }), Some(NodeState::DirMode { .. })) => mode & !0o700 == 0,
-        _ => false,
+/// Whether `e` is about what is at one place, and not about the change set.
+fn one_place(e: &crate::Error) -> bool {
+    Code::Io.is(e) || Code::OutOfScope.is(e)
+}
+
+/// `e` with the node it is about.
+fn at_node(path: &Path, e: crate::Error) -> crate::Error {
+    if !one_place(&e) || e.details.is_some() {
+        return e;
     }
+    e.details(serde_json::json!({ "node": path }))
+}
+
+/// The node [`Writer::apply`] could not read or write, when it was just that one.
+pub fn refused_node(e: &crate::Error) -> Option<PathBuf> {
+    let node = e.details.as_ref()?.get("node")?.as_str()?;
+    one_place(e).then(|| PathBuf::from(node))
 }
 
 /// The record of a node as a whole, when there is one.
@@ -473,32 +529,50 @@ fn is_dir(node: &Option<NodeState>) -> bool {
     node.as_ref().is_some_and(NodeState::is_dir)
 }
 
-/// What the writer can do with a directory: create it, remove it when it is empty, give it other
-/// permissions, and let it and a link take each other's place when its permissions are known. It
-/// can only come back when its owner may write into it.
-fn check_directory(c: &FileChange) -> Result<()> {
-    if c.swaps_kind() && !c.checked_swap() {
-        return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
+/// Whether the writer can put these permissions there and bring back the ones it finds: it can
+/// create a directory, remove it when it is empty, give it other permissions, and let it and a
+/// link take each other's place, but it only comes back when its owner may write into it. What
+/// plans a write asks too, so that a preview does not promise what `apply` refuses.
+pub fn check_permissions(c: &FileChange) -> Result<()> {
+    if c.is_noop() {
+        return Ok(());
+    }
+    let special = |node: &Option<NodeState>| match node {
+        Some(NodeState::File { mode, .. }) => mode & 0o7000 != 0,
+        _ => false,
+    };
+    let after_dir = matches!(&c.after, Some(NodeState::DirMode { mode }) if mode & 0o7000 != 0);
+    if special(&c.before) || special(&c.after) || after_dir {
+        return Err(special_permissions(
+            c,
+            "setuid, setgid and sticky bits are neither written nor brought back",
+        ));
     }
     match &c.before {
-        Some(NodeState::DirMode { mode })
-            if !c.is_noop() && (mode & 0o700 != 0o700 || mode & 0o7000 != 0) =>
-        {
-            Err(Code::Blocked
-                .err("the permissions of a directory this would change cannot be restored")
-                .details(serde_json::json!({ "path": c.path })))
+        Some(NodeState::DirMode { mode }) if mode & 0o700 != 0o700 || mode & 0o7000 != 0 => {
+            Err(special_permissions(
+                c,
+                "the permissions of a directory this would change cannot be brought back",
+            ))
         }
         _ => Ok(()),
     }
 }
 
-/// Every node but the `kept` ones is as before or after the write.
+fn special_permissions(c: &FileChange, message: &str) -> crate::Error {
+    Code::Blocked.err(message).details(serde_json::json!({
+        "path": c.path,
+        "reason": "special_permissions",
+    }))
+}
+
+/// Every node but those in `kept` is at its old (`before`) or new state.
 fn verify(changes: &Changeset, before: bool, kept: &[PathBuf]) -> Result<()> {
     let managed = managed(changes);
-    for c in changes.changes.iter().filter(|c| !kept.contains(&c.path)) {
+    for c in &changes.changes {
         let expected = if before { &c.before } else { &c.after };
-        if !same(&nodes::read_among(&managed, &c.path)?, expected) {
-            return Err(changed());
+        if !kept.contains(&c.path) && !same(&nodes::read_among(&managed, &c.path)?, expected) {
+            return Err(changed().details(serde_json::json!({ "paths": [c.path] })));
         }
     }
     Ok(())

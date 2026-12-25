@@ -1,5 +1,5 @@
 import { desktopAvailable, ServiceError } from "../api";
-import { OPERATIONS } from "../operations";
+import { OPERATIONS, shellQuote } from "../operations";
 import type { Part } from "./shell";
 import { useTitle } from "./agents";
 import { plainText } from "./plain";
@@ -203,6 +203,37 @@ function otherText({ target, state, wants }: Other, title: Title) {
   return `${title(target)} ${what || "要的和这次不同"}${STATE[state] ?? ""}`;
 }
 
+/** A file an unfinished write cannot go on over, and what it was before (`details.before`).
+ * `backup` holds that as JSON. */
+interface Before {
+  path: string;
+  was: "nothing" | "file" | "link" | "directory";
+  backup?: string;
+  mode?: string;
+}
+/** A path under `~` stays one for a shell. */
+const word = (path: string) =>
+  path.startsWith("~/") ? `~/${shellQuote(path.slice(2))}` : shellQuote(path);
+function backText({ path, was, backup, mode }: Before): string {
+  if (was === "nothing") return `${path} 那时还没有，把现在的移走`;
+  if (!backup) return `${path} 那时是一个文件夹，把它放回去`;
+  return was === "file"
+    ? `${path}（权限 ${mode}）用终端放回：plutil -extract data.content raw -o - ${word(backup)} | base64 -D > ${word(path)}`
+    : `${path} 那时是一个链接，指向哪里写在 ${backup} 的 data.target`;
+}
+
+/** What keeps the library folder at the code it has (`details.holding`): an entry, as
+ * `target:slot:id`, or a file; `reason` is said by core. */
+interface Holding {
+  item?: string;
+  path?: string;
+  reason: string;
+}
+function entryText(item: string, title: Title): string {
+  const [target, , id] = item.split(":");
+  return id ? `${title(target)} 的 ${id}` : item;
+}
+
 /**
  * An open landing that has something else approved at a place it shares: `details.beside` of a
  * refused write, `sync.status`.`disagreeing` for what an earlier version left so.
@@ -352,6 +383,21 @@ export function describeError(
       title: `本机的加密和设备记录坏了，读不出来：${String(details.file)}`,
       next: "没有做任何改动。到「同步」页点「重建这份记录」，坏的那份会另存；有好的备份，也可以自己放回去。",
     };
+  // The same write failed twice; only the person has it tried again.
+  if (details.reason === "failed_before") {
+    const { cause, path } = details as {
+      cause?: { code: string; message: string };
+      path?: string;
+    };
+    const why = cause
+      ? describeError(new ServiceError(cause.code, cause.message))
+      : { title: "写到一半程序被关掉了", next: "" };
+    return {
+      title: `同一处改动连续 ${String(details.count)} 次没有写成，已经退回原样${path ? `；停在 ${path}` : ""}`,
+      next: `${why.title}。${why.next}${cause ? "处理好以后，" : ""}${String(details.next)}。`,
+      detail: detailOf(code, message, details),
+    };
+  }
   if (code === "confirmation_declined" && details.assurance === "owner") {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
@@ -401,7 +447,49 @@ export function describeError(
   )
     return {
       title: "上一次写入中断了，写到一半的目录已经不在原处",
-      next: `把原来的目录放回 ${details.moved.join("、")}，再试一次；放不回去，就到「本机应用」页最上面处理。在这之前不会改动别的文件。`,
+      next: `把原来的目录放回 ${details.moved.join("、")}，然后到「同步」页同步一次；放不回去，就到「本机应用」页最上面处理。在这之前不会改动别的文件。`,
+      detail: detailOf(code, message, details),
+    };
+  const paths = names(details.paths);
+  // A lock of Git in the library, and the programs that may hold it.
+  if (Array.isArray(details.git)) {
+    const programs = (details.git as { pid: number; name: string }[]).map(
+      ({ pid, name }) => `${name}（进程 ${pid}）`,
+    );
+    return {
+      title:
+        code === "journal_pending"
+          ? "知识库被别的程序占着，写到一半的内容还没退完"
+          : "知识库被别的程序占着，没有做任何改动",
+      next: `${programs.length ? `等它们结束，或者关掉：${some(programs)}` : "先关掉正在用这个知识库的 Git 程序"}。然后到「同步」页同步一次，会先把没做完的做完，留下的锁也会清掉。要手工删 ${some(paths)}，先确认没有程序在用这个知识库。`,
+      detail: detailOf(code, message, details),
+    };
+  }
+  if (code === "journal_pending" && Array.isArray(details.stuck))
+    return {
+      title: "写到一半没有成功，有文件退不回去，别的都已退回",
+      next: `先让这些文件能写回去（没有写权限的改回来，锁定的解锁，写好后又被改过的决定留哪份）：${some(paths)}。然后到「同步」页同步一次，会先把它们退完。`,
+      detail: detailOf(code, message, details),
+    };
+  const before = details.before as Before[] | undefined;
+  if (code === "journal_pending" && Array.isArray(before) && before.length)
+    return {
+      title: "上一次写入停在一半，有文件后来又被改过，不敢替你决定",
+      next: `到「本机应用」页最上面处理：改过的留着，其余的退回。要连改过的也退回，先把现在的内容另存一份，再改回那次写入之前的样子，别的内容都不行：${before.slice(0, 3).map(backText).join("；")}${before.length > 3 ? `；一共 ${before.length} 个，都在排查信息里` : ""}。然后到「同步」页同步一次。`,
+      detail: detailOf(code, message, details),
+    };
+  // What `local.status` answers while a write is still open.
+  if (method === "local.status" && code === "journal_pending")
+    return {
+      title: "上一次写入停在一半，这台电脑上的状态现在说不准",
+      next: `到「同步」页同步一次，会先把它做完或者退回去。${paths.length ? `还没退回的文件：${some(paths)}。` : ""}`,
+      detail: detailOf(code, message, details),
+    };
+  const kept = names(details.kept);
+  if (details.rolled_back === true && kept.length)
+    return {
+      title: "写到一半有文件被其他程序改了，写过的已经退回，那份改动留着没动",
+      next: `先看看 ${some(kept)} 里的改动要不要留，再重新预览。`,
       detail: detailOf(code, message, details),
     };
   const readers = (details.targets as string[] | undefined)
@@ -425,6 +513,19 @@ export function describeError(
       next: `${plainText(message)}。`,
       detail: detailOf(code, message, details),
     };
+  if (Array.isArray(details.lines))
+    return {
+      title: `连接「${String(details.entry)}」在文件里可能还有放行过的密钥，没有写入`,
+      next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
+  if (details.reason === "special_permissions")
+    return {
+      title:
+        "这个文件的权限带特殊位，改了就没法原样还原，所以没有动它，没有做任何改动",
+      next: `先去掉 ${String(details.path)} 的特殊权限位，或者允许自己写入它（例如在终端运行 chmod u-s,g-s,-t,u+rwX），再试一次。`,
+      detail: detailOf(code, message, details),
+    };
   if (details.reason === "native_changed")
     return {
       title: "这条连接在文件里被手改过，没有动它",
@@ -442,17 +543,72 @@ export function describeError(
       title: "没有可收回的，没有做任何改动",
       next: "这条连接现在没有放行，文件里也没有它的密钥。",
     };
+  // One place on this machine: which one and what helps is a sentence, not a code.
+  const place =
+    typeof details.path === "string" &&
+    /[\u4e00-\u9fff]/.test(String(details.reason))
+      ? `${details.path}：${plainText(String(details.reason))}。`
+      : "";
+  if (place && code === "blocked")
+    return {
+      title: `${details.target ? title(String(details.target)) : "这个落点"} 现在停着，没有写`,
+      next: place,
+      detail: detailOf(code, message, details),
+    };
   // The write itself went wrong; the files are fine again.
   if (details.rolled_back === true)
     return {
       title: "写到一半没有成功，已经全部退回原样",
-      next: ERRORS[code]?.[1] ?? RELOAD,
+      next: place || (ERRORS[code]?.[1] ?? RELOAD),
       detail: detailOf(code, message, details),
     };
   if (details.finished === true)
     return {
       title: "写入中途出过错，后来已经写完",
       next: RELOAD,
+      detail: detailOf(code, message, details),
+    };
+  const holding = details.holding as Holding[] | undefined;
+  if (Array.isArray(holding) && holding.length)
+    return {
+      // A connection that cannot be written says so in the service's own words.
+      title: `${/[一-鿿]/.test(message) ? message.split("，")[0] : "有东西挡着，这份代码现在换不了"}，没有做任何改动`,
+      next: `${holding
+        .map(({ item, path, reason }) => {
+          const what = item ? entryText(item, title) : (path ?? "");
+          return `${what}：${plainText(reason)}`;
+        })
+        .join("；")}。先处理这些，再试一次。`,
+      detail: detailOf(code, message, details),
+    };
+  // What waits, or was turned down, keeps the library folder of this machine where it is.
+  if (code === "blocked" && details.checkout && details.commit)
+    return {
+      title: "这一步要用知识库里最新的代码，没有做任何改动",
+      next: "到同步页的「等你处理」里，先决定还在等的改动；选过不要的代码，要点「重新决定」再接受。然后再试一次。",
+      detail: detailOf(code, message, details),
+    };
+  // Only the commit is named: a sync or an import stopped between it and the library folder.
+  if (code === "blocked" && Object.keys(details).join() === "commit")
+    return {
+      title: "上一次同步或导入还没有做完，没有做任何改动",
+      next: "到「同步」页点「立即同步」，会接着做完。上次停在导入的话，照原来的选择再导入一次。",
+      detail: detailOf(code, message, details),
+    };
+  // Connections that load the same code were not all named.
+  const missing = names(details.missing);
+  if (Array.isArray(details.together) && missing.length)
+    return {
+      title: "这些连接跑的是同一份代码，只能一起决定，没有做任何改动",
+      next: `还要一起选上：${missing.map((item) => entryText(item, title)).join("、")}。`,
+      detail: detailOf(code, message, details),
+    };
+  // Landings that came to use what an earlier write left there.
+  const users = names(details.targets).map(title).join("、");
+  if (code === "blocked" && users && Array.isArray(details.paths))
+    return {
+      title: `${users} 也在用那次写入的内容，不能单独退回，没有做任何改动`,
+      next: `先把 ${users} 后来的写入退回，再退这一次；或者在知识库里改成要的样子，再写入。`,
       detail: detailOf(code, message, details),
     };
   const conflicts = details.conflicts as
@@ -496,6 +652,16 @@ export function describeError(
         : "网页默认只能读知识库。需要更多时，重启 Continuo Web 并加上 --allow-admin（读写本机配置）、--allow-writes（保存）或 --allow-network（联网）。",
     };
   return { title: what, next, detail: detailOf(code, message, details) };
+}
+
+function names(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(String) : [];
+}
+
+/** A few of them by name; all are in the detail. */
+function some(paths: string[]): string {
+  const more = paths.length > 3 ? ` 等 ${paths.length} 个` : "";
+  return paths.slice(0, 3).join("、") + more;
 }
 
 function detailOf(

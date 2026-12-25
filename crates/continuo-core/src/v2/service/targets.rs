@@ -30,15 +30,16 @@ use crate::{
         },
         compose::{self, Composition, Unreadable},
         contract::{
-            error::Code, paths::link_on_the_way, Instance, Receipt, RepoEntry, ResolvedTarget,
-            TxLock,
+            error::Code, paths::link_on_the_way, Instance, Ownership, Receipt, RepoEntry,
+            ResolvedTarget, TxLock,
         },
-        effective::{self, Ledger},
+        effective::{self, standing::Standing, status::Unreachable, Ledger},
         effects::Slot,
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
         secrets::sealed::{self, Opener},
         takeover::store::load_state,
+        writer::Writer,
     },
     Result,
 };
@@ -271,10 +272,25 @@ pub(super) fn resolve(
     expansion: &Expansion,
     id: &str,
 ) -> Result<Resolved> {
+    resolve_among(env, view, expansion, id, &recorded(env)?)
+}
+
+fn recorded(env: &ServiceEnv) -> Result<Ownership> {
+    Writer::new(env.paths()).ownership()
+}
+
+fn resolve_among(
+    env: &ServiceEnv,
+    view: &Reviewed<'_>,
+    expansion: &Expansion,
+    id: &str,
+    owned: &Ownership,
+) -> Result<Resolved> {
     let landing = expansion
         .get(id)
         .ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
     let mut target = ready(landing)?;
+    root_open(env, id, &target.home)?;
     checked(env, &target.home)?;
     let adapter = adapter::builtin(&target.agent)?;
     let instance = instances_at(env, adapter.as_ref(), &target.home)?
@@ -290,6 +306,7 @@ pub(super) fn resolve(
             .details(json!({"target": target.id, "shadowed_by": shown})));
     }
     skills_place(env, expansion, id, &instance)?;
+    places_open(env, id, &instance, owned)?;
     target.install = host.skill_install(&instance, landing.requested_install)?;
     let composed = compose::resolve(view, target, None, &expansion.vars)?;
     Ok(Resolved {
@@ -298,6 +315,26 @@ pub(super) fn resolve(
         unreadable: composed.unreadable,
         kept: BTreeMap::new(),
     })
+}
+
+/// Refuses a landing whose configuration root cannot be looked at: finding its agent there would
+/// only say that it is not there.
+fn root_open(env: &ServiceEnv, id: &str, root: &Path) -> Result<()> {
+    let host = env.adapters();
+    match host.root_obstacle(root) {
+        Some(o) => Err(host.barred(id, &o)),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a landing with a directory that cannot be read now, among those it writes in and those
+/// it has something on record in.
+fn places_open(env: &ServiceEnv, id: &str, instance: &Instance, owned: &Ownership) -> Result<()> {
+    let host = env.adapters();
+    match host.obstacles(id, instance, owned, &[])?.first() {
+        Some(o) => Err(host.barred(id, o)),
+        None => Ok(()),
+    }
 }
 
 /// Refuses a landing whose skills directory cannot be written now: it is a link that is not
@@ -313,11 +350,11 @@ fn skills_place(
     host.own_skills(instance, env.guard())?;
     let ledger = effective_ops::ledger(env)?;
     if let Some(approved) = ledger.landings.get(id) {
-        // Nobody has written it yet, or it was given back: the person starts it where it is now.
-        let given_back = load_state(env.paths())?
-            .given_back(id, &approved.instance)
-            .is_some();
-        if ledger.started(id, &approved.instance) && !given_back {
+        // Nobody has written it yet, or it was given back and not applied since: the person
+        // starts it where it is now.
+        let taken = load_state(env.paths())?;
+        let standing = Standing::of(&ledger, &taken, id, &approved.instance);
+        if ledger.started(id, &approved.instance) && standing != Standing::GivenBack {
             same_skills(env, id, &approved.instance, instance)?;
         }
     }
@@ -372,15 +409,27 @@ pub(super) fn same_skills(
         })))
 }
 
-/// Where the skills directory `e` refuses is, and why, for the person.
+/// Where the directory `e` refuses is, and why, for the person.
 pub(super) fn unplaced(e: &crate::Error) -> Option<String> {
     let of = |name: &str| e.details.as_ref()?.get(name)?.as_str();
     Some(format!("{}：{}", of("path")?, of("reason")?))
 }
 
-/// [`same_skills`] for a landing that is written as it was approved, without looking for it
+/// [`unplaced`] of a landing that is left out.
+pub(super) fn unreachable(landing: &Unopened) -> Option<Unreachable> {
+    let of = |name: &str| landing.error.details.as_ref()?.get(name)?.as_str();
+    Some(Unreachable {
+        target: landing.target.id.clone(),
+        agent: landing.target.agent.clone(),
+        path: of("path")?.to_owned(),
+        reason: of("reason")?.to_owned(),
+    })
+}
+
+/// The same refusals for a landing that is written as it was approved, without looking for it
 /// again.
 pub(super) fn still_there(env: &ServiceEnv, id: &str, approved: &Instance) -> Result<()> {
+    root_open(env, id, &approved.home)?;
     let adapter = adapter::builtin(&approved.agent)?;
     let now = instances_at(env, adapter.as_ref(), &approved.home)?
         .into_iter()
@@ -388,10 +437,11 @@ pub(super) fn still_there(env: &ServiceEnv, id: &str, approved: &Instance) -> Re
     match now {
         Some(now) => {
             env.adapters().own_skills(&now, env.guard())?;
-            same_skills(env, id, approved, &now)
+            same_skills(env, id, approved, &now)?;
         }
-        None => Ok(()),
+        None => {}
     }
+    places_open(env, id, approved, &recorded(env)?)
 }
 
 /// For a rollback: a link that no longer leads where the earlier write went is for the person to
@@ -492,8 +542,13 @@ pub(super) fn resolve_all(
 ) -> (Vec<Resolved>, Vec<(String, crate::Error)>) {
     let mut ok = Vec::new();
     let mut failed = Vec::new();
+    let owned = recorded(env);
     for landing in &expansion.landings {
-        match resolve(env, view, expansion, &landing.id) {
+        let found = owned
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|owned| resolve_among(env, view, expansion, &landing.id, owned));
+        match found {
             Ok(r) => ok.push(r),
             Err(e) => failed.push((landing.id.clone(), e)),
         }
@@ -523,7 +578,8 @@ pub(super) fn landings_at(
 pub(super) struct Landed {
     pub ready: Vec<Resolved>,
     pub unopened: Vec<Unopened>,
-    /// Those left out because their skills directory cannot be written now ([`skills_place`]).
+    /// Those left out because of a directory that cannot be read or written now
+    /// ([`skills_place`], [`places_open`]).
     pub unplaced: Vec<Unopened>,
     /// Every landing the layout has that is not in `ready`, with its root when that is known:
     /// paused, agent missing, shadowed or unopened. Also those it no longer has whose agent

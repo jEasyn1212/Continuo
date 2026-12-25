@@ -16,15 +16,19 @@
 //!
 //! Variables are filled in before a connection gets here, so an absolute path may well lead
 //! into the library. Paths are compared by the directory they lead to: links, another case and
-//! `~` end up at the same one. What cannot be followed counts as leading there.
+//! `~` end up at the same one. What cannot be followed counts as leading there: a link that is
+//! broken, a name that stands for others (`lib*`, `$PLACE`), more paths than anybody writes.
+//!
+//! Markdown changes all the time and is hardly ever run, so it does not count as code. That
+//! holds while it is certain ([`runs_anything`]): a line for a shell, a name that stands for
+//! others and a file that is named and is words by its name may all be Markdown that is run.
+//! Then any file of the library counts. Nobody tells apart here which one it is.
 use crate::{
     format_v1::nfc,
     v2::contract::{paths::identity, ResolvedMcp},
 };
 use serde_json::Value;
 use std::{
-    cell::OnceCell,
-    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -120,6 +124,35 @@ const INTERPRETERS: &[&str] = &[
     "valgrind",
 ];
 
+/// Programs that run the line after `-c`, among them those that have a shell do it.
+const SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
+    "busybox",
+    "pwsh",
+    "powershell",
+    "su",
+    "script",
+    "flock",
+    "npx",
+    "npm",
+    "pnpm",
+    "pnpx",
+    "yarn",
+];
+
+/// Programs that fetch and start a package or a container. What else is said to them goes to it
+/// as it is: they make no names of a pattern, and run no Markdown.
+const PACKAGES: &[&str] = &[
+    "npx", "npm", "pnpm", "pnpx", "yarn", "bunx", "uvx", "pipx", "docker", "podman", "nerdctl",
+];
+
 /// Environment keys that load code without naming it, beyond the patterns in `loader_key`.
 const LOADER_ENV: &[&str] = &[
     "PYTHONSTARTUP",
@@ -136,9 +169,13 @@ fn basename(command: &str) -> &str {
 }
 
 fn interpreter(command: &str) -> bool {
+    one_of(INTERPRETERS, command)
+}
+
+fn one_of(programs: &[&str], command: &str) -> bool {
     let name = basename(command).to_ascii_lowercase();
     let name = name.trim_end_matches(".exe");
-    INTERPRETERS.iter().any(|i| {
+    programs.iter().any(|i| {
         name == *i
             || name
                 .strip_prefix(i)
@@ -183,15 +220,54 @@ fn masked(text: &str) -> String {
     out + rest
 }
 
-/// What may stand between two paths, or between a path and what comes before it.
-fn separator(c: char) -> bool {
-    c.is_whitespace() || "'\"`=:,;|&<>()@".contains(c)
+/// Whether a path may end before `c`: at what separates it from another one, and before the
+/// part of a file or the question to an address (`library#tool`, `library?x=1`).
+fn ends(c: char) -> bool {
+    c.is_whitespace() || "'\"`=:,;|&<>()@#?".contains(c)
 }
 
-/// The library checkout on this machine.
+/// `text` as the parts an address or a path in a list may be, with what follows each.
+fn pieces(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive(|c: char| c.is_whitespace() || "'\",;".contains(c))
+}
+
+/// The address of something on the network. A path may come after `://` as well, when there is
+/// no host in front of it, and a `file:` is always one.
+fn address(part: &str) -> bool {
+    part.split_once("://").is_some_and(|(scheme, rest)| {
+        let scheme = scheme.to_ascii_lowercase();
+        !scheme.contains('/') && !scheme.ends_with("file") && !rest.starts_with('/')
+    })
+}
+
+/// Whether an absolute path in `text` has a name that stands for others. A path may have spaces
+/// in it, so what follows its start belongs to it.
+fn stands_for_others(text: &str) -> bool {
+    let mut path = false;
+    pieces(text).any(|part| {
+        let address = address(part);
+        path |= !address && part.contains('/');
+        path && part.contains(['*', '[', '{', '\\', '$']) || path && !address && part.contains('?')
+    })
+}
+
+/// More names in one value than anybody writes. Each one would be looked up on the disk.
+fn endless(text: &str) -> bool {
+    let up = text.split(['/', '\\']).filter(|name| *name == "..");
+    text.matches('/').nth(MOST_NAMES).is_some()
+        || up.count() > MOST_STEPS_UP
+        || text.split(ends).nth(MOST_NAMES).is_some()
+}
+
+const MOST_NAMES: usize = 100;
+const MOST_STEPS_UP: usize = 20;
+
+/// The library checkout on this machine, and what the names in a connection may start from.
 struct Checkout {
     /// `None` when it cannot be read.
     at: Option<(u64, u64)>,
+    root: PathBuf,
+    home: PathBuf,
 }
 
 fn id(path: &Path) -> Option<(u64, u64)> {
@@ -206,20 +282,31 @@ enum Place {
 }
 
 impl Checkout {
-    fn new(worktree: &Path) -> Self {
-        Self { at: id(worktree) }
+    fn new(worktree: &Path, home: &Path) -> Self {
+        Self {
+            at: id(worktree),
+            root: worktree.to_owned(),
+            home: home.to_owned(),
+        }
     }
 
     /// Where the absolute path that `text` starts with may lead. Its end is not marked: anything
-    /// may follow the last name.
+    /// may follow the last name, and a name may go on after it.
     fn places(&self, text: &str) -> Vec<Place> {
         let names: Vec<&str> = text
             .split('/')
             .filter(|n| !n.is_empty() && *n != ".")
             .collect();
+        let mut out = Vec::new();
         let mut there = PathBuf::from("/");
         let mut found = 0;
         for name in &names {
+            let shorter = name.match_indices(ends).map(|(i, _)| &name[..i]);
+            for path in shorter.filter(|n| !n.is_empty()).map(|n| there.join(n)) {
+                if fs::symlink_metadata(&path).is_ok() {
+                    out.push(self.within(&path, Path::new("")));
+                }
+            }
             match fs::symlink_metadata(there.join(name)) {
                 Ok(_) => there.push(name),
                 Err(e) if missing(&e) => break,
@@ -227,16 +314,11 @@ impl Checkout {
             }
             found += 1;
         }
-        let next = names.get(found).into_iter();
-        let ends = next.flat_map(|name| name.match_indices(separator).map(|(i, _)| &name[..i]));
-        let ends: Vec<PathBuf> = ends
-            .filter(|name| !name.is_empty())
-            .map(|name| there.join(name))
-            .filter(|path| fs::symlink_metadata(path).is_ok())
-            .collect();
-        let rest: PathBuf = names[found..].iter().collect();
-        let mut out = vec![self.within(&there, &rest)];
-        out.extend(ends.iter().map(|end| self.within(end, Path::new(""))));
+        // Where that would lead depends on a directory that is not there.
+        out.push(match names[found..].contains(&"..") {
+            true => Place::Unknown,
+            false => self.within(&there, &names[found..].iter().collect::<PathBuf>()),
+        });
         out
     }
 
@@ -258,11 +340,10 @@ impl Checkout {
     }
 
     /// Where the absolute paths written in `text` may lead, wherever they start.
-    fn all<'t>(&'t self, text: &'t str) -> impl Iterator<Item = (&'t str, Place)> {
+    fn all<'t>(&'t self, text: &'t str) -> impl Iterator<Item = Place> + 't {
         text.match_indices('/')
             .filter(|(i, _)| !text[..*i].ends_with('/'))
-            .map(|(i, _)| &text[i..])
-            .flat_map(|path| self.places(path).into_iter().map(move |p| (path, p)))
+            .flat_map(|(i, _)| self.places(&text[i..]))
     }
 
     /// Whether `text`, or some part of it, names something in the library or cannot be told
@@ -277,13 +358,77 @@ impl Checkout {
             });
         let path = Path::new(without_flag(&text));
         text.contains(['$', '`', '\\'])
-            || self
-                .all(&text)
-                .any(|(_, place)| !matches!(place, Place::Outside))
+            || endless(&text)
+            || stands_for_others(&text)
             || relative(&text, bare_files)
             // One path, spaces and all.
             || !(path.is_absolute() && path.exists())
                 && parts.any(|part| relative(part, bare_files))
+            || self.all(&text).any(|place| !matches!(place, Place::Outside))
+    }
+
+    /// Whether `text` may name a file that is words by its name ([`code_path`]), or cannot be
+    /// told not to. `open` are the characters that make a text stand for others where it is
+    /// used; a relative path may start at `cwd`.
+    fn words(&self, text: &str, open: &str, cwd: Option<&Path>) -> bool {
+        if endless(text) || markdown(text) {
+            return true;
+        }
+        match serde_json::from_str(text) {
+            Ok(Value::Array(items)) => return items.iter().any(|v| self.words_in(v, open, cwd)),
+            Ok(Value::Object(map)) => return map.values().any(|v| self.words_in(v, open, cwd)),
+            _ => {}
+        }
+        let text = masked(text);
+        let unclear = |part: &str| {
+            part.contains(|c| open.contains(c))
+                || part.starts_with('~') && !part.starts_with("~/") && part != "~"
+                || part.contains(SECRET) && part.contains('/')
+                || part.contains('%') && part.to_ascii_lowercase().contains("file:")
+        };
+        let named = |place: Place| match place {
+            Place::Outside => false,
+            Place::Inside(path) => !code_path(&path.to_string_lossy()),
+            Place::Unknown => true,
+        };
+        if pieces(&text).any(|part| !address(part) && unclear(part)) || self.all(&text).any(named) {
+            return true;
+        }
+        let words = text.split(ends).chain([text.as_str()]);
+        // `-frun` too.
+        let words = words.flat_map(|word| {
+            let flag = word.strip_prefix('-').and_then(|_| word.get(2..));
+            [word, flag.unwrap_or("")]
+        });
+        let mut words = words.filter(|word| !word.is_empty() && !word.starts_with('/'));
+        words.any(|word| self.starting(word, cwd).into_iter().any(named))
+    }
+
+    /// Where the relative path `word` may lead, from every place it may start that has its first
+    /// name.
+    fn starting(&self, word: &str, cwd: Option<&Path>) -> Vec<Place> {
+        let (word, starts) = match word.strip_prefix("~/") {
+            Some(rest) => (rest, vec![self.home.as_path()]),
+            None => {
+                let known = [self.root.as_path(), self.home.as_path()];
+                (word, cwd.into_iter().chain(known).collect())
+            }
+        };
+        let first = word.split('/').next().unwrap_or(word);
+        starts
+            .into_iter()
+            .filter(|start| fs::symlink_metadata(start.join(first)).is_ok())
+            .flat_map(|start| self.places(&start.join(word).to_string_lossy()))
+            .collect()
+    }
+
+    fn words_in(&self, value: &Value, open: &str, cwd: Option<&Path>) -> bool {
+        match value {
+            Value::String(text) => self.words(text, open, cwd),
+            Value::Array(items) => items.iter().any(|v| self.words_in(v, open, cwd)),
+            Value::Object(map) => map.values().any(|v| self.words_in(v, open, cwd)),
+            _ => false,
+        }
     }
 }
 
@@ -298,6 +443,15 @@ fn without_flag(value: &str) -> &str {
 fn missing(e: &io::Error) -> bool {
     use io::ErrorKind::{InvalidFilename, NotADirectory, NotFound};
     matches!(e.kind(), NotFound | NotADirectory | InvalidFilename)
+}
+
+/// Whether `text` names Markdown: `.md` with no letter after it.
+fn markdown(text: &str) -> bool {
+    let text = nfc(text).to_lowercase();
+    [".md", ".markdown"].iter().any(|ending| {
+        let mut all = text.match_indices(ending);
+        all.any(|(i, _)| !text[i + ending.len()..].starts_with(char::is_alphanumeric))
+    })
 }
 
 /// A value that may name something in the library checkout without an absolute path: a relative
@@ -349,6 +503,12 @@ fn fixed_program(command: &str) -> bool {
 /// Quotes and anything a shell expands or splits on.
 const SHELL: &str = ";&|$`'\"<>()*?[]{}!\\";
 
+/// What makes a name stand for others, or for something nobody here knows.
+const WILD: &str = "*?[]{}$`\\";
+
+/// Of [`SHELL`], what is left to stand for itself in `paper[cli]>=1.2` or `*`.
+const PATTERN: &str = "*?[]<>!";
+
 /// Whitespace, control characters or a [`SHELL`] character.
 fn command_line(text: &str) -> bool {
     text.chars()
@@ -396,141 +556,125 @@ fn opaque(mcp: &ResolvedMcp, library: &Checkout) -> bool {
     false
 }
 
-/// Library files a connection names, in lower case.
-#[derive(Default)]
-struct Names {
-    /// From the library root.
-    whole: BTreeSet<String>,
-    /// From a place nobody here knows: only the last names count.
-    ends: BTreeSet<Vec<String>>,
-}
-
-fn folded(text: &str) -> String {
-    nfc(text).to_lowercase()
-}
-
-/// A name with `*`, `$` or the like in it stands for every name with the same two ends.
-fn fits(pattern: &str, name: &str) -> bool {
-    let open = |c: char| "*?[]{}$%!".contains(c);
-    match (pattern.find(open), pattern.rfind(open)) {
-        (Some(first), Some(last)) => {
-            name.starts_with(&pattern[..first]) && name.ends_with(&pattern[last + 1..])
-        }
-        _ => pattern == name,
-    }
-}
-
-impl Names {
-    fn word(&mut self, word: &str) {
-        let mut names: Vec<String> = Vec::new();
-        for name in word.split(['/', '\\']) {
-            match name {
-                "" | "." => {}
-                ".." => {
-                    names.pop();
-                }
-                _ => names.push(folded(name)),
-            }
-        }
-        // Nobody here knows what these stand for, so only the last name says something.
-        let gap = |n: &String| n.starts_with('~') || n.contains(['$', '%']) || n.contains("**");
-        if names.iter().any(gap) {
-            names.drain(..names.len() - 1);
-        }
-        if names.iter().any(|n| !fits(n, "")) {
-            self.ends.insert(names);
-        }
-    }
-
-    fn of(fields: &Value, library: &Checkout) -> Self {
-        fn words(value: &Value, found: &mut dyn FnMut(&str)) {
-            match value {
-                Value::String(s) => found(&masked(s)),
-                Value::Array(items) => items.iter().for_each(|v| words(v, found)),
-                Value::Object(map) => map.values().for_each(|v| words(v, found)),
-                _ => {}
-            }
-        }
-        let mut out = Self::default();
-        for key in ["command", "args", "env", "cwd"] {
-            words(&fields[key], &mut |text| {
-                for (path, place) in library.all(text) {
-                    match place {
-                        Place::Inside(path) => {
-                            let path = folded(&path.to_string_lossy());
-                            let ends = path.match_indices(separator).map(|(i, _)| i);
-                            let ends = ends.chain([path.len()]);
-                            out.whole.extend(ends.map(|i| path[..i].to_owned()));
-                        }
-                        Place::Unknown => {
-                            path.split(separator)
-                                .filter_map(|part| part.rsplit('/').next())
-                                .for_each(|name| out.word(name));
-                        }
-                        Place::Outside => {}
-                    }
-                }
-                for word in std::iter::once(text).chain(text.split(separator)) {
-                    if !word.starts_with('/') {
-                        out.word(word);
-                    }
-                    // `-frun.md`
-                    if word.starts_with('-') {
-                        out.word(word.get(2..).unwrap_or(""));
-                    }
-                }
+/// Whether the connection may run a file of the library that is words by its name: it has a line
+/// for a shell, says something that stands for others, or names such a file.
+fn runs_anything(fields: &Value, library: &Checkout) -> bool {
+    let said = |key: &str| match fields.get(key) {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::String(one)) => Some(vec![one.as_str()]),
+        Some(Value::Array(all)) => all.iter().map(Value::as_str).collect(),
+        Some(Value::Object(all)) => all.values().map(Value::as_str).collect(),
+        Some(_) => None,
+    };
+    let all = [said("command"), said("args"), said("cwd"), said("env")];
+    let [Some(command), Some(args), Some(cwd), Some(env)] = all else {
+        return true;
+    };
+    let all: Vec<&str> = [command.as_slice(), &args].concat();
+    let has = |programs: &[&str]| all.iter().any(|a| one_of(programs, a));
+    let flag = |letter: char, long: &[&str]| {
+        args.iter().any(|a| {
+            let a = a.to_ascii_lowercase();
+            let short = a.strip_prefix('-').is_some_and(|a| {
+                a.len() < 6 && a.contains(letter) && a.chars().all(|c| c.is_ascii_alphabetic())
             });
-        }
-        out
+            short || long.iter().any(|long| a.starts_with(long))
+        })
+    };
+    if has(SHELLS) && flag('c', &["-command", "-enc", "--command", "--call"])
+        || has(&["env"])
+            && args
+                .iter()
+                .any(|a| a.starts_with("-S") || a.starts_with("--split"))
+        || command.iter().any(|c| c.contains(char::is_whitespace))
+    {
+        return true;
     }
+    let start = cwd.first().map(|c| match c.strip_prefix('~') {
+        Some(rest) => library.home.join(rest.trim_start_matches('/')),
+        None => library.root.join(c),
+    });
+    let start = start.as_deref();
+    // Without a shell or an interpreter, and started somewhere else, an argument is only words to
+    // whatever is started: all of it one variable, or a pattern with neither a directory in it
+    // nor Markdown.
+    let outside = |at: &Path| {
+        let places = library.places(&at.to_string_lossy());
+        places.iter().all(|place| matches!(place, Place::Outside))
+    };
+    let packaged = command.iter().any(|c| one_of(PACKAGES, c))
+        && all.iter().all(|a| !interpreter(a) || one_of(PACKAGES, a))
+        && start.is_none_or(outside);
+    let plain: String = SHELL.chars().filter(|c| !PATTERN.contains(*c)).collect();
+    let mut args = args.into_iter().filter(|a| !(packaged && one_variable(a)));
+    let pattern = |a: &str| packaged && !a.contains(|c: char| c == '/' || c.is_whitespace());
+    // A variable that is all of a setting says as little about a file as a secret does.
+    let mut env = env.into_iter().filter(|v| masked(v) != "$");
+    (command.iter().chain(&cwd)).any(|text| library.words(text, SHELL, start))
+        || args.any(|a| library.words(a, if pattern(a) { &plain } else { SHELL }, start))
+        || env.any(|text| library.words(text, WILD, start))
+}
 
-    fn have(&self, path: &str) -> bool {
-        let path = folded(path);
-        let names: Vec<&str> = path.split('/').collect();
-        self.whole.contains(&path)
-            || self.ends.iter().any(|end| {
-                let mut last = end.iter().rev().zip(names.iter().rev());
-                last.all(|(end, name)| fits(end, name))
-            })
-    }
+/// Whether all of `text` is one `${env:NAME}`.
+fn one_variable(text: &str) -> bool {
+    let name = text
+        .strip_prefix("${env:")
+        .and_then(|t| t.strip_suffix('}'));
+    name.is_some_and(|name| !name.contains(['$', '{', '}']))
 }
 
 /// What a connection that loads code indirectly may read of the library.
 pub struct Reads {
-    fields: Value,
-    library: Checkout,
-    names: OnceCell<Names>,
+    /// Any file, also one that is only words by its name.
+    anything: bool,
 }
 
 /// `None`: the connection `mcp` loads nothing but what it pins. `worktree` is the library
-/// checkout its paths may lead to.
-pub fn reads(mcp: &ResolvedMcp, worktree: &Path) -> Option<Reads> {
-    let library = Checkout::new(worktree);
+/// checkout its paths may lead to, `home` what `~` is.
+pub fn reads(mcp: &ResolvedMcp, worktree: &Path, home: &Path) -> Option<Reads> {
+    let library = Checkout::new(worktree, home);
     opaque(mcp, &library).then(|| Reads {
-        fields: mcp.fields.clone(),
-        library,
-        names: OnceCell::new(),
+        anything: runs_anything(&mcp.fields, &library),
     })
 }
 
 impl Reads {
-    /// Whether another version of the library file `path` may be other code to it: any code, and
-    /// a file it names whatever that is called (`sh run.md`).
+    /// Whether another version of the library file `path` may be other code to it.
     pub fn code(&self, path: &str) -> bool {
-        code_path(path) || self.names(path)
-    }
-
-    fn names(&self, path: &str) -> bool {
-        self.names
-            .get_or_init(|| Names::of(&self.fields, &self.library))
-            .have(path)
+        self.anything || code_path(path)
     }
 }
 
+/// `files` with those first that the words of one of `mcps` name, by path or by file name.
+pub fn named_first<'a>(
+    mcps: impl IntoIterator<Item = &'a ResolvedMcp>,
+    files: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    fn texts<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
+        match value {
+            Value::String(text) => out.push(text),
+            Value::Array(all) => all.iter().for_each(|v| texts(v, out)),
+            Value::Object(all) => all.values().for_each(|v| texts(v, out)),
+            _ => {}
+        }
+    }
+    let mut said = Vec::new();
+    for mcp in mcps {
+        texts(&mcp.fields, &mut said);
+    }
+    let says = |part: &str| said.iter().any(|text| text.contains(part));
+    let mut files: Vec<String> = files.into_iter().collect();
+    files.sort_by_cached_key(|path| {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        (!says(path), !says(name), path.clone())
+    });
+    files
+}
+
 /// A repository path holding code (anything an indirect loader could execute): everything but
-/// Markdown and the library's own TOML records outside packages. A connection that names one of
-/// those reads it all the same ([`Reads::code`]).
-fn code_path(path: &str) -> bool {
+/// Markdown and the library's own TOML records outside packages. Those count as well for a
+/// connection that may run anything ([`runs_anything`]).
+pub(super) fn code_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".md") || lower.ends_with(".markdown") {
         return false;
@@ -550,7 +694,7 @@ mod tests {
     /// Judged against a library that nothing here names.
     fn opaque(mcp: &ResolvedMcp) -> bool {
         let library = tempfile::tempdir().unwrap();
-        reads(mcp, library.path()).is_some()
+        reads(mcp, library.path(), library.path()).is_some()
     }
 
     fn mcp(fields: Value) -> ResolvedMcp {
@@ -663,8 +807,9 @@ mod tests {
         }
     }
 
-    /// A library whose path has a space, reached by other names too: `way` leads to it, `tool`
-    /// to a folder of it, `run` to a file of it and `gone` to one it does not have yet.
+    /// A library in the home directory whose path has a space, reached by other names too: `way`
+    /// leads to it, `tool` to a folder of it, `run` to a file of it and `gone` to one it does not
+    /// have yet.
     struct Paths {
         _tmp: tempfile::TempDir,
         base: PathBuf,
@@ -676,6 +821,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let base = tmp.path().canonicalize().unwrap();
             fs::create_dir_all(base.join("My Library/skills/tool")).unwrap();
+            fs::create_dir_all(base.join("My Library/mcp")).unwrap();
             fs::create_dir_all(base.join("other/skills/tool")).unwrap();
             fs::create_dir_all(base.join("Card Box/run")).unwrap();
             fs::write(base.join("My Library/skills/tool/run.md"), "").unwrap();
@@ -690,13 +836,13 @@ mod tests {
             Self { _tmp: tmp, base }
         }
 
-        /// `@` in `text` is the directory all of it is in.
+        /// `@/` in `text` is the directory all of it is in.
         fn at(&self, text: &str) -> String {
-            text.replace('@', self.base.to_str().unwrap())
+            text.replace("@/", &format!("{}/", self.base.display()))
         }
 
         fn reads(&self, fields: Value) -> Option<Reads> {
-            reads(&mcp(fields), &self.base.join("My Library"))
+            reads(&mcp(fields), &self.base.join("My Library"), &self.base)
         }
 
         fn args(&self, args: &[&str]) -> Option<Reads> {
@@ -709,6 +855,11 @@ mod tests {
     #[test]
     fn absolute_paths_into_the_library_are_opaque() {
         let paths = Paths::new();
+        let many = [
+            "/nope".repeat(3000),
+            "/..".repeat(3000),
+            vec!["@/other"; 3000].join(","),
+        ];
         let within = [
             "@/My Library/skills/tool/serve.py",
             "@/My Library",
@@ -736,13 +887,29 @@ mod tests {
             "/opt/${secret:place}/run",
             "/opt/lib:~/way",
             "/opt/lib:skills/tool",
+            // Names that stand for others.
+            "@/My L*/skills/tool/serve.py",
+            "@/*/skills/tool/serve.py",
+            "@/w?y/skills",
+            "@/w[a]y/skills",
+            "@/{way,other}/skills",
+            "@/wa\\y/skills",
+            "--code=@/other/*.py",
+            "sqlite://@/other/*.db",
+            // A part of it, or a question to it.
+            "@/way#tool",
+            "@/My Library#tool",
+            "@/way?x=1",
+            "file://@/way?x=1#y",
+            "@/nowhere/../way/run",
         ];
-        for arg in within {
-            assert!(paths.args(&[arg]).is_some(), "{arg}");
+        for arg in within.into_iter().chain(many.iter().map(String::as_str)) {
+            let short: String = arg.chars().take(80).collect();
+            assert!(paths.args(&[arg]).is_some(), "{short}");
             let env = serde_json::json!({
                 "command": "/opt/bin/server", "env": {"PLACE": paths.at(arg)},
             });
-            assert!(paths.reads(env).is_some(), "{arg}");
+            assert!(paths.reads(env).is_some(), "{short}");
         }
         for arg in [
             "@/other/skills/tool/serve.py",
@@ -750,6 +917,7 @@ mod tests {
             "--box=@/Card Box/run",
             "--code=@/other",
             "@/other:/opt/lib",
+            "@/other#tool",
             "https://x.invalid/a?b=c",
             "postgres://desk:${secret:pass}@localhost/paper",
             "${secret:pass}",
@@ -774,59 +942,174 @@ mod tests {
         // Without the library to compare with, nothing is known to be outside.
         let gone = paths.base.join("nowhere");
         let plain = serde_json::json!({"command": "/opt/bin/server"});
-        assert!(reads(&mcp(plain), &gone).is_some());
+        assert!(reads(&mcp(plain), &gone, &paths.base).is_some());
     }
 
-    /// Words are no code, unless the connection names the file.
+    /// Words are no code as long as it is certain that none of them are run. Otherwise any file
+    /// counts, and it does not matter which one is meant.
     #[test]
-    fn a_named_file_is_code_whatever_it_is_called() {
-        const RUN: &str = "skills/tool/run.md";
+    fn words_count_when_it_is_not_certain() {
+        use serde_json::json;
         let paths = Paths::new();
-        let shell = |line: &str| {
-            let line = paths.at(line);
-            paths.reads(serde_json::json!({"command": "sh", "args": ["-c", line]}))
+        let line = |line: &str| json!({"command": "sh", "args": ["-c", paths.at(line)]});
+        let python = |arg: &str| json!({"command": "python3", "args": [paths.at(arg)]});
+        let env = |value: &str| {
+            let env = json!({ "START": paths.at(value) });
+            json!({"command": "npx", "args": ["paper"], "env": env})
         };
-        for reads in [
-            paths.args(&["skills/tool/run.md"]),
-            paths.args(&["./skills/other/../tool/RUN.MD"]),
-            paths.args(&["--code=skills/tool/run.md"]),
-            paths.args(&["@/My Library/skills/tool/run.md"]),
-            paths.args(&["@/tool/run.md"]),
-            paths.args(&["@/run"]),
-            paths.args(&["~/way/skills/tool/run.md"]),
-            paths.args(&["${home}/tool/run.md"]),
-            shell("cd skills/tool; sh run.md"),
-            shell("sh '@/way/skills/tool/run.md' --quiet"),
-            shell("sh <run.md"),
-            shell("cat skills/tool/*.md | sh"),
-            shell("cat skills/tool/* | sh"),
-            shell("sh skills/*/run.md"),
-            paths.reads(serde_json::json!({
-                "command": "sh", "args": ["-frun.md"], "cwd": "skills/tool",
-            })),
-            paths.reads(serde_json::json!({
-                "command": "npx", "args": ["paper"], "env": {"START": "skills/tool/run.md"},
-            })),
-        ] {
-            let reads = reads.unwrap();
-            assert!(reads.code(RUN), "{}", reads.fields);
-            assert!(!reads.code("notes/house.md"), "{}", reads.fields);
+        let mut any = vec![
+            // A line for a shell, whatever it says.
+            json!({"command": "/bin/sh -c run"}),
+            json!({"command": "npx paper"}),
+            json!({"command": "/usr/bin/env", "args": ["bash", "-lc", "run"]}),
+            json!({"command": "env", "args": ["-S", "sh run"]}),
+            json!({"command": "npx", "args": ["-c", "run"]}),
+            json!({"command": "pwsh", "args": ["-Command", "run"]}),
+            json!({"command": "fish", "args": ["--command=run"]}),
+            json!({"command": "python3", "args": ["-c", "exec(open('run.' + 'md').read())"]}),
+            // From where it starts.
+            json!({"command": "sh", "args": ["-frun.md"], "cwd": "skills/tool"}),
+            json!({"command": "python3", "args": ["run"], "cwd": "~"}),
+            json!({"command": "python3", "args": ["run"], "cwd": paths.at("@/")}),
+            json!({"command": "python3", "args": ["skills/tool/serve.py"], "cwd": "$PLACE"}),
+        ];
+        any.extend(
+            [
+                "run",
+                "sh skills/tool/run.md",
+                "cat @/way/*.md | sh",
+                "cat skills/tool/* | sh",
+                "sh ~/run",
+                "cd ~; sh run",
+                "f=run; sh skills/tool/$f.md",
+                "sh skills/tool/{run,x}.md",
+                "sh skills/tool/run'.'md",
+                "sh skills/tool/ru\\n.md",
+            ]
+            .map(line),
+        );
+        any.extend(
+            [
+                "skills/tool/run.md",
+                "./skills/other/../tool/RUN.MD",
+                "--code=skills/tool/run.markdown",
+                "@/My Library/skills/tool/run.md",
+                "@/nowhere/../way/skills/tool/run.md",
+                "~/way/skills/tool/run.md",
+                "skills/tool/run.md#L1",
+                "skills/tool/run.md:main",
+                "file://@/way/skills/tool/run.md?x",
+                "file://@/way/skills/tool/run%2Emd",
+                "{\"start\": [\"skills/tool/run.md\"]}",
+                // Where a link leads counts, not what it is called.
+                "@/run",
+                "~/run",
+                "--code=@/run",
+                "-frun",
+                "run",
+                // Names that stand for others, and what cannot be followed.
+                "skills/*/run",
+                "skills/tool/$NAME",
+                "${env:PLACE}",
+                "${home}/way/skills/tool/serve.py",
+                "/opt/${secret:place}/run",
+                "~desk/run",
+                "@/gone",
+                // One of the library's own records.
+                "mcp/tool.toml",
+                "@/way/mcp/tool.toml",
+            ]
+            .map(python),
+        );
+        any.extend(
+            [
+                "skills/tool/run.md",
+                "@/run",
+                "skills/*",
+                "${env:PLACE}/run",
+                "$PLACE",
+            ]
+            .map(env),
+        );
+        any.push(python(&"/nope".repeat(3000)));
+        // To a package, a pattern that is a path or Markdown, and what a shell or an interpreter
+        // gets after all.
+        any.extend([
+            json!({"command": "npx", "args": ["paper", "skills/*"]}),
+            json!({"command": "npx", "args": ["paper", "*.md"]}),
+            json!({"command": "npx", "args": ["paper", "run.md[x]"]}),
+            json!({"command": "uvx", "args": ["paper", "r*.markdown"]}),
+            json!({"command": "npx", "args": ["paper", "--run", "sh run*"]}),
+            json!({"command": "npx", "args": ["paper", "{run,x}"]}),
+            json!({"command": "npx", "args": ["paper", "$NAME"]}),
+            json!({"command": "npx", "args": ["paper", "${home}"]}),
+            json!({"command": "npx", "args": ["paper", "${env:A}${env:B}"]}),
+            json!({"command": "npx", "args": ["paper", "Authorization:${env:TOKEN}"]}),
+            json!({"command": "npx", "args": ["paper", "run"]}),
+            json!({"command": "npx", "args": ["-c", "paper *"]}),
+            json!({"command": "npx", "args": ["-c", "${env:NAME}"]}),
+            json!({"command": "npx", "args": ["tsx", "${env:NAME}"]}),
+            json!({"command": "uv", "args": ["run", "python", "*"]}),
+            json!({"command": "docker", "args": ["exec", "paper", "sh", "${env:NAME}"]}),
+            json!({"command": "sh", "args": ["${env:NAME}"]}),
+            json!({"command": "watch", "args": ["npx", "run*"]}),
+            json!({"command": "wrap", "args": ["npx", "run*"]}),
+            json!({"command": "npx", "args": ["paper", "*"], "cwd": "skills/tool"}),
+            json!({"command": "npx", "args": ["paper", "${env:NAME}"], "cwd": "~/way"}),
+        ]);
+        for fields in any {
+            let short: String = fields.to_string().chars().take(200).collect();
+            let reads = paths.reads(fields).unwrap();
+            assert!(reads.code("notes/house.md"), "{short}");
+            assert!(reads.code("mcp/other.toml"), "{short}");
         }
-        for reads in [
-            paths.args(&["skills/tool/server.py"]),
-            paths.args(&["skills/tool"]),
-            paths.args(&["other/run.md"]),
-            paths.args(&["@/way/skills/other/run.md"]),
-            shell("sh ${skill_dir:other}/run.md"),
-            shell("$PLACE; paper *"),
-        ] {
-            let reads = reads.unwrap();
-            assert!(!reads.code(RUN), "{}", reads.fields);
-            assert!(reads.code("skills/tool/run.py"), "{}", reads.fields);
+
+        let mut certain = vec![
+            json!({"command": "paper-server"}),
+            json!({"command": "python3", "args": ["-m", "skills.tool.serve"]}),
+            json!({"command": "python3", "args": ["skills/tool/serve.py", "--title", "Paper tools"]}),
+            json!({"command": "python3", "args": ["serve.py"], "cwd": "skills/tool"}),
+            json!({"command": "sh", "args": ["-e", "skills/tool/run.sh"]}),
+            json!({"command": "npx", "args": ["-y", "@paper/server@1.2.3"]}),
+            json!({"command": "npx", "args": [
+                "-y", "remote", "https://x.invalid/mcp?a=b&c=d",
+                "--header", "Authorization: Bearer ${secret:token}",
+            ]}),
+            json!({"command": "docker", "args": ["exec", "-i", "-e", "TOKEN", "paper/server"]}),
+            json!({"command": "uvx", "args": ["paper-server[cli]>=1.2"]}),
+            json!({"command": "uvx", "args": ["--from", "paper[cli,web]!=1.3,<2", "paper"]}),
+            json!({"command": "npx", "args": ["-y", "paper@1.*", "--allow", "*"]}),
+            json!({"command": "/opt/bin/npx", "args": ["-y", "remote", "--header", "${env:AUTH}"]}),
+            json!({"command": "npx", "args": ["paper", "${env:A}"], "cwd": paths.at("@/other")}),
+            json!({"command": "java", "args": ["-cp", paths.at("@/other/paper.jar"), "Main"]}),
+            json!({"command": "/opt/bin/server", "args": [paths.at("@/tool")]}),
+            json!({"command": "/opt/bin/server", "args": ["--config", "skills/tool/conf.toml"]}),
+        ];
+        certain.extend(
+            [
+                "@/My Library/skills/tool/serve.py",
+                "~/way/skills/tool/serve.py",
+            ]
+            .map(python),
+        );
+        // A setting that is one variable, or a secret, says nothing about a file.
+        certain.extend(
+            [
+                "${env:REGION}",
+                "${secret:token}",
+                "{\"Authorization\": \"Bearer ${secret:token}\"}",
+                "skills/tool/serve.py",
+                "8080",
+            ]
+            .map(env),
+        );
+        for fields in certain {
+            let short = fields.to_string();
+            let reads = paths.reads(fields).unwrap();
+            assert!(!reads.code("notes/house.md"), "{short}");
+            assert!(!reads.code("skills/tool/run.md"), "{short}");
+            assert!(reads.code("skills/tool/run.py"), "{short}");
         }
-        // The same for the library's own records.
-        let record = paths.args(&["mcp/tool.toml"]).unwrap();
-        assert!(record.code("mcp/tool.toml") && !record.code("mcp/other.toml"));
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub fn fault() -> Option<fn(&str, &str) -> bool> {
 }
 
 fn wait(phase: &str, step: &str) -> bool {
-    let written = phase == "node" && ["dirsync", "chmod"].contains(&step);
+    let written = (phase, step) == ("node", "readback");
     if let Some((writes, file)) = wanted().filter(|_| written) {
         if WRITES.fetch_add(1, Ordering::SeqCst) + 1 == writes {
             let _ = fs::write(&file, std::process::id().to_string());

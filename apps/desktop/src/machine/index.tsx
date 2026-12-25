@@ -14,17 +14,18 @@ import {
   Panel,
   patient,
   Reload,
+  sharersOf,
   useAgents,
   useConnection,
   useLoad,
   useShell,
 } from "../common";
 import { Interrupted } from "./Interrupted";
-import { LandingDetail } from "./LandingDetail";
+import { LandingDetail, type Waiting } from "./LandingDetail";
 import { Layouts } from "./Layouts";
 import { Left } from "./Left";
 import "./machine.css";
-import { READING, stateOf, UNREAD } from "./states";
+import { READING, stateOf, stoppedWrite, UNREAD } from "./states";
 import { Alerts, Takeover } from "./Takeover";
 import type { MachineStatus } from "./types";
 import { Variables } from "./Variables";
@@ -41,10 +42,13 @@ export function MachinePage() {
   // Counts the requests from a landing to show the takeover plan.
   const [wanted, setWanted] = useState(0);
   const readable = can("local.status");
+  // A sync cut short leaves the layouts unread as well, and is settled here all the same.
   const status = useLoad(
-    layout && readable === "ready" ? layout.id : null,
+    readable === "ready" ? (layout?.id ?? (layoutsError ? "" : null)) : null,
     () => patient(() => call<MachineStatus>("local.status")),
   );
+  // While a write is open the service says what stopped, not how the landings are.
+  const machine = status.data ?? stoppedWrite(status.error);
   const { reload } = status;
   const again = useCallback(() => {
     reload();
@@ -60,14 +64,30 @@ export function MachinePage() {
     if (sync && head.current !== sync.head) again();
     head.current = sync?.head ?? head.current;
   }, [sync, again]);
+  const ids = [...(sync?.held ?? []), ...(status.data?.held_back?.items ?? [])];
+  // Why they wait, and which of them are one change.
+  const waits = useLoad(
+    ids.length && can("sync.held") === "ready"
+      ? `${ids.join()}#${round}`
+      : null,
+    () => patient(() => call<Waiting>("sync.held")),
+  );
+  // Another landing may share the place that keeps one from being written: only the list says so.
+  const unreached = [
+    ...(sync?.last_error?.landings ?? []),
+    ...sharersOf(waits.data?.held),
+  ];
   const rows = (layout?.targets ?? [])
     .map((landing) => ({
       landing,
       state: stateOf(
         landing,
-        status.data,
+        machine,
         status.loading ? READING : UNREAD,
         sync?.held,
+        waits.data,
+        sync?.declined,
+        unreached,
       ),
     }))
     .sort((a, b) => a.state.rank - b.state.rank);
@@ -93,11 +113,17 @@ export function MachinePage() {
         />
       }
     >
+      <Interrupted status={machine} round={round} reread={reread} />
       {layoutsError ? (
-        <ErrorNotice error={layoutsError} />
+        machine?.interrupted ? (
+          <p className="muted">
+            处理好上面这次写入，再同步一次，这里才会列出各个落点。
+          </p>
+        ) : (
+          <ErrorNotice error={layoutsError} />
+        )
       ) : (
         <>
-          <Interrupted status={status.data} round={round} reread={reread} />
           {status.data?.takeover && <Alerts takeover={status.data.takeover} />}
           {layout && (
             <div className="machine-landings">
@@ -111,7 +137,9 @@ export function MachinePage() {
                     Web 并加上 --allow-admin 就能看到。
                   </p>
                 )}
-                {!!status.error && <ErrorNotice error={status.error} />}
+                {!machine && !!status.error && (
+                  <ErrorNotice error={status.error} />
+                )}
                 <ul className="machine-list" ref={list}>
                   {rows.map(({ landing, state }) => (
                     <li key={landing.id}>
@@ -150,7 +178,9 @@ export function MachinePage() {
                     key={shown.landing.id}
                     landing={shown.landing}
                     state={shown.state}
-                    status={status.data}
+                    status={machine}
+                    waits={waits.data}
+                    unread={waits.loading}
                     round={round}
                     reread={reread}
                     takeOver={() => setWanted((n) => n + 1)}

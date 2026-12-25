@@ -11,6 +11,7 @@ import {
   Said,
   useAgents,
   useShell,
+  oneLine,
   visible,
 } from "../common";
 import {
@@ -172,7 +173,7 @@ export function FoundAgents({
   /** A later batch: say which are new, and leave the others as the layout has them. */
   more?: boolean;
 }) {
-  const { instances, loading, scanError, reload } = useAgents();
+  const { instances, unseen, loading, scanError, reload } = useAgents();
   const read = found ? answered(instances, progress, found) : [];
   const refusedNow = new Map(
     found?.refused?.map((r) => [included(instances, progress)[r.source], r]),
@@ -278,6 +279,24 @@ export function FoundAgents({
         <p role="status" className="muted">
           {loading ? "正在查找…" : "没有找到能导入的 agent 配置。"}
         </p>
+      )}
+      {unseen.length > 0 && (
+        <div className="notice warn" role="status">
+          <p>这些位置这次没能看，别的照常列出：</p>
+          <ul className="bullets">
+            {unseen.map(({ agent, path, reason }) => (
+              <li key={`${agent}${path}`}>
+                {agent && (
+                  <>
+                    <AgentLabel agent={agent} />{" "}
+                  </>
+                )}
+                <PathText path={path} /> {oneLine(reason)}。
+              </li>
+            ))}
+          </ul>
+          <p>处理好以后，点上面的「刷新」再找一次。</p>
+        </div>
       )}
     </section>
   );

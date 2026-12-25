@@ -8,10 +8,13 @@ import {
   useLocalAction,
   useShell,
   PathText,
+  Said,
   useTitle,
   type LocalOutcome,
   type Method,
+  oneLine,
 } from "../common";
+import { StillPlain } from "./StillPlain";
 import type { Encrypted, Preview, Written } from "./types";
 import { landingName } from "./Impact";
 
@@ -90,8 +93,6 @@ export interface Done {
   note?: string;
   /** Of an encryption: what became of the files other accounts could read. */
   encrypted?: Encrypted;
-  /** This machine follows only after a sync. */
-  sync?: boolean;
   /** What the person had seen; names the landings. */
   preview?: Preview;
 }
@@ -121,10 +122,12 @@ function Permissions({ of }: { of: Encrypted }) {
             这些文件别的账户还能读。处理完原因，到「本机应用」里写入一次，就会改成只有你的账户能读：
           </p>
           <ul className="bullets" aria-label="别的账户还能读的文件">
-            {open.map(({ path, reason }) => (
+            {open.map(({ path, reason, why }) => (
               <li key={path}>
                 <PathText path={path} />{" "}
-                <small>{LEFT[reason] ?? "没有成功"}</small>
+                <small>
+                  {why ? oneLine(why) : (LEFT[reason] ?? "没有成功")}
+                </small>
               </li>
             ))}
           </ul>
@@ -138,7 +141,7 @@ function Permissions({ of }: { of: Encrypted }) {
  * After a change: where it is now and where it is not yet, each from what the service reported.
  */
 export function Receipt({
-  done: { what, written, note, encrypted, sync: behind, preview },
+  done: { what, written, note, encrypted, preview },
   onClose,
 }: {
   done: Done;
@@ -151,20 +154,53 @@ export function Receipt({
   );
   const landings = (list: string[]) =>
     [...new Set(list)].map((t) => names.get(t) ?? title(t)).join("、");
+  // What waited before is not of this encryption.
+  const sealed = byWaiting(
+    encrypted?.apply?.held,
+    encrypted?.apply?.code_changes,
+  ).decide.filter((h) => h.new);
   if (!written)
     return (
       <div className="notice" role="status">
         <strong>{what}</strong>
-        {note && <p>{note}</p>}
+        {note && encrypted ? (
+          <StillPlain text={note} done />
+        ) : (
+          note && (
+            <p>
+              <Said text={note} />
+            </p>
+          )
+        )}
         {encrypted && <Permissions of={encrypted} />}
-        {behind && (
-          <button
-            type="button"
-            className="primary"
-            onClick={() => openPage("sync")}
-          >
-            去同步
-          </button>
+        {sealed.length > 0 && (
+          <>
+            <p>
+              {landings(sealed.map((h) => h.key.target))}
+              的文件要换，先等你确认。在那之前 agent 读的还是原来的。
+            </p>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => openPage("sync", "waiting")}
+            >
+              去同步页确认
+            </button>
+          </>
+        )}
+        {encrypted?.apply?.error && (
+          <>
+            <p>加密成功了，但写进 agent 那一步没有完成，下次同步会再试。</p>
+            <details>
+              <summary>排查信息</summary>
+              <pre>
+                {encrypted.apply.error.message} ({encrypted.apply.error.code})
+              </pre>
+            </details>
+            <button type="button" onClick={() => openPage("sync")}>
+              去同步
+            </button>
+          </>
         )}
         <button type="button" onClick={onClose}>
           知道了
@@ -176,12 +212,19 @@ export function Receipt({
   const mine = (key: { target: string; slot: string; id: string }) =>
     !items || items.has(`${key.target}:${key.slot}:${key.id}`);
   const wrote = written.apply?.applied ?? [];
-  const { decide: waiting, version } = byWaiting(written.apply?.held);
+  const {
+    decide: waiting,
+    version,
+    parked,
+  } = byWaiting(written.apply?.held, written.apply?.code_changes);
   const applied = wrote.filter(mine);
   const held = waiting.filter((h) => h.new ?? mine(h.key)).map((h) => h.key);
-  const stopped = version
-    .filter((h) => h.new ?? mine(h.key))
-    .map((h) => h.key.target);
+  const landingsOfMine = (rows: typeof waiting) =>
+    rows.filter((h) => h.new ?? mine(h.key)).map((h) => h.key.target);
+  const stopped = landingsOfMine(version.filter((h) => !h.tied));
+  const barred = landingsOfMine(parked.filter((h) => !h.tied));
+  // What runs the same copy of the code as those can only be written with them.
+  const tied = landingsOfMine([...version, ...parked].filter((h) => h.tied));
   const earlier = waiting.length - held.length;
   const caughtUp = wrote.length - applied.length;
   if (!written.written)
@@ -217,7 +260,16 @@ export function Receipt({
               还没写进 {landings(held.map((h) => h.target))}
               ，在那之前 agent 读到的是旧内容。
             </span>
-            <button type="button" onClick={() => openPage("sync")}>
+            <button
+              type="button"
+              onClick={() =>
+                openPage(
+                  "sync",
+                  "waiting",
+                  `${held[0].target}:${held[0].slot}:${held[0].id}`,
+                )
+              }
+            >
               去同步页确认
             </button>
           </li>
@@ -228,6 +280,24 @@ export function Receipt({
             <span>
               因为 agent 的版本，还没写进 {landings(stopped)}
               ，不用你确认。怎么处理见「本机应用」。
+            </span>
+          </li>
+        )}
+        {barred.length > 0 && (
+          <li>
+            <span className="tag">先不写</span>
+            <span>
+              有个位置现在读写不了，还没写进 {landings(barred)}
+              ，不用你确认。是哪个位置、怎么处理见「本机应用」。
+            </span>
+          </li>
+        )}
+        {tied.length > 0 && (
+          <li>
+            <span className="tag">先不写</span>
+            <span>
+              用同一份代码的只能一起换，所以也还没写进 {landings(tied)}
+              ，不用你确认。
             </span>
           </li>
         )}
@@ -242,7 +312,7 @@ export function Receipt({
             <span className="tag warn">之前的改动</span>
             <span>还有 {earlier} 项在等你确认，和这次保存无关。</span>
             {!held.length && (
-              <button type="button" onClick={() => openPage("sync")}>
+              <button type="button" onClick={() => openPage("sync", "waiting")}>
                 去同步页确认
               </button>
             )}
@@ -268,6 +338,8 @@ export function Receipt({
         {!applied.length &&
           !held.length &&
           !stopped.length &&
+          !barred.length &&
+          !tied.length &&
           !written.apply?.error && (
             <li>
               <span className="tag">没有写进 agent</span>

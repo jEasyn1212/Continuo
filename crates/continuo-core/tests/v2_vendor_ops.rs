@@ -145,6 +145,7 @@ impl Studio {
     }
 
     fn asked(&self, method: &str, params: Value) -> (Result<Value>, Vec<ConfirmationRequest>) {
+        grades::nobody_else(|caller| self.service.call(caller, method, params.clone()));
         let approve = Approve::default();
         let caller = Caller::cli_interactive(Policy::FULL, Box::new(approve.clone()));
         let result = self.service.call(&caller, method, params);

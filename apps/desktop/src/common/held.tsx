@@ -1,5 +1,9 @@
+import type { ReactNode } from "react";
 import { PathText } from "./PathText";
-import { useNames } from "./agents";
+import { useNames, useTitle } from "./agents";
+import { changesOf, type CodeChange, type Declined } from "./decisions";
+import { useShell } from "./shell";
+import type { Sorted } from "./stopped";
 import { visible } from "./visible";
 
 /** What both pages that name waiting entries read of `sync.held`. */
@@ -12,6 +16,11 @@ export interface HeldEntry {
   candidate: string | null;
   reasons: { reason: string; kind?: string }[];
   kept_packages?: KeptPackage[];
+  /**
+   * It waits for this place to be put right, not for a decision. `target` is the landing the place
+   * is of, which may be another one that shares it.
+   */
+  unreachable?: Unreached;
 }
 /** A skill folder that stays as a whole, because these files in it are not Continuo's to remove. */
 export interface KeptPackage {
@@ -70,4 +79,161 @@ export function KeptPackages({ items }: { items?: KeptPackage[] }) {
       </ul>
     </div>
   ));
+}
+
+/** A landing that was not written because of one place on this machine; `reason` says what helps. */
+export interface Unreached {
+  target: string;
+  agent: string;
+  path: string;
+  reason: string;
+}
+/** Landings that stand still only because they share the place of another one. */
+type Standing = Pick<HeldEntry, "item" | "unreachable">;
+export const sharersOf = (entries: Standing[] = []): Unreached[] =>
+  entries.flatMap(({ item, unreachable }) => {
+    const target = item.split(":")[0];
+    return unreachable && unreachable.target !== target
+      ? [{ ...unreachable, target }]
+      : [];
+  });
+/** What becomes of entries that wait for a place on this machine, once it is right again. */
+export const GOES_ON =
+  "处理好以后不用点什么，下一次同步会接着写，带命令或脚本这类的会先问你。";
+/** Every landing that stands still, once, however many of its places are the reason. */
+export const standStill = (items: Unreached[] = [], entries?: Standing[]) =>
+  new Set([...items, ...sharersOf(entries)].map((i) => i.target));
+
+/**
+ * Only these stand still. Nothing has to be clicked once the place is right again. `held`: what
+ * waits, for the landings that share such a place; how many there are is only said with it.
+ */
+export function UnreachedLandings({
+  items,
+  held,
+}: {
+  items?: Unreached[];
+  held?: HeldEntry[];
+}) {
+  const title = useTitle();
+  if (!items?.length) return null;
+  const all = standStill(items, held);
+  const own = standStill(items);
+  return (
+    <div className="notice warn">
+      <strong>
+        {held ? `${all.size} 个` : "有"}落点这次没有更新，别的都正常
+      </strong>
+      <ul className="bullets">
+        {items.map(({ target, path, reason }) => (
+          <li key={`${target} ${path}`}>
+            {title(target)}：
+            <PathText path={path} /> {visible(reason)}。
+          </li>
+        ))}
+        {[...all]
+          .filter((target) => !own.has(target))
+          .map((target) => (
+            <li key={target}>{title(target)}：用的是同一个位置，一起停着。</li>
+          ))}
+      </ul>
+      <p>{GOES_ON}</p>
+    </div>
+  );
+}
+
+/**
+ * What holds up entries that are not decided now, each place or agent once.
+ */
+export function StandsStill({ rows }: { rows: Sorted<HeldEntry>[] }) {
+  const title = useTitle();
+  const lines = new Map<string, ReactNode>();
+  for (const { item, unreachable } of rows.map((r) => r.tied ?? r)) {
+    const target = unreachable?.target ?? item.split(":")[0];
+    lines.set(
+      `${target} ${unreachable?.path}`,
+      <>
+        {title(target)}：
+        {unreachable ? (
+          <>
+            <PathText path={unreachable.path} /> {visible(unreachable.reason)}。
+          </>
+        ) : (
+          "agent 的版本现在不能用，所以先不写它。"
+        )}
+      </>,
+    );
+  }
+  return (
+    <ul className="bullets">
+      {[...lines].map(([key, line]) => (
+        <li key={key}>{line}</li>
+      ))}
+    </ul>
+  );
+}
+export const SAME_COPY =
+  "它们用的是同一份代码，只能一起换，所以有一处停着，别处也先用旧的。处理好以后，下一次同步会先问你。";
+
+/**
+ * Where what stops a landing is decided: each change of library code has a button that leads
+ * right to it, the rest one to the list.
+ */
+export function ToDecide({
+  items,
+  changes,
+}: {
+  /** `target:slot:id`, as `details.items` of a refusal names them. */
+  items: string[];
+  changes?: CodeChange[] | null;
+}) {
+  const { openPage } = useShell();
+  const groups = changesOf(changes, items);
+  const rest = items.filter(
+    (item) => !groups.some((g) => g.items.some((i) => i.item === item)),
+  );
+  const go = (item: string, text: string) => (
+    <button
+      key={item}
+      type="button"
+      onClick={() => openPage("sync", "waiting", item)}
+    >
+      {text}
+    </button>
+  );
+  return (
+    <>
+      {groups.map((g) => go(g.items[0].item, "去处理这一处代码变化"))}
+      {rest.length > 0 && go(rest[0], "去同步页决定")}
+    </>
+  );
+}
+
+/** As `sync.status` has it. */
+export type DeclinedHere = Omit<Declined, "files">;
+export const declinedText = ({ by }: Pick<Declined, "by">) =>
+  by === "undo"
+    ? "这处代码你撤回了，还在用旧的"
+    : "这处代码你选了不要，还在用旧的";
+/** Stays for as long as the old code is in use. Nobody has to do anything about it. */
+export function StillOld({ changes }: { changes?: DeclinedHere[] }) {
+  const { openPage } = useShell();
+  const nameOf = useNames();
+  return changes?.map((change) => {
+    const names = [
+      ...change.connections.map((id) => nameOf("mcp", id)),
+      ...change.skills.map((id) => nameOf("skill", id)),
+    ];
+    const { item } = change.items[0];
+    return (
+      <div key={item} className="notice" role="note">
+        <p>
+          {declinedText(change)}：{names.join("、")}。
+        </p>
+        <button type="button" onClick={() => openPage("sync", "waiting", item)}>
+          重新决定
+        </button>
+      </div>
+    );
+  });
 }

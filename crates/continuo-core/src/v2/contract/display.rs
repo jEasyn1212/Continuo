@@ -59,6 +59,37 @@ pub fn bounded(text: &str, limit: usize) -> String {
     out
 }
 
+/// All of `text`, display-safe, in lines of at most [`DETAIL_LIMIT`] characters. A list is
+/// broken between two of its items.
+pub fn broken(text: &str) -> Vec<String> {
+    const LINES: usize = 256;
+    let mut lines = Vec::new();
+    // The line so far, its length, and the same after the last item that ends in it.
+    let (mut line, mut len, mut item) = (String::new(), 0, None);
+    for c in text.chars() {
+        let piece = escape(c).unwrap_or_else(|| c.to_string());
+        let more = piece.chars().count();
+        if len + more > DETAIL_LIMIT {
+            if lines.len() + 1 == LINES {
+                line.pop();
+                line.push('…');
+                break;
+            }
+            let (at, before) = item.take().unwrap_or((line.len(), len));
+            let rest = line.split_off(at);
+            lines.push(std::mem::replace(&mut line, rest));
+            len -= before;
+        }
+        line.push_str(&piece);
+        len += more;
+        if c == '、' {
+            item = Some((line.len(), len));
+        }
+    }
+    lines.push(line);
+    lines
+}
+
 /// `text`, display-safe, in at most `limit` characters; when that leaves something out, the end
 /// says so and where the whole line is.
 pub fn cut(text: &str, limit: usize) -> String {

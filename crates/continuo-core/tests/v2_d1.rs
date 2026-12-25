@@ -67,6 +67,7 @@ impl Lab {
     }
 
     fn confirmed(&self, method: &str, params: Value) -> Result<Value, Error> {
+        grades::nobody_else(|caller| self.service.call(caller, method, params.clone()));
         let caller = Caller::cli_interactive(Policy::FULL, Box::new(Approve));
         self.service.call(&caller, method, params)
     }

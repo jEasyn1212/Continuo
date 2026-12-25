@@ -285,7 +285,7 @@ fn disagreeing(ctx: &Ctx, ledger: &Ledger) -> Result<Vec<Other>> {
         let mut out = Vec::new();
         for (id, (at, theirs)) in &all {
             let scope = ctx.env.adapters().scope(at)?;
-            let view = HostView::open(&scope.write, &scope.fields)?;
+            let view = HostView::open_each(&scope.write, &scope.fields)?;
             let view = view.materializer();
             let there = |want: &Want| want.is_there(&owned, &view).unwrap_or(false);
             for (place, want) in theirs {

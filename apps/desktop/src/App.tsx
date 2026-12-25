@@ -87,7 +87,7 @@ function Pages({
   const leave = useLeave();
   const agents = useAgents();
   const [page, setPage] = useState<PageId>("library");
-  const [part, setPart] = useState<{ id: Part }>();
+  const [part, setPart] = useState<{ id: Part; item?: string }>();
   const [entry, setEntry] = useState<EntryId | null>(() =>
     unfinishedEntry(status.data ?? null),
   );
@@ -105,12 +105,12 @@ function Pages({
         reloadAgents();
       },
       part,
-      openPage: (next, part) =>
+      openPage: (next, part, item) =>
         void leave().then((go) => {
           if (!go) return;
           setEntry(null);
           setPage(next);
-          setPart(part && { id: part });
+          setPart(part && { id: part, item });
         }),
       openEntry: (next) => void leave().then((go) => go && setEntry(next)),
     }),

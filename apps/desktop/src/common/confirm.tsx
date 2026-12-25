@@ -44,7 +44,7 @@ const ConfirmContext = createContext<RunLocal | null>(null);
  * Parameters that say which preview or version the person looked at. Sending the same one again
  * can only fail again: the page has to read anew.
  */
-const SEEN = ["plan", "preview", "version", "expected"];
+const SEEN = ["plan", "preview", "version", "expected", "items"];
 
 /**
  * Operations core asks a value for after the confirmation, in the App's own native window: a

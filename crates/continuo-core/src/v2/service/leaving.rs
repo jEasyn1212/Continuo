@@ -276,6 +276,10 @@ pub(super) fn unjudged(env: &ServiceEnv, place: &Landing) -> Option<crate::Error
     if let Some(stopped) = targets::stopped(env, &place.instance) {
         return Some(env.adapters().refusal(&stopped));
     }
+    let host = env.adapters();
+    if let Some(o) = host.root_obstacle(&place.instance.home) {
+        return Some(host.barred(&place.target.id, &o));
+    }
     let why = "the agent of this target cannot be judged on this machine now; what it left stays";
     Some(Code::Blocked.err(why).details(json!({
         "target": place.target.id,
@@ -459,6 +463,10 @@ pub(super) struct Holding {
     pub next: String,
 }
 
+/// What the person does when no entry waits for a decision, only links do.
+pub(super) const BY_LINKS: &str =
+    "没有要决定的条目：照 `links` 里每一条的 `next` 处理好，再同步一次";
+
 pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>> {
     let state = active(env)?.state;
     let changed = trusted_staging(env, &state).changed(&back.checkout, &back.head)?;
@@ -471,9 +479,8 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
     let (host, given_back) = (env.adapters(), load_state(env.paths())?);
     let mut live: BTreeSet<(PathBuf, PathBuf)> = BTreeSet::new();
     for (instance, target) in back.ledger.rendered(env.paths())? {
-        if !back.ledger.started(&target.id, &instance)
-            || given_back.given_back(&target.id, &instance).is_some()
-        {
+        let standing = Standing::of(&back.ledger, &given_back, &target.id, &instance);
+        if matches!(standing, Standing::GivenBack | Standing::NotStarted) {
             continue;
         }
         let away = host.left_skills(&instance)?;
@@ -488,10 +495,12 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
     let mut out = Vec::new();
     for (path, leads) in links {
         let source = leads.as_ref().map(|rel| state.repo.join(rel));
-        if source.is_some_and(|source| live.contains(&(path.clone(), source))) {
+        let link = link_on_the_way(env.home(), &path).filter(|link| *link != path);
+        // No decision writes behind a link the person made.
+        let follows = |source| link.is_none() && live.contains(&(path.clone(), source));
+        if source.is_some_and(follows) {
             continue;
         }
-        let link = link_on_the_way(env.home(), &path).filter(|link| *link != path);
         let (reason, next) = match (link, leads) {
             (Some(link), _) => (
                 format!("{} 现在是一个链接，Continuo 不顺着它改里面的东西", shown(&link)),

@@ -1,30 +1,36 @@
 import { useMemo, useState } from "react";
 import {
-  DiffView,
   Empty,
   ErrorNotice,
   isMove,
   isSameText,
   KeptPackages,
   AgentStops,
-  asksAfterwards,
+  agentText,
+  changesOf,
   byWaiting,
-  LandingLabel,
+  decisions,
+  ServiceError,
+  SyncAgain,
+  type CodeChange,
+  declinedText,
+  GOES_ON,
+  type Declined,
   type LocalOutcome,
   Panel,
   PathText,
   Said,
-  useAgents,
   useItemName,
   useNames,
   useShell,
   useTitle,
   visible,
   waitsForAgent,
+  type Sorted,
+  within,
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
 import {
-  CHANGES,
   duration,
   useEntryName,
   readHeld,
@@ -32,7 +38,7 @@ import {
   time,
   UNAVAILABLE,
   type Conflict,
-  type FileChange,
+  type Decision,
   type Held,
   type HeldList,
   type RunReport,
@@ -40,6 +46,14 @@ import {
   type Side,
   type Status,
 } from "./model";
+import { Changes } from "./Changes";
+import {
+  About,
+  CodeChangeCard,
+  LandingName,
+  StillCode,
+  useOpenedFor,
+} from "./CodeChange";
 import { compare } from "./compare";
 import { runText } from "./runText";
 
@@ -66,8 +80,9 @@ export function Waiting({
         <ErrorNotice error={error} />
       ) : (
         <>
-          <HeldPanel held={held} count={status.held.length} reread={reread} />
+          <HeldPanel held={held} waits={!!status.held.length} reread={reread} />
           <VersionPanel held={held} />
+          <ParkedPanel held={held} />
         </>
       )}
       {nothing && !error && !status.held.length && !loading && (
@@ -75,25 +90,101 @@ export function Waiting({
           <p>有改动需要确认，或者两台电脑改到同一处时，会出现在这里。</p>
         </Empty>
       )}
+      {!error && <TurnedDown changes={held?.declined ?? []} reread={reread} />}
     </>
   );
 }
 
+/** Not among what waits: it was answered, and can be asked again. */
+function TurnedDown({
+  changes,
+  reread,
+}: {
+  changes: Declined[];
+  reread: () => void;
+}) {
+  const change = useChange(reread);
+  if (!changes.length) return <Outcome of={change} />;
+  return (
+    <Panel title="还在用旧代码">
+      <Can method="sync.unpin" />
+      <Outcome of={change} />
+      {changes.map((declined) => (
+        <TurnedDownCard
+          key={declined.items[0].item}
+          change={declined}
+          busy={change.busy}
+          ask={() =>
+            void change.change(
+              async () =>
+                moved(
+                  await change.run<{ code_changes?: unknown } | null>(
+                    "sync.unpin",
+                    { items: declined.items },
+                  ),
+                ),
+              (data) =>
+                data?.code_changes
+                  ? "回到「等你确认」里了，看过再决定。在那之前还是用旧代码。"
+                  : "记下了，还在用旧代码。到「概览」点「立即同步」，它才会回到「等你确认」里。",
+            )
+          }
+        />
+      ))}
+    </Panel>
+  );
+}
+function TurnedDownCard({
+  change,
+  busy,
+  ask,
+}: {
+  change: Declined;
+  busy: boolean;
+  ask: () => void;
+}) {
+  const card = useOpenedFor(change.items.map((i) => i.item));
+  return (
+    <article
+      ref={card}
+      tabIndex={-1}
+      className="sync-card"
+      aria-label="还在用旧代码的一处"
+    >
+      <header>
+        <strong>{declinedText(change)}</strong>
+        <span className="muted">{time(change.at)}</span>
+      </header>
+      <About change={change} />
+      <Can method="sync.unpin" quiet>
+        <div className="actions">
+          <button type="button" disabled={busy} onClick={ask}>
+            重新决定
+          </button>
+        </div>
+      </Can>
+    </article>
+  );
+}
+
+/** One of them got another change, or was decided elsewhere, while this was read. */
+const moved = <T,>(outcome: LocalOutcome<T>): LocalOutcome<T> =>
+  outcome.status === "failed" &&
+  outcome.error instanceof ServiceError &&
+  [outcome.error.details.items, outcome.error.details.missing].some(
+    Array.isArray,
+  )
+    ? { status: "stale" }
+    : outcome;
+
 /** `target:slot:id` on screen: what it is, and which agent it goes to. */
 export function ItemLabel({ item }: { item: string }) {
-  const title = useTitle();
-  const { layout } = useAgents();
   const { name, slot, target } = useItemName()(item);
-  const landing = layout?.targets.find((t) => t.id === target);
   return (
     <span className="sync-item">
       <strong>{name}</strong>
       <span className="tag">{slot}</span>
-      {landing ? (
-        <LandingLabel agent={landing.agent} landing={landing.id} />
-      ) : (
-        target && <span className="muted">{title(target)}</span>
-      )}
+      {target && <LandingName id={target} />}
     </span>
   );
 }
@@ -475,27 +566,27 @@ const DECIDED = {
 
 function HeldPanel({
   held: list,
-  count,
+  waits,
   reread,
 }: {
   held?: HeldList;
-  count: number;
+  /** Something does, whatever for: only the list says. */
+  waits: boolean;
   reread: () => void;
 }) {
   const change = useChange(reread);
-  const { openPage } = useShell();
   const title = useTitle();
   const itemName = useItemName();
   if (!list)
-    return count ? (
-      <Panel title="等你确认">
-        <p>有 {count} 项改动在等你确认，本机还在用原来的版本。</p>
+    return waits ? (
+      <Panel title="没有自动写入的改动">
+        <p>有改动还没有写进 agent，本机还在用原来的版本。</p>
         <Can method="sync.held">
           <p role="status">正在读取…</p>
         </Can>
       </Panel>
     ) : null;
-  const { decide: entries } = byWaiting(list.held);
+  const { decide: entries } = byWaiting(list.held, list.code_changes);
   if (!entries.length) return <Outcome of={change} />;
 
   const decide = (item: Held, decision: Decision) =>
@@ -532,40 +623,139 @@ function HeldPanel({
       },
     );
 
+  const waiting = entries.map((h) => h.item);
+  const groups = changesOf(list.code_changes, waiting).map((whole) => {
+    const change = within(whole, waiting);
+    return { change, parked: whole.items.length > change.items.length };
+  });
+  const grouped = new Set(
+    groups.flatMap((g) => g.change.items.map((i) => i.item)),
+  );
+  const times = decisions(entries, list.code_changes);
+  const decideAll = (
+    group: CodeChange,
+    items: CodeChange["items"],
+    decision: Decision,
+  ) =>
+    change.change(
+      async () =>
+        moved(
+          await change.run<unknown>("sync.decide", {
+            items: items.map(({ item, version }) => ({ item, version })),
+            decision,
+          }),
+        ),
+      (data) => {
+        const done = data as { with?: string[] } | null;
+        const left =
+          group.items.length - items.length - (done?.with?.length ?? 0);
+        const rest =
+          left > 0 ? `其余 ${left} 项继续用旧代码，还在等你决定。` : "";
+        if (decision === "defer") return DECIDED.defer;
+        if (decision === "revoke")
+          return `没有换，继续用旧代码。想反悔，在下面的「还在用旧代码」里点「重新决定」。${rest}`;
+        return `${rest ? `接受了 ${group.items.length - left} 项` : "都接受了"}，已经换成新代码。agent 里要开新会话才会用上。${rest}`;
+      },
+    );
+
   return (
     <Panel
       title="等你确认"
-      aside={<span className="muted">{entries.length} 项</span>}
+      aside={
+        <span className="muted">
+          {times < entries.length
+            ? `要决定 ${times} 次，共 ${entries.length} 项`
+            : `${times} 项`}
+        </span>
+      }
     >
       <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
       <Can method="sync.decide" />
       <Outcome of={change} />
-      {entries.map((item) => (
-        <HeldCard
-          key={item.item}
-          item={item}
-          others={
-            item.with ??
-            list.held
-              .filter(
-                (h) =>
-                  h !== item &&
-                  isLayout(item) &&
-                  isLayout(h) &&
-                  h.key.target === item.key.target,
-              )
-              .map((h) => h.item)
-          }
+      {groups.map(({ change: group, parked }) => (
+        <CodeChangeCard
+          key={group.items.map((i) => i.item).join()}
+          change={group}
+          parked={parked}
+          held={list.held}
           busy={change.busy}
-          decide={(decision) => void decide(item, decision)}
+          decide={(items, decision) => void decideAll(group, items, decision)}
         />
       ))}
+      {entries
+        .filter((h) => !grouped.has(h.item))
+        .map((item) => (
+          <HeldCard
+            key={item.item}
+            item={item}
+            others={
+              item.with ??
+              entries
+                .filter(
+                  (h) =>
+                    h !== item &&
+                    isLayout(item) &&
+                    isLayout(h) &&
+                    h.key.target === item.key.target,
+                )
+                .map((h) => h.item)
+            }
+            busy={change.busy}
+            decide={(decision) => void decide(item, decision)}
+          />
+        ))}
+    </Panel>
+  );
+}
+/** Entries without a decision: one card for a change of code that holds several, one for others. */
+function StillCards({
+  rows,
+  changes,
+}: {
+  rows: Sorted<Held>[];
+  changes?: CodeChange[];
+}) {
+  const groups = changesOf(
+    changes,
+    rows.filter((h) => h.tied).map((h) => h.item),
+  ).map((whole) =>
+    within(
+      whole,
+      rows.map((h) => h.item),
+    ),
+  );
+  const of = (group: CodeChange) =>
+    rows.filter((h) => group.items.some((i) => i.item === h.item));
+  const grouped = new Set(groups.flatMap(of));
+  return (
+    <>
+      {groups.map((group) => (
+        <StillCode key={group.items[0].item} change={group} rows={of(group)} />
+      ))}
+      {rows
+        .filter((h) => !grouped.has(h))
+        .map((item) => (
+          <HeldCard key={item.item} item={item} others={[]} busy />
+        ))}
+    </>
+  );
+}
+/** Nothing to decide: they go on by themselves once the place is right again. */
+function ParkedPanel({ held: list }: { held?: HeldList }) {
+  const { parked } = byWaiting(list?.held, list?.code_changes);
+  if (!parked.length) return null;
+  return (
+    <Panel
+      title="先停着"
+      aside={<span className="muted">{parked.length} 项，不用你确认</span>}
+    >
+      <StillCards rows={parked} changes={list?.code_changes} />
     </Panel>
   );
 }
 /** What waits for the version of its agent: nothing to decide, so no buttons and no count. */
 function VersionPanel({ held: list }: { held?: HeldList }) {
-  const { version } = byWaiting(list?.held);
+  const { version } = byWaiting(list?.held, list?.code_changes);
   const stopped = list?.stopped?.filter(
     (s) => version.length > 0 || s.reason !== "asking",
   );
@@ -580,16 +770,18 @@ function VersionPanel({ held: list }: { held?: HeldList }) {
       }
     >
       <AgentStops items={stopped} />
-      {version.map((item) => (
-        <HeldCard key={item.item} item={item} others={[]} busy />
-      ))}
+      <StillCards rows={version} changes={list?.code_changes} />
+      {version.length > 0 && (
+        <div className="actions">
+          <SyncAgain />
+        </div>
+      )}
     </Panel>
   );
 }
 const fingerprint = (h: Held) =>
   JSON.stringify([h.base, h.candidate, h.commits, h.class, h.version]);
 
-type Decision = keyof typeof DECIDED | "accept";
 const isLayout = (h: Held) => h.reasons.some((r) => r.reason === "layout");
 /** Its text has to be corrected in the library; there is nothing to accept. */
 const isUnreadable = (h: Held) =>
@@ -619,7 +811,9 @@ function outcome(item: Held): string {
     ].join("");
   return item.base === null
     ? "接受后会在本机新增这一项。"
-    : "接受后会换成新版本。";
+    : onlyOrder(item)
+      ? "接受后，同一个文件里的几篇文字换成新的先后，内容不变。"
+      : "接受后会换成新版本。";
 }
 function accepted(item: Held): string {
   const what =
@@ -629,7 +823,9 @@ function accepted(item: Held): string {
         : "已经从本机移除"
       : isMove(item)
         ? "已经写到新的目录"
-        : "新版本已经写到本机";
+        : onlyOrder(item)
+          ? "几篇文字已经换成新的先后"
+          : "新版本已经写到本机";
   return `接受了，${what}。agent 里要开新会话才会用上。`;
 }
 
@@ -651,16 +847,6 @@ const brief = (names: string[]) =>
     ? `「${names.slice(0, 3).join("」「")}」等 ${names.length} 项`
     : `「${names.join("」「")}」`;
 
-function LandingName({ id }: { id: string }) {
-  const landing = useAgents().layout?.targets.find((t) => t.id === id);
-  const title = useTitle();
-  return landing ? (
-    <LandingLabel agent={landing.agent} landing={id} />
-  ) : (
-    title(id)
-  );
-}
-
 function HeldCard({
   item,
   others,
@@ -675,11 +861,14 @@ function HeldCard({
   decide?: (decision: Decision) => void;
 }) {
   const { openPage } = useShell();
+  const card = useOpenedFor([item.item]);
   const unreadable = isUnreadable(item);
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
   // Nothing is wrong with the entry, so there is nothing to turn down or to put off either.
-  const waits = waitsForAgent(item);
+  const { unreachable: barred } = item;
+  const waits = !!barred || waitsForAgent(item);
+  const title = useTitle();
   const itemName = useItemName();
   const { name } = itemName(item.item);
   // The folder stays, so nothing here may say that it goes.
@@ -688,18 +877,18 @@ function HeldCard({
     (r) => !(stays && r.reason === "effect" && r.kind === "deletion"),
   );
   return (
-    <article className="sync-card" aria-label={name}>
+    <article ref={card} tabIndex={-1} className="sync-card" aria-label={name}>
       <header>
         <ItemLabel item={item.item} />
         <span className="muted">{time(item.since)} 起</span>
       </header>
       <p>
         <strong>
-          {!waits
-            ? outcome(item)
-            : asksAfterwards(item)
-              ? "先停着，现在不用你决定。版本对了再同步一次，之后会先问你。"
-              : "先停着，现在不用你决定。版本对了再同步一次，就会自动写入。"}
+          {barred
+            ? "先停着，现在不用你决定。"
+            : waits
+              ? agentText(item)
+              : outcome(item)}
         </strong>
       </p>
       {!waits && others.length > 0 && (
@@ -722,17 +911,26 @@ function HeldCard({
       <div>
         <h3>{waits || unreadable ? "为什么停着" : "为什么要你确认"}</h3>
         <ul className="sync-lines">
-          {unreadable
-            ? // The service names the skill and the line.
-              item.effects.map((effect, index) => (
-                <li key={index}>{visible(effect.detail)}</li>
-              ))
-            : reasons.map((reason, index) => (
-                <li key={index}>{reasonText(reason)}</li>
-              ))}
+          {barred ? (
+            <li>
+              {barred.target !== item.key.target &&
+                `和 ${title(barred.target)} 用同一个位置，一起停着：`}
+              <PathText path={barred.path} /> {visible(barred.reason)}。
+            </li>
+          ) : unreadable ? (
+            // The service names the skill and the line.
+            item.effects.map((effect, index) => (
+              <li key={index}>{visible(effect.detail)}</li>
+            ))
+          ) : (
+            reasons.map((reason, index) => (
+              <li key={index}>{reasonText(reason)}</li>
+            ))
+          )}
         </ul>
+        {barred && <p>{GOES_ON}</p>}
       </div>
-      {!unreadable && item.effects.length > 0 && (
+      {!barred && !unreadable && item.effects.length > 0 && (
         <details>
           <summary>具体影响 {item.effects.length} 处</summary>
           <ul className="sync-lines">
@@ -821,31 +1019,7 @@ function HeldCard({
   );
 }
 
-/** File by file, what a decision or an apply changes. */
-export function Changes({
-  changes,
-  missing,
-}: {
-  changes?: FileChange[] | null;
-  missing: string;
-}) {
-  if (!changes) return <Unseen>{missing}</Unseen>;
-  return changes.map((file) => (
-    <div key={file.path} className="sync-file">
-      <p>
-        <span className={file.change === "remove" ? "tag warn" : "tag"}>
-          {CHANGES[file.change]}
-        </span>{" "}
-        <PathText path={file.path} />
-      </p>
-      {file.diff ? (
-        <DiffView diff={visible(file.diff)} />
-      ) : (
-        !file.unavailable && <p className="muted">这个文件的内容这里不显示。</p>
-      )}
-      {file.unavailable && (
-        <p className="warn-text">{UNAVAILABLE[file.unavailable]}</p>
-      )}
-    </div>
-  ));
-}
+/** The text stays, but it and the others of its file change places: only the layout differs. */
+const onlyOrder = ({ reasons, changes }: Held) =>
+  reasons.some((r) => r.reason === "order") &&
+  !!changes?.every((file) => !file.path.startsWith("notes/"));

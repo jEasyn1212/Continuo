@@ -40,9 +40,10 @@ impl Unchanged {
     pub fn now(ctx: &Ctx, commit: &str) -> Result<Option<Self>> {
         let paths = ctx.env.paths();
         let mut status = Status::load(paths)?;
-        // Every round moves these two; neither says anything about the library.
+        // Every round moves these; none of them says anything about the library.
         status.fetched_at = None;
         status.last_remote_check = None;
+        status.last_error = None;
         let Some(rules) = rules() else {
             return Ok(None);
         };

@@ -1,4 +1,15 @@
-import { oneLine, type Landing, type RegionStatus } from "../common";
+import {
+  byWaiting,
+  GOES_ON,
+  oneLine,
+  ServiceError,
+  type CodeChange,
+  type DeclinedHere,
+  type HeldEntry,
+  type Landing,
+  type RegionStatus,
+  type Unreached,
+} from "../common";
 import type { MachineStatus, Region } from "./types";
 
 export interface State {
@@ -72,6 +83,35 @@ const REGIONS: Record<RegionStatus, State> = {
     text: "一致",
     about: "本机文件和知识库一样。",
   },
+};
+/** An entry of the landing waits, and the person is who it waits for. */
+const DECIDE: State = {
+  ...REGIONS.pending_review,
+  mark: "●",
+  text: "等你决定",
+};
+/** Everything that waits does so for the agent, whose version was not right at the last round. */
+const HELD_BACK: State = {
+  ...REGIONS.pending_review,
+  about: "上次同步时没有对上 agent 的版本，这里保持上次批准的样子。",
+};
+/** Only the list on the sync page says what for, and it was not read. */
+const HELD: State = {
+  ...REGIONS.pending_review,
+  about: "有改动还没有写进来，这里保持上次批准的样子。",
+};
+/** The landing is fine, but another one that runs the same copy of the code stands still. */
+const TIED: State = {
+  ...REGIONS.pending_review,
+  about: "有一处代码要和别的落点一起换，那边现在停着，所以这里先用旧的。",
+};
+/** What was undone here goes on as it was, until the person has it follow the library again. */
+const STAYS: State = {
+  rank: 18,
+  mark: "–",
+  text: "停在你选的版本",
+  about:
+    "这里有改动你撤回过，或者选了不要，所以保持原来的样子。想反悔，到同步页的「记录」里点「恢复跟随」。",
 };
 /** `kept` for one key of a file, where a folder has no locator. */
 const BY_HAND: State = {
@@ -173,6 +213,9 @@ export function stateOf(
   status: MachineStatus | undefined,
   otherwise: State,
   waiting: string[] = [],
+  list?: { held: HeldEntry[]; code_changes?: CodeChange[] },
+  declined?: DeclinedHere[],
+  unreached?: Unreached[],
 ): State {
   const { status: ready, id } = landing;
   if (ready.state === "disabled") return DISABLED;
@@ -186,7 +229,10 @@ export function stateOf(
     };
   if (ready.state === "blocked") return REGIONS.blocked;
   if (!status) return otherwise;
+  if (status.interrupted && !status.targets.length) return UNREAD;
   if (status.takeover?.paused_targets?.includes(id)) return PAUSED;
+  // A round tried to write it, so the next one does too.
+  const barred = unreached?.find((l) => l.target === id);
   const unavailable = status.unavailable.find((u) => u.target === id);
   if (unavailable) {
     const { code, details } = unavailable.error;
@@ -195,11 +241,17 @@ export function stateOf(
       return {
         ...UNREADABLE,
         text: "停着，没有写",
-        about: oneLine(`${details.path}：${details.reason}`),
+        about: `${oneLine(`${details.path}：${details.reason}`)}。${barred ? GOES_ON : ""}`,
       };
     return code === "not_found" ? ABSENT : UNREADABLE;
   }
   if (status.takeover?.lost) return LOST;
+  if (barred)
+    return {
+      ...UNREADABLE,
+      text: "停着，没有写",
+      about: `上次同步没有更新这里。${oneLine(`${barred.path}：${barred.reason}`)}。${GOES_ON}`,
+    };
   if (givenBack(status, id)) return GIVEN_BACK;
   if (notStarted(status, id)) return NEVER;
   const stopped = stoppedOf(status, id);
@@ -213,12 +265,44 @@ export function stateOf(
         ? BY_HAND
         : (REGIONS[r.status] ?? UNKNOWN),
     );
-  if (held.length) states.push(REGIONS.pending_review);
+  const [old] = declinedAt(declined, id);
+  if (held.some((item) => waiting.includes(item))) {
+    const { decide, version, parked } = byWaiting(
+      list?.held,
+      list?.code_changes,
+    );
+    const here = (e: HeldEntry) => held.includes(e.item);
+    states.unshift(
+      decide.some(here)
+        ? DECIDE
+        : version.some((e) => here(e) && !e.tied)
+          ? HELD_BACK
+          : [...version, ...parked].some((e) => here(e) && e.tied)
+            ? TIED
+            : HELD,
+    );
+  } else if (held.length && !old) states.push(STAYS);
+  // It has what was approved here, which is not what the library has.
+  if (old)
+    states.push({
+      rank: 18,
+      mark: "–",
+      text: "用旧代码",
+      about: "除了下面这处代码，别的内容和知识库一样。",
+    });
   if (unreadableOf(status, id).length) states.push(SKIPPED);
   // Written once, and the library has nothing for it now.
   if (!states.length) return REGIONS.clean;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
 }
+
+export const declinedAt = (
+  declined: DeclinedHere[] | undefined,
+  target: string,
+) =>
+  declined?.filter((change) =>
+    change.items.some(({ item }) => item.startsWith(`${target}:`)),
+  ) ?? [];
 
 /** Why nothing is written for the agent of this landing now. */
 export const stoppedOf = (status: MachineStatus | undefined, target: string) =>
@@ -230,6 +314,13 @@ export const regionsOf = (
 ): Region[] => status?.targets.find((t) => t.target === target)?.regions ?? [];
 
 /** The person gave this landing back and did not have it written since. */
+/** `local.status` refuses to list the landings while a write is open, and names that write. */
+export function stoppedWrite(error: unknown): MachineStatus | undefined {
+  if (!(error instanceof ServiceError)) return;
+  const write = error.details.interrupted as MachineStatus["interrupted"];
+  return write && { targets: [], unavailable: [], interrupted: write };
+}
+
 /** What has to be finished before anything else can be previewed or written, and where. */
 export const unfinished = (status?: MachineStatus) =>
   status?.interrupted
@@ -251,15 +342,16 @@ export const notStarted = (
   target: string,
 ): boolean => {
   const row = status?.targets.find((t) => t.target === target);
-  return !!status && (!row || !!row.not_started);
+  return !!status && !status.interrupted && (!row || !!row.not_started);
 };
 
 const unreadableOf = (status: MachineStatus | undefined, target: string) =>
   status?.targets.find((t) => t.target === target)?.unreadable ?? [];
 
 /**
- * Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`.
- * A skill that cannot be read waits for a correction instead, and keeps nothing else waiting.
+ * Entries of a landing (`target:slot:id`) that stay as approved: those that wait, which is
+ * `waiting` of `sync.status`, and those that were turned down or undone here. A skill that cannot
+ * be read waits for a correction instead, and keeps nothing else waiting.
  */
 export const heldOf = (
   status: MachineStatus | undefined,

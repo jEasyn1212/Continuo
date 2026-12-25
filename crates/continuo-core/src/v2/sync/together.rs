@@ -10,17 +10,31 @@
 //!   it, also when none of them has it yet and it joins a text they all read. What else those
 //!   landings wait for goes on waiting. One that wants something else
 //!   there is not taken along, and the plan is refused.
-use super::Engine;
+//!
+//! One change of library code can stop many entries that have nothing to do with each other: a
+//! script the skills with it, and every connection that may load it, in each landing. As far
+//! as they wait for nothing else, one decision may cover them ([`Engine::one_change`]), all or
+//! some. Each of them still accepts what it accepts by itself. The connections that load it from
+//! the checkout are in it whatever else they wait for: there it is one change for all of them
+//! ([`super::checkout`]).
+use super::{
+    compute::{approved, Versioned},
+    readers, Engine,
+};
 use crate::{
     v2::{
         adapter::{host::AdapterHost, planner::retire::Users},
-        contract::{EntryKind, Instance, Ownership, ResolvedTarget},
-        effective::{Held, Ledger},
+        contract::{EntryKind, Instance, Ownership, ResolvedMcp, ResolvedTarget},
+        effective::{Held, Item, Ledger},
         effects::{EntryKey, Reason, Slot},
+        git::publish::Staging,
     },
     Result,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 pub(super) fn layout(h: &Held) -> bool {
     h.reasons.contains(&Reason::Layout)
@@ -190,10 +204,97 @@ impl<'a> Together<'a> {
     }
 }
 
+/// What accepting each frozen entry accepts, itself included.
+pub type With = BTreeMap<EntryKey, BTreeSet<EntryKey>>;
+
+/// Entries that wait for one change of library code, and for nothing else unless they load it
+/// from the checkout.
+#[derive(Default)]
+pub struct OneChange {
+    /// Each with the library files that are other code to it now.
+    pub entries: BTreeMap<EntryKey, BTreeSet<String>>,
+    pub(super) mcps: Vec<ResolvedMcp>,
+}
+
+impl OneChange {
+    /// The files of all of `keys`, those first that one of the connections names.
+    pub fn files<'k>(&self, keys: impl IntoIterator<Item = &'k EntryKey>) -> Vec<String> {
+        let files = keys.into_iter().filter_map(|k| self.entries.get(k));
+        let files: BTreeSet<&String> = files.flatten().collect();
+        readers::named_first(&self.mcps, files.into_iter().cloned())
+    }
+}
+
 impl Engine<'_> {
+    /// The changes of library code that stopped more than one question. An entry that cannot be
+    /// accepted without something that waits for another reason as well is in none of them.
+    pub fn one_change(&self, l: &Ledger, with: &With) -> Result<Vec<OneChange>> {
+        let mut free: BTreeSet<&EntryKey> = l
+            .held
+            .iter()
+            .filter(|h| h.only_code)
+            .map(|h| &h.key)
+            .collect();
+        loop {
+            let alone = |k: &&EntryKey| with[*k].iter().all(|k| free.contains(k));
+            let rest: BTreeSet<&EntryKey> = free.iter().copied().filter(alone).collect();
+            if rest.len() == free.len() {
+                break;
+            }
+            free = rest;
+        }
+        let mut whole = Self::whole(l);
+        if whole.len() < 2 {
+            whole.clear();
+        }
+        free.extend(&whole);
+        let Some(to) = l.applied.as_ref().filter(|_| free.len() > 1) else {
+            return Ok(Vec::new());
+        };
+        let approved = approved(l);
+        let mut between = BTreeMap::new();
+        let mut out: Vec<OneChange> = Vec::new();
+        for key in free {
+            let Some(now) = approved.get(key) else {
+                continue;
+            };
+            let files = other_code(
+                self.staging,
+                self.worktree,
+                self.home(),
+                now,
+                to,
+                &mut between,
+            )?;
+            let mut all = OneChange {
+                entries: BTreeMap::from([(key.clone(), files.clone())]),
+                mcps: Vec::new(),
+            };
+            if let Item::Mcp(m) = &now.item {
+                all.mcps.push(m.clone());
+            }
+            let shares = |c: &OneChange| c.entries.values().any(|f| !f.is_disjoint(&files));
+            let (same, others): (Vec<_>, Vec<_>) = out.into_iter().partition(shares);
+            out = others;
+            for change in same {
+                all.entries.extend(change.entries);
+                all.mcps.extend(change.mcps);
+            }
+            out.push(all);
+        }
+        // One of them alone may bring the others along already.
+        let alone = |k: &EntryKey, all: &OneChange| with[k].len() >= all.entries.len();
+        out.retain(|c| {
+            let whole = c.entries.keys().any(|k| whole.contains(k));
+            whole || !c.entries.keys().any(|k| alone(k, c))
+        });
+        out.sort_by(|a, b| a.entries.keys().cmp(b.entries.keys()));
+        Ok(out)
+    }
+
     /// What accepting each frozen entry of `l` accepts, itself included. The landings are only
     /// worked out when that can depend on them; if they cannot be now, the decision says so.
-    pub fn accepted_with(&self, l: &Ledger) -> Result<BTreeMap<EntryKey, BTreeSet<EntryKey>>> {
+    pub fn accepted_with(&self, l: &Ledger) -> Result<With> {
         let owned = self.writer.ownership()?;
         let targets: BTreeSet<&str> = l.held.iter().map(|h| h.key.target.as_str()).collect();
         let changes = |h: &Held| layout(h) || h.base.is_none();
@@ -213,4 +314,41 @@ impl Engine<'_> {
             })
             .collect())
     }
+}
+
+/// Library files that are other code to `now` at `to`. `between` keeps what differs between two
+/// commits: most entries were approved at the same one.
+pub(super) fn other_code(
+    staging: &Staging,
+    worktree: &Path,
+    home: &Path,
+    now: &Versioned,
+    to: &str,
+    between: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Result<BTreeSet<String>> {
+    let mut differ = |from: &str| -> Result<BTreeSet<String>> {
+        if let Some(known) = between.get(from) {
+            return Ok(known.clone());
+        }
+        let files = staging.changed(from, to)?;
+        between.insert(from.to_owned(), files.clone());
+        Ok(files)
+    };
+    let inside = |root: &str, path: &str| {
+        let rest = path.strip_prefix(root.trim_end_matches('/'));
+        rest.is_some_and(|rest| rest.starts_with('/')) && readers::code_path(path)
+    };
+    let mut out = differ(&now.commit)?;
+    match &now.item {
+        Item::Skill(s) => out.retain(|path| inside(&s.root, path)),
+        _ => match now.reads(worktree, home) {
+            Some(reads) => out.retain(|path| reads.code(path)),
+            None => out.clear(),
+        },
+    }
+    for bound in &now.bound {
+        let files = differ(&bound.commit)?.into_iter();
+        out.extend(files.filter(|path| inside(&bound.skill.root, path)));
+    }
+    Ok(out)
 }

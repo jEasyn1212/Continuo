@@ -12,6 +12,7 @@ use super::{
     effective_ops,
     leaving::{self, Holding, Release},
     native_ops,
+    releases::Releases,
     repo_ops::{downcast, text},
     state::{expand_path, trusted_staging, Active},
     targets::{self, Approved, Live},
@@ -50,10 +51,10 @@ struct Inputs {
     unavailable: Vec<(String, Error)>,
     /// By landing, the skills left out because the library's version cannot be read.
     unreadable: BTreeMap<String, Vec<Value>>,
-    /// While C4 holds the active worktree back, the entries and the links it waits on: the
-    /// fragments are judged against what this machine has live, the effective ledger's landings
-    /// (review B N2).
-    held_back: Option<(Vec<String>, Vec<Holding>)>,
+    /// While C4 holds the active worktree back, the entries and the links it waits on, and what
+    /// helps: the fragments are judged against what this machine has live, the effective ledger's
+    /// landings (review B N2).
+    held_back: Option<(Vec<String>, Vec<Holding>, String)>,
 }
 
 /// The skills no version of the library can be read of, as the last round left them waiting:
@@ -73,17 +74,23 @@ impl Inputs {
         let host = ctx.env.adapters();
         let writer = Writer::new(ctx.env.paths());
         if let Some(live) = Live::load(ctx.env)? {
+            let (mut pairs, mut unavailable) = (Vec::new(), Vec::new());
+            for (instance, target) in live.pairs {
+                match targets::still_there(ctx.env, &target.id, &instance) {
+                    Ok(()) => pairs.push((instance, target)),
+                    Err(e) => unavailable.push((target.id, e)),
+                }
+            }
+            let links = leaving::holding(ctx.env, &live.back)?;
+            let next = live.back.until(ctx.env, !links.is_empty());
             return Ok(Self {
-                held_back: Some((
-                    live.back.ledger.waiting(None),
-                    leaving::holding(ctx.env, &live.back)?,
-                )),
+                held_back: Some((live.back.ledger.waiting(None), links, next)),
                 unreadable: waiting_unread(&live.back.ledger),
                 active: live.active,
                 host,
                 writer,
-                pairs: live.pairs,
-                unavailable: Vec::new(),
+                pairs,
+                unavailable,
             });
         }
         let approved = Approved::load(ctx.env)?;
@@ -94,8 +101,8 @@ impl Inputs {
             let ledger = effective_ops::ledger(ctx.env)?;
             let taken = load_state(ctx.env.paths())?;
             for r in &mut resolved {
-                let given_back = taken.given_back(&r.target.id, &r.instance).is_some();
-                r.keep(&ledger, given_back);
+                let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
+                r.keep(&ledger, standing == Standing::GivenBack);
             }
             let unreadable = resolved.iter().filter(|r| !r.unreadable.is_empty());
             let unreadable = unreadable.map(|r| {
@@ -176,13 +183,33 @@ impl Inputs {
 /// Per-target state of the selected layout: each managed fragment's status, candidates and the
 /// actions that would resolve it. Reads the receipts under the service's lock.
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
+    // Read without the lock only where there is no library to lock.
+    let Some(lock) = ctx.lock else {
+        return Err(Code::NotFound.err("initialize the library first"));
+    };
+    // A takeover that is not taken back completely is in the answer itself.
+    if super::takeover_ops::unsettled(ctx.env, lock)?.is_none() {
+        super::settled(ctx.env).map_err(|mut e| {
+            let write = super::interrupted::status(ctx.env, lock);
+            if let (Some(details), Ok(Some(write))) = (&mut e.details, write) {
+                details["interrupted"] = write;
+            }
+            e
+        })?;
+    }
     let inputs = Inputs::load(ctx)?;
-    let lock = ctx
-        .lock
-        .ok_or_else(|| Code::Internal.err("local.status reads under the service's lock"))?;
     let ledger = effective_ops::ledger(ctx.env)?;
     let behind = left::left(&ledger, &inputs.writer.ownership()?, &inputs.host);
     let takeover = load_state(ctx.env.paths())?;
+    let releases = match ledger.released.is_empty() {
+        true => None,
+        false => Some(Releases::load(ctx.env, &ledger)?),
+    };
+    // What a person has to do about the secrets in the files of a landing.
+    let secrets = |target: &str| -> Vec<String> {
+        let steps = releases.iter().flat_map(|r| r.steps(&ledger, target));
+        steps.map(|(_, words)| words.to_owned()).collect()
+    };
     let mut rows = Vec::new();
     for (instance, target) in &inputs.pairs {
         let mut reviews = inputs.with(ctx, lock, |d| d.inspect(&target.id))?;
@@ -200,6 +227,11 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         for review in &reviews {
             let obstacle = inputs.with(ctx, lock, |d| d.obstacle(review))?;
             steps.extend(obstacle.map(|e| e.message));
+        }
+        for words in secrets(&target.id) {
+            // What keeps the file from being read is in there too.
+            steps.retain(|said| !words.contains(said.as_str()));
+            steps.insert(words);
         }
         let mut row = json!({
             "target": target.id,
@@ -228,7 +260,16 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let unavailable: Vec<Value> = (inputs.unavailable.iter())
         .map(|(id, e)| json!({"target": id, "error": {"code": e.code, "message": e.message, "details": e.details}}))
         .collect();
-    let left = left_rows(ctx, &inputs, lock, &ledger, &behind)?;
+    let mut left = left_rows(ctx, &inputs, lock, &ledger, &behind)?;
+    let mut told = BTreeSet::new();
+    for row in &mut left {
+        let target = row["target"].as_str().unwrap_or_default().to_owned();
+        let steps = row["manual_steps"].as_array_mut();
+        // One landing may have left several places.
+        if let Some(steps) = steps.filter(|_| told.insert(target.clone())) {
+            steps.extend(secrets(&target).into_iter().map(Value::from));
+        }
+    }
     let mut out = json!({"targets": rows, "unavailable": unavailable, "left": left});
     // Files that hold encrypted content and that another program opened to other users again.
     // This is not a hand edit: the next write makes them private.
@@ -240,10 +281,10 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "next": "these files hold encrypted content; the next local.apply makes them readable by their owner only again",
         });
     }
-    if let Some((items, links)) = &inputs.held_back {
+    if let Some((items, links, next)) = &inputs.held_back {
         out["held_back"] = json!({
             "items": items,
-            "next": "the active library stays at the version this machine approved until these are decided with sync.held and sync.decide; every other entry is shown as it is live",
+            "next": next,
         });
         if !links.is_empty() {
             out["held_back"]["links"] = json!(links);
@@ -526,7 +567,7 @@ fn requested<T>(
             .err("this fragment's entry waits for a decision on this machine; only its approved text can be restored before that")
             .details(json!({
                 "items": items,
-                "next": "undo the hand edit with action restore, then list the entry with sync.held and accept or revoke it with sync.decide",
+                "next": format!("undo the hand edit with action restore; then {}", ledger.settle(Some(&review.region.target))),
             })));
     }
     inputs
@@ -540,7 +581,7 @@ fn requested<T>(
                 },
             )
         })
-        .map_err(|e| ctx.env.probes().or_silent(e))
+        .map_err(|e| super::at_home(ctx.env.home(), ctx.env.probes().or_silent(e)))
 }
 
 fn required(action: Option<Action>) -> Result<Action> {

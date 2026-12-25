@@ -36,6 +36,7 @@ mod library_ops;
 mod native_ops;
 mod onlookers;
 mod receipts;
+mod releases;
 mod repo_ops;
 mod round_ops;
 mod shared;
@@ -797,51 +798,69 @@ fn with_local_input<T>(caller: &Caller, call: impl FnOnce() -> T) -> T {
 /// or revert goes first: C5 finishes or rolls back its own journal (running the writer's and
 /// C4's switch recovery itself) and only then restores legacy entries.
 fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
+    let writer = end_writes(env, lock)?;
+    // A revert that was interrupted before its round.
+    if env.paths().takeover_state().exists() {
+        takeover_ops::catch_up(env, lock)?;
+    }
+    Ok(writer)
+}
+
+/// Every write that stopped halfway is finished or taken back. Nothing new is started, so this
+/// can also end what such a round left.
+fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     let paths = env.paths();
     if paths.takeover_state().exists() {
         takeover_ops::recover(env, lock)?;
     }
     let writer = if paths.writer_state().exists() {
-        Writer::new(paths).recover(lock)?
+        let writer = Writer::new(paths);
+        super::sync::note_stop(&writer, lock, None);
+        writer.recover(lock).map_err(|e| left_open(env, e))?
     } else {
         RecoveryReport {
             journal: None,
             action: Recovery::None,
+            kept: Vec::new(),
         }
     };
     if let Recovery::Blocked { paths: blocked } = &writer.action {
-        let home = env.home();
-        let shown = |paths: &[PathBuf]| -> Vec<String> {
-            let show = |p: &PathBuf| match p.strip_prefix(home) {
-                Ok(rest) => format!("~/{}", rest.display()),
-                Err(_) => p.display().to_string(),
-            };
-            paths.iter().map(show).collect()
-        };
-        let moved = Writer::new(paths).displaced()?;
+        let shown = |paths: &[PathBuf]| shortened(env.home(), json!(paths));
+        let before: Vec<Value> = (Writer::new(paths).earlier(blocked)?.into_iter())
+            .map(|e| {
+                let mut row = json!({"path": below_home(env.home(), &e.path), "was": e.was});
+                if let Some(mode) = e.mode {
+                    row["mode"] = json!(format!("{mode:04o}"));
+                }
+                if let Some(backup) = &e.backup {
+                    row["backup"] = json!(below_home(env.home(), backup));
+                }
+                row
+            })
+            .collect();
         let way = interrupted::way_out(env, lock)?;
         let mut next = format!(
-            "each listed file holds bytes that match neither the state before nor after the \
-             interrupted write. {way} on this machine leaves them as they are and takes the rest \
-             of that write back. Or put back the bytes you want (the backup under the writer \
-             state keeps the earlier version), or move away what was not there before, then run \
-             the command again; nothing else is changed until then"
+            "each listed file was changed after the interrupted write, or it is not known that it \
+             was not. {way} on this machine leaves them as they are and takes the rest of that \
+             write back. Or keep a copy of what you want of each, then make it what it was before \
+             that write, with the same permissions; no other content will do. `before` says what \
+             that was: `nothing` means move away what is there now; of a `file` the `backup` holds \
+             the bytes as base64 in `data.content`, of a `link` where it led in `data.target`. \
+             Then run the command again; nothing else is changed until then"
         );
-        if !moved.is_empty() {
-            next = format!(
-                "the directories in `moved` are not the ones the interrupted write was made in: \
-                 they were moved, replaced or removed meanwhile, and what is in them cannot be \
-                 confirmed. Move the original directory back to its place. For the rest, {next}"
-            );
+        let mut details = json!({
+            "journal": writer.journal,
+            "paths": shown(blocked),
+            "moved": [],
+            "before": before,
+        });
+        if let Some(how) = not_in_place(env, &mut details)? {
+            next = format!("{how}. For the rest, {next}");
         }
+        details["next"] = json!(next);
         return Err(Code::JournalPending
             .err("an interrupted write left files in an unknown state; resolve them first")
-            .details(json!({
-                "journal": writer.journal,
-                "paths": shown(blocked),
-                "moved": shown(&moved),
-                "next": next,
-            })));
+            .details(details));
     }
     if paths.git_state().exists() {
         Staging::new(paths, Git::default()).recover(lock)?;
@@ -853,52 +872,144 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
             .switch_pending()?
             .is_some_and(|s| s.kind.starts_with("sync."))
     {
-        effective_ops::with_engine(env, lock, |e| e.recover())?;
-    }
-    // A revert that was interrupted before its round.
-    if paths.takeover_state().exists() {
-        takeover_ops::catch_up(env, lock)?;
+        effective_ops::with_engine(env, lock, |e| e.recover()).map_err(|e| left_open(env, e))?;
     }
     Ok(writer)
 }
 
+/// Puts the directories that are not the ones an interrupted write was made in into `details`,
+/// and says what to do about them.
+fn not_in_place(env: &ServiceEnv, details: &mut Value) -> Result<Option<String>> {
+    let writer = Writer::new(env.paths());
+    let moved = writer.displaced()?;
+    if moved.is_empty() {
+        return Ok(None);
+    }
+    details["moved"] = shortened(env.home(), json!(moved));
+    let mut how = "the directories in `moved` are not the ones the interrupted write was made in: \
+                   they were moved, replaced or removed meanwhile, and what is in them cannot be \
+                   confirmed. Move the original ones back to their place, then run sync.run. When \
+                   one is gone for good, local.recover (for a takeover local.takeover_revert) on \
+                   this machine leaves it alone and takes the rest back"
+        .to_owned();
+    if let Some(file) = writer.places_file()? {
+        details["aside"] = json!(below_home(env.home(), &file));
+        how.push_str(
+            "; or move the file `aside` out of its directory and run sync.run: it then goes by \
+             what is at each path now, and names what else has to be put back",
+        );
+    }
+    Ok(Some(how))
+}
+
+fn below_home(home: &Path, path: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// `value` with every path below `home` as `~/…`.
+fn shortened(home: &Path, value: Value) -> Value {
+    match value {
+        Value::String(text) => json!(below_home(home, Path::new(&text))),
+        Value::Array(items) => items.into_iter().map(|v| shortened(home, v)).collect(),
+        Value::Object(map) => map
+            .into_iter()
+            .map(|(key, v)| (key, shortened(home, v)))
+            .collect(),
+        other => other,
+    }
+}
+
+/// An error about a file on this machine, which is named as `~/…`.
+fn at_home(home: &Path, mut error: Error) -> Error {
+    let Some(Value::String(path)) = error.details.as_mut().and_then(|d| d.get_mut("path")) else {
+        return error;
+    };
+    let shown = below_home(home, Path::new(path.as_str()));
+    error.message = error.message.replace(path.as_str(), &shown);
+    *path = shown;
+    error
+}
+
+/// A write that can neither be finished nor taken back for now: which files it is stuck on, and
+/// how it ends. Any other error says enough itself.
+fn left_open(env: &ServiceEnv, error: Error) -> Error {
+    if !Code::JournalPending.is(&error) && !Code::ExternalChange.is(&error) {
+        return error;
+    }
+    let mut details = error.details.unwrap_or_else(|| json!({}));
+    details["next"] = match not_in_place(env, &mut details).unwrap_or_default() {
+        Some(how) => json!(how),
+        None if details["next"].is_string() => details["next"].clone(),
+        None => json!(
+            "run sync.run: it finishes the interrupted write or takes it back before anything \
+             else. When it cannot, first undo what keeps the files in `paths` from going back: \
+             missing permissions or a locked file. Files changed since stay as they are with \
+             local.recover, or local.takeover_revert when it was a takeover"
+        ),
+    };
+    Code::JournalPending
+        .err(error.message)
+        .details(shortened(env.home(), details))
+}
+
+/// Refused while a write is neither finished nor taken back: some files are of one version and
+/// some of the other, and none of them says so.
+fn settled(env: &ServiceEnv) -> Result<()> {
+    let writer = Writer::new(env.paths());
+    writer.settled().map_err(|e| {
+        let halfway = writer.unfinished(env.guard()).ok().flatten();
+        let paths = halfway.map(|h| h.remains()).unwrap_or_default();
+        left_open(env, e.details(json!({ "paths": paths })))
+    })
+}
+
 /// What a failed operation left half written goes back at once, not with the next call: until
 /// then agents would read some files of one version and some of the other. The error says what
-/// became of it, and only when the files cannot go back either does the write stay open, with
-/// the files it is stuck on. A takeover puts its own batch back and is settled by now.
-pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, cause: Error) -> Error {
+/// became of it, with the files somebody else changed meanwhile, which stay as they are. Only when
+/// some cannot go back either does the write stay open (`journal_pending`), and it names those. A
+/// takeover puts its own batch back and is settled by now.
+pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Error {
+    cause.details = cause.details.map(|d| shortened(env.home(), d));
     let writer = Writer::new(env.paths());
     if !env.paths().writer_state().exists() || writer.settled().is_ok() {
         return cause;
     }
-    let ended = || -> Result<bool> {
+    let ended = || -> Result<(bool, Vec<PathBuf>)> {
         let switch = writer.switch_pending()?;
-        let report = recover(env, lock)?;
-        Ok(match switch {
+        let report = end_writes(env, lock)?;
+        let finished = match switch {
             Some(switch) => writer
-                .switch_receipts()?
-                .iter()
-                .any(|r| r.switch.id == switch.id && r.outcome == SwitchOutcome::Completed),
+                .switch_receipt(&switch.id)?
+                .is_some_and(|r| r.outcome == SwitchOutcome::Completed),
             None => matches!(report.action, Recovery::Completed { .. }),
-        })
+        };
+        Ok((finished, report.kept))
     };
     let mut details = match &cause.details {
         Some(details) if details.is_object() => details.clone(),
         _ => json!({}),
     };
     let said = match ended() {
-        Ok(false) => {
+        Ok((false, kept)) => {
             details["rolled_back"] = json!(true);
-            "writing stopped halfway and everything is back as it was"
+            if kept.is_empty() {
+                "writing stopped halfway and everything is back as it was"
+            } else {
+                details["kept"] = shortened(env.home(), json!(kept));
+                "writing stopped halfway; what was written is back as it was, and what somebody else changed meanwhile was kept"
+            }
         }
-        Ok(true) => {
+        Ok((true, _)) => {
             details["finished"] = json!(true);
             "writing was interrupted and has been finished; read the state again before trying once more"
         }
         Err(stuck) => {
             let mut details = stuck.details.unwrap_or_else(|| json!({}));
             details["cause"] = json!({"code": cause.code, "message": cause.message});
-            return Error::new(&stuck.code, stuck.message).details(details);
+            return Code::JournalPending.err(stuck.message).details(details);
         }
     };
     Error::new(&cause.code, format!("{said}: {}", cause.message)).details(details)

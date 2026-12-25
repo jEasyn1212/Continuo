@@ -26,7 +26,7 @@ use super::{
 use crate::{
     v2::{
         adapter::{
-            host::HostView,
+            host::{twice, HostView, TWICE},
             planner::{PhysicalPaths, TargetPlan},
             transforms::swap,
         },
@@ -156,6 +156,11 @@ impl Found {
         if self.blockers.iter().any(|b| b.path.as_ref() == Some(&path)) {
             return;
         }
+        // Such a file is not compared at all: what helps is one of its own.
+        let detail = match twice(&path) {
+            true => format!("{}：{TWICE}", path.display()),
+            false => detail,
+        };
         self.blockers.push(blocker(
             BlockerKind::HandEdit,
             Some(target),
@@ -717,12 +722,22 @@ impl Shelf<'_> {
         self.walk(dir, None)
     }
 
-    /// [`Self::tree`] without what is below `except`.
+    /// [`Self::tree`] without what is below `except`. What Continuo may not read is named, and
+    /// neither read nor entered.
     fn walk(&self, dir: &Path, except: Option<&Path>) -> Result<Vec<Seen>> {
         let mut out = Vec::new();
         let mut open = vec![dir.to_path_buf()];
         while let Some(path) = open.pop() {
             if except == Some(path.as_path()) {
+                continue;
+            }
+            if !view::allowed(&self.reach, &path) {
+                out.push(Seen {
+                    path,
+                    node: None,
+                    entry: None,
+                    quoted: None,
+                });
                 continue;
             }
             let node = self.node(&path)?;

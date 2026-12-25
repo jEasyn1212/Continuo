@@ -111,21 +111,27 @@ with open(sys.argv[2], "wb") as said:
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
-// The same, and types the recovery passphrase it showed once more when asked for it.
-const REPEATS = `
+// The same for the recovery passphrase: writes down the one that is shown, and types what is
+// written down when asked.
+const PAPER = `
 import os, pty, re, sys
+out = os.dup(1)
 pid, fd = pty.fork()
-if pid == 0: os.execv(sys.argv[1], sys.argv[1:])
-said = ""
+if pid == 0:
+    os.dup2(out, 1)
+    os.execv(sys.argv[2], sys.argv[2:])
+said = b""
 while True:
     try: text = os.read(fd, 4096)
     except OSError: break
     if not text: break
-    said += text.decode(errors="ignore")
-    shown = re.search(r"\\n  ([a-z-]{30,})\\r", said)
-    if shown and said.rstrip().endswith("：") and shown.end() < len(said) - 2:
-        os.write(fd, shown[1].encode() + b"\\n")
-        said = ""
+    said += text
+    if not said.endswith("（不显示）：".encode()): continue
+    shown = re.search(rb"\\n  ([a-z-]{30,})\\r", said)
+    if shown:
+        with open(sys.argv[1], "wb") as paper: paper.write(shown[1])
+    with open(sys.argv[1], "rb") as paper: os.write(fd, paper.read() + b"\\n")
+    said = b""
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
@@ -157,6 +163,9 @@ afterEach(settled);
 export class Lab {
   dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-ui-")));
   home = path.join(this.dir, "home");
+  /** The private repository, and the paper with the recovery passphrase. */
+  remote = path.join(this.dir, "remote.git");
+  paper = path.join(this.dir, "paper.txt");
   /** Every call the page made, in order. */
   sent: { method: string; params: Params }[] = [];
   /** Set to lose the answer of the next call of a method after the service did it. */
@@ -277,25 +286,29 @@ export class Lab {
    * devices, with a key in a file: what encrypting needs. Only with the owner test double.
    */
   privateLibrary() {
-    const remote = path.join(this.dir, "remote.git");
-    const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
-    execFileSync("git", [...bare, remote], { env: this.env() });
+    this.bare();
     const library = ["--repo", "~/library", "--device", "paper-desk"];
-    this.confirm("init", ...library, "--remote", remote);
+    this.confirm("init", ...library, "--remote", this.remote);
     this.import("claude-code", "~/.claude");
     this.confirm("device", "setup", "--backend", "file");
     this.cli("sync");
-    execFileSync(
-      "python3",
-      ["-c", REPEATS, binary, "call", "recovery.create"],
-      { env: this.env(), cwd: this.home, stdio: "ignore" },
-    );
+    const typed = ["-c", PAPER, this.paper, binary, "call", "recovery.create"];
+    execFileSync("python3", typed, {
+      env: this.env(),
+      cwd: this.home,
+      stdio: "ignore",
+    });
     this.cli("sync");
+  }
+  /** An empty private repository. */
+  bare() {
+    const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
+    execFileSync("git", [...bare, this.remote], { env: this.env() });
   }
   /** Files another machine changed and pushed to the private repository. */
   elsewhere(files: Record<string, (old: string) => string>) {
     const there = "../elsewhere";
-    this.git(".", "clone", "--quiet", path.join(this.dir, "remote.git"), there);
+    this.git(".", "clone", "--quiet", this.remote, there);
     for (const [file, change] of Object.entries(files)) {
       this.put(`${there}/${file}`, change(this.read(`${there}/${file}`)));
       this.git(there, "add", "--", file);
@@ -362,9 +375,9 @@ export class Lab {
   }
   /**
    * The seven landings of the daily layout, all applied: two Claude Code homes, Codex with a
-   * work and a personal profile, and two Hermes homes.
+   * work and a personal profile, and two Hermes homes. `more` is in the library from the start.
    */
-  sevenLandings() {
+  sevenLandings(more: Record<string, string> = {}) {
     this.codex();
     this.put(".claude-personal/CLAUDE.md", "# Home\n");
     for (const profile of ["work", "personal"])
@@ -381,6 +394,7 @@ export class Lab {
       "sets/work.toml": 'title = "工作"\nalways = ["catalog"]\n',
       "sets/personal.toml": 'title = "个人"\nalways = ["scrapbook"]\n',
       "layouts/default.toml": SEVEN,
+      ...more,
     });
     for (const target of [
       ...["claude-code", "claude-personal", "codex", "codex/work"],
@@ -504,9 +518,12 @@ export class Lab {
     writeFileSync(input, JSON.stringify(params));
     const line = [binary, "call", method, "--input", input];
     const said = path.join(this.dir, "said.txt");
-    const [file, ...args] = typed
-      ? ["python3", "-c", TERMINAL, typed, said, ...line]
-      : line;
+    const asks = method === "recovery.create" && typed === "y";
+    const [file, ...args] = asks
+      ? ["python3", "-c", PAPER, this.paper, ...line]
+      : typed
+        ? ["python3", "-c", TERMINAL, typed, said, ...line]
+        : line;
     const call = new Promise<Answer>((resolve, reject) => {
       const child = execFile(
         file,

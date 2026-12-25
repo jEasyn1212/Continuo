@@ -10,6 +10,7 @@ use continuo_core::v2::{
     },
     writer::Writer,
 };
+use serde_json::Value;
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -17,6 +18,7 @@ use std::{
     os::unix::{
         fs::{symlink, MetadataExt, PermissionsExt},
         net::UnixListener,
+        process::ExitStatusExt,
     },
     path::{Path, PathBuf},
     process::Command,
@@ -86,6 +88,12 @@ impl Home {
             reverts: None,
             links: Vec::new(),
         }
+    }
+
+    /// What an unfinished transaction has left on disk.
+    fn remains(&self) -> Vec<PathBuf> {
+        let halfway = self.writer.unfinished(&self.guard).unwrap();
+        halfway.map(|h| h.remains()).unwrap_or_default()
     }
 
     fn journal(&self) -> PathBuf {
@@ -416,7 +424,9 @@ fn damaged_backup_or_journal_cannot_be_used_as_native_content() {
     assert_eq!(before, snapshot(&h.root));
 }
 
-const WRITE_STEPS: [&str; 6] = ["temp", "write", "fsync", "rename", "dirsync", "readback"];
+const WRITE_STEPS: [&str; 8] = [
+    "temp", "write", "flush", "chmod", "fsync", "rename", "dirsync", "readback",
+];
 
 #[test]
 fn fault_at_every_publication_boundary_recovers_exactly_once() {
@@ -532,7 +542,7 @@ fn recovery_and_rollback_are_themselves_restartable() {
 }
 
 #[test]
-fn third_bytes_block_all_compensation_even_for_an_unchanged_node() {
+fn third_bytes_in_a_written_node_block_all_compensation() {
     let h = Home::new();
     let mut batch = h.batch(4);
     batch.changes[3].after = file("old");
@@ -549,18 +559,18 @@ fn third_bytes_block_all_compensation_even_for_an_unchanged_node() {
     assert_eq!(
         report.action,
         Recovery::Blocked {
-            paths: vec![second.clone(), unchanged.clone()]
+            paths: vec![second.clone()]
         }
     );
     assert_eq!(state, snapshot(h.writer.dir()));
     assert_eq!(native, snapshot(&h.root));
     assert_eq!(fs::read(&batch.changes[0].path).unwrap(), b"new");
     fs::write(&second, b"old").unwrap();
-    fs::write(unchanged, b"old").unwrap();
-    assert_eq!(
-        h.writer.recover(&h.lock).unwrap().action,
-        Recovery::RolledBack
-    );
+    // The other one was never to be written: it is not in the way.
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert_eq!(report.kept, [unchanged.clone()]);
+    assert_eq!(fs::read(&unchanged).unwrap(), b"manual");
     assert_eq!(fs::read(&batch.changes[0].path).unwrap(), b"old");
     assert!(h.writer.receipts().unwrap().is_empty());
 }
@@ -693,15 +703,12 @@ fn recheck_after_temp_fsync_preserves_a_late_hand_edit() {
         "external_change"
     );
     let report = h.writer.recover(&h.lock).unwrap();
-    assert_eq!(
-        report.action,
-        Recovery::Blocked {
-            paths: vec![path.clone()]
-        }
-    );
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert_eq!(report.kept, [path.clone()]);
     assert_eq!(fs::read(path).unwrap(), b"late edit");
-    assert!(h.journal().exists());
+    assert!(!h.journal().exists());
     assert!(h.writer.receipts().unwrap().is_empty());
+    assert_eq!(fs::read_dir(&h.root).unwrap().count(), 1, "no staged file");
 }
 
 #[test]
@@ -841,11 +848,34 @@ fn modes_are_written_exactly_and_special_bits_are_refused() {
         None,
         Some(NodeState::file_mode("x", 0o4755)),
     )]);
-    assert_eq!(
-        h.writer.apply(&h.lock, &setuid).unwrap_err().code,
-        "blocked"
-    );
+    let refused = |batch: &Changeset| {
+        let e = h.writer.apply(&h.lock, batch).unwrap_err();
+        assert_eq!(e.code, "blocked", "{e}");
+        let details = e.details.unwrap();
+        assert_eq!(details["reason"], "special_permissions");
+        assert_eq!(details["path"], serde_json::json!(batch.changes[0].path));
+    };
+    refused(&setuid);
     assert!(!h.root.join("suid").exists());
+    // One that is there could not come back once it is changed or removed.
+    for bit in [0o4000, 0o2000, 0o1000] {
+        let there = h.root.join(format!("there-{bit:o}"));
+        fs::write(&there, b"x").unwrap();
+        fs::set_permissions(&there, fs::Permissions::from_mode(bit | 0o644)).unwrap();
+        let was = Some(NodeState::file_mode("x", bit | 0o644));
+        for after in [Some(NodeState::file_mode("y", 0o644)), None] {
+            refused(&batch_of(vec![change(there.clone(), was.clone(), after)]));
+            assert_eq!(fs::read(&there).unwrap(), b"x");
+            assert_eq!(mode(&there), bit | 0o644);
+        }
+        // Next to others that change it may stay as it is.
+        let note = h.root.join(format!("note-{bit:o}"));
+        h.apply(&batch_of(vec![
+            change(there.clone(), was.clone(), was),
+            change(note, None, file("new")),
+        ]));
+        assert_eq!(mode(&there), bit | 0o644);
+    }
 }
 
 #[test]
@@ -877,10 +907,10 @@ fn native_files_next_to_the_legacy_directory_are_fine_but_aliases_into_it_are_no
     );
 }
 
-/// Review item 18: a real process exit (no destructor runs) at each publication step of a
-/// single-file apply. A temporary file that was only created, or only partly written, holds
-/// known bytes and is cleared; after the rename the transaction completes. Each restart
-/// recovers once, the lock is free again, and no temporary file is left next to the target.
+/// Review item 18: the process is killed (no destructor runs) at each publication step of a
+/// single-file apply. A temporary file that was only created, or only partly written, is known
+/// and cleared; after the rename the transaction completes. Each restart recovers once, the
+/// lock is free again, and no temporary file is left next to the target.
 #[test]
 fn real_process_exit_at_each_write_step_recovers_without_a_manual_step() {
     const CHILD: &str = "CONTINUO_A3_EXIT_CHILD";
@@ -893,7 +923,7 @@ fn real_process_exit_at_each_write_step_recovers_without_a_manual_step() {
         let writer = Writer::new(&paths).with_fault(|phase, step| {
             let wanted = std::env::var(STEP).unwrap();
             if format!("{phase}.{step}") == wanted {
-                std::process::exit(42);
+                killed();
             }
             false
         });
@@ -907,10 +937,15 @@ fn real_process_exit_at_each_write_step_recovers_without_a_manual_step() {
     for (step, completes) in [
         ("node.temp", false),
         ("node.write", false),
+        ("node.flush", false),
+        ("node.chmod", false),
         ("node.fsync", false),
         ("node.rename", true),
+        ("node.dirsync", true),
         ("apply.readback", true),
-    ] {
+    ]
+    .repeat(3)
+    {
         let home = tempfile::tempdir().unwrap();
         fs::write(home.path().join("sample"), b"old").unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -921,7 +956,7 @@ fn real_process_exit_at_each_write_step_recovers_without_a_manual_step() {
             .env(STEP, step)
             .status()
             .unwrap();
-        assert_eq!(status.code(), Some(42), "{step}");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{step}");
         let paths = LocalPaths::for_home(home.path());
         let lock = TxLock::acquire(&guard(home.path()), &paths).unwrap();
         let writer = Writer::new(&paths);
@@ -951,8 +986,84 @@ fn real_process_exit_at_each_write_step_recovers_without_a_manual_step() {
     }
 }
 
-/// A temporary file with bytes that are not a prefix of the journaled content is unknown and
-/// still blocks recovery (the partial-temp rule only accepts what this transaction wrote).
+/// Ends this process like somebody who does not wait for it.
+fn killed() -> ! {
+    // SAFETY: neither call has a precondition.
+    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    loop {
+        std::thread::park();
+    }
+}
+
+fn temporary(home: &Path) -> Option<PathBuf> {
+    let all = fs::read_dir(home).unwrap();
+    all.map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "tmp"))
+}
+
+/// Killed while the kernel copies the content. What is in the file then can be anything, so it
+/// is known by what nobody else could have made: its name, and that nobody may open it.
+#[test]
+fn a_kill_in_the_middle_of_the_content_recovers_without_a_manual_step() {
+    const CHILD: &str = "CONTINUO_A3_KILL_CHILD";
+    const ROUND: &str = "CONTINUO_A3_KILL_ROUND";
+    const SIZE: usize = 16 << 20;
+    if let Some(path) = std::env::var_os(CHILD) {
+        let home = PathBuf::from(path);
+        let paths = LocalPaths::for_home(&home);
+        let lock = TxLock::acquire(&guard(&home), &paths).unwrap();
+        let writer = Writer::new(&paths).with_fault(|phase, step| {
+            if (phase, step) == ("node", "temp") {
+                let home = PathBuf::from(std::env::var_os(CHILD).unwrap());
+                let temp = temporary(&home).unwrap();
+                let round: u64 = std::env::var(ROUND).unwrap().parse().unwrap();
+                std::thread::spawn(move || {
+                    while fs::symlink_metadata(&temp).is_ok_and(|m| m.len() == 0) {}
+                    std::thread::sleep(std::time::Duration::from_micros(round * 100));
+                    killed();
+                });
+            }
+            false
+        });
+        let new = "0123456789abcdef".repeat(SIZE / 16);
+        let batch = batch_of(vec![change(home.join("sample"), file("old"), file(&new))]);
+        writer.apply(&lock, &batch).unwrap();
+        killed();
+    }
+    // SAFETY: umask only sets the process file-creation mask.
+    unsafe { libc::umask(0o022) };
+    let mut halfway = 0;
+    for round in 0..24 {
+        let home = tempfile::tempdir().unwrap();
+        let sample = home.path().join("sample");
+        fs::write(&sample, b"old").unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("a_kill_in_the_middle_of_the_content_recovers_without_a_manual_step")
+            .env("HOME", home.path())
+            .env(CHILD, home.path())
+            .env(ROUND, round.to_string())
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{round}");
+        let left = temporary(home.path()).map(|t| fs::symlink_metadata(t).unwrap());
+        halfway += usize::from(left.is_some_and(|m| m.mode() & 0o7777 == 0 && m.len() > 0));
+        let paths = LocalPaths::for_home(home.path());
+        let lock = TxLock::acquire(&guard(home.path()), &paths).unwrap();
+        let writer = Writer::new(&paths);
+        let content = match writer.recover(&lock).unwrap().action {
+            Recovery::RolledBack => 3,
+            Recovery::Completed { .. } => SIZE,
+            other => panic!("{round}: {other:?}"),
+        };
+        assert_eq!(fs::read(&sample).unwrap().len(), content, "{round}");
+        assert_eq!(temporary(home.path()), None, "{round}");
+    }
+    assert!(halfway > 0, "no round was killed while it wrote");
+}
+
+/// A temporary file nobody could open is this transaction's own. One that is like it but for
+/// one thing is not, and neither is judged before the file it was for: both stay as they are.
 #[test]
 fn a_foreign_temporary_file_still_blocks_recovery() {
     const CHILD: &str = "CONTINUO_A3_FOREIGN_CHILD";
@@ -962,7 +1073,7 @@ fn a_foreign_temporary_file_still_blocks_recovery() {
         let lock = TxLock::acquire(&guard(&home), &paths).unwrap();
         let writer = Writer::new(&paths).with_fault(|phase, step| {
             if (phase, step) == ("node", "temp") {
-                std::process::exit(42);
+                killed();
             }
             false
         });
@@ -970,30 +1081,160 @@ fn a_foreign_temporary_file_still_blocks_recovery() {
         writer.apply(&lock, &batch).unwrap();
         panic!("expected process interruption");
     }
+    fn fill(temp: &Path, bytes: &str, mode: u32) {
+        fs::set_permissions(temp, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(temp, bytes).unwrap();
+        fs::set_permissions(temp, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    type Make = fn(&Path);
+    let mut cases: Vec<(&str, bool, Make)> = vec![
+        ("empty", true, |_| {}),
+        ("other bytes", true, |t| fill(t, "30\n", 0)),
+        ("the beginning, from an earlier version", true, |t| {
+            fill(t, "ne", 0o600)
+        }),
+        ("one byte more", false, |t| fill(t, "30\n\0", 0)),
+        ("its owner may read it", false, |t| fill(t, "30\n", 0o400)),
+        ("its owner may write it", false, |t| fill(t, "30\n", 0o200)),
+        ("its group may read it", false, |t| fill(t, "30\n", 0o040)),
+        ("private", false, |t| fill(t, "30\n", 0o600)),
+        ("another name", false, |t| {
+            fs::hard_link(t, t.with_file_name("also")).unwrap()
+        }),
+        ("a link", false, |t| {
+            let elsewhere = t.with_file_name("elsewhere");
+            fs::rename(t, &elsewhere).unwrap();
+            symlink(elsewhere, t).unwrap();
+        }),
+        ("a folder", false, |t| {
+            fs::remove_file(t).unwrap();
+            fs::create_dir(t).unwrap();
+            fs::set_permissions(t, fs::Permissions::from_mode(0)).unwrap();
+        }),
+    ];
+    #[cfg(target_os = "macos")]
+    cases.push(("somebody was given rights", false, |t| {
+        fill(t, "30\n", 0);
+        let args = ["+a", "everyone allow read"];
+        let done = Command::new("/bin/chmod").args(args).arg(t).status();
+        assert!(done.unwrap().success());
+    }));
+    // SAFETY: umask only sets the process file-creation mask.
     unsafe { libc::umask(0o022) };
-    let home = tempfile::tempdir().unwrap();
-    fs::write(home.path().join("sample"), b"old").unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("a_foreign_temporary_file_still_blocks_recovery")
-        .env("HOME", home.path())
-        .env(CHILD, home.path())
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(42));
-    let temp = fs::read_dir(home.path())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.file_name().unwrap().to_string_lossy().ends_with(".tmp"))
-        .expect("the temporary file the child created");
-    fs::write(&temp, b"someone else").unwrap();
-    let paths = LocalPaths::for_home(home.path());
-    let lock = TxLock::acquire(&guard(home.path()), &paths).unwrap();
-    let writer = Writer::new(&paths);
-    assert!(matches!(
-        writer.recover(&lock).unwrap().action,
-        Recovery::Blocked { .. }
-    ));
-    assert_eq!(fs::read(&temp).unwrap(), b"someone else");
-    assert_eq!(fs::read(home.path().join("sample")).unwrap(), b"old");
+    for (case, known, make) in cases {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("sample"), b"old").unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("a_foreign_temporary_file_still_blocks_recovery")
+            .env("HOME", home.path())
+            .env(CHILD, home.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let temp = temporary(home.path()).expect("the temporary file the child created");
+        make(&temp);
+        let now = || -> BTreeMap<PathBuf, (u32, u64, u64, u64)> {
+            let all = fs::read_dir(home.path()).unwrap();
+            all.map(|e| e.unwrap().path())
+                .filter(|p| !p.ends_with(".config"))
+                .map(|p| {
+                    let m = fs::symlink_metadata(&p).unwrap();
+                    (p, (m.mode(), m.len(), m.ino(), m.nlink()))
+                })
+                .collect()
+        };
+        let before = now();
+        let paths = LocalPaths::for_home(home.path());
+        let lock = TxLock::acquire(&guard(home.path()), &paths).unwrap();
+        let action = Writer::new(&paths).recover(&lock).unwrap().action;
+        if known {
+            assert_eq!(action, Recovery::RolledBack, "{case}");
+            assert_eq!(temporary(home.path()), None, "{case}");
+            assert_eq!(fs::read(home.path().join("sample")).unwrap(), b"old");
+        } else {
+            assert!(
+                matches!(action, Recovery::Blocked { .. }),
+                "{case}: {action:?}"
+            );
+            assert_eq!(now(), before, "{case}");
+        }
+        // A folder nobody may open cannot be cleaned up with the rest.
+        if temp.is_dir() {
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}
+
+/// Another name, if only by one character, is somebody else's file: it is neither in the way
+/// nor touched.
+#[test]
+fn a_file_named_almost_like_a_temporary_one_stays() {
+    let h = Home::new();
+    let batch = h.batch(1);
+    interrupt(&h, "node", "temp", 1)
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    let journal: Value = serde_json::from_slice(&fs::read(h.journal()).unwrap()).unwrap();
+    let id = journal["data"]["receipt"]["id"].as_str().unwrap();
+    let dir = batch.changes[0].path.parent().unwrap();
+    let almost = [
+        format!(".continuo-{id}-1.tmp"),
+        format!(".continuo-{id}-00.tmp"),
+    ];
+    for name in &almost {
+        fs::write(dir.join(name), "").unwrap();
+        fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0)).unwrap();
+    }
+    let action = Writer::new(&h.paths).recover(&h.lock).unwrap().action;
+    assert_eq!(action, Recovery::RolledBack);
+    for name in &almost {
+        let meta = fs::symlink_metadata(dir.join(name)).unwrap();
+        assert_eq!((meta.mode() & 0o7777, meta.len()), (0, 0), "{name}");
+    }
+}
+
+/// Two of five files cannot go back: the others do, the error names those two and why, and the
+/// next recovery ends it.
+#[test]
+fn what_cannot_go_back_is_named_and_the_rest_goes_back() {
+    let h = Home::new();
+    let mut batch = h.batch(3);
+    let locked = h.root.join("locked");
+    fs::create_dir(&locked).unwrap();
+    for name in ["a", "b"] {
+        fs::write(locked.join(name), b"old").unwrap();
+        let path = locked.join(name);
+        batch
+            .changes
+            .insert(1, change(path, file("old"), file("new")));
+    }
+    let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    interrupt(&h, "node", "dirsync", 4)
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    assert_eq!(h.remains().len(), 4);
+    mode(0o500);
+    let stuck = [locked.join("a"), locked.join("b")];
+    for _ in 0..2 {
+        let error = h.writer.recover(&h.lock).unwrap_err();
+        assert_eq!(error.code, "journal_pending");
+        let details = error.details.unwrap();
+        assert_eq!(details["paths"], serde_json::json!(stuck));
+        assert_eq!(details["stuck"][1]["path"], stuck[1].to_str().unwrap());
+        assert_eq!(details["stuck"][1]["code"], "io_error");
+        assert!(h.journal().exists());
+        assert_eq!(fs::read(&stuck[0]).unwrap(), b"new");
+        for change in batch.changes.iter().filter(|c| !stuck.contains(&c.path)) {
+            assert_eq!(fs::read(&change.path).unwrap(), b"old");
+        }
+    }
+    let mut left = h.remains();
+    left.sort();
+    assert_eq!(left, stuck);
+    mode(0o755);
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert!(report.kept.is_empty() && h.remains().is_empty());
+    assert_eq!(fs::read(&stuck[1]).unwrap(), b"old");
 }

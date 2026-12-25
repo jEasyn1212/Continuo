@@ -4,9 +4,10 @@
 //! Restoring an old ledger file cannot grant access: the latest writer
 //! receipt must match, and after a rollback only the records this module left for it count.
 use super::{
-    keep::{gone, remains},
+    keep::{leftover, remains},
     *,
 };
+use crate::v2::takeover::verify::read_node;
 
 /// What was confirmed for one place (`Route`).
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -74,6 +75,8 @@ pub(super) struct Ledger {
     before: Option<NodeState>,
     revision: String,
     grants: Records,
+    /// This one takes the place of a record that is lost ([`Self::or_afresh`]).
+    afresh: bool,
 }
 fn path(env: &ServiceEnv) -> PathBuf {
     env.paths().config_dir().join("grants.json")
@@ -111,6 +114,55 @@ impl Ledger {
             before,
             revision,
             grants,
+            afresh: false,
+        })
+    }
+
+    /// For what a person confirms: the record, or an empty one where it is missing, damaged or
+    /// not what this machine wrote last. What it says counts for nothing; it is kept under
+    /// another name, and every connection is asked about again.
+    pub fn or_afresh(env: &ServiceEnv) -> Result<Self> {
+        if let Ok(ledger) = Self::load(env) {
+            return Ok(ledger);
+        }
+        let path = path(env);
+        let lost = |_| {
+            Code::Blocked
+                .err(format!(
+                    "放行记录 {} 读不了：它不是普通文件，或者这个账户读不到它。先把它移走，再试一次",
+                    path.display()
+                ))
+                .details(json!({"reason": "grant_ledger", "path": path}))
+        };
+        let before = read_node(env.guard(), &path).map_err(lost)?;
+        if !matches!(before, None | Some(NodeState::File { .. })) {
+            return Err(lost(pending()));
+        }
+        Ok(Self {
+            revision: digest_json(&("afresh", node_sha256(&before)))?,
+            before,
+            grants: Records::new(),
+            afresh: true,
+            path,
+        })
+    }
+
+    /// Where the lost record is kept.
+    fn aside(&self) -> Option<PathBuf> {
+        let Some(NodeState::File { content, .. }) = self.before.as_ref().filter(|_| self.afresh)
+        else {
+            return None;
+        };
+        let name = format!("grants.damaged-{}.json", &sha256_hex(content)[..12]);
+        Some(self.path.with_file_name(name))
+    }
+
+    /// What a person is told about a record that is lost.
+    pub fn lost(&self) -> Option<String> {
+        let said = "放行记录丢了或者坏了，从这次起重新记；以前放行过的其他连接要各自重新放行一次";
+        self.afresh.then(|| match self.aside() {
+            Some(aside) => format!("{said}。坏的那份另存为 {}", aside.display()),
+            None => said.to_owned(),
         })
     }
     pub fn revision(&self) -> &str {
@@ -244,7 +296,24 @@ impl Ledger {
             return Err(pending());
         }
         let changes = &mut writes.0.changes;
-        if self.before.is_some() || !self.grants.is_empty() {
+        if let Some(aside) = self.aside() {
+            let there = read_node(env.guard(), &aside)?;
+            let kept = self.before.as_ref().and_then(|node| match node {
+                NodeState::File { content, .. } => {
+                    Some(NodeState::file_mode(content.clone(), 0o600))
+                }
+                _ => None,
+            });
+            if there != kept {
+                changes.push(FileChange {
+                    path: aside,
+                    before: there,
+                    after: kept,
+                    fragments: vec![],
+                });
+            }
+        }
+        if self.afresh || self.before.is_some() || !self.grants.is_empty() {
             let after = Some(NodeState::file_mode(
                 serde_json::to_vec(&self.grants)?,
                 0o600,
@@ -350,8 +419,9 @@ pub fn rollback_plan_except(
             change.after =
                 transforms::materialize(op, backup.0.as_ref()).map_err(|e| theirs(e, pending))?;
             for was in [&change.before, &backup.0] {
-                if !gone(op, was.as_ref(), change.after.as_ref()).map_err(|_| pending())? {
-                    return Err(remains(&change.path, &route.server));
+                let left = leftover(op, was.as_ref(), change.after.as_ref());
+                if let Some(lines) = left.map_err(|_| pending())? {
+                    return Err(remains(&change.path, &route.server, &lines));
                 }
             }
             previous.sha256 =

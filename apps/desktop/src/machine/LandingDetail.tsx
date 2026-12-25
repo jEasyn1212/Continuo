@@ -1,8 +1,12 @@
 import {
   AgentLogo,
   AgentStops,
+  agentText,
+  byWaiting,
   besideStep,
   call,
+  changesOf,
+  type CodeChange,
   Degradations,
   Effects,
   ErrorNotice,
@@ -20,6 +24,11 @@ import {
   patient,
   Said,
   ServiceError,
+  SAME_COPY,
+  StandsStill,
+  SyncAgain,
+  StillOld,
+  ToDecide,
   useConnection,
   useItemName,
   useLoad,
@@ -35,6 +44,7 @@ import {
   editsOf,
   stoppedOf,
   givenBack,
+  declinedAt,
   heldOf,
   notStarted,
   regionsOf,
@@ -49,6 +59,8 @@ export function LandingDetail({
   landing,
   state,
   status,
+  waits,
+  unread,
   round,
   reread,
   takeOver,
@@ -56,6 +68,9 @@ export function LandingDetail({
   landing: Landing;
   state: State;
   status: MachineStatus | undefined;
+  waits?: Waiting;
+  /** `waits` is still to come. */
+  unread: boolean;
   /** Counts the page's reloads: previews are asked for again with each. */
   round: number;
   reread: () => void;
@@ -66,12 +81,27 @@ export function LandingDetail({
   const { can } = useConnection();
   const title = useTitle();
   const nameOf = useNames();
+  const itemName = useItemName();
   const change = useChange(reread);
   const { id } = landing;
   // What others wrote to a file it shares is not its own yet.
   const fresh = notStarted(status, id);
   const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
+  const sorted = byWaiting(waits?.held, waits?.code_changes);
+  const here = (h: HeldEntry) => held.includes(h.item);
+  const decide = sorted.decide.filter(here);
+  const version = sorted.version.filter((h) => here(h) && !h.tied);
+  // Nothing is wrong here: what runs the same copy of the code stands still elsewhere.
+  const tied = [...sorted.version, ...sorted.parked].filter(
+    (h) => here(h) && h.tied,
+  );
+  const barred = sync?.last_error?.landings.some((l) => l.target === id);
+  // Where the reasons cannot be read, the sync page says why.
+  const asked =
+    waits || unread || barred
+      ? decide.map((h) => h.item)
+      : held.filter((item) => sync?.held.includes(item));
   const stopped = stoppedOf(status, id);
   // Nothing can be told or done about its files before that.
   const edits = stopped ? [] : editsOf(regions, held);
@@ -122,9 +152,30 @@ export function LandingDetail({
             }
           />
         )}
-        {held.length > 0 && !writable && !stopped && (
-          <Waits items={held} round={round} />
+        {asked.length > 0 && !writable && !stopped && (
+          <Waits items={asked} data={waits} />
         )}
+        {version.length > 0 && !stopped && (
+          <div className="notice">
+            {[...new Set(version.map(agentText))].map((said) => (
+              <p key={said}>{said}</p>
+            ))}
+            <SyncAgain />
+          </div>
+        )}
+        {tied.length > 0 && (
+          <div className="notice">
+            <p>
+              知识库里的一处代码变了，这里的{" "}
+              {tied.map((h) => itemName(h.item).name).join("、")}{" "}
+              先用旧的，现在不用你决定。
+            </p>
+            <StandsStill rows={tied} />
+            <p>{SAME_COPY}</p>
+            {tied.some((h) => !h.tied!.unreachable) && <SyncAgain />}
+          </div>
+        )}
+        <StillOld changes={declinedAt(sync?.declined, id)} />
         <KeptPackages items={kept} />
         <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (
@@ -200,25 +251,40 @@ export function LandingDetail({
   );
 }
 
+/** What this page reads of `sync.held`. */
+export interface Waiting {
+  held: HeldEntry[];
+  code_changes?: CodeChange[];
+}
 /** What waits on the sync page. A landing that only got another folder says so. */
-function Waits({ items, round }: { items: string[]; round: number }) {
-  const { can } = useConnection();
-  const { openPage } = useShell();
-  const { data } = useLoad(
-    can("sync.held") === "ready" ? `${items.join()}#${round}` : null,
-    () => patient(() => call<{ held: HeldEntry[] }>("sync.held")),
-  );
+function Waits({ items, data }: { items: string[]; data?: Waiting }) {
   const itemName = useItemName();
   const moves = data?.held.filter((h) => items.includes(h.item) && isMove(h));
+  const groups = changesOf(data?.code_changes, items);
+  const single = items.filter(
+    (item) => !groups.some((g) => g.items.some((i) => i.item === item)),
+  );
+  const names = (item: string) => itemName(item).name;
   return (
     <div className="notice">
       <strong>
         {moves?.length
           ? "这个落点换了目录，等你决定"
-          : `${items.length} 处改动在等你决定`}
+          : `${groups.length + single.length} 处改动在等你决定`}
       </strong>
       <ul className="bullets">
-        {items.map((item) => {
+        {groups.map((group) => {
+          const here = group.items
+            .map((i) => i.item)
+            .filter((item) => items.includes(item));
+          return (
+            <li key={here[0]}>
+              知识库里的一处代码变了，这里有 {here.length} 项用到它：
+              {here.map(names).join("、")}
+            </li>
+          );
+        })}
+        {single.map((item) => {
           const { name, slot } = itemName(item);
           const move = moves?.find((h) => h.item === item);
           return (
@@ -237,9 +303,7 @@ function Waits({ items, round }: { items: string[]; round: number }) {
           接受其中任何一项，就是接受整个落点：写到新的目录，原来那里的会移除。决定之前，原来的目录照旧在用。
         </p>
       )}
-      <button type="button" onClick={() => openPage("sync", "waiting")}>
-        去同步页
-      </button>
+      <ToDecide items={items} changes={data?.code_changes} />
     </div>
   );
 }
@@ -278,8 +342,8 @@ export function WritePlan({
     const beside = blocked ? (error.details.beside as Beside[]) : undefined;
     // Held back by its own entries, or by what another landing has at the same place.
     const step = beside?.length ? besideStep(beside) : null;
-    const waits =
-      !!beside?.length || (blocked && Array.isArray(error.details.items));
+    const details = blocked ? error.details : {};
+    const waits = !!beside?.length || Array.isArray(details.items);
     return (
       <>
         {back && <h3>重新应用</h3>}
@@ -306,10 +370,15 @@ export function WritePlan({
             >
               去同步页
             </button>
-          ) : (
+          ) : step ? (
             <button type="button" onClick={() => openPage("sync", "waiting")}>
               去同步页决定
             </button>
+          ) : (
+            <ToDecide
+              items={details.items as string[]}
+              changes={details.code_changes as CodeChange[] | undefined}
+            />
           ))}
       </>
     );
@@ -409,6 +478,18 @@ function AppliedReceipt({
       </strong>
       {done.recovery != null && (
         <p>{removing ? "移除" : "写入"}前，先处理好了上次中断的写入。</p>
+      )}
+      {!!done.kept?.length && (
+        <p>
+          这些文件那时被其他程序改过，留着没动：
+          {done.kept.map((path, i) => (
+            <span key={path}>
+              {i > 0 && "、"}
+              <PathText path={path} />
+            </span>
+          ))}
+          。
+        </p>
       )}
       {done.writes > 0 && (
         <>

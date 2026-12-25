@@ -3,17 +3,14 @@
 //! that differs from the library stops the preview by name, and an interruption or a revert
 //! brings back every byte, link and permission.
 use super::{
-    c5_revert::{Lab, Machine},
+    c5_revert::{die, Lab, Machine},
     *,
 };
 use continuo_core::v2::{
     contract::Changeset,
     takeover::{BlockerKind, LinkBehind, TakeoverPreview},
 };
-use std::{
-    cell::Cell,
-    panic::{catch_unwind, AssertUnwindSafe},
-};
+use std::cell::Cell;
 
 fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -236,6 +233,21 @@ thread_local! {
     static DIES: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Takes the machine over in this process until it dies at `step`, a kind and how many of them
+/// pass first.
+pub(super) fn die_while_taking_over(mut lab: Lab, step: &str) {
+    let kinds = [
+        "temp", "link", "tempdir", "chmod", "rename", "remove", "readback", "swap",
+    ];
+    let (kind, n) = step.split_once('#').unwrap();
+    let kind = kinds.into_iter().find(|k| *k == kind).unwrap();
+    lab.writer = Writer::new(&lab.env.paths).with_fault(stop);
+    let preview = lab.ready();
+    STOP.set((kind, Some(n.parse().unwrap())));
+    DIES.set(true);
+    lab.execute(&preview).unwrap();
+}
+
 /// The process dies, or the write fails, at one step.
 fn stop(phase: &str, step: &str) -> bool {
     let (wanted, Some(left)) = STOP.get() else {
@@ -245,8 +257,7 @@ fn stop(phase: &str, step: &str) -> bool {
         return false;
     }
     STOP.set((wanted, left.checked_sub(1)));
-    assert!(left > 0 || !DIES.get(), "the process dies here");
-    left == 0
+    left == 0 && (!DIES.get() || die())
 }
 
 /// A machine with every shape, about to be taken over by a writer that can be stopped.
@@ -274,18 +285,18 @@ impl Stopped {
     /// what was missing at that moment, `None` when the takeover never came that far.
     fn at(&self, kind: &'static str, n: usize, dies: bool) -> Option<Vec<PathBuf>> {
         let at = format!("{kind} #{n}, dies: {dies}");
-        STOP.set((kind, Some(n)));
-        DIES.set(dies);
-        let run = catch_unwind(AssertUnwindSafe(|| self.lab.execute(&self.preview)));
-        if STOP.replace(("", None)).1.is_some() {
-            run.unwrap().unwrap();
-            return None;
-        }
-        assert_eq!(run.is_err(), dies, "{at}");
         let mut missing = Vec::new();
-        if let Ok(result) = run {
-            let details = result.unwrap_err().details.unwrap();
+        if !dies {
+            STOP.set((kind, Some(n)));
+            let run = self.lab.execute(&self.preview);
+            if STOP.replace(("", None)).1.is_some() {
+                run.unwrap();
+                return None;
+            }
+            let details = run.unwrap_err().details.unwrap();
             assert_eq!(details["rolled_back"], true, "{at}");
+        } else if !self.lab.killed("takeover", &format!("{kind}#{n}")) {
+            return None;
         } else {
             let now = self.lab.machine();
             let gone =
@@ -744,7 +755,12 @@ fn a_link_inside_a_package_is_read_only_where_the_person_allowed_it() {
     lab.chosen.insert(extra.clone());
     let preview = lab.look();
     assert_eq!(preview.blockers.len(), 1);
-    assert_eq!(preview.blockers[0].kind, BlockerKind::HandEdit);
+    assert_eq!(
+        preview.blockers[0].kind,
+        BlockerKind::HandEdit,
+        "{:#?}",
+        preview.blockers
+    );
     assert_eq!(preview.blockers[0].path.as_ref(), Some(&extra));
     fs::remove_file(&extra).unwrap();
 
@@ -796,4 +812,107 @@ fn a_file_with_special_permission_bits_stops_the_preview() {
     let batch = lab.take_over();
     lab.revert(&batch, &[], |_| false).unwrap();
     assert_eq!(lab.machine(), before);
+}
+
+/// The words that say why a file with another name is not written, and what helps.
+fn names_the_other_name(text: &str, path: &str) {
+    for word in [path, "硬链接", "所以 Continuo 不改", "另存一份，再放回原处"] {
+        assert!(text.contains(word), "{word} in {text}");
+    }
+}
+
+/// The writer refuses such a file, so the preview does: nobody confirms first. A copy put in its
+/// place is all it takes.
+#[test]
+fn a_file_with_another_name_stops_the_preview() {
+    let (lab, _) = Lab::with_skills();
+    let env = &lab.env;
+    let other = env.home.join("another-name");
+    let binding = lab.ready().binding.unwrap();
+    let connections = env.home.join(".claude.json");
+    let stops = |path: &Path| {
+        fs::hard_link(path, &other).unwrap();
+        let before = lab.machine();
+        let preview = lab.look();
+        assert!(!preview.ready && preview.plan.is_empty(), "{path:?}");
+        let named: Vec<_> = preview.blockers.iter().map(|b| b.path.as_deref()).collect();
+        assert_eq!(named, [Some(path)], "{:#?}", preview.blockers);
+        let kind = preview.blockers[0].kind;
+        assert_eq!(kind, BlockerKind::HandEdit, "{:#?}", preview.blockers);
+        let at = path.to_str().unwrap();
+        names_the_other_name(&preview.blockers[0].detail, at);
+        let refused = lab.with(
+            |_| false,
+            |t, _| t.authorize_takeover(&app_confirm(&binding), &preview),
+        );
+        let e = refused.unwrap_err();
+        assert_eq!(e.code, "blocked");
+        names_the_other_name(&e.message, at);
+        assert_eq!(lab.machine(), before);
+
+        let copy = path.with_file_name("a-copy");
+        fs::copy(path, &copy).unwrap();
+        fs::rename(&copy, path).unwrap();
+        lab.ready();
+        fs::remove_file(&other).unwrap();
+    };
+    for path in [
+        env.claude_work.join("CLAUDE.md"),
+        env.codex_home.join("AGENTS.md"),
+        connections.clone(),
+        // One that is replaced by a link, one inside a copy, one that goes.
+        env.claude_work.join("skills/folio/SKILL.md"),
+        (env.hermes_home).join("profiles/mambo/skills/swatches/references/pairs.md"),
+        env.hermes_home.join("skills/paper/swatches/SKILL.md"),
+    ] {
+        stops(&path);
+    }
+    let before = lab.machine();
+    let batch = lab.take_over();
+    let text = fs::read(&connections).unwrap();
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
+    // The same when nothing changes in it.
+    fs::write(&connections, &text).unwrap();
+    stops(&connections);
+    assert_eq!(fs::read(&connections).unwrap(), text);
+}
+
+/// One that gets another name after the preview, before and after the check under the lock.
+#[test]
+fn another_name_that_comes_later_stops_the_takeover_and_is_named() {
+    let (lab, _) = Lab::with_skills();
+    let path = lab.env.codex_home.join("AGENTS.md");
+    let other = lab.env.home.join("another-name");
+    let before = lab.machine();
+    for (step, code) in [("after_pause", "blocked"), ("before_apply", "io_error")] {
+        let preview = lab.ready();
+        let late = |at: &str| {
+            if at == step {
+                fs::hard_link(&path, &other).unwrap();
+            }
+            false
+        };
+        let ran = lab.with(late, |t, lock| {
+            let caller = app_confirm(preview.binding.as_ref().unwrap());
+            let proof = t.authorize_takeover(&caller, &preview)?;
+            t.execute(lock, &preview.plan, &proof)
+        });
+        let e = ran.unwrap_err();
+        assert_eq!(e.code, code, "{e}");
+        let shown = match code {
+            "blocked" => path.to_str().unwrap(),
+            _ => "~/.codex/AGENTS.md",
+        };
+        names_the_other_name(&e.message, shown);
+        if code == "io_error" {
+            let details = e.details.unwrap();
+            assert_eq!(details["rolled_back"], true);
+            assert_eq!(details["path"], shown);
+            names_the_other_name(&format!("{shown}：{}", details["reason"]), shown);
+        }
+        fs::remove_file(&other).unwrap();
+        assert_eq!(lab.machine(), before, "{step}");
+    }
+    lab.take_over();
 }

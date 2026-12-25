@@ -209,7 +209,7 @@ pub(super) struct Plan {
     pub cleanup: Option<encrypt::Cleanup>,
     pub tighten: encrypt::Tighten,
 }
-fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+pub(crate) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let policy = ctx.caller.policy();
     if !matches!(ctx.op.method, "secret.set" | "device.confirm_recipient")
         && (!policy.network || !policy.admin)
@@ -527,7 +527,12 @@ impl Vault<'_> {
     }
 }
 
-fn commit(ctx: &Ctx, mut tx: Tx, prepared: Prepared, proof: Option<Confirmation>) -> Result<Value> {
+pub(crate) fn commit(
+    ctx: &Ctx,
+    mut tx: Tx,
+    prepared: Prepared,
+    proof: Option<Confirmation>,
+) -> Result<Value> {
     if proof.as_ref().map(Confirmation::binding) != Some(prepared.binding.digest()?.as_str()) {
         return Err(Code::ConfirmationStale.err("confirm the current plan locally"));
     }

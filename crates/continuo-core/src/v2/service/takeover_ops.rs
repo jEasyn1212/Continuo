@@ -20,13 +20,13 @@ use crate::{
     v2::{
         adapter::onlookers::Onlooker,
         contract::{caller::Origin, error::Code, Confirmation, Instance, Ownership, TxLock},
-        effective::{exec, Ledger},
+        effective::{exec, standing::Standing, Ledger},
         import::batch,
         layout::single::Selection,
         takeover::store::load_state,
         takeover::{
             self, Blocker, BlockerKind, CopyChoice, LandingReadiness, LegacyController,
-            ManualOnlyLegacy, Takeover, TakeoverLanding, Without,
+            ManualOnlyLegacy, Takeover, TakeoverLanding, Without, NOT_YET,
         },
         writer::Writer,
     },
@@ -142,8 +142,8 @@ impl takeover::Hooks for ServiceHooks<'_> {
             .ready
             .into_iter()
             .map(|mut r| {
-                let given_back = taken.given_back(&r.target.id, &r.instance).is_some();
-                r.keep(&ledger, given_back);
+                let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
+                r.keep(&ledger, standing == Standing::GivenBack);
                 TakeoverLanding {
                     unreadable: (r.unreadable.iter())
                         .map(|(id, skill)| format!("{}；agent 里现有的那份不动", skill.words(id)))
@@ -379,9 +379,7 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         if preview.blockers.iter().any(silent) {
             return Err(ctx.env.probes().no_answer());
         }
-        return Err(Code::Blocked
-            .err("the takeover preview is blocked; resolve every blocker and preview again")
-            .details(json!({"blockers": preview.blockers})));
+        return Err(preview.refused(NOT_YET));
     }
     let binding = preview
         .binding

@@ -41,6 +41,7 @@ const REASONS: Record<string, string> = {
   ...BY_HAND,
   unisolated: "现在没法单独留住旧版本",
   shared: "别的落点也在用同一份，要一起确认",
+  order: "文字的先后变了，会让其中某一行开始起作用",
   summary: "有一批离线改动等你先看",
 };
 export const reasonText = ({ reason, kind }: Reason) =>

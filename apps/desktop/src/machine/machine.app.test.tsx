@@ -70,7 +70,6 @@ let status: {
   unavailable: object[];
   held_back?: object;
   takeover?: object;
-  interrupted?: object;
   left?: object[];
 };
 let landings: object[];
@@ -130,7 +129,7 @@ beforeEach(() => {
       const answer =
         command === "api_confirm"
           ? confirmed(method, params)
-          : (answers[method]?.(params) ?? no("not_found"));
+          : ((await answers[method]?.(params)) ?? no("not_found"));
       return { api_version: "2", ...answer };
     },
   );
@@ -148,7 +147,7 @@ const plan = (files: object[], more: object = {}) => ({
   ...more,
 });
 
-async function open() {
+async function open(first = "接管") {
   render(
     <ConnectionProvider
       connection={{
@@ -188,7 +187,7 @@ async function open() {
       </LocalConfirmation>
     </ConnectionProvider>,
   );
-  await screen.findByRole("region", { name: "接管" });
+  await screen.findByRole("region", { name: first });
 }
 const region_ = (name: string) => screen.findByRole("region", { name });
 const click = async (name: string | RegExp, where?: HTMLElement) => {
@@ -202,7 +201,10 @@ const pick = (role: "radio" | "checkbox", name: RegExp) =>
 const text = () => document.body.textContent!;
 
 test("Trouble comes first, and frozen entries lead to the sync page", async () => {
-  landings = ["fine", "new", "edited", "frozen", "broken"]
+  sync = { held: ["frozen:note:rules"] };
+  answers["sync.held"] = () =>
+    ok({ held: [{ item: sync.held![0], reasons: [{ reason: "off" }] }] });
+  landings = ["fine", "new", "edited", "frozen", "undone", "broken"]
     .map((id) => landing(id))
     .concat(
       landing("linked"),
@@ -225,6 +227,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       { target: "new", agent: "new", regions: [], not_started: true },
       one("edited", "edited"),
       one("frozen", "clean"),
+      one("undone", "clean"),
       one("old-tool", "clean"),
       one("leaving", "remove"),
       one("newer", "something_new"),
@@ -251,7 +254,9 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
         },
       },
     ],
-    held_back: { items: ["frozen:note:rules", "skipping:skill:fold"] },
+    held_back: {
+      items: ["frozen:note:rules", "undone:note:rules", "skipping:skill:fold"],
+    },
     takeover: {
       alerts: [],
       paused_targets: ["old-tool"],
@@ -259,8 +264,13 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     },
   };
   await open();
-  const rows = document.querySelectorAll(".machine-list li");
-  expect([...rows].map((r) => r.querySelector(".tag")!.textContent)).toEqual([
+  const tags = () =>
+    [...document.querySelectorAll(".machine-list li")].map(
+      (r) => r.querySelector(".tag")!.textContent,
+    );
+  // Only the list of what waits says that somebody is asked.
+  await waitFor(() => expect(tags()).toContain("●等你决定"));
+  expect(tags()).toEqual([
     "⚠旧工具写回，已暂停",
     "⚠读不出来",
     "⚠停着，没有写",
@@ -268,11 +278,12 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "–已退回接管",
     "?状态看不懂",
     "✎本机改过",
-    "❄冻结中",
+    "●等你决定",
     "−会移除",
     "⚠有技能读不了",
     "○还没写入",
     "○还没写入",
+    "–停在你选的版本",
     "✔一致",
   ]);
   await click(/Linked/);
@@ -282,8 +293,8 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   await click(/Frozen/);
   expect((await region_("Frozen")).textContent).toContain("rules");
   expect(calls("local.plan")).toHaveLength(0);
-  await click("去同步页");
-  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
+  await click("去同步页决定");
+  expect(openPage).toHaveBeenCalledWith("sync", "waiting", "frozen:note:rules");
 });
 
 test("A landing whose agent has its own copy already is led to the takeover", async () => {
@@ -525,11 +536,184 @@ test("A landing that got another folder waits for a decision, not for a hand edi
   await screen.findByText("这个落点换了目录，等你决定");
   expect(text()).toContain("rules 常驻内容 换了位置，内容没变");
   expect(text()).toContain("接受其中任何一项，就是接受整个落点");
-  expect(text()).toContain("冻结中");
+  expect(text()).toContain("●等你决定");
   expect(screen.queryByRole("region", { name: /^处理/ })).toBeNull();
   expect(calls("local.plan")).toHaveLength(0);
-  await click("去同步页");
-  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
+  await click("去同步页决定");
+  expect(openPage).toHaveBeenCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:always:rules",
+  );
+});
+
+const CODE = {
+  items: [
+    { item: "claude-code:mcp:crane", version: "v1" },
+    { item: "claude-code:skill:fold", version: "v2" },
+    { item: "codex:mcp:crane", version: "v3" },
+  ],
+  together: [["claude-code:mcp:crane", "codex:mcp:crane"]],
+  connections: ["crane"],
+  skills: ["fold"],
+  targets: ["claude-code", "codex"],
+  files: { total: 1, paths: ["library/skills/fold/scripts/run.sh"] },
+};
+
+test("One change of code is one thing to decide, with a button right to it", async () => {
+  const held = [
+    "claude-code:mcp:crane",
+    "claude-code:skill:fold",
+    "claude-code:always:rules",
+  ];
+  sync = { held: [...held, "codex:mcp:crane"] };
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region("a.md", "blocked")],
+    },
+  ];
+  answers["sync.held"] = () =>
+    ok({
+      held: sync.held!.map((item) => ({ item, reasons: [], base: "a" })),
+      code_changes: [CODE],
+    });
+  await open();
+  await screen.findByText("2 处改动在等你决定");
+  expect(text()).toContain(
+    "知识库里的一处代码变了，这里有 2 项用到它：crane、fold",
+  );
+  await click("去处理这一处代码变化");
+  expect(openPage).toHaveBeenLastCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:mcp:crane",
+  );
+  await click("去同步页决定");
+  expect(openPage).toHaveBeenLastCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:always:rules",
+  );
+});
+
+test.each([
+  ["revoke", "这处代码你选了不要，还在用旧的"],
+  ["undo", "这处代码你撤回了，还在用旧的"],
+] as const)(
+  "Code that was turned down (%s) stays in sight at its landings, and waits for nobody",
+  async (by, said) => {
+    const { files: _, ...here } = CODE;
+    sync = { held: [], declined: [{ ...here, by, at: 1, record: null }] };
+    status.targets = ["claude-code", "codex"].map((target) => ({
+      target,
+      agent: target,
+      regions: [region("a.md", "clean")],
+    }));
+    await open();
+    await screen.findByText(`${said}：crane、fold。`);
+    expect(text()).toContain("–用旧代码");
+    expect(text()).not.toMatch(/等你决定|本机文件和知识库一样/);
+    await click("重新决定");
+    expect(openPage).toHaveBeenLastCalledWith(
+      "sync",
+      "waiting",
+      "claude-code:mcp:crane",
+    );
+  },
+);
+
+test("A landing that runs the same copy as one that stands still says which, and asks nobody", async () => {
+  const items = ["claude-code:mcp:crane", "codex:mcp:crane"];
+  sync = { held: items };
+  status.targets = [
+    { target: "claude-code", agent: "claude-code", regions: [] },
+  ];
+  const unreachable = {
+    ...{ target: "codex", agent: "codex", path: "~/.codex" },
+    reason: "没有权限读这个目录",
+  };
+  answers["sync.held"] = () =>
+    ok({
+      held: [
+        { item: items[0], reasons: [{ reason: "effect" }] },
+        { item: items[1], reasons: [], unreachable },
+      ],
+      code_changes: [
+        {
+          items: items.map((item) => ({ item })),
+          ...{ together: [items], connections: ["crane"], skills: [] },
+          ...{ targets: [], files: { total: 1, paths: ["run.sh"] } },
+        },
+      ],
+    });
+  await open();
+  await screen.findByText(/这里的 crane 先用旧的，现在不用你决定/);
+  expect(text()).toContain("有一处代码要和别的落点一起换，那边现在停着");
+  expect(text()).toContain("~/.codex 没有权限读这个目录");
+  expect(text()).not.toMatch(/等你决定|去同步页决定|去再同步一次/);
+});
+
+test("What waits for the version of its agent alone is not said to wait for a person", async () => {
+  sync = { held: ["claude-code:mcp:crane"] };
+  status.targets = [
+    { target: "claude-code", agent: "claude-code", regions: [] },
+  ];
+  answers["sync.held"] = () =>
+    ok({
+      held: [{ item: sync.held![0], reasons: [{ reason: "version_unknown" }] }],
+      code_changes: [],
+    });
+  await open();
+  // The same words as on the sync page, and the way to ask again.
+  await screen.findByText(
+    "先停着，现在不用你决定。版本对了再同步一次，就会自动写入。",
+  );
+  expect(text()).toContain("上次同步时没有对上 agent 的版本");
+  expect(text()).toContain("❄冻结中");
+  expect(text()).not.toMatch(/等你决定|去同步页决定/);
+  await click("去再同步一次");
+  expect(openPage).toHaveBeenLastCalledWith("sync", "overview");
+});
+
+test("Why something waits is not guessed while it is read", async () => {
+  sync = { held: ["claude-code:mcp:crane"] };
+  status.targets = [
+    { target: "claude-code", agent: "claude-code", regions: [] },
+  ];
+  let read = (_: unknown) => {};
+  answers["sync.held"] = () => new Promise((done) => (read = done)) as never;
+  await open();
+  await screen.findByText(/^有改动还没有写进来/);
+  expect(text()).not.toMatch(/等你决定|去同步页|不用你决定/);
+  await act(async () =>
+    read(ok({ held: [{ item: sync.held![0], reasons: [{ reason: "off" }] }] })),
+  );
+  await screen.findByText("1 处改动在等你决定");
+});
+
+test("A preview refused for a change of code leads to that change", async () => {
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region("a.md", "pending")],
+    },
+  ];
+  answers["local.plan"] = () =>
+    no("blocked", {
+      items: ["claude-code:mcp:crane", "claude-code:skill:fold"],
+      code_changes: [CODE],
+    });
+  await open();
+  await click("去处理这一处代码变化");
+  expect(openPage).toHaveBeenLastCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:mcp:crane",
+  );
+  expect(screen.queryByRole("button", { name: "去同步页决定" })).toBeNull();
 });
 
 test("A landing never written is written with one confirmation, whatever waits for it", async () => {
@@ -1846,7 +2030,13 @@ test("An unfinished revert says what happened and opens the way to finish it", a
 });
 
 test("A write that stopped halfway comes first and is settled around what others changed", async () => {
-  status.interrupted = { method: "local.apply", changed: 1 };
+  // The landings are not listed meanwhile, only what stopped.
+  const listed = answers["local.status"];
+  answers["local.status"] = () =>
+    no("journal_pending", {
+      paths: ["~/.claude/CLAUDE.md"],
+      interrupted: { method: "local.apply", changed: 1 },
+    });
   const file = (name: string, state: string) => ({
     path: `${HOME}/.claude/${name}`,
     state,
@@ -1866,7 +2056,7 @@ test("A write that stopped halfway comes first and is settled around what others
   answers["local.recover_preview"] = () => ok(left);
   answers["local.recover"] = () => needs("local.recover", "presence");
   confirmed = () => {
-    status.interrupted = undefined;
+    answers["local.status"] = listed;
     return ok({
       method: "local.apply",
       finished: false,
@@ -1874,7 +2064,7 @@ test("A write that stopped halfway comes first and is settled around what others
       kept: [left.files[1].path],
     });
   };
-  await open();
+  await open("中断的写入");
   const notice = await region_("中断的写入");
   const lists = within(notice).getAllByRole("list");
   expect(lists.map((l) => l.textContent)).toEqual([
@@ -1884,6 +2074,8 @@ test("A write that stopped halfway comes first and is settled around what others
   ]);
   // Everything else would only answer that this comes first.
   expect(text()).toContain("先在最上面把它处理好，再处理这里");
+  expect(text()).toContain("没有读取");
+  expect(screen.queryByRole("region", { name: "接管" })).toBeNull();
   for (const method of ["local.plan", "local.receipts"])
     expect(calls(method)).toHaveLength(0);
   await click("恢复其他的，留着改过的", notice);
@@ -1892,6 +2084,39 @@ test("A write that stopped halfway comes first and is settled around what others
   expect(calls("local.recover")[0].params).toEqual({ plan: "p1" });
   expect(text()).toContain("重新做一次原来那一步就好");
   await waitFor(() => expect(text()).not.toContain("先在最上面把它处理好"));
+});
+
+test("A sync cut short is settled here though the layouts cannot be read, and says what is next", async () => {
+  const listed = answers["local.status"];
+  const file = { path: `${HOME}/.claude/CLAUDE.md`, state: "written" };
+  answers["local.status"] = () =>
+    no("journal_pending", {
+      paths: ["~/.claude/CLAUDE.md"],
+      interrupted: { method: "sync.run", changed: 0 },
+    });
+  // The library folder is still at the commit before.
+  answers["layout.list"] = () => no("blocked", { commit: "c1" });
+  answers["local.recover_preview"] = () =>
+    ok({
+      ...{ method: "sync.run", complete: false, files: [file] },
+      ...{ moved: [], plan: "p1", effects: [] },
+    });
+  answers["local.recover"] = () => needs("local.recover", "presence");
+  confirmed = () => {
+    answers["local.status"] = listed;
+    return ok({
+      ...{ method: "sync.run", finished: false },
+      ...{ restored: [file.path], kept: [] },
+    });
+  };
+  await open("中断的写入");
+  const notice = await region_("中断的写入");
+  await click("恢复成写入以前", notice);
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText("中断的写入收好了，恢复了 1 处");
+  await screen.findByText("上一次同步或导入还没有做完，没有做任何改动");
+  expect(text()).toContain("点「立即同步」，会接着做完");
+  expect(text()).not.toContain("这里才会列出各个落点");
 });
 
 test("An old tool writing again is said once per file", async () => {
@@ -2104,4 +2329,59 @@ test("What a file needs by hand first is said with the landing", async () => {
   );
   await screen.findByText(/先照上面写的手工改这个文件/);
   expect(text()).not.toContain("请到那个落点决定");
+});
+
+test("A landing that stands still says where and what helps, and asks for no decision", async () => {
+  sync = {
+    held: ["claude-code:skill:fold"],
+    last_error: {
+      at: 1,
+      code: "blocked",
+      message: "raw",
+      landings: [
+        {
+          target: "claude-code",
+          agent: "claude-code",
+          path: "~/.claude/skills",
+          reason: "这个目录现在不能写；改成可以写就能继续",
+        },
+      ],
+    },
+  };
+  await open();
+  await screen.findByText(
+    /^上次同步没有更新这里。~\/\.claude\/skills：这个目录/,
+  );
+  expect(text()).toContain("停着，没有写");
+  expect(text()).not.toMatch(/等你决定|去同步页/);
+  expect(calls("local.plan")).toHaveLength(0);
+});
+
+test("A landing that shares the place of another one stands still with it", async () => {
+  const place = {
+    target: "elsewhere",
+    agent: "codex",
+    path: "~/.agents/skills",
+    reason: "没有权限读这个目录；改好权限就能继续",
+  };
+  const item = "claude-code:skill:fold";
+  sync = {
+    held: [item, "claude-code:note:rules"],
+    last_error: { at: 1, code: "blocked", message: "raw", landings: [place] },
+  };
+  const entry = { base: "a", candidate: "b", reasons: [] };
+  answers["sync.held"] = () =>
+    ok({
+      held: [
+        { ...entry, item, unreachable: place },
+        { ...entry, item: "claude-code:note:rules" },
+      ],
+    });
+  await open();
+  await screen.findByText(
+    /^上次同步没有更新这里。~\/\.agents\/skills：没有权限/,
+  );
+  // Only the other one is somebody's to decide.
+  await screen.findByText("1 处改动在等你决定");
+  expect(text()).toContain("停着，没有写");
 });

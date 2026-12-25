@@ -2,7 +2,9 @@
 //! as links and as copies, a note on demand and an MCP connection, for all three agents. The
 //! preview lists it, one confirmation removes it, a rollback puts it back as it was, and
 //! nothing but a real removal ever deletes anything.
+mod alone;
 mod left;
+mod switched;
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1190,12 +1192,10 @@ fn after_a_switch_a_new_landing_is_written_and_a_leaving_one_is_decided() {
     let gone: BTreeSet<String> = before.difference(&regions(&lab)).cloned().collect();
     assert_eq!(gone, listed);
 
-    // Text that arrives while this layout is followed waits; back in the first layout a sync
-    // may apply it, and the switch itself does not.
+    // Text that arrived without a sync yet is applied by the next one; the switch itself does
+    // not do it.
     lab.reviewed_files(&[("notes/desk.md", b"# Desk\n\nTwo lamps.\n", false)]);
-    round(&lab);
     let desk = |lab: &Lab| fs::read_to_string(lab.home.join(".claude/skills/desk/SKILL.md"));
-    assert!(!desk(&lab).unwrap().contains("Two lamps."));
     switch(&lab, "default");
     assert!(!desk(&lab).unwrap().contains("Two lamps."));
     round(&lab);
@@ -1498,7 +1498,20 @@ fn edited_in_the_library(way: &str) {
         let mut items = held(&lab);
         items.sort_by_key(|i| i.ends_with("-two"));
         for item in items {
-            accept(&lab, &item);
+            // The connections that load the skill's script from the library go together.
+            let list = lab.ok("sync.held", json!({}));
+            let all = list["code_changes"][0]["together"][0].as_array().cloned();
+            match all.filter(|all| all.contains(&json!(item))) {
+                Some(all) => {
+                    let all: Vec<_> = all.iter().map(|i| json!({ "item": i })).collect();
+                    let whole = json!({"items": all, "decision": "accept"});
+                    does(&lab, "sync.decide", whole);
+                }
+                None if held(&lab).contains(&item) => {
+                    accept(&lab, &item);
+                }
+                None => {}
+            }
         }
         assert_eq!(broken(&lab), Vec::<PathBuf>::new(), "{way} {id}");
         assert_eq!(connections(&lab), [way == "rename_id"; 3], "{way} {id}");

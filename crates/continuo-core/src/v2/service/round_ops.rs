@@ -175,7 +175,7 @@ fn alone(ctx: &Ctx, round: &Arc<RoundLock>) -> Result<Value> {
     let plan = sync_plan(ctx)?;
     trusted_staging(ctx.env, &plan.state).check_sync(&plan.head, None, None)?;
     cancel::uncancellable(|| {
-        let mut value = applied(ctx, &lock, &plan.head, None)?;
+        let mut value = applied(ctx, &lock, &plan.head, None, ctx.caller.can_confirm())?;
         value["head"] = json!(plan.head);
         value["remote"] = Value::Null;
         value["pushed"] = json!(false);
@@ -296,7 +296,9 @@ fn received(
         head = s.integrate_fetched(lock, &i, &drafts, &check)?;
     }
     settled(ctx, lock, at)?;
-    let value = applied(ctx, lock, &head, Some(at))
+    // Only the App and a terminal have a person who asked for it.
+    let asked = ctx.caller.can_confirm();
+    let value = applied(ctx, lock, &head, Some(at), asked)
         .map_err(|e| with(e, &json!({"received": head != before})))?;
     let vault = Vault::open(ctx.env)?;
     let out = s.outgoing(lock, &url, &head, &|r| vault.check(lock, r))?;

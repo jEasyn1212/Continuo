@@ -849,3 +849,61 @@ fn giving_everything_back_leaves_what_is_behind_a_new_link() {
     assert_eq!(left(), json!([]));
     assert_eq!(tree(&a.at("own-skills")), own);
 }
+
+/// Everything was given back and both roots were applied again since: that is how this machine
+/// approved them, so a skills directory that changes then pauses its landing all the same, and
+/// nothing is written before anybody is asked.
+fn applied_again(shared: bool, change: impl FnOnce(&Device)) {
+    let a = Device::with_shared_skills();
+    fs::remove_file(a.at(".claude/skills/press")).unwrap();
+    if !shared {
+        fs::remove_file(a.at(LINK)).unwrap();
+        guide(&a.at(LINK).join("guide"));
+    }
+    let (batch, [first, second]) = a.taken();
+    a.give_back(&batch);
+    for dir in [DIR, LINK] {
+        let guide = a.at(dir).join("guide");
+        if guide.exists() {
+            fs::remove_dir_all(guide).unwrap();
+        }
+    }
+    a.applied(&first);
+    a.applied(&second);
+    let readers = || [DIR, LINK].map(|dir| a.readers(&format!("{dir}/guide")));
+    let mut read = readers();
+
+    change(&a);
+    let there = tree(&a.at(".claude-personal"));
+    if shared {
+        // The second one does not get there any more.
+        assert_eq!(read, [vec![first.clone(), second.clone()], vec![]]);
+        read[0].pop();
+    }
+    for text in ["grain", "crease"] {
+        let content = GUIDE.replace("grain", text);
+        a.write("skill", "guide", json!({ "content": content }));
+        let alone = Caller::background(Policy::FULL);
+        let round = a.svc.call(&alone, "sync.run", json!({})).unwrap();
+        assert!(round["apply"]["error"].is_null(), "{round:#}");
+        assert_eq!(tree(&a.at(".claude-personal")), there);
+        assert_eq!(readers(), read);
+        assert_eq!(a.paused(), [json!(second)]);
+    }
+}
+
+#[test]
+fn applied_again_it_does_not_follow_a_link_that_became_a_directory() {
+    applied_again(true, |a| {
+        fs::remove_file(a.at(LINK)).unwrap();
+        fs::create_dir(a.at(LINK)).unwrap();
+    });
+}
+
+#[test]
+fn applied_again_it_does_not_follow_a_directory_that_became_a_link() {
+    applied_again(false, |a| {
+        fs::rename(a.at(LINK), a.at("own-skills")).unwrap();
+        symlink(a.at(DIR), a.at(LINK)).unwrap();
+    });
+}

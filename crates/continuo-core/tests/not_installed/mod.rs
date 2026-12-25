@@ -10,7 +10,7 @@ const SOUL: &str = "Soul.\n";
 
 impl House {
     /// Nothing of `agent` is on this computer: not the program, not a configuration.
-    fn uninstall(&self, agent: &str) {
+    pub(super) fn uninstall(&self, agent: &str) {
         let paths: &[&str] = match agent {
             "claude-code" => &["paper/cc", ".local/lib/node_modules/@anthropic-ai"],
             "codex" => &["paper/cx", ".codex", ".local/lib/node_modules/@openai"],

@@ -12,7 +12,6 @@ use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeSet,
-    ffi::CStr,
     fs,
     io::{Read, Write},
     os::unix::{
@@ -22,9 +21,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    ptr::null_mut,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     thread,
     time::Duration,
@@ -75,22 +75,24 @@ fn git_ok(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A pseudo-terminal pair: (controller, terminal). The CLI sees the terminal on stdin.
+/// `openpty`, because `ptsname` answers in one buffer for the whole process: two tests that open
+/// a terminal at once could both get the same one, and only one child can have it.
 fn pty() -> (fs::File, fs::File) {
-    // `ptsname` answers in one buffer for all threads: without this two tests can end up with
-    // the same terminal, and the second session cannot take it.
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut controller, mut terminal) = (-1, -1);
+    // SAFETY: both descriptors are written before they are read, and owned from here on.
     unsafe {
-        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-        assert!(master >= 0, "posix_openpt");
-        assert_eq!(libc::grantpt(master), 0);
-        assert_eq!(libc::unlockpt(master), 0);
-        let name = libc::ptsname(master);
-        assert!(!name.is_null(), "ptsname");
-        let path = CStr::from_ptr(name).to_owned();
-        let slave = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
-        assert!(slave >= 0, "open terminal");
-        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+        let opened = libc::openpty(
+            &mut controller,
+            &mut terminal,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
+        (
+            fs::File::from_raw_fd(controller),
+            fs::File::from_raw_fd(terminal),
+        )
     }
 }
 

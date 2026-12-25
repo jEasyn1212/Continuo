@@ -126,8 +126,28 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
         checked(ctx.env, &root)?;
         roots.push(root);
     }
-    let instances = detected(ctx.env, roots)?;
     let host = ctx.env.adapters();
+    let (mut instances, mut unreachable) = (Vec::new(), Vec::new());
+    for id in adapter::builtin_ids() {
+        let named = !roots.is_empty();
+        let at = if named {
+            roots.clone()
+        } else {
+            host.roots(id)?
+        };
+        let (found, closed) = found_at(ctx.env, id, at)?;
+        instances.extend(found);
+        // One that was named is the same for every agent.
+        for (at, why) in closed {
+            let row = match named {
+                true => json!({"path": host.shown(&at), "reason": why}),
+                false => json!({"agent": id, "path": host.shown(&at), "reason": why}),
+            };
+            if !unreachable.contains(&row) {
+                unreachable.push(row);
+            }
+        }
+    }
     let says = |i: &Instance| match host.asking(i) {
         true => Some("asking"),
         false => host.silent(i).then_some("no_answer"),
@@ -151,6 +171,9 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
         .map(|i| if landed(i) { Ok(None) } else { host.doubt(i) })
         .collect::<Result<_>>()?;
     let mut out = serde_json::to_value(Scan { instances })?;
+    if !unreachable.is_empty() {
+        out["unreachable"] = json!(unreachable);
+    }
     // Not the same as a version nobody can tell: looking again is all it takes.
     for (n, why) in silent.iter().enumerate() {
         if let Some(why) = why {
@@ -171,28 +194,46 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Every instance the built-in adapters detect at `roots`, or at their default roots when
-/// `roots` is empty.
-pub(super) fn detected(env: &ServiceEnv, roots: Vec<PathBuf>) -> Result<Vec<Instance>> {
-    let mut instances = Vec::new();
-    for id in adapter::builtin_ids() {
-        instances.extend(detected_by(env, id, roots.clone())?);
-    }
-    Ok(instances)
-}
-
-/// What one built-in adapter detects at `roots`, or at its default roots when `roots` is empty.
-pub(super) fn detected_by(
+/// What one built-in adapter finds at `roots`, and the places nobody can look at now, with why:
+/// those stop nothing else.
+#[allow(clippy::type_complexity)]
+pub(super) fn found_at(
     env: &ServiceEnv,
     id: &str,
     roots: Vec<PathBuf>,
-) -> Result<Vec<Instance>> {
-    let roots = if roots.is_empty() {
-        env.adapters().roots(id)?
-    } else {
-        roots
-    };
-    let host = host(env, roots);
+) -> Result<(Vec<Instance>, Vec<(PathBuf, String)>)> {
+    let adapters = env.adapters();
+    let (mut found, mut closed) = (Vec::new(), Vec::new());
+    for root in roots {
+        if let Some(o) = adapters.root_obstacle(&root) {
+            closed.push((o.at, o.why));
+            continue;
+        }
+        match detected_by(env, id, root.clone()) {
+            Ok(all) => {
+                for instance in all {
+                    if !found.contains(&instance) {
+                        found.push(instance);
+                    }
+                }
+            }
+            Err(e) if Code::Io.is(&e) || Code::OutOfScope.is(&e) => {
+                let adapter = adapter::builtin(id)?;
+                let scopes = adapter.detect_scope(&host(env, vec![root.clone()]))?;
+                closed.push(match adapters.in_the_way(&scopes).into_values().next() {
+                    Some(o) => (o.at, o.why),
+                    None => (root, format!("这里有读不了的内容（{}）", e.message)),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((found, closed))
+}
+
+/// What one built-in adapter detects at `root`.
+fn detected_by(env: &ServiceEnv, id: &str, root: PathBuf) -> Result<Vec<Instance>> {
+    let host = host(env, vec![root]);
     let adapter = adapter::builtin(id)?;
     let scopes = adapter.detect_scope(&host)?;
     let detect = view(env, &scopes, &[])?;
@@ -633,8 +674,7 @@ pub(super) fn commit_commit(
         }
         None => plan.head.clone(),
     };
-    staging
-        .checkout(&tx.lock, &plan.state.repo, &commit)
+    super::effective_ops::follow(ctx.env, &tx.lock, &commit)
         .map_err(|e| at_stage(e, "checkout", &commit))?;
     if let Some(layout) = &layout {
         if staging

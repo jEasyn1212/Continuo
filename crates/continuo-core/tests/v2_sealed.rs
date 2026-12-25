@@ -861,7 +861,20 @@ fn rollback_and_takeover_give_back_the_original_files() {
     let batch = json!({"batch":done["batch_id"]});
     let preview = a.ok("local.takeover_revert_preview", batch.clone());
     assert_eq!(preview["ready"], true, "{preview}");
+    shown();
     a.ok("local.takeover_revert", batch);
+    let asked = shown();
+    let line = asked.lines().find(|l| l.contains("接管前的明文"));
+    let line = line.unwrap_or_else(|| panic!("{asked}"));
+    for file in NATIVES {
+        let plain = format!("~/{file}（0644）");
+        assert!(line.contains(&plain), "{line}");
+    }
+    (0..3).for_each(original);
+    // They are the person's again: no round writes the encrypted text back.
+    a.timed();
+    a.edit(&[("notes/open.md", Some("Open paper rules.\n"))]);
+    a.timed();
     (0..3).for_each(original);
 }
 
@@ -1337,7 +1350,10 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
     let seen = a.ok("library.preview", encrypt("skill", "paper"));
     let readers = json!(["claude-code", "codex", "hermes"]);
     assert_eq!(seen["readers"], readers, "{seen}");
-    assert_eq!(seen["notice"], "历史里的明文仍然看得到");
+    let notice = seen["notice"].as_str().unwrap();
+    for place in ["历史里的明文仍然看得到", "备份", "库工作目录"] {
+        assert!(notice.contains(place), "{notice}");
+    }
     assert_eq!(seen["tightens"], json!([]), "a link is not followed");
     assert_eq!(
         (&seen["plan"], &seen["next_version"]),
@@ -1364,7 +1380,15 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
     let landings = seen["targets"].as_array().unwrap();
     assert!(landings.iter().all(|t| t["items"] == json!([])), "{seen}");
     assert_eq!((a.head(), a.held("")), before, "a preview changes nothing");
-    a.ok("library.encrypt", json!({"kind":"skill","id":"paper"}));
+    let done = a.ok("library.encrypt", json!({"kind":"skill","id":"paper"}));
+    // The link leads to the approved copy, so the library has nothing plain any more.
+    assert_eq!(done["apply"]["held"][0]["item"], LINKED, "{done}");
+    still_linked(&a);
+    assert_eq!(
+        done["notice"],
+        continuo_core::v2::secrets::encrypt::HISTORY_WARNING
+    );
+    assert!(!a.root().join("skills/paper/SKILL.md").exists());
     a.blocked("library.preview", encrypt("skill", "paper"));
     for d in [&a, &b] {
         d.timed();
@@ -1388,7 +1412,11 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
 /// What `library.encrypt` does at once to the files that already hold the entry.
 mod encrypting_an_entry_closes_the_files_that_hold_it {
     use super::*;
-    use continuo_core::v2::{secrets::publish::Vault, writer::Writer};
+    use continuo_core::v2::{
+        effective,
+        secrets::{encrypt, publish::Vault},
+        writer::Writer,
+    };
 
     const NOTE: &str = "codex";
     fn encrypt() -> Value {
@@ -1419,6 +1447,139 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     }
     fn receipts(a: &Device) -> Value {
         a.ok("local.receipts", json!({}))["receipts"].clone()
+    }
+    fn ledger(a: &Device) -> String {
+        fs::read_to_string(effective::Ledger::path(a.svc.env().paths())).unwrap()
+    }
+
+    /// A version that waits is on record as it is. Once the entry is encrypted it is not.
+    #[test]
+    fn and_what_waits_is_no_longer_on_record_as_plain_text() {
+        let a = open();
+        let word = "waiting-lantern";
+        let text = format!(
+            "{}Look at @~/desk/{word}.md first.\n",
+            rules("codex", PLAIN)
+        );
+        a.edit(&[("notes/codex.md", Some(&text))]);
+        a.timed();
+        assert_eq!(a.held("").len(), 3);
+        assert!(ledger(&a).contains(word));
+        let done = a.ok("library.encrypt", encrypt());
+        assert_eq!(done["notice"], encrypt::HISTORY_WARNING);
+        assert!(!a.root().join("notes/codex.md").exists());
+        assert!(!ledger(&a).contains(word));
+        let now = ledger(&a);
+        a.timed();
+        assert_eq!(a.held("").len(), 3);
+        assert_eq!(ledger(&a), now, "the round after it has nothing to do");
+    }
+
+    /// The person has read what automatic writing means.
+    fn explained() -> Device {
+        let a = open();
+        a.ok("sync.acknowledge", json!({"kind": "disclosure"}));
+        a
+    }
+    const NEWS: &str = "Paper is counted twice now.\n";
+    /// One more change, which every sync takes to those it may write to.
+    fn with_news(a: &Device) {
+        a.edit(&[("notes/hermes.md", Some(NEWS))]);
+        a.timed();
+    }
+    /// Which of the three files say it.
+    fn news(a: &Device) -> [bool; 3] {
+        all(a).map(|text| text.contains(NEWS))
+    }
+    /// What the round right after it did. The plain text is gone in any case.
+    fn encrypted(a: &Device) -> Value {
+        let done = a.ok("library.encrypt", encrypt());
+        assert!(done["apply"]["error"].is_null(), "{done}");
+        assert_eq!(done["notice"], encrypt::HISTORY_WARNING);
+        assert!(!a.root().join("notes/codex.md").exists());
+        assert!(a.root().join("notes/codex.md.age").exists());
+        done["apply"].clone()
+    }
+    fn codex(a: &Device, version: &str) {
+        let package = json!({"name": "@openai/codex", "version": version}).to_string();
+        let path = ".local/lib/node_modules/@openai/codex/package.json";
+        a.write(path, &package, 0o644);
+    }
+
+    /// Codex could not be written to when the change came, and now it can. Whether that is done
+    /// right after the encryption is up to what the person has read.
+    #[test]
+    fn and_nothing_else_is_written_before_automatic_writing_was_explained() {
+        for a in [open(), explained()] {
+            codex(&a, "0.99.0");
+            with_news(&a);
+            assert_eq!(news(&a), [true, false, true]);
+            codex(&a, "0.177.4");
+            let texts = all(&a);
+            let apply = encrypted(&a);
+            if apply["disclosure"].is_null() {
+                assert_eq!(news(&a), [true; 3], "{apply}");
+                continue;
+            }
+            assert_eq!(apply["applied"], json!([]), "{apply}");
+            assert_eq!(all(&a), texts);
+            a.ok("sync.acknowledge", json!({"kind": "disclosure"}));
+            a.timed();
+            assert_eq!(news(&a), [true; 3]);
+        }
+    }
+
+    #[test]
+    fn and_what_asks_goes_on_waiting_for_an_answer() {
+        let a = explained();
+        let asks = format!("{}See @~/desk/asks.md.\n", rules("claude-code", PLAIN));
+        a.edit(&[("notes/claude-code.md", Some(&asks))]);
+        with_news(&a);
+        let (texts, held) = (all(&a), a.held(""));
+        assert_eq!((news(&a), held.len()), ([true; 3], 3));
+        let apply = encrypted(&a);
+        assert_eq!(apply["held"].as_array().unwrap().len(), 3, "{apply}");
+        assert_eq!((all(&a), a.held("")), (texts, held));
+    }
+
+    #[test]
+    fn and_a_landing_nobody_applied_stays_empty() {
+        let a = explained();
+        a.write(".claude-desk/settings.json", "{}\n", 0o644);
+        let layout = fs::read_to_string(a.root().join("layouts/default.toml")).unwrap();
+        let more =
+            "\n[[targets]]\nid = \"desk\"\nagent = \"claude-code\"\nhome = \"~/.claude-desk\"\n";
+        a.edit(&[("layouts/default.toml", Some(&(layout + more)))]);
+        with_news(&a);
+        assert_eq!(news(&a), [true; 3]);
+        let apply = encrypted(&a);
+        assert_eq!(apply["not_started"], json!(["desk"]), "{apply}");
+        assert!(!a.home.join(".claude-desk/CLAUDE.md").exists());
+    }
+
+    #[test]
+    fn and_landings_that_were_given_back_are_left_alone() {
+        let a = explained();
+        let preview = a.ok("local.takeover_preview", json!({}));
+        assert_eq!(preview["ready"], true, "{}", preview["blockers"]);
+        let done = a.ok("local.takeover", json!({"plan": preview["plan"]}));
+        let batch = json!({"batch": done["batch_id"]});
+        a.ok("local.takeover_revert", batch);
+        let texts = all(&a);
+        with_news(&a);
+        let apply = encrypted(&a);
+        assert_eq!(apply["given_back"], json!(AGENTS), "{apply}");
+        assert_eq!(all(&a), texts);
+    }
+
+    #[test]
+    fn and_an_agent_of_a_version_nobody_knows_is_left_alone() {
+        let a = explained();
+        codex(&a, "0.99.0");
+        with_news(&a);
+        let apply = encrypted(&a);
+        assert_eq!(apply["stopped"][0]["target"], "codex", "{apply}");
+        assert_eq!(news(&a), [true, false, true]);
     }
 
     #[test]
@@ -1453,6 +1614,11 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
         assert_eq!(done["tightened"], json!(paths(&a)), "{done}");
         assert_eq!(done["not_tightened"], json!([]), "{done}");
         assert_eq!((modes(&a), all(&a)), ([0o600; 3], texts));
+        // The library of this machine has moved on by now.
+        assert!(done["apply"]["error"].is_null(), "{done}");
+        assert_eq!(done["notice"], encrypt::HISTORY_WARNING);
+        assert!(!a.root().join("notes/codex.md").exists());
+        assert!(a.root().join("notes/codex.md.age").exists());
 
         // Nothing of it is a hand edit, and nothing writes the files again.
         a.timed();
@@ -1537,6 +1703,47 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
         a.timed();
         a.apply(AGENTS[2]);
         assert_eq!(a.mode(NATIVES[2]), 0o600);
+    }
+
+    #[test]
+    fn except_one_with_another_name_elsewhere() {
+        let a = open();
+        let other = a.home.join("another-name.md");
+        fs::hard_link(a.home.join(NATIVES[1]), &other).unwrap();
+        let why = "这个文件在别处还有一个硬链接";
+        let mut look = encrypt();
+        look["action"] = json!("encrypt");
+        let seen = a.ok("library.preview", look);
+        let says = |row: &Value| row["why"].as_str().is_some_and(|w| w.contains(why));
+        let rows = seen["tightens"].as_array().unwrap().iter();
+        assert_eq!(rows.map(says).collect::<Vec<_>>(), [false, true, false]);
+
+        shown();
+        let done = a.ok("library.encrypt", encrypt());
+        let asked = shown();
+        let line = format!(
+            "~/{} 的权限是 0644，收不紧，别的账户还能读：{why}",
+            NATIVES[1]
+        );
+        assert!(asked.contains(&line), "{asked}");
+        let open = done["not_tightened"].as_array().unwrap();
+        assert_eq!(open.len(), 1, "{done}");
+        assert_eq!(open[0]["path"], paths(&a)[1]);
+        assert_eq!(open[0]["reason"], "hard_link");
+        assert!(says(&open[0]), "{done}");
+        assert_eq!(modes(&a), [0o600, 0o644, 0o600]);
+        // It is named as long as it is open, and closed once it is the only name.
+        let status = a.ok("local.status", json!({}));
+        assert!(status["readable_by_others"]
+            .to_string()
+            .contains(NATIVES[1]));
+        let e = a.call("local.apply", json!({"target": AGENTS[1]}));
+        let e = e.unwrap_err();
+        assert_eq!(e.code, "blocked");
+        assert!(says(&json!({"why": e.details.unwrap()["reason"]})));
+        fs::remove_file(other).unwrap();
+        a.apply(AGENTS[1]);
+        assert_eq!(modes(&a), [0o600; 3]);
     }
 
     #[test]
@@ -1847,7 +2054,7 @@ fn sweep(d: &Device, wanted: impl Fn(&str) -> bool) -> Reached {
     reached
 }
 
-/// Giving up a hand edit shows what the text written back does, and nothing of the rest of the
+/// Giving up a hand edit shows what comes back with the text, and nothing of the rest of the
 /// landing. What an encrypted entry refers to or sets is not quoted, to anyone.
 #[test]
 fn restoring_encrypted_text_shows_its_own_effects_and_quotes_nothing() {
@@ -1856,12 +2063,12 @@ fn restoring_encrypted_text_shows_its_own_effects_and_quotes_nothing() {
     a.timed();
     let doc = format!("{}/SKILL.md", SKILLS[0]);
     let run = format!("{}/scripts/run.sh", SKILLS[0]);
+    let reference = format!("@{REFERENCE}.md");
+    // Also in the person's own lines, which come first. With it there nothing would come back.
+    let own = a.text(NATIVES[0]).replacen(&reference, "the shelf", 1);
+    fs::write(a.home.join(NATIVES[0]), own).unwrap();
     for (file, from, kinds) in [
-        (
-            NATIVES[0],
-            "Paper rules of codex",
-            vec!["external_reference"],
-        ),
+        (NATIVES[0], &*reference, vec!["external_reference"]),
         (&doc, "Fold it", vec!["tool_permission"]),
         (&run, "echo", vec!["executable_bit", "executable_content"]),
     ] {
