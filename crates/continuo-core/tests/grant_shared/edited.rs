@@ -629,6 +629,7 @@ fn a_write_that_dies_leaves_no_value_nobody_released() {
                 changes: changes.collect(),
                 ..Changeset::default()
             };
+            let was = desk.text(CONFIG);
             let died = catch_unwind(AssertUnwindSafe(|| {
                 let lock = env().lock().unwrap();
                 writer.clone().with_fault(fault).apply(&lock, &changes)
@@ -637,21 +638,34 @@ fn a_write_that_dies_leaves_no_value_nobody_released() {
             // The record of what is live is one of the three files: it is told all the same.
             let (state, said) = row(&desk, "codex", "press");
             assert_eq!(state, "unknown");
-            says(&said, &["中途停了", "运行一次同步，它会先把那次写入处理完"]);
-            // Somebody changes the file before that: only they can say what it is to be.
+            let ordinary = ["中途停了", "运行一次同步，它会先把那次写入处理完"];
+            says(&said, &ordinary);
+            // Somebody changes the file before that.
             let path = desk.d.home.join(CONFIG);
             let there = desk.text(CONFIG);
-            fs::write(&path, format!("{there}# by hand\n")).unwrap();
-            let words = ["~/.codex/config.toml", "又被改过"];
-            let what = "改回那次写入以前的样子";
+            let edited = format!("{there}# by hand\n");
+            fs::write(&path, &edited).unwrap();
             let (state, said) = row(&desk, "codex", "press");
             assert_eq!(state, "unknown");
-            says(&said, &words);
-            says(&said, &[what]);
-            let e = desk.d.timed().unwrap_err();
-            assert_eq!(e.code, "journal_pending", "{e}");
-            says(&e.message, &words);
-            says(e.details.unwrap()["next"].as_str().unwrap(), &[what]);
+            if there == was {
+                // It was not written yet: it stays theirs, and the rest is taken back around it.
+                says(&said, &ordinary);
+                desk.d.timed().unwrap();
+                assert_eq!(desk.text(CONFIG), edited);
+                // A value is there only when it was released, and that is still on record.
+                let state = ["pending", "granted"][usize::from(edited.contains(PRIVATE))];
+                assert_eq!(row(&desk, "codex", "press").0, state);
+            } else {
+                // Only they can say what it is to be.
+                let words = ["~/.codex/config.toml", "又被改过"];
+                let what = "改回那次写入以前的样子";
+                says(&said, &words);
+                says(&said, &[what]);
+                let e = desk.d.timed().unwrap_err();
+                assert_eq!(e.code, "journal_pending", "{e}");
+                says(&e.message, &words);
+                says(e.details.unwrap()["next"].as_str().unwrap(), &[what]);
+            }
             fs::write(&path, there).unwrap();
             desk.d.timed().unwrap();
         };

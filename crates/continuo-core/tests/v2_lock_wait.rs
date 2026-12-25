@@ -50,6 +50,8 @@ fn answered_reads() -> Vec<(&'static str, Value)> {
         ),
         ("adapter.list", json!({})),
         ("sync.held", json!({})),
+        ("layout.list", json!({})),
+        ("layout.vars", json!({})),
         // What leaves with the old layout comes from the receipts.
         ("layout.preview_switch", json!({"layout": "default"})),
         ("compose.preview", json!({})),
@@ -436,8 +438,6 @@ fn only_locked_calls_run_out_and_only_after_their_limit() {
         ("system.version", json!({})),
         ("sync.status", json!({})),
         ("sync.check", json!({})),
-        ("layout.list", json!({})),
-        ("layout.vars", json!({})),
         ("local.receipts", json!({})),
         ("local.scan", json!({})),
         ("device.list", json!({})),

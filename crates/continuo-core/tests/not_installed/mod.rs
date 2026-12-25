@@ -134,7 +134,7 @@ fn an_agent_that_has_run_here_is_not_passed_over() {
             house.mode(&format!("{root}/{trace}"), 0);
             let (_, detail) = house.blocked();
             assert!(
-                detail.contains(root) || detail.contains("没有它的配置"),
+                detail.contains(root) || detail.contains("现在不在"),
                 "{detail}"
             );
             fs::remove_dir_all(house.home.join(root)).unwrap();

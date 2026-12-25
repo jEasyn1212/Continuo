@@ -1096,11 +1096,20 @@ fn regions(lab: &Lab) -> BTreeSet<String> {
     out.retain(|r| !r.starts_with(".config/"));
     out
 }
-/// Accept everything that waits, one decision per landing, as the sync page offers it.
+/// Accept everything that waits, as the sync page offers it: one decision per landing, and one
+/// for everything that waits for the same change of library code.
 fn accept_all(lab: &Lab) -> Vec<String> {
     let mut records = Vec::new();
     while let Some(item) = held(lab).first() {
-        records.push(accept(lab, item));
+        let changes = lab.ok("sync.held", json!({}))["code_changes"].clone();
+        records.push(match changes.get(0) {
+            Some(change) => {
+                let all = json!({"items": change["items"], "decision": "accept"});
+                let done = does(lab, "sync.decide", all);
+                done["record"].as_str().unwrap().to_owned()
+            }
+            None => accept(lab, item),
+        });
     }
     records
 }

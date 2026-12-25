@@ -85,7 +85,12 @@ fn stays_on_record(gone: &str) {
     assert!(soul.contains("Meanwhile"), "{soul}");
     still("by itself", true);
     // With a decision, and that one taken back.
-    lab.reviewed_edit("skills/fold/scripts/run.sh", b"#!/bin/sh\necho twice\n");
+    let new = lab.reviewed_edit("skills/fold/scripts/run.sh", b"#!/bin/sh\necho twice\n");
+    // As a commit of the library page or one that arrived is: the folder goes back behind it.
+    git(
+        &lab.config().join("staging"),
+        &["update-ref", "refs/continuo/reviewed", &new],
+    );
     round(&lab);
     let records = accept_all(&lab);
     assert!(!records.is_empty());
@@ -95,6 +100,11 @@ fn stays_on_record(gone: &str) {
     }
     still("taken back", true);
     // What was taken back stays that way, and nothing else is applied, until it is offered again.
+    let list = lab.ok("sync.held", json!({}));
+    // What runs the same code goes on together.
+    for row in list["declined"].as_array().unwrap() {
+        does(&lab, "sync.unpin", json!({"items": row["items"]}));
+    }
     for pin in lab.ok("sync.held", json!({}))["pins"].as_array().unwrap() {
         does(&lab, "sync.unpin", json!({"item": pin["item"]}));
     }
