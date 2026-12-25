@@ -1,9 +1,10 @@
-//! Fetching a third-party source into an isolated checkout. Nothing here is trusted or stored:
+//! Fetching a third-party source into isolation. Nothing here is trusted or stored:
 //! `prepare_import` checks origin, commit and every byte again before anything becomes a
-//! snapshot. The checkout is a cache kept between a preview and its confirmation, so that
-//! confirming needs no network and gets the bytes that were shown.
+//! snapshot. Each look has a folder of its own, which goes away with it however it ends, so a
+//! confirmation fetches the commit that was shown once more: its ID stands for the same bytes.
 use super::*;
-use std::{ffi::OsString, time::Duration};
+use crate::lease::FileLease;
+use std::{ffi::OsString, io::ErrorKind, thread, time::Duration};
 
 /// A path is a source for tests alone (`ServiceEnv::with_mirror`); a product build has no way
 /// to one.
@@ -21,11 +22,17 @@ pub(crate) enum Want<'a> {
     Latest,
     Branch(&'a str),
     Tag(&'a str),
-    /// A full commit ID; no network when it was fetched before.
+    /// A full commit ID.
     Commit(&'a str),
 }
 
 const REF: &str = "refs/continuo/upstream";
+/// In the folder of a look: the file that is locked, and the checkout.
+const MARK: &str = "mark";
+const SOURCE: &str = "source";
+/// The longest a source may take, and the most text Git may answer with.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(300);
+const OUTPUT: usize = 8 * 1024 * 1024;
 /// The user's own SSH keys and credential helper work, a prompt never appears: not Git's, and
 /// not the window of a helper that would like to sign somebody in.
 const TRANSPORT: [(&str, &str); 5] = [
@@ -128,41 +135,119 @@ fn run(git: &Git, dir: &Path, args: &[&str], env: &[(String, OsString)]) -> Resu
     git.run_env(dir, args, None, &env)
 }
 
-fn place(paths: &LocalPaths, repo: &str) -> PathBuf {
-    paths
-        .vendor_cache()
-        .join(&sha256_hex(repo.as_bytes())[..16])
+/// One commit of a source, in a folder of its own that is removed with this value.
+pub(crate) struct Isolated {
+    dir: PathBuf,
+    repo: String,
+    commit: String,
+    /// Locked for as long as somebody looks.
+    mark: Option<FileLease>,
 }
 
-/// Forget the isolated checkout of `repo`.
-pub(crate) fn discard(guard: &PathGuard, paths: &LocalPaths, repo: &str) -> Result<()> {
-    let dir = place(paths, repo);
-    guard.verify(&dir)?;
-    match fs::remove_dir_all(&dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+impl Isolated {
+    fn new(guard: &PathGuard, paths: &LocalPaths, repo: &str) -> Result<Self> {
+        let cache = paths.vendor_cache();
+        guard.create_dir_all(&cache)?;
+        // One at a time: a folder another program has only just made is not marked yet.
+        let gate = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(cache.join("lock"))?;
+        let _gate = FileLease::exclusive(gate)?;
+        sweep(&cache);
+        let dir = tempfile::Builder::new()
+            .prefix("look-")
+            .tempdir_in(&cache)?;
+        let mark = File::create(dir.path().join(MARK))?;
+        let source = Self {
+            mark: Some(FileLease::try_exclusive(mark)?),
+            dir: dir.keep(),
+            repo: repo.to_owned(),
+            commit: String::new(),
+        };
+        let root = source.path();
+        fs::create_dir(&root)?;
+        source.local(&["init", "--quiet", "--template="])?;
+        source.local(&["config", "--local", "remote.origin.url", repo])?;
+        fs::create_dir_all(root.join(".git/info"))?;
+        fs::write(root.join(".git/info/attributes"), ATTRIBUTES)?;
+        Ok(source)
+    }
+
+    /// Get what the source at `url` calls `from`: one version alone, never the history of a
+    /// source that does not give one out.
+    fn download(&mut self, git: &Git, url: &str, from: &str) -> Result<()> {
+        let root = self.path();
+        let refspec = format!("+{from}:{REF}");
+        let args = [
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "--",
+            url,
+            &refspec,
+        ];
+        run(git, &root, &args, &transport(&root, url))?;
+        let name = format!("{REF}^{{commit}}");
+        let commit = self
+            .local(&["rev-parse", "--verify", "--quiet", &name])
+            .map_err(|_| Code::NotFound.err("the source has no commit"))?;
+        self.commit = String::from_utf8_lossy(&commit).trim().to_owned();
+        self.local(&["checkout", "--quiet", "--force", "--detach", &self.commit])?;
+        Ok(())
+    }
+
+    /// The root of the checkout.
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(SOURCE)
+    }
+
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    /// Git without the settings of this machine, in the checkout.
+    fn local(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let plain = PLAIN.map(|(key, value)| (key.to_owned(), value.into()));
+        run(&Git::new(PATIENCE, OUTPUT), &self.path(), args, &plain)
     }
 }
 
-/// Forget the checkouts nobody fetched into for a day, all but the one of `repo`: what was only
-/// looked at is not kept.
-pub(crate) fn sweep(guard: &PathGuard, paths: &LocalPaths, repo: &str) {
-    let keep = place(paths, repo);
-    if guard.verify(&keep).is_err() {
-        return;
+impl Drop for Isolated {
+    fn drop(&mut self) {
+        // A helper of a Git that was ended a moment ago may still write. What stays all the
+        // same goes with the next look.
+        for _ in 0..50 {
+            match fs::remove_dir_all(&self.dir) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+        self.mark = None;
     }
-    let old = |dir: &Path| {
-        let used = fs::metadata(dir.join(".git/info/attributes")).and_then(|m| m.modified());
-        used.is_ok_and(|at| {
-            at.elapsed()
-                .is_ok_and(|age| age > Duration::from_secs(24 * 60 * 60))
-        })
-    };
-    for entry in fs::read_dir(paths.vendor_cache()).into_iter().flatten() {
-        let Ok(entry) = entry else { continue };
-        if entry.path() != keep && entry.file_type().is_ok_and(|t| t.is_dir()) && old(&entry.path())
-        {
-            let _ = fs::remove_dir_all(entry.path());
+}
+
+/// Remove the folders nobody looks at any more: those of programs that were killed.
+fn sweep(cache: &Path) {
+    for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
+        let dir = entry.path();
+        let in_use = || {
+            let mark = File::options().write(true).open(dir.join(MARK));
+            mark.is_ok_and(|mark| FileLease::try_exclusive(mark).is_err())
+        };
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && !in_use() {
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }
@@ -175,10 +260,15 @@ pub(crate) enum Named {
 }
 
 /// The branches and tags of the source at `url`. Nothing is fetched.
-pub(crate) fn branches(guard: &PathGuard, paths: &LocalPaths, url: &str) -> Result<Vec<Named>> {
+pub(crate) fn branches(
+    guard: &PathGuard,
+    paths: &LocalPaths,
+    url: &str,
+    patience: Duration,
+) -> Result<Vec<Named>> {
     let dir = paths.vendor_cache();
     guard.create_dir_all(&dir)?;
-    let git = Git::new(Duration::from_secs(60), 8 * 1024 * 1024);
+    let git = Git::new(patience.min(Duration::from_secs(60)), OUTPUT);
     let kinds = ["--quiet", "--heads", "--tags", "--refs"];
     let args = [&["ls-remote"], &kinds[..], &["--", url]].concat();
     let out = run(&git, &dir, &args, &transport(&dir, url))?;
@@ -194,14 +284,15 @@ pub(crate) fn branches(guard: &PathGuard, paths: &LocalPaths, url: &str) -> Resu
         .collect())
 }
 
-/// Check out the wanted commit of `repo`, reached at `url`; returns the checkout and its commit.
+/// The wanted commit of `repo`, reached at `url`, checked out.
 pub(crate) fn fetch(
     guard: &PathGuard,
     paths: &LocalPaths,
     repo: &str,
     url: &str,
     want: &Want<'_>,
-) -> Result<(PathBuf, String)> {
+    patience: Duration,
+) -> Result<Isolated> {
     if !named_host(repo) {
         return Err(told(
             Code::Blocked,
@@ -209,87 +300,64 @@ pub(crate) fn fetch(
             "存好的那一份照常能用。要更新，换成用域名的地址重新添加",
         ));
     }
-    let dir = place(paths, repo);
-    let git = Git::new(Duration::from_secs(300), 8 * 1024 * 1024);
-    let plain = PLAIN.map(|(key, value)| (key.to_owned(), value.into()));
-    let local = |args: &[&str]| run(&git, &dir, args, &plain);
-    guard.create_dir_all(&dir)?;
-    if !dir.join(".git").is_dir() {
-        local(&["init", "--quiet", "--template="])?;
+    let from = match want {
+        Want::Latest => "HEAD".to_owned(),
+        Want::Branch(name) if format_v1::git_branch(name) => format!("refs/heads/{name}"),
+        Want::Tag(name) if format_v1::git_branch(name) => format!("refs/tags/{name}"),
+        Want::Commit(commit) if oid(commit) => (*commit).to_owned(),
+        _ => return Err(Code::InvalidParams.err("not a branch, a tag or a full commit ID")),
+    };
+    let bring = || {
+        let mut source = Isolated::new(guard, paths, repo)?;
+        source.download(&Git::new(patience, OUTPUT), url, &from)?;
+        match want {
+            Want::Commit(commit) if *commit != source.commit => Err(withheld()),
+            _ => Ok(source),
+        }
+    };
+    bring().map_err(|e| unfetched(full(e), want))
+}
+
+fn withheld() -> Error {
+    told(
+        Code::NotFound,
+        "来源给不出这一版：可能已经被作者删掉，也可能这个网站不让单独拉某一版",
+        "重新看一次来源里最新的那一版",
+    )
+}
+
+fn unfetched(e: Error, want: &Want<'_>) -> Error {
+    // Stopped by the person: that is no failure of the source.
+    if !Code::GitFailed.is(&e) {
+        return e;
     }
-    local(&["config", "--local", "remote.origin.url", repo])?;
-    let away = transport(&dir, url);
-    fs::create_dir_all(dir.join(".git/info"))?;
-    fs::write(dir.join(".git/info/attributes"), ATTRIBUTES)?;
-    let resolve = |name: &str| -> Option<String> {
-        let name = format!("{name}^{{commit}}");
-        let out = local(&["rev-parse", "--verify", "--quiet", &name]).ok()?;
-        Some(String::from_utf8_lossy(&out).trim().to_owned())
-    };
-    let get = |shallow: bool, refspec: &str| {
-        let mut args = vec!["fetch", "--quiet"];
-        if shallow {
-            args.push("--depth=1");
-        }
-        args.extend([
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--no-write-fetch-head",
-            "--refmap=",
-            "--",
-            url,
-            refspec,
-        ]);
-        run(&git, &dir, &args, &away).map_err(|e| {
-            // Stopped by the person: that is no failure of the source.
-            if !Code::GitFailed.is(&e) {
-                return e;
-            }
-            let error = Code::GitFailed.err(
-                "could not fetch the source of this skill; the stored snapshot is untouched and \
-                 keeps working",
-            );
-            match e.details {
-                Some(details) => error.details(details),
-                None => error,
-            }
-        })
-    };
-    let commit = match want {
-        Want::Commit(commit) => {
-            if !oid(commit) {
-                return Err(Code::InvalidParams.err("commit must be a full commit ID"));
-            }
-            if resolve(commit).is_none() && get(true, &format!("+{commit}:{REF}")).is_err() {
-                // Some servers only hand out what a branch names.
-                get(false, "+refs/heads/*:refs/continuo/heads/*")?;
-            }
-            resolve(commit)
-                .ok_or_else(|| Code::NotFound.err("the source no longer has this commit"))?
-        }
-        Want::Latest | Want::Branch(_) | Want::Tag(_) => {
-            let from = match want {
-                Want::Tag(name) => {
-                    if !format_v1::git_branch(name) {
-                        return Err(Code::InvalidParams.err("not a tag name"));
-                    }
-                    format!("refs/tags/{name}")
-                }
-                Want::Branch(name) => {
-                    if !format_v1::git_branch(name) {
-                        return Err(Code::InvalidParams.err("not a branch name"));
-                    }
-                    format!("refs/heads/{name}")
-                }
-                _ => "HEAD".into(),
-            };
-            get(true, &format!("+{from}:{REF}"))?;
-            resolve(REF).ok_or_else(|| Code::NotFound.err("the source has no commit"))?
-        }
-    };
-    local(&["checkout", "--quiet", "--force", "--detach", &commit])?;
-    local(&["clean", "-ffdxq"])?;
-    Ok((dir, commit))
+    let details = e.details.unwrap_or_default();
+    let said = details["stderr"].as_str().unwrap_or_default();
+    let refused = said.contains("not our ref") || said.contains("unadvertised object");
+    if refused && matches!(want, Want::Commit(_)) {
+        return withheld();
+    }
+    Code::GitFailed
+        .err(
+            "could not fetch the source of this skill; the stored snapshot is untouched and \
+             keeps working",
+        )
+        .details(details)
+}
+
+/// The disk of this machine is full: said as that, whichever step ran into it.
+fn full(e: Error) -> Error {
+    let details = e.details.as_ref();
+    let said = details.and_then(|d| d["stderr"].as_str());
+    let no_room = |text: &str| text.contains("No space left on device");
+    match no_room(&e.message) || said.is_some_and(no_room) {
+        true => told(
+            Code::Io,
+            "这台电脑的磁盘满了，放不下来源",
+            "清出一些空间再试。什么都没有存",
+        ),
+        false => e,
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +369,62 @@ mod tests {
         sync::mpsc,
         thread,
     };
+
+    /// A look in a home of its own, before anything is fetched.
+    fn look(home: &Path) -> (PathGuard, LocalPaths) {
+        let legacy = crate::v2::contract::LegacyDirs::new(home, None);
+        let guard = PathGuard::new(home.to_owned(), legacy).unwrap();
+        (guard, LocalPaths::for_home(home))
+    }
+
+    fn folders(paths: &LocalPaths) -> Vec<PathBuf> {
+        let entries = fs::read_dir(paths.vendor_cache()).unwrap();
+        let all = entries.map(|e| e.unwrap().path());
+        all.filter(|p| p.is_dir()).collect()
+    }
+
+    #[test]
+    fn a_look_goes_with_its_folder_and_leaves_the_others_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (guard, paths) = look(&home);
+        let new = || Isolated::new(&guard, &paths, "https://source.invalid/a/b.git").unwrap();
+        let first = new();
+        let old = paths.vendor_cache().join("look-old");
+        fs::create_dir_all(old.join("source/.git")).unwrap();
+        fs::write(old.join(MARK), "").unwrap();
+        fs::write(old.join("source/.git/index.lock"), "").unwrap();
+        let second = new();
+        assert_ne!(first.path(), second.path());
+        let mut both = [first.dir.clone(), second.dir.clone()];
+        both.sort();
+        let mut there = folders(&paths);
+        there.sort();
+        assert_eq!(
+            there, both,
+            "the one of a killed program is gone, those in use are not"
+        );
+        drop(first);
+        assert_eq!(folders(&paths), [second.dir.clone()]);
+        assert!(second.path().is_dir());
+        drop(second);
+        assert!(folders(&paths).is_empty());
+    }
+
+    #[test]
+    fn a_full_disk_is_said_as_that() {
+        let git = Code::GitFailed
+            .err("git fetch failed (exit 128)")
+            .details(json!({"stderr": "fatal: write error: No space left on device"}));
+        let own = Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        for e in [git, own] {
+            let e = full(e);
+            assert_eq!(e.message, "这台电脑的磁盘满了，放不下来源");
+            assert_eq!(e.details.unwrap()["reason"], "link");
+        }
+        let other = Code::GitFailed.err("git fetch failed (exit 128)");
+        assert_eq!(full(other).message, "git fetch failed (exit 128)");
+    }
 
     #[test]
     fn the_ssh_of_the_person_keeps_its_options_behind_the_forced_ones() {

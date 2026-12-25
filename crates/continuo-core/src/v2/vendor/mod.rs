@@ -9,7 +9,7 @@
 mod fetch;
 mod look;
 
-pub(crate) use fetch::{branches, discard, fetch, named_host, sweep, Named, Want};
+pub(crate) use fetch::{branches, fetch, named_host, Isolated, Named, Want, PATIENCE};
 pub(crate) use look::{committed, skills, FileKind, Skill, ADD_LIMIT};
 
 use crate::{

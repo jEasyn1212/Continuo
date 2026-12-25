@@ -308,6 +308,7 @@ pub struct Ctx<'a> {
     pub lock: Option<&'a TxLock>,
     /// The first `prepare` of this call, for the second one: what the person has confirmed.
     pub confirmed: Option<&'a Prepared>,
+    source: &'a vendor_ops::Source,
 }
 
 /// Output of a mutating handler's side-effect-free first phase.
@@ -452,12 +453,14 @@ impl Service {
         } else {
             own
         };
+        let source = vendor_ops::Source::default();
         let ctx = Ctx {
             env,
             caller,
             op,
             lock: None,
             confirmed: None,
+            source: &source,
         };
         match handler {
             Handler::Read(read) => read(&ctx, &params),
@@ -633,25 +636,33 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // The lock is never held while a person reads and answers the confirmation, or while an
     // agent is asked for its version.
     let mut early: Option<RecoveryReport> = None;
-    let prepared = asked_first(env, || {
-        let lock = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
-            let lock = env.lock_for(op)?;
-            let report = interrupted::settle(ctx, params, &lock)?;
-            if report.action != Recovery::None {
-                early = Some(report);
-            }
-            Some(lock)
-        } else {
-            None
-        };
-        prepare(
-            &Ctx {
-                lock: lock.as_ref(),
-                ..*ctx
-            },
-            params,
-        )
-    })?;
+    let mut plan = || {
+        asked_first(env, || {
+            let lock = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
+                let lock = env.lock_for(op)?;
+                let report = interrupted::settle(ctx, params, &lock)?;
+                if report.action != Recovery::None {
+                    early = Some(report);
+                }
+                Some(lock)
+            } else {
+                None
+            };
+            prepare(
+                &Ctx {
+                    lock: lock.as_ref(),
+                    ..*ctx
+                },
+                params,
+            )
+        })
+    };
+    // A plan that needs a source of a skill says so and gives the lock back: a slow source holds
+    // nobody else up. With the source at hand it is made again from the beginning.
+    let prepared = match plan() {
+        Err(_) if ctx.source.bring(env) => plan()?,
+        planned => planned?,
+    };
     let (effects, summary) = readable(env.home(), &prepared.effects, &prepared.summary);
     let confirmation: Option<Confirmation> = authorize_with(
         op.confirm,

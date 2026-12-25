@@ -27,6 +27,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -391,12 +392,14 @@ fn from_a_pasted_link_to_an_agent_that_uses_it_and_later_a_new_version() {
     }
     assert_eq!(desk.head(), before, "looking stores nothing");
 
-    // The source is gone when the person confirms: what was seen is what is stored.
+    // Nothing of a look stays behind: what was seen is fetched once more to be stored.
     let away = desk.source.with_extension("away");
     fs::rename(&desk.source, &away).unwrap();
+    desk.told("vendor.add", add.clone(), "git_failed");
+    assert_eq!(desk.head(), before);
+    fs::rename(&away, &desk.source).unwrap();
     let (done, asked) = grades::check("vendor.add script", || desk.asked("vendor.add", add));
     let done = done.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
-    fs::rename(&away, &desk.source).unwrap();
     assert_eq!(done["ids"], json!(["fold", "paper-cut"]));
     assert_eq!(asked[0].title, "从链接添加技能");
     let said = asked[0].summary.join("\n");
@@ -959,6 +962,168 @@ fn an_address_on_this_machine_is_refused_before_anybody_is_asked() {
         );
     }
     assert!(!here.came.load(Ordering::SeqCst));
+}
+
+/// The folders that looks have on this machine.
+fn left(desk: &Desk) -> Vec<PathBuf> {
+    let cache = desk.home.join(".config/continuo/cache/vendor");
+    let entries = fs::read_dir(cache).into_iter().flatten();
+    let paths = entries.map(|e| e.unwrap().path());
+    paths.filter(|p| p.is_dir()).collect()
+}
+
+#[test]
+fn whatever_becomes_of_a_look_its_folder_is_gone() {
+    let desk = Desk::new();
+    collection(&desk);
+    let first = desk.publish("main");
+    let gone = |after: &str| assert_eq!(left(&desk), [] as [PathBuf; 0], "after {after}");
+
+    let seen = desk.look(PAGE);
+    gone("a look");
+    let (_, add) = desk.chosen(&seen, json!([{"path": "skills/cut"}]), json!({}));
+    gone("the preview of what is chosen");
+    let missing = json!({"link": PAGE, "branch": "missing"});
+    desk.told("vendor.preview_add", missing, "git_failed");
+    gone("a branch that is not there");
+    let none = json!({"link": format!("{PAGE}/tree/main/elsewhere")});
+    desk.told("vendor.preview_add", none, "not_found");
+    gone("a folder without a skill");
+    let batch = Caller::cli_batch(Policy::FULL);
+    let e = desk.service.call(&batch, "vendor.add", add.clone());
+    assert_eq!(e.unwrap_err().code, "needs_local_confirmation");
+    gone("nobody confirmed");
+    desk.ok("vendor.add", add);
+    gone("adding");
+    desk.ok("vendor.preview_update", json!({"id": "cut"}));
+    gone("looking for a new version");
+    desk.put("skills/cut/SKILL.md", skill("cut", "Cut twice."));
+    let second = desk.publish("main");
+    assert_ne!(first, second);
+    desk.ok("vendor.update", json!({"id": "cut", "commit": second}));
+    gone("an update");
+}
+
+/// A program that was killed in the middle leaves its folder, and Git a lock file in it.
+#[test]
+fn what_a_killed_look_left_goes_with_the_next_one_and_blocks_nothing() {
+    let desk = Desk::new();
+    collection(&desk);
+    let commit = desk.publish("main");
+    let add = json!({"link": REPO, "commit": commit, "skills": [{"path": "skills/cut"}]});
+    desk.ok("vendor.add", add);
+    let cache = desk.home.join(".config/continuo/cache/vendor");
+    let killed = || {
+        desk.look(PAGE);
+        for dir in left(&desk) {
+            fs::write(dir.join(".git/index.lock"), "").unwrap();
+        }
+        put(&cache, "0123456789abcdef/.git/index.lock", "");
+        put(&cache, "look-killed/source/.git/shallow.lock", "");
+        put(&cache, "look-killed/source/skills/cut/SKILL.md", "half");
+    };
+    killed();
+    for _ in 0..2 {
+        assert_eq!(paths(&desk.look(PAGE)), ["skills/cut", "skills/fold"]);
+        assert_eq!(left(&desk), [] as [PathBuf; 0]);
+    }
+    killed();
+    let same = desk.ok("vendor.preview_update", json!({"id": "cut"}));
+    assert_eq!(same["unchanged"], true);
+    assert_eq!(left(&desk), [] as [PathBuf; 0]);
+}
+
+/// Another program at this machine, whose source answers the call and then says nothing.
+fn silent(desk: &Desk) -> (ServiceEnv, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let came = Arc::new(AtomicBool::new(false));
+    let seen = came.clone();
+    thread::spawn(move || {
+        let mut guests = Vec::new();
+        for guest in listener.incoming() {
+            guests.push(guest);
+            seen.store(true, Ordering::SeqCst);
+        }
+    });
+    let env = ServiceEnv::new(desk.home.clone(), LegacyDirs::new(&desk.home, None))
+        .unwrap()
+        .with_mirror(REPO, &format!("https://127.0.0.1:{port}/art/paper-kit.git"));
+    (env, came)
+}
+
+fn until(what: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !what() {
+        assert!(start.elapsed() < Duration::from_secs(60), "waited too long");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_silent_source_can_be_left_and_holds_nobody_else_up() {
+    let desk = Desk::new();
+    let (env, _) = silent(&desk);
+    let slow = Service::new(env.with_network_limit(Duration::from_secs(2)));
+    let look = json!({"link": PAGE});
+    let person = || Caller::cli_batch(Policy::FULL);
+    let e = slow
+        .call(&person(), "vendor.preview_add", look.clone())
+        .unwrap_err();
+    assert_eq!(e.message, "来源太慢或者太大，等太久了，已经停下");
+    assert_eq!(left(&desk), [] as [PathBuf; 0], "after waiting too long");
+
+    // The person leaves while the source is asked.
+    let (env, came) = silent(&desk);
+    let service = Service::new(env);
+    let cancel = Cancel::new();
+    let caller = person().with_cancel(cancel.clone());
+    let answer = thread::spawn(move || service.call(&caller, "vendor.preview_add", look));
+    until(|| came.load(Ordering::SeqCst));
+    cancel.cancel();
+    assert_eq!(answer.join().unwrap().unwrap_err().code, "cancelled");
+    assert_eq!(left(&desk), [] as [PathBuf; 0], "after leaving");
+
+    // The one who confirms waits for the source as well. Everybody else goes on.
+    let (env, came) = silent(&desk);
+    let service = Service::new(env);
+    let cancel = Cancel::new();
+    let approve = Box::new(Approve::default());
+    let caller = Caller::cli_interactive(Policy::FULL, approve).with_cancel(cancel.clone());
+    let commit = "0123456789012345678901234567890123456789";
+    let add = json!({"link": REPO, "commit": commit, "skills": [{"path": "skills/cut"}]});
+    let answer = thread::spawn(move || service.call(&caller, "vendor.add", add));
+    until(|| came.load(Ordering::SeqCst));
+    let start = Instant::now();
+    let own = json!({"kind": "note", "id": "rules", "content": "Press twice.\n"});
+    let env = ServiceEnv::new(desk.home.clone(), LegacyDirs::new(&desk.home, None)).unwrap();
+    let approve = Box::new(Approve::default());
+    let written = Service::new(env.with_lock_wait(Duration::from_secs(5))).call(
+        &Caller::cli_interactive(Policy::FULL, approve),
+        "library.write",
+        own,
+    );
+    assert!(!answer.is_finished(), "{:?}", start.elapsed());
+    cancel.cancel();
+    assert_eq!(answer.join().unwrap().unwrap_err().code, "cancelled");
+    written.unwrap();
+    assert_eq!(left(&desk), [] as [PathBuf; 0]);
+}
+
+#[test]
+fn a_version_the_source_does_not_give_out_is_said() {
+    let desk = Desk::new();
+    collection(&desk);
+    let first = desk.publish("main");
+    let add = json!({"link": REPO, "commit": first, "skills": [{"path": "skills/cut"}]});
+    desk.ok("vendor.add", add);
+    let commit = "0123456789012345678901234567890123456789";
+    let add = json!({"link": REPO, "commit": commit, "skills": [{"path": "skills/fold"}]});
+    let update = json!({"id": "cut", "commit": commit});
+    for (method, params) in [("vendor.add", add), ("vendor.update", update)] {
+        let said = desk.told(method, params, "not_found");
+        assert!(said.starts_with("来源给不出这一版"), "{method}: {said}");
+    }
 }
 
 /// A repository that is one skill, with all that lies around in a repository.

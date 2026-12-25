@@ -384,7 +384,7 @@ fn an_update_never_asks_an_address_on_this_machine() {
 }
 
 #[test]
-fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source() {
+fn an_update_is_previewed_and_confirmed_and_the_snapshot_outlives_its_source() {
     let studio = Studio::new();
     let grant = studio.grant(&studio.preview(json!([]), json!({})));
     studio.import(&grant);
@@ -443,10 +443,15 @@ fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source
             .unwrap_err();
         assert_eq!(e.code, "needs_local_confirmation");
     }
-    // The source goes away between the preview and the confirmation.
+    // The source goes away between the preview and the confirmation: nothing of the preview is
+    // kept to go on with.
     let source = studio.home.join("source.git");
     let away = studio.home.join("away.git");
     fs::rename(&source, &away).unwrap();
+    let (e, _) = studio.asked("vendor.update", edit.clone());
+    assert_eq!(e.unwrap_err().code, "git_failed");
+    assert_eq!(reads(), skill("Fold twice."));
+    fs::rename(&away, &source).unwrap();
     let done = grades::check("vendor.update text", || studio.ok("vendor.update", edit));
     assert_eq!(done["written"], true);
     assert_eq!(reads(), skill("Fold three times."));
@@ -455,7 +460,8 @@ fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source
         .unwrap()
         .contains(&second));
 
-    // Still gone: said so, and what is stored keeps working.
+    // Gone again: said so, and what is stored keeps working.
+    fs::rename(&source, &away).unwrap();
     let (e, _) = studio.asked("vendor.preview_update", json!({"id": "fold"}));
     assert_eq!(e.unwrap_err().code, "git_failed");
     assert_eq!(reads(), skill("Fold three times."));

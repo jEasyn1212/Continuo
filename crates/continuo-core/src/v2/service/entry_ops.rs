@@ -825,7 +825,6 @@ fn refuse_followed_layout(active: &Active, kind: EntryKind, id: &str) -> Result<
 
 fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Planned> {
     let kind = kind_of(params)?;
-    // Fetched before the library is locked: a slow source holds nothing up.
     let adding = match action {
         Action::Add => Some(link_ops::adding(ctx, params, !impact)?),
         _ => None,
@@ -1226,7 +1225,7 @@ fn upstream(
         (None, Some(branch)) => Want::Branch(branch),
         (None, None) => Want::Latest,
     };
-    let sources = vendor_ops::upstream(ctx.env, &pins, &want, branch.as_deref())?;
+    let sources = vendor_ops::upstream(ctx, &pins, &want, branch.as_deref())?;
     Ok((pins, sources))
 }
 
@@ -1267,6 +1266,7 @@ pub(super) fn rows(
             op: ctx.op,
             lock: Some(main.lock),
             confirmed: None,
+            source: ctx.source,
         },
         main,
         view: edited.view,
@@ -1636,8 +1636,7 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     show(params, planned(ctx, action, params, true)?)
 }
 
-/// `preview` of a third-party snapshot moved to another commit of its source. The checkout stays
-/// in isolation until the update is confirmed, so confirming needs no network.
+/// `preview` of a third-party snapshot moved to another commit of its source.
 pub(super) fn update_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let params = json!({
         "kind": "skill",
@@ -1653,8 +1652,7 @@ pub(super) fn update_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// What an address leads to, and once skills are chosen, what adding them would do. The
-/// checkout stays in isolation until then, so confirming needs no network.
+/// What an address leads to, and once skills are chosen, what adding them would do.
 pub(super) fn add_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     if params.get("skills").is_none() {
         return link_ops::look(ctx, params);
@@ -1774,10 +1772,6 @@ pub(super) fn commit(
     let staging = trusted_staging(ctx.env, &p.state);
     let commit = staging.commit_confirmed(&tx.lock, &p.changes, &p.state.repo)?;
     let written = commit != p.head;
-    if let Some(repo) = p.source.as_ref().and_then(|s| s["repo"].as_str()) {
-        // Only a cache: what cannot be removed is overwritten by the next preview.
-        let _ = vendor::discard(ctx.env.guard(), ctx.env.paths(), repo);
-    }
     let apply = match written {
         false => Value::Null,
         true => match effective_ops::round(ctx.env, &tx.lock, &commit, None) {

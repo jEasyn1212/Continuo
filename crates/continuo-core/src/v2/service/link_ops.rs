@@ -13,7 +13,7 @@ use crate::{
             caller::Origin, digest_json, display_safe, Code, EntryKind, PathGuard, RepoChangeset,
         },
         library::{Reviewed, Storage},
-        vendor::{self, told, Checkout, FileKind, Import, Named, Skill, Want, ADD_LIMIT},
+        vendor::{self, told, Checkout, FileKind, Import, Isolated, Named, Skill, Want, ADD_LIMIT},
     },
     Error, Result,
 };
@@ -191,17 +191,16 @@ fn whose(repo: &str) -> (String, String) {
 }
 
 /// A source fetched into isolation.
-struct Fetched {
+struct Fetched<'a> {
     repo: String,
     branch: Option<String>,
     tag: Option<String>,
-    checkout: std::path::PathBuf,
-    commit: String,
+    source: &'a Isolated,
     /// The folder the address names; `.` is all of it.
     under: String,
 }
 
-impl Fetched {
+impl Fetched<'_> {
     fn view(&self) -> Value {
         let (host, owner) = whose(&self.repo);
         json!({
@@ -210,8 +209,8 @@ impl Fetched {
             "name": owner,
             "branch": self.branch,
             "tag": self.tag,
-            "commit": self.commit,
-            "date": vendor::committed(&self.checkout).ok(),
+            "commit": self.source.commit(),
+            "date": vendor::committed(&self.source.path()).ok(),
             "folder": self.under,
         })
     }
@@ -280,9 +279,8 @@ fn unreached(e: Error, repo: &str) -> Error {
 
 /// `link` with `branch` left out finds the branch in the address; with it, the address is the
 /// repository alone, as `source.repo` of an earlier answer.
-fn fetched(ctx: &Ctx, params: &Value, stored: bool) -> Result<Fetched> {
+fn fetched<'a>(ctx: &Ctx<'a>, params: &Value, stored: bool) -> Result<Fetched<'a>> {
     let env = ctx.env;
-    let (guard, paths) = (env.guard(), env.paths());
     let link = parse(text(params, "link").unwrap_or_default())?;
     let given = text(params, "branch");
     if !link.place.is_empty() && (given.is_some() || stored) {
@@ -293,11 +291,13 @@ fn fetched(ctx: &Ctx, params: &Value, stored: bool) -> Result<Fetched> {
     if given.is_some_and(|name| !name.is_empty() && !git_branch(name)) {
         return Err(Code::InvalidParams.err(vendor_ops::NOT_A_BRANCH));
     }
-    let url = env.upstream_url(&link.repo);
     let mut branch = given.filter(|name| !name.is_empty()).map(str::to_owned);
     let (mut tag, mut commit, mut under) = (None, None, ".".to_owned());
     if let Some(first) = link.place.first() {
-        let names = vendor::branches(guard, paths, url).map_err(|e| unreached(e, &link.repo))?;
+        let url = env.upstream_url(&link.repo);
+        let patience = vendor_ops::patience(env);
+        let names = vendor::branches(env.guard(), env.paths(), url, patience)
+            .map_err(|e| unreached(e, &link.repo))?;
         match split(&link.place, &names) {
             Some((Named::Branch(name), rest)) => (branch, under) = (Some(name), rest),
             Some((Named::Tag(name), rest)) => (tag, under) = (Some(name), rest),
@@ -336,15 +336,13 @@ fn fetched(ctx: &Ctx, params: &Value, stored: bool) -> Result<Fetched> {
         (_, _, Some(name)) => Want::Tag(name),
         _ => Want::Latest,
     };
-    vendor::sweep(guard, paths, &link.repo);
-    let (checkout, commit) = vendor::fetch(guard, paths, &link.repo, url, &want)
-        .map_err(|e| unreached(e, &link.repo))?;
+    let source =
+        vendor_ops::isolated(ctx, &link.repo, &want).map_err(|e| unreached(e, &link.repo))?;
     Ok(Fetched {
         repo: link.repo,
         branch,
         tag,
-        checkout,
-        commit,
+        source,
         under,
     })
 }
@@ -431,8 +429,12 @@ pub(super) fn look(ctx: &Ctx, params: &Value) -> Result<Value> {
     // A machine without a library has nowhere to put them; said before anything is fetched.
     let taken = with_main(ctx, false, |main| taken(main.view))?;
     let from = fetched(ctx, params, false)?;
-    let (skills, more) =
-        vendor::skills(ctx.env.guard(), &from.checkout, &from.commit, &from.under)?;
+    let (skills, more) = vendor::skills(
+        ctx.env.guard(),
+        &from.source.path(),
+        from.source.commit(),
+        &from.under,
+    )?;
     if skills.is_empty() {
         return Err(told(
             Code::NotFound,
@@ -460,15 +462,15 @@ fn only_the_person(ctx: &Ctx) -> Result<()> {
     }
 }
 
-/// The chosen skills, checked out, before the library is locked.
-pub(super) struct Adding {
-    from: Fetched,
+/// The chosen skills, checked out.
+pub(super) struct Adding<'a> {
+    from: Fetched<'a>,
     skills: Vec<(String, Skill, Checkout)>,
     set: Option<String>,
     only: Vec<String>,
 }
 
-pub(super) fn adding(ctx: &Ctx, params: &Value, stored: bool) -> Result<Adding> {
+pub(super) fn adding<'a>(ctx: &Ctx<'a>, params: &Value, stored: bool) -> Result<Adding<'a>> {
     only_the_person(ctx)?;
     let from = fetched(ctx, params, stored)?;
     let set = text(params, "set").map(str::to_owned);
@@ -482,7 +484,8 @@ pub(super) fn adding(ctx: &Ctx, params: &Value, stored: bool) -> Result<Adding> 
     let mut skills = Vec::new();
     for chosen in params["skills"].as_array().into_iter().flatten() {
         let path = text(chosen, "path").unwrap_or_default();
-        let (mut found, _) = vendor::skills(guard, &from.checkout, &from.commit, path)?;
+        let (mut found, _) =
+            vendor::skills(guard, &from.source.path(), from.source.commit(), path)?;
         found.retain(|skill| skill.path == path);
         let Some(skill) = found.pop() else {
             return Err(told(
@@ -510,11 +513,11 @@ pub(super) fn adding(ctx: &Ctx, params: &Value, stored: bool) -> Result<Adding> 
             ));
         }
         let mut checkout = Checkout {
-            checkout: from.checkout.clone(),
+            checkout: from.source.path(),
             variant: vendor_ops::DEFAULT.to_owned(),
             repo: from.repo.clone(),
             branch: from.branch.clone(),
-            commit: from.commit.clone(),
+            commit: from.source.commit().to_owned(),
             subdir: path.to_owned(),
             license: skill.license.clone(),
             binary_sha256: BTreeMap::new(),
@@ -539,7 +542,7 @@ fn strings(list: &Value) -> Vec<String> {
     texts.filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
-impl Adding {
+impl Adding<'_> {
     pub fn ids(&self) -> Vec<String> {
         self.skills.iter().map(|(id, ..)| id.clone()).collect()
     }
@@ -648,7 +651,7 @@ impl Adding {
             Some(name) => format!("以后看新版本跟来源的「{name}」分支"),
             None => "以后看新版本跟来源的默认分支".to_owned(),
         });
-        details.push(format!("来源的提交 {}", self.from.commit));
+        details.push(format!("来源的提交 {}", self.from.source.commit()));
     }
 
     pub fn view(&self) -> Result<(Value, Vec<Value>)> {
