@@ -461,7 +461,10 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
                 let mut details = at();
                 details["reason"] = serde_json::json!(NO_RECORD);
                 return Err(Code::Blocked
-                    .err("文件里已经有一段 Continuo 的内容，但这台电脑没有写过它的记录，所以没有写")
+                    .err(format!(
+                        "{} 里这个位置的内容不是这台电脑上的 Continuo 写的，没有做任何改动",
+                        path.display()
+                    ))
                     .details(details));
             }
             (None, None) => {}
@@ -524,6 +527,10 @@ pub fn fragment_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                 .iter()
                 .find(|f| f.locator == previous.locator && f.sha256.is_some());
             let Some(next) = next else {
+                // A file that goes whole is told by the diff, and may be the agent's own.
+                if previous.locator.is_none() && c.before.is_some() && c.after.is_none() {
+                    continue;
+                }
                 effects.push(
                     EffectKind::Deletion,
                     at.clone(),

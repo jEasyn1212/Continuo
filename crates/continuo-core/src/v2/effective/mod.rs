@@ -360,6 +360,11 @@ pub struct Held {
 }
 
 impl Held {
+    /// All it waits for is a place the agent has something of its own at ([`Reason::Own`]).
+    pub fn only_own(&self) -> bool {
+        self.reasons.iter().all(|r| r.place().is_some())
+    }
+
     /// The library's version of this skill cannot be read ([`Reason::Unreadable`]).
     pub fn unreadable(&self) -> bool {
         self.reasons.contains(&Reason::Unreadable)
@@ -429,6 +434,12 @@ pub struct Record {
     /// Landings that got their notes in another order: an undo puts the old one back.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub order: BTreeMap<String, Turned>,
+    /// Places that held something of the agent's own until the person had the library's version
+    /// go there: an undo puts back what was there ([`own`]).
+    ///
+    /// [`own`]: crate::v2::adapter::planner::own
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<(PathBuf, Option<String>)>,
 }
 
 /// A new order of the notes of a landing that was accepted.

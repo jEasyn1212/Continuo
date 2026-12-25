@@ -789,6 +789,54 @@ test("What cannot be accepted offers no accept button", async () => {
   await screen.findByRole("heading", { level: 1, name: "本机应用" });
 });
 
+test("Something of the agent's own is named, kept on no and backed up on yes", async () => {
+  const detail =
+    "~/.claude/skills/git-flow 已经有内容，这台电脑没有写过它的记录，算 agent 自己的，没有动它";
+  answers["sync.held"] = lists({
+    held: [
+      {
+        ...HELD,
+        base: null,
+        reasons: [
+          { reason: "own", path: "~/.claude/skills/git-flow" },
+          { reason: "effect", kind: "takeover" },
+        ],
+        effects: [{ kind: "takeover", detail }],
+      },
+    ],
+  });
+  await open();
+  await tab(/^等你处理/);
+  expect(panel()).toContain(detail);
+  expect(panel()).toContain("接受后先备份 agent 自己的那份");
+  expect(panel()).toContain("选「不要这个候选」，就一直留着它");
+  expect(panel()).not.toContain("新增这一项");
+  expect(screen.getByRole("button", { name: "接受" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "不要这个候选" })).toBeTruthy();
+});
+
+test("A place that has to change first says so and offers no yes", async () => {
+  const detail =
+    "Hermes 的 ~/.hermes/SOUL.md 是一个链接，指到 dots/SOUL.md。Continuo 不顺着链接写，没有动它";
+  answers["sync.held"] = lists({
+    held: [
+      {
+        ...HELD,
+        base: null,
+        reasons: [{ reason: "own", path: "~/.hermes/SOUL.md", stuck: true }],
+        effects: [{ kind: "takeover", detail }],
+      },
+    ],
+  });
+  await open();
+  await tab(/^等你处理/);
+  expect(panel()).toContain(detail);
+  expect(panel()).toContain("处理好，再同步一次");
+  expect(panel()).not.toContain("接受后");
+  expect(screen.queryByRole("button", { name: "接受" })).toBeNull();
+  expect(screen.getByRole("button", { name: "不要这个候选" })).toBeTruthy();
+});
+
 test("A skill that cannot be read says which line, and is no removal", async () => {
   const detail = "技能「git-flow」先不写进 agent：SKILL.md 第 3 行读不了";
   answers["sync.held"] = lists({

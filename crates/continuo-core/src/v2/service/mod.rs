@@ -35,6 +35,7 @@ mod leaving;
 mod library_ops;
 mod native_ops;
 mod onlookers;
+mod own_places;
 mod receipts;
 mod releases;
 mod repo_ops;

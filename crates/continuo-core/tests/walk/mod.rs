@@ -14,6 +14,11 @@ const LIGHT: &str = "layouts/light.toml";
 const SET: &str = "sets/common.toml";
 const ALL: [&str; 3] = ["codex", "codex/work", "hermes"];
 const FOLD: &str = "---\nname: fold\ndescription: Fold\n---\n\nOnce.\n";
+const CRANE: &str = "---\nname: crane\ndescription: Crane\n---\n\nOnce.\n";
+
+/// Where Codex and Hermes have a skill of their own that the library may bring too.
+const OWN: [&str; 2] = [".agents/skills/crane", "paper/hm/skills/crane"];
+const MARK: &str = "The agent's own";
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
 
@@ -31,6 +36,8 @@ struct Walk {
     applied: Vec<Value>,
     batches: Vec<Value>,
     texts: usize,
+    /// Whether the person agreed in this step to have something written.
+    agreed: bool,
 }
 
 impl Drop for Walk {
@@ -44,7 +51,10 @@ impl Drop for Walk {
 
 /// Whose file it is; a file two landings share is each one's.
 fn readers(house: &House, path: &Path) -> &'static [&'static str] {
-    let at = path.strip_prefix(house.home.join("paper")).unwrap();
+    let Ok(at) = path.strip_prefix(house.home.join("paper")) else {
+        // The skills of Codex, whichever profile.
+        return &["codex", "codex/work"];
+    };
     match at.to_str().unwrap() {
         "cx/work.config.toml" => &["codex/work"],
         at if at.starts_with("cx/") => &["codex", "codex/work"],
@@ -85,6 +95,7 @@ impl Walk {
             applied: Vec::new(),
             batches: Vec::new(),
             texts: 0,
+            agreed: false,
         };
         let layout = walk.house.at_main(LAYOUT).unwrap();
         walk.push_light(&layout);
@@ -130,8 +141,11 @@ impl Walk {
             }
         }
         let mut out = Files::new();
-        let root = self.house.home.join("paper");
-        walk(&root, &root, &mut out);
+        for root in ["paper", ".agents"].map(|at| self.house.home.join(at)) {
+            if root.exists() {
+                walk(&root, &root, &mut out);
+            }
+        }
         out
     }
 
@@ -213,6 +227,7 @@ impl Walk {
     fn accept(&mut self, item: &str) {
         self.log(format!("  accept {item}"));
         let ask = json!({"item": item, "decision": "accept"});
+        self.agreed = true;
         self.house.ok("sync.decide", ask);
         self.left();
     }
@@ -239,6 +254,7 @@ impl Walk {
 
     /// The person applies `target`. A refusal says how to get there, and that works.
     fn apply(&mut self, target: &str) {
+        self.agreed = true;
         for _ in 0..6 {
             let e = match self.house.call("local.apply", json!({"target": target})) {
                 Ok(done) => {
@@ -360,6 +376,15 @@ impl Walk {
         let Some(batch) = self.batches.pop() else {
             return Vec::new();
         };
+        // An earlier one waits for its turn, and says which goes first.
+        let earlier = self.batches.clone();
+        if let Some(earlier) = self.one(&earlier) {
+            let ask = json!({"batch": earlier});
+            let e = self.house.call("local.takeover_revert_preview", ask);
+            let e = e.unwrap_err();
+            assert_eq!(e.code, "blocked", "{e}");
+            assert_eq!(e.details.unwrap()["later"], batch);
+        }
         self.log("give back");
         let ask = json!({"batch": batch});
         let Some(shown) = self.may("local.takeover_revert_preview", ask, &["blocked"]) else {
@@ -376,7 +401,7 @@ impl Walk {
     /// One random step, and whose files it may write although they were closed.
     fn step(&mut self) -> Vec<String> {
         let target = self.one(&ALL).unwrap();
-        match self.rng.gen_range(0..110) {
+        match self.rng.gen_range(0..120) {
             0..=15 => {
                 if !self.targets().contains(&target.to_owned()) {
                     return Vec::new();
@@ -399,6 +424,7 @@ impl Walk {
                 let item = row["item"].as_str().unwrap();
                 let decision = self.one(&["accept", "accept", "revoke", "defer"]).unwrap();
                 self.log(format!("{decision} {item}"));
+                self.agreed |= decision == "accept";
                 let ask = json!({"item": item, "decision": decision});
                 self.house.ok("sync.decide", ask);
                 self.left();
@@ -453,6 +479,7 @@ impl Walk {
                 let plan = self.house.ok("local.takeover_preview", json!({}));
                 self.log(format!("take over {} {}", plan["ready"], plan["blockers"]));
                 if plan["ready"] == true {
+                    self.agreed = true;
                     let done = self
                         .house
                         .ok("local.takeover", json!({"plan": plan["plan"]}));
@@ -463,7 +490,7 @@ impl Walk {
                 }
             }
             68..=73 => return self.give_back(),
-            100.. => {
+            100..=109 => {
                 // A round wrote the text already, so the apply changes no file. Then the landing
                 // is given back, and somebody rolls the apply back.
                 if !self.targets().contains(&target.to_owned()) {
@@ -527,6 +554,41 @@ impl Walk {
                     false => set.replacen("always = [", "always = [\"extra\", ", 1),
                 });
             }
+            110..=114 => {
+                let at = self.one(&OWN).unwrap();
+                let dir = self.house.home.join(at);
+                let text = fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
+                if !text.is_empty() && !text.contains(MARK) {
+                    // The library's by now: writing there would be an edit of it.
+                    return Vec::new();
+                }
+                self.agreed = true;
+                if dir.is_dir() && self.chance(50) {
+                    self.log(format!("the agent deletes {at}"));
+                    fs::remove_dir_all(dir).unwrap();
+                } else {
+                    self.log(format!("the agent writes {at}"));
+                    let text = self.text();
+                    let own = CRANE.replace("Once.", &format!("{MARK}. {text}"));
+                    self.house.put(&format!("{at}/SKILL.md"), &own);
+                }
+                return ALL.map(str::to_owned).to_vec();
+            }
+            115.. => {
+                self.log("toggle the skill the agents have one of");
+                if self.house.at_main("skills/crane/SKILL.md").is_none() {
+                    self.push("skills/crane/SKILL.md", |_| CRANE.into());
+                }
+                self.push(SET, |set| {
+                    let mut set: toml::Table = set.parse().unwrap();
+                    let skills = set["skills"].as_array_mut().unwrap();
+                    match skills.iter().position(|s| s.as_str() == Some("crane")) {
+                        Some(at) => drop(skills.remove(at)),
+                        None => skills.push("crane".into()),
+                    }
+                    toml_edit::ser::to_string(&set).unwrap()
+                });
+            }
             _ => {
                 self.texts += 1;
                 let n = self.texts;
@@ -543,8 +605,17 @@ impl Walk {
         for _ in 0..steps {
             let (before, was) = (self.files(), self.open.clone());
             let said = self.steps.len();
+            self.agreed = false;
             let may = self.step();
             let after = self.files();
+            for (path, text) in &before {
+                let own = String::from_utf8_lossy(text).contains(MARK);
+                assert!(
+                    !own || self.agreed || after.get(path) == Some(text),
+                    "{} is the agent's own",
+                    path.display()
+                );
+            }
             for path in before.keys().chain(after.keys()) {
                 let theirs = |t: &&str| was.contains(*t) || may.iter().any(|m| m == t);
                 if before.get(path) != after.get(path) {

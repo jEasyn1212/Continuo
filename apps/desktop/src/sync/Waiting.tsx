@@ -786,6 +786,11 @@ const isLayout = (h: Held) => h.reasons.some((r) => r.reason === "layout");
 /** Its text has to be corrected in the library; there is nothing to accept. */
 const isUnreadable = (h: Held) =>
   h.reasons.some((r) => r.reason === "unreadable");
+/** Something of the agent's own is where it goes. */
+const isOwn = (h: Held) => h.reasons.some((r) => r.reason === "own");
+/** It cannot be replaced as it is: the effects say what to do about it first. */
+const isStuck = (h: Held) =>
+  h.reasons.some((r) => r.reason === "own" && r.stuck);
 /** The landing left the layout; the library still has the entry. */
 const leaves = (h: Held) => h.candidate === null && isLayout(h);
 
@@ -809,6 +814,9 @@ function outcome(item: Held): string {
           : "接受后会从本机删掉这一项。",
       leaves(item) ? "知识库不受影响。" : "",
     ].join("");
+  if (isStuck(item))
+    return "先停着，别的照常更新。照「具体影响」里说的处理好，再同步一次。";
+  if (isOwn(item)) return "接受后先备份 agent 自己的那份，再换成知识库里的。";
   return item.base === null
     ? "接受后会在本机新增这一项。"
     : onlyOrder(item)
@@ -931,7 +939,7 @@ function HeldCard({
         {barred && <p>{GOES_ON}</p>}
       </div>
       {!barred && !unreadable && item.effects.length > 0 && (
-        <details>
+        <details open={isStuck(item)}>
           <summary>具体影响 {item.effects.length} 处</summary>
           <ul className="sync-lines">
             {item.effects.map((effect, index) => (
@@ -1002,7 +1010,7 @@ function HeldCard({
                 去知识库改
               </button>
             )}
-            {!edited && !paused && (
+            {!edited && !paused && !isStuck(item) && (
               <button
                 type="button"
                 className="primary"

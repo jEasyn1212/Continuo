@@ -4,7 +4,7 @@ use super::HostView;
 use crate::{
     v2::{
         adapter::transforms,
-        contract::{Code, FileOp, NodeKind, NodeState, ReadOnlyView},
+        contract::{Code, FileOp, NodeKind, NodeState, ReadOnlyView, Stat},
     },
     Result,
 };
@@ -45,6 +45,10 @@ impl MaterializeView<'_> {
             .view
             .stat(path)?
             .is_some_and(|s| s.kind == NodeKind::Symlink))
+    }
+
+    pub(in crate::v2::adapter) fn stat(&self, path: &Path) -> Result<Option<Stat>> {
+        self.view.stat(path)
     }
 
     /// The node at `path` itself, a directory with its permissions.

@@ -11,7 +11,7 @@
 //! claims to disable an earlier tool. Confirmation goes through the service pipeline with the
 //! preview's own binding; C5 checks the proof again under the lock before anything moves.
 use super::{
-    import_ops, onlookers,
+    effective_ops, import_ops, onlookers,
     repo_ops::{downcast, text},
     state::{active, expand_path, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -370,6 +370,7 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             Ok(serde_json::to_value(t.preview()?)?)
         })
     })
+    .map_err(|e| effective_ops::named(ctx, e))
 }
 
 /// The plan the person previewed; `execute` checks it against the proof again under the lock.
@@ -382,7 +383,8 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let chosen = chosen(ctx, params)?;
     let preview = locked(ctx, |lock| {
         with_choices(ctx.env, lock, chosen.clone(), |t| t.preview())
-    })?;
+    })
+    .map_err(|e| effective_ops::named(ctx, e))?;
     if !preview.ready {
         let silent = |b: &Blocker| b.kind == BlockerKind::AgentSilent;
         if preview.blockers.iter().any(silent) {

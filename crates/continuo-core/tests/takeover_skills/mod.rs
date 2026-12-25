@@ -174,9 +174,13 @@ fn imported_skill_directories_are_taken_over_settled_and_given_back() {
     symlink(&place, &linked).unwrap();
     let before = a.agents();
     a.import_all(&[]);
-    // Only a takeover replaces what Continuo has not written.
-    let plan = a.call("local.plan", json!({"target":"claude-code"}));
-    assert_eq!(plan.unwrap_err().code, "blocked");
+    // Nobody but the person has what Continuo has not written replaced, and the plan names it.
+    let claude = json!({"target":"claude-code"});
+    let plan = a.call("local.plan", claude.clone()).unwrap();
+    let mut said = plan["effects"].as_array().unwrap().iter();
+    assert!(said.any(|e| e["kind"] == "takeover" && e["path"] == json!(place)));
+    a.deny("local.apply", claude);
+    assert_eq!(a.agents(), before);
 
     let preview = a.call("local.takeover_preview", json!({})).unwrap();
     assert_eq!(preview["ready"], true, "{:#}", preview["blockers"]);

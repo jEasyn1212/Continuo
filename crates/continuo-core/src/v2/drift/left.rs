@@ -399,6 +399,8 @@ pub fn recall(
             let same = |f: &&Fragment| &f.locator == locator;
             path != &entry.path
                 || match entry.fragments.iter().find(same) {
+                    // One nobody reads any more was given back to the agent (`own::put_back`).
+                    Some(f) if f.sha256.is_none() && f.readers.is_empty() => false,
                     Some(f) => {
                         *given_up = f.sha256.is_none();
                         true

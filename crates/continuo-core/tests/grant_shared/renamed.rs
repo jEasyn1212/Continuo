@@ -178,17 +178,14 @@ fn goes_on(case: Case) {
 // record on this machine no longer refuses the write, but is listed in `sync.held` (reason
 // `own`) and replaced, after a backup, once it is accepted. Take `ignore` off with the merge.
 #[test]
-#[ignore = "waits for m1-own-copy: what has no record is listed and can be accepted"]
 fn a_renamed_directory_can_be_accepted_with_claude_code() {
     goes_on(CLAUDE);
 }
 #[test]
-#[ignore = "waits for m1-own-copy: what has no record is listed and can be accepted"]
 fn a_renamed_directory_can_be_accepted_with_codex() {
     goes_on(OF_CODEX);
 }
 #[test]
-#[ignore = "waits for m1-own-copy: what has no record is listed and can be accepted"]
 fn a_renamed_directory_can_be_accepted_with_hermes() {
     goes_on(OF_HERMES);
 }

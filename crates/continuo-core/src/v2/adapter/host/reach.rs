@@ -241,7 +241,8 @@ impl AdapterHost {
     }
 
     /// What keeps landing `id` from being read at `instance` now: in the way of the directories
-    /// it writes in, or a closed one below them where it has something on record or `ops` go. Also
+    /// it writes in, or a closed one below them where it has something on record or `ops` go: one
+    /// that is itself where they go, without a record, is the agent's own. Also
     /// a directory that is not there with what was on record in it; one Continuo made itself, for
     /// a skill, is not meant. Something else in the place of a directory below is an edit, and
     /// judged as one.
@@ -266,7 +267,7 @@ impl AdapterHost {
             }
         }
         let mut seen = BTreeSet::new();
-        for path in its.chain(ops.iter().map(|p| p.op.path())) {
+        for path in its.chain(ops.iter().filter_map(|p| p.op.path().parent())) {
             if !view::allowed(&scope.write, path) {
                 continue;
             }
