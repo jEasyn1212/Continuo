@@ -8,6 +8,7 @@ use super::{
 
 const COMMON: &str = "sets/common.toml";
 const LAYOUT: &str = "layouts/default.toml";
+const MISSING: &str = "always = [\"claude-code-instructions\", \"rug\"]\n";
 const RIGHT: &str = "always = [\"claude-code-instructions\"]\n";
 const TYPO: &str = "always = [\"claude-code-instructions\"\n";
 const CONNECTION: &str = "transport = \"http\"\nurl = \"https://desk.invalid/mcp\"\n";
@@ -74,25 +75,11 @@ fn move_main(a: &Device, to: &str) {
 
 /// Every kind there is, each put right by the next commit.
 fn wrong_and_right(a: &Device) -> usize {
-    web(
-        a,
-        &[
-            ("notes/desk.md", Some(DESK)),
-            ("mcp/desk.toml", Some(CONNECTION)),
-        ],
-    );
-    let layout = git(&a.remote(), &["show", &format!("main:{LAYOUT}")], None) + "\n";
-    let missing = "always = [\"claude-code-instructions\", \"rug\"]\n";
+    web(a, &[("notes/desk.md", Some(DESK))]);
     let marker = format!("id = \"desk\"\nprevious = \"{}\"\n", "0".repeat(64));
-    let steps: [(&str, Option<&str>, Option<&str>); 6] = [
+    let steps: [(&str, Option<&str>, Option<&str>); 4] = [
         (COMMON, Some(TYPO), Some(RIGHT)),
-        (COMMON, Some(missing), Some(RIGHT)),
-        (LAYOUT, Some("targets = 3\n"), Some(&layout)),
-        (
-            "mcp/desk.toml",
-            Some("transport = \"http\"\nurl = \"desk\"\n"),
-            Some(CONNECTION),
-        ),
+        (COMMON, Some(MISSING), Some(RIGHT)),
         ("notes/desk.md", None, Some(DESK)),
         ("deleted/notes/rug.toml", Some("id = \"mat\"\n"), None),
     ];
@@ -120,8 +107,6 @@ fn what_was_wrong_once_is_passed_over_after_one_question_at_each_machine() {
         let expected = [
             ("set", COMMON),
             ("set", COMMON),
-            ("layout", LAYOUT),
-            ("connection", "mcp/desk.toml"),
             ("removed", "notes/desk"),
             ("marker", "deleted/notes/rug.toml"),
             ("digest", "deleted/notes/desk.toml"),
@@ -146,8 +131,6 @@ fn what_was_wrong_once_is_passed_over_after_one_question_at_each_machine() {
         for words in [
             "组合「common」第 ",
             "组合「common」用到的笔记「rug」不在库里",
-            "布局「default」第 1 行",
-            "连接「desk」url：",
             "笔记「desk」被直接删掉了",
             "笔记「rug」的删除标记",
             "笔记「desk」的删除标记里的摘要",
@@ -225,6 +208,7 @@ fn a_slip_hides_nothing_from_the_other_checks() {
     let own = own.split('"').nth(1).unwrap();
     let other = header.replace(own, "0b0f5c1e-6f0a-4a53-9a55-0d6f0c5e9a11");
     let noted = format!("Ink with {token}\n");
+    let in_set = format!("always = [\"{token}\"\n");
     let connection = |line: &str| format!("transport = \"http\"\n{line}\nurl = \n");
     let quoted = connection("headers = { \"X-Api-Key\" = \"quokka\" }");
     let bare_key = connection("API_TOKEN quokka");
@@ -232,7 +216,28 @@ fn a_slip_hides_nothing_from_the_other_checks() {
     let home = "[[targets]]\nid = \"desk\"\nhome = \"/Users/easel/desk\n".to_owned();
     let elsewhere = "vars = { desk = \"/opt/quokka\" \n".to_owned();
     let text = "100644";
-    let cases: [(&str, &str, &str, &[u8], &str); 20] = [
+    let cases: [(&str, &str, &str, &[u8], &str); 23] = [
+        (
+            "a credential in the set",
+            COMMON,
+            text,
+            in_set.as_bytes(),
+            "secret_value",
+        ),
+        (
+            "a path in the set",
+            COMMON,
+            text,
+            b"always = [\n# /Users/easel/desk\n",
+            "absolute_path",
+        ),
+        (
+            "a credential in a marker",
+            "deleted/notes/lamp.toml",
+            text,
+            in_set.as_bytes(),
+            "secret_value",
+        ),
         (
             "a mark on a secret",
             "deleted/secrets/lamp.toml",
@@ -370,6 +375,7 @@ fn a_slip_hides_nothing_from_the_other_checks() {
         // Everything is right again in the newest version.
         let was = match path {
             PAPER => Some(RULES.to_owned()),
+            COMMON => Some(RIGHT.to_owned()),
             "continuo.toml" => Some(header.clone() + "\n"),
             _ => None,
         };
@@ -390,7 +396,7 @@ fn a_slip_hides_nothing_from_the_other_checks() {
             assert_eq!(d["back"]["commit"], before, "{what}");
             assert!(e.message.contains("退回到"), "{what}: {e}");
             assert_eq!(
-                rule == "secret_value",
+                rule == "secret_value" || path == SERVER,
                 e.message.contains("作废"),
                 "{what}: {e}"
             );
@@ -413,11 +419,86 @@ fn a_slip_hides_nothing_from_the_other_checks() {
     assert_eq!(b.head(), before);
 }
 
+/// Connections and layouts may hold a credential or a path of one machine in ways nobody finds
+/// line by line. They stop the history, whatever is wrong with them and however right they are now.
+#[test]
+fn a_connection_or_a_layout_is_never_passed_over() {
+    let (a, b) = Device::sync_pair();
+    let stdio = |rest: &str| format!("transport = \"stdio\"\ncommand = \"node\"\n[env]\n{rest}\n");
+    let http = |url: &str| format!("transport = \"http\"\nurl = {url}\n");
+    let bearer = http("\"https://desk.invalid/mcp\"")
+        + "[headers]\nAuthorization = \"Bearer ${secret:kite} my-quokka-token-2026\"\n";
+    let home = "[[targets]]\nid = \"claude-code\"\nagent = \"claude-code\"\nhome = \"\"\"\n/opt/quokka/claude\n\"\"\"\n";
+    let layout = git(&a.remote(), &["show", &format!("main:{LAYOUT}")], None) + "\n";
+    let desk = "mcp/desk.toml";
+    let cases = [
+        (desk, stdio("API_TOKEN = \"${secret:kite} myquokka\"")),
+        (
+            desk,
+            stdio("API_TOKEN = \"${secret:kite} myquokka\"").replace("\"node\"", ""),
+        ),
+        (desk, stdio("API_TOKEN = \"${secret:kite},myquokka\"")),
+        (desk, stdio("API_TOKEN = \"${secret:kite}#myquokka\"")),
+        (desk, bearer),
+        (desk, stdio("\"API_\\u004BEY\" = \"myquokka\"")),
+        (
+            desk,
+            http("\"https://desk.invalid/mcp?token=${secret:kite} myquokka\""),
+        ),
+        (
+            desk,
+            http("\"https://desk.invalid/mcp?api_\\u006Bey=myquokka\""),
+        ),
+        (
+            desk,
+            http("\"\"\"https://\\\nme:quokka@desk.invalid/mcp\"\"\""),
+        ),
+        (LAYOUT, home.to_owned()),
+        // And where nothing of the kind is to be seen.
+        (desk, "transport = http\n".to_owned()),
+        (desk, http("\"desk\"")),
+        (LAYOUT, "targets = 3\n".to_owned()),
+    ];
+    let before = web(&a, &[(desk, Some(CONNECTION))]);
+    for (path, wrong) in cases {
+        let bad = web(&a, &[(path, Some(&wrong))]);
+        let right = if path == LAYOUT {
+            layout.as_str()
+        } else {
+            CONNECTION
+        };
+        web(&a, &[(path, Some(right))]);
+        let new = Device::new();
+        let join = json!({"device": "chalk", "repo": "~/library", "remote": a.remote()});
+        for e in [
+            b.stops(),
+            b.call("sync.repair", skip()).unwrap_err(),
+            new.call("repo.join", join).unwrap_err(),
+        ] {
+            let d = details(&e);
+            assert_eq!(d["reason"], "history_refused", "{wrong}: {e} {d:#}");
+            assert_eq!(d["action"], Value::Null);
+            assert_eq!(
+                (&d["refused"][0]["path"], &d["refused"][0]["commit"]),
+                (&json!(path), &json!(bad)),
+                "{wrong}"
+            );
+            assert_eq!(d["back"]["commit"], before, "{wrong}");
+            assert!(e.message.contains("退回到"), "{e}");
+            assert_eq!(e.message.contains("作废"), path == desk, "{e}");
+            assert!(!format!("{e:?}").contains("quokka"), "{e:?}");
+        }
+        assert!(!new.root().exists());
+        move_main(&a, &before);
+    }
+    b.timed().unwrap();
+    assert_eq!(b.head(), before);
+}
+
 /// The answer is about the places on the screen and the version that was the newest then.
 #[test]
 fn an_answer_ends_with_the_version_it_was_given_for() {
     let (a, b) = Device::sync_pair();
-    let main = a.published();
     let bad = web(&a, &[(COMMON, Some(TYPO))]);
     web(&a, &[(COMMON, Some(RIGHT))]);
     assert_eq!(b.asks().len(), 1);
@@ -453,10 +534,9 @@ fn an_answer_ends_with_the_version_it_was_given_for() {
     assert_eq!(b.asks().len(), 1);
     // More of the same history is not, and a new mistake is asked about by itself.
     move_main(&a, &more);
-    web(&a, &[(LAYOUT, Some("targets = 3\n"))]);
-    let layout = git(&a.remote(), &["show", &format!("{main}:{LAYOUT}")], None) + "\n";
-    web(&a, &[(LAYOUT, Some(&layout))]);
-    assert_eq!(b.asks(), [("layout".to_owned(), LAYOUT.to_owned())]);
+    web(&a, &[(COMMON, Some(MISSING))]);
+    web(&a, &[(COMMON, Some(RIGHT))]);
+    assert_eq!(b.asks(), [("set".to_owned(), COMMON.to_owned())]);
     b.ok("sync.repair", skip());
     b.timed().unwrap();
     assert_eq!(b.head(), a.published());

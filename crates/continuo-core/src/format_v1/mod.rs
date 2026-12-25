@@ -810,7 +810,7 @@ fn inspect_with(
                         false => Err(invalid(path, "expected matching id and previous SHA-256")),
                     }
                 });
-                if let Some(id) = slips.past(&tree, path, Fault::Marker, marker)? {
+                if let Some(id) = slips.past(path, Fault::Marker, marker)? {
                     deleted.push((path, kind, id));
                 }
             }
@@ -829,14 +829,14 @@ fn inspect_with(
         };
         if live {
             let e = invalid(path, "deletion marker conflicts with live entry");
-            slips.past::<()>(&tree, path, Fault::Marker, Err(e))?;
+            slips.past::<()>(path, Fault::Marker, Err(e))?;
         }
     }
     for name in &sets {
         let path = format!("sets/{name}.toml");
         let read = tree.toml::<Set>(&path);
         let read = read.and_then(|set| set.check(&path, &notes, &skills, &connections));
-        slips.past(&tree, &path, Fault::Set, read)?;
+        slips.past(&path, Fault::Set, read)?;
     }
     if !sets.remove(&header.common) {
         let e = invalid(
@@ -844,16 +844,12 @@ fn inspect_with(
             format!("missing common set {}", header.common),
         );
         let path = format!("sets/{}.toml", header.common);
-        slips.past::<()>(&tree, &path, Fault::Set, Err(e))?;
+        slips.past::<()>(&path, Fault::Set, Err(e))?;
     }
     let mut targets = Map::new();
     for name in layouts {
         let path = format!("layouts/{name}.toml");
-        let read = tree.toml::<Layout>(&path);
-        let read = read.and_then(|layout| layout.expand(&path, &sets));
-        if let Some(expanded) = slips.past(&tree, &path, Fault::Layout, read)? {
-            targets.insert(name, expanded);
-        }
+        targets.insert(name, tree.toml::<Layout>(&path)?.expand(&path, &sets)?);
     }
     if let Some(text) = local {
         parse::<Local>("local.toml", text)?.check(&targets, &sets)?;

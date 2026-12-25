@@ -74,8 +74,14 @@ fn thing(path: &str) -> Option<String> {
 }
 
 /// What is wrong with a file that is never passed over.
-fn refused_for(rule: &str) -> &'static str {
+fn refused_for(rule: &str, path: &str) -> &'static str {
     match rule {
+        scan::FORMAT if path.starts_with("mcp/") => {
+            "格式不对，连接里可能写着密钥，读不懂就没法确认没有"
+        }
+        scan::FORMAT if path.starts_with("layouts/") => {
+            "格式不对，布局里可能写着某台电脑上的路径，读不懂就没法确认没有"
+        }
         "secret_value" => "里面像是有明文的密钥或口令",
         "absolute_path" => "写了某台电脑上的完整路径",
         "symlink" => "是一个指向别处的链接",
@@ -320,7 +326,7 @@ impl Staging {
                         (None, "(commit message)") => "一次提交的说明文字",
                         _ => "一个文件",
                     },
-                    refused_for(rule),
+                    refused_for(rule, &found.path),
                     self.when(&made)?
                 );
             }
@@ -333,8 +339,8 @@ impl Staging {
         let bad = findings.iter().filter_map(|f| f.commit.clone()).collect();
         let back = self.way_back(host, base, tip, bad)?;
         let key = match findings.iter().any(|f| f.rule == "secret_value") {
-            _ if unsealed => "里面写过密钥的话，先去把那些密钥作废：看过仓库的人都可能已经拿到它们。",
             true => "先到发放那个密钥的网站把它作废、换一个新的：看过仓库的人都可能已经拿到它。",
+            _ if unsealed || findings.iter().any(|f| f.path.starts_with("mcp/")) => "里面写过密钥的话，先去把那些密钥作废：看过仓库的人都可能已经拿到它们。",
             false => "",
         };
         let way = match &back {
