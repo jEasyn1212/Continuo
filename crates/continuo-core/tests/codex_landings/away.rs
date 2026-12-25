@@ -222,7 +222,7 @@ fn an_agent_that_was_uninstalled_leaves_with_its_directory() {
     leave(&lab);
     round(&lab);
     let named = held_up(&lab, "blocked", || all_of(&lab, all(&lab), "accept"));
-    says(&named, &["把它的目录 ~/.codex 挪走或者删掉"]);
+    says(&named, &["找不到它的程序", "已经卸载的，把 ~/.codex 移走"]);
     aside(&lab, ".codex");
     round(&lab);
     assert_eq!(checkout(&lab), old);

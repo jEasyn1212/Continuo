@@ -120,6 +120,8 @@ fn a_released_value_goes_after_a_month_and_until_it_is_taken_back() {
     assert_ne!(desk.text(NOTES), notes);
     desk.d.timed().unwrap();
 
+    // The connection comes before the release: a change of a set ends every release.
+    desk.beside("--even");
     let release = desk.release(TARGET, "press")["receipt"].clone();
     let apply = desk.beside("--odd");
     let last = desk.beside("--both");
