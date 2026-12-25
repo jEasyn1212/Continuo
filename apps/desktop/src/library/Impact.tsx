@@ -87,9 +87,12 @@ function File({ file, open }: { file: Spot | FileChange; open?: boolean }) {
   return (
     <li>
       <Fold title={title} open={open}>
+        {file.executable !== undefined && (
+          <p>{file.executable ? "以后可以直接运行。" : "以后不能直接运行。"}</p>
+        )}
         {file.diff && !key ? (
           <DiffView diff={visible(file.diff)} />
-        ) : (
+        ) : file.executable !== undefined && !file.unavailable ? null : (
           <p className="muted">
             {file.unavailable
               ? HIDDEN[file.unavailable]

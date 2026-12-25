@@ -451,6 +451,8 @@ pub(super) fn read(ctx: &Ctx, params: &Value) -> Result<Value> {
 enum Action {
     Write,
     Delete,
+    /// One file of a skill (`library.delete` with `path`).
+    DeleteFile,
     Rename,
     /// A third-party snapshot from its source.
     Update,
@@ -472,7 +474,7 @@ impl Action {
     fn method(self) -> &'static str {
         match self {
             Self::Write => "library.write",
-            Self::Delete => "library.delete",
+            Self::Delete | Self::DeleteFile => "library.delete",
             Self::Rename => "library.rename_id",
             Self::Update => "vendor.update",
             Self::Encrypt => "library.encrypt",
@@ -826,6 +828,15 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
     let kind = kind_of(params)?;
     let id = id_of(params, "id")?;
     let expected = text(params, "expected");
+    let file = text(params, "path");
+    let action = match action {
+        Action::Delete if file.is_some() => Action::DeleteFile,
+        other => other,
+    };
+    if action == Action::DeleteFile && kind != EntryKind::Skill {
+        return Err(Code::InvalidParams.err("path only addresses the files of a skill"));
+    }
+    let from = text(params, "from");
     // Fetched before the library is locked: a slow source holds nothing up.
     let upstream = match action {
         Action::Update => Some(upstream(ctx, id, params, impact)?),
@@ -859,8 +870,9 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 let content = written(kind, params)?;
                 let edit = Edit {
                     content: &content,
-                    path: text(params, "path"),
+                    path: file,
                     executable: params["executable"].as_bool(),
+                    from,
                 };
                 (
                     main.view.write(main.head, kind, id, edit, expected)?,
@@ -877,6 +889,12 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 };
                 plan.message = format!("update: vendor/{id}");
                 (plan, Some(id.to_owned()))
+            }
+            Action::DeleteFile => {
+                let expected = expected.ok_or_else(missing)?;
+                let file = file.unwrap_or_default();
+                let changes = main.view.delete_file(main.head, id, file, expected)?;
+                (changes, Some(id.to_owned()))
             }
             Action::Delete | Action::Rename => {
                 unchanged(before.as_deref(), expected)?;
@@ -929,8 +947,25 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 .as_ref()
                 .map(|s| s.effects.clone())
                 .unwrap_or_default(),
-            Action::Write | Action::Update => {
-                written_effects(kind, id, main.view, &view, &mut read)?
+            Action::Write | Action::DeleteFile | Action::Update => {
+                let mut effects = written_effects(kind, id, main.view, &view, &mut read)?;
+                // `skill_effects` reports a script that goes, not a text. Whoever takes one out
+                // of the library confirms it like any other deletion.
+                let gone = match action {
+                    Action::DeleteFile => file.map(|f| (f, format!("从技能「{id}」里删掉 {f}"))),
+                    _ => from
+                        .zip(file)
+                        .map(|(old, new)| (old, format!("技能「{id}」里的 {old} 改名为 {new}"))),
+                };
+                if let Some((file, detail)) = gone {
+                    effects.0.push(Effect {
+                        kind: EffectKind::Deletion,
+                        path: Some(format!("{id}/{file}")),
+                        entry: Some(id.to_owned()),
+                        detail,
+                    });
+                }
+                effects
             }
             _ => Effects(vec![Effect {
                 kind: EffectKind::Deletion,
@@ -987,7 +1022,13 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     .as_ref()
                     .and_then(|_| read(Side::Approved, &c.path).ok()?);
                 let after = c.after.as_ref().map(|b| b.content.as_slice());
-                file_view::file_view(&c.path, before.as_deref(), after, &differ)
+                let was = c.before.as_ref().is_some_and(|b| b.executable);
+                let bit = c.after.as_ref().map(|b| b.executable);
+                let bit = bit.filter(|now| *now != was);
+                let mut view = file_view::file_view(&c.path, before.as_deref(), after, &differ)
+                    .or_else(|| bit.map(|_| FileView::same(&c.path)))?;
+                view.executable = bit;
+                Some(view)
             })
             .collect();
         if sealing.is_some() {
@@ -995,6 +1036,14 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         }
         let mut summary = vec![match (action, &new_id) {
             (Action::Encrypt, _) => format!("把{}「{id}」整份加密", kind.label()),
+            (Action::DeleteFile, _) => {
+                format!("从技能「{id}」里删掉 {}", file.unwrap_or_default())
+            }
+            (Action::Write, _) if from.is_some() => format!(
+                "把技能「{id}」里的 {} 改名为 {}",
+                from.unwrap_or_default(),
+                file.unwrap_or_default()
+            ),
             (Action::Write, _) if before.is_none() => format!("新建{}「{id}」", kind.label()),
             (Action::Write, _) => format!("保存{}「{id}」的改动", kind.label()),
             (Action::Update, _)
@@ -1016,7 +1065,12 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 Change::Remove => "删除",
                 _ => "修改",
             };
-            format!("{verb} {}", f.path)
+            let bit = match f.executable {
+                Some(true) => "，以后可以直接运行",
+                Some(false) => "，以后不能直接运行",
+                None => "",
+            };
+            format!("{verb} {}{bit}", f.path)
         }));
         if kind == EntryKind::Mcp && action == Action::Write {
             grants::describe(

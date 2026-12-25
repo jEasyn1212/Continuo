@@ -568,6 +568,13 @@ export function describeError(
       next: `${plainText(message)}。`,
       detail: detailOf(code, message, details),
     };
+  // One file of a skill: core says what is wrong with it and what helps.
+  if (details.reason === "skill_file")
+    return {
+      title: message,
+      next: said && `${said}。`,
+      detail: detailOf(code, message, details),
+    };
   if (Array.isArray(details.lines))
     return {
       title: `连接「${String(details.entry)}」在文件里可能还有放行过的密钥，没有写入`,

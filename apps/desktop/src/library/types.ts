@@ -63,6 +63,8 @@ export interface FileChange {
   diff?: string;
   unavailable?: "encrypted" | "binary" | "too_large";
   truncated?: boolean;
+  /** Whether the file can be run afterwards, when that changes. */
+  executable?: boolean;
 }
 export type Class = "auto" | "confirm" | "ask" | "pause";
 export interface Reason {
