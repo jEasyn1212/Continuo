@@ -192,7 +192,10 @@ fn what_was_let_go_of_comes_back_by_undoing_that() {
     let preview = lab.ok("local.takeover_preview", json!({}));
     assert_eq!(preview["ready"], true, "{:#}", preview["blockers"]);
     let says = preview["summary"].to_string();
-    let words = [".hermes/SOUL.md", "没有写过它的记录"];
+    let words = [
+        ".hermes/SOUL.md 里已有一段带 Continuo 标记的内容",
+        "原来的会备份",
+    ];
     assert!(words.iter().all(|w| says.contains(w)), "{says}");
 
     let native = files(&natives(&lab));

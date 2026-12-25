@@ -408,13 +408,16 @@ fn comes_back_once_it_is_revoked(target: &str, dir: &str, gone: &[&str], file: &
     let first = target == PERSONAL;
     if first {
         back();
-        // Nothing is written into a landing nobody started, not even on record.
-        let e = desk.call("local.rollback", undo.clone()).unwrap_err();
-        assert_eq!(e.details.unwrap()["reason"], "not_started");
-        desk.ok("local.apply", json!({ "target": target }));
-        assert_eq!(desk.text(file), whole);
     }
     revoke(&desk, target).0.unwrap();
+    if first {
+        // Nothing goes back into a landing nobody started again, not even what is on record.
+        let e = desk.call("local.rollback", undo.clone()).unwrap_err();
+        assert_eq!(e.details.unwrap()["reason"], "not_started");
+        let before = desk.text(file);
+        desk.ok("local.apply", json!({ "target": target }));
+        assert_eq!(desk.text(file), before);
+    }
     desk.ok("local.rollback", undo);
     if !first {
         back();
