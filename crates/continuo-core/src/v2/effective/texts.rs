@@ -23,10 +23,10 @@ use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{ErrorKind, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 const UNFINISHED: &str = ".text-";
@@ -39,7 +39,7 @@ const APART: usize = 12;
 pub struct TextId(String);
 
 impl TextId {
-    fn of(text: &[u8], kept: Kept) -> Self {
+    pub(crate) fn of(text: &[u8], kept: Kept) -> Self {
         let digest = format!("{:x}", Sha256::digest(text));
         Self(match kept {
             Kept::Shared => digest,
@@ -54,6 +54,18 @@ impl TextId {
 
     pub fn sha256(&self) -> &str {
         &self.0[..64]
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_apart(&self) -> bool {
+        self.0.len() > 64
+    }
+
+    pub fn path(&self, paths: &LocalPaths) -> PathBuf {
+        self.file(paths)
     }
 
     fn file(&self, paths: &LocalPaths) -> PathBuf {
@@ -108,29 +120,89 @@ pub fn dir(paths: &LocalPaths) -> PathBuf {
     paths.state().join("texts")
 }
 
+/// Texts whose names were chosen while planning, to be written under the lock before anything
+/// refers to them. Planning never touches the disk.
+#[derive(Debug, Clone, Default)]
+pub struct Pending {
+    entries: BTreeMap<TextId, Vec<u8>>,
+}
+
+impl Pending {
+    /// Choose a name for `bytes` and remember to write it when [`Self::write`] runs.
+    /// `Kept::Apart` picks its random end once per call; `Kept::Shared` is stored once.
+    pub fn add(&mut self, bytes: Vec<u8>, kept: Kept) -> TextId {
+        let id = TextId::of(&bytes, kept);
+        self.entries.entry(id.clone()).or_insert(bytes);
+        id
+    }
+
+    pub fn extend(&mut self, other: Pending) {
+        self.entries.extend(other.entries);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Check that every planned text fits within [`TEXT`], without touching the disk.
+    pub fn check(&self, paths: &LocalPaths) -> Result<()> {
+        for (id, bytes) in &self.entries {
+            TEXT.room(&id.file(paths), bytes.len())?;
+        }
+        Ok(())
+    }
+
+    /// Write every planned text to `state/texts/` and sync the directory. Already-valid private
+    /// copies are kept as they are; damaged or exposed ones are written again.
+    pub fn write(&self, lock: &TxLock) -> Result<()> {
+        self.write_with_fault(lock, &mut |_| false)
+    }
+
+    #[doc(hidden)]
+    pub fn write_with_fault(
+        &self,
+        lock: &TxLock,
+        fault: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<()> {
+        let (guard, paths) = (lock.guard(), lock.paths());
+        self.check(paths)?;
+        if self.entries.is_empty() {
+            return Ok(());
+        }
+        let dir = dir(paths);
+        guard.create_dir_all(&dir)?;
+        for (id, text) in &self.entries {
+            if !(private(paths, id) && get(guard, paths, id).is_ok()) {
+                let file = id.file(paths);
+                guard.verify_node(&file)?;
+                paths::write_file(&file, text, UNFINISHED)?;
+                if fault("text") {
+                    return Err(Code::Io.err("injected text store interruption"));
+                }
+            }
+        }
+        if fault("sync") {
+            return Err(Code::Io.err("injected text store interruption"));
+        }
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
 /// Keep every one of `texts`, and return their names in the same order. Once it returns they
 /// outlast a power cut, also those that were there already. A damaged one is written again. When
 /// one is too large nothing is written at all.
 pub fn put(lock: &TxLock, texts: &[(&[u8], Kept)]) -> Result<Vec<TextId>> {
-    let (guard, paths) = (lock.guard(), lock.paths());
-    let ids: Vec<TextId> = texts.iter().map(|(t, kept)| TextId::of(t, *kept)).collect();
-    for ((text, _), id) in texts.iter().zip(&ids) {
-        TEXT.room(&id.file(paths), text.len())?;
-    }
-    if ids.is_empty() {
-        return Ok(ids);
-    }
-    let dir = dir(paths);
-    guard.create_dir_all(&dir)?;
-    let mut done = BTreeSet::new();
-    for ((text, _), id) in texts.iter().zip(&ids) {
-        if done.insert(id) && !(private(paths, id) && get(guard, paths, id).is_ok()) {
-            let file = id.file(paths);
-            guard.verify_node(&file)?;
-            paths::write_file(&file, text, UNFINISHED)?;
-        }
-    }
-    fs::File::open(dir)?.sync_all()?;
+    let mut pending = Pending::default();
+    let ids: Vec<TextId> = texts
+        .iter()
+        .map(|(t, kept)| pending.add(t.to_vec(), *kept))
+        .collect();
+    pending.write(lock)?;
     Ok(ids)
 }
 
@@ -144,6 +216,54 @@ fn private(paths: &LocalPaths, id: &TextId) -> bool {
     }
     #[cfg(not(unix))]
     meta.is_ok()
+}
+
+/// Every directory along `config/state/texts` must be a real directory, never a link.
+fn verify_dirs(paths: &LocalPaths) -> std::result::Result<(), Lost> {
+    let lost = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => Lost::Gone,
+        other => Lost::Unread(other),
+    };
+    for p in [paths.config_dir(), &paths.state(), &dir(paths)] {
+        let meta = fs::symlink_metadata(p).map_err(lost)?;
+        if !meta.is_dir() {
+            return Err(Lost::Changed);
+        }
+    }
+    Ok(())
+}
+
+fn read_checked(file: &Path, id: &TextId) -> std::result::Result<Vec<u8>, Lost> {
+    let lost = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => Lost::Gone,
+        other => Lost::Unread(other),
+    };
+    let meta = fs::symlink_metadata(file).map_err(lost)?;
+    if !meta.is_file() || meta.len() > TEXT.most {
+        return Err(Lost::Changed);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut text = Vec::new();
+    let open = options.open(file).map_err(lost)?;
+    open.take(TEXT.most + 1)
+        .read_to_end(&mut text)
+        .map_err(lost)?;
+    match format!("{:x}", Sha256::digest(&text)) == id.sha256() {
+        true => Ok(text),
+        false => Err(Lost::Changed),
+    }
+}
+
+/// The text of `id`, verified by digest and never through a link below `config_dir`.
+pub(crate) fn read(paths: &LocalPaths, id: &TextId) -> std::result::Result<Vec<u8>, Lost> {
+    verify_dirs(paths)?;
+    read_checked(&id.file(paths), id)
 }
 
 /// The text of `id`, just as it was put. Never through a link.
@@ -162,22 +282,7 @@ pub fn get(
         return Err(Lost::Changed);
     }
     guard.verify_node(&file).map_err(|_| Lost::Changed)?;
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut text = Vec::new();
-    let open = options.open(&file).map_err(lost)?;
-    open.take(TEXT.most + 1)
-        .read_to_end(&mut text)
-        .map_err(lost)?;
-    match format!("{:x}", Sha256::digest(&text)) == id.sha256() {
-        true => Ok(text),
-        false => Err(Lost::Changed),
-    }
+    read_checked(&file, id)
 }
 
 /// Take away every text that is not one of `referred`, and what a killed [`put`] left. Refused

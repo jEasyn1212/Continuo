@@ -103,10 +103,15 @@ fn encrypted_text_goes_after_a_month_and_plain_text_does_not() {
     // and notes do, with the files that were in them.
     let gone: BTreeSet<&String> = before.difference(&kept).collect();
     let held = a.home.join(".config/continuo/out/held");
+    let ledger = continuo_core::v2::effective::ledger_path(a.svc.env().paths());
     for e in a.receipts().iter().flat_map(|r| &r.entries) {
         let copies = [&e.backup, &e.baseline].into_iter().flatten();
         for copy in copies.filter(|c| gone.contains(c) && !with.contains(*c)) {
-            assert!(e.path.starts_with(&held), "{copy}: {}", e.path.display());
+            assert!(
+                e.path.starts_with(&held) || e.path == ledger,
+                "{copy}: {}",
+                e.path.display()
+            );
         }
     }
     a.private();
@@ -231,7 +236,7 @@ fn an_entry_encrypted_later_counts_from_then_on() {
     a.age(400);
     a.timed();
     let before = a.copies_with(words);
-    assert!(a.listed().contains(&last.id) && before.len() > 3);
+    assert!(a.listed().contains(&last.id) && before.len() >= 3);
 
     a.ok("library.encrypt", json!({"kind": "note", "id": "codex"}));
     // One that never was in a commit: its plain file is removed from the library.

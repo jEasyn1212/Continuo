@@ -315,7 +315,7 @@ impl<'a> History<'a> {
             if e.path == self.ledger {
                 let quotes = || {
                     let node = writer.copy(r, *index, *side);
-                    node.is_some_and(|n| match Ledger::parse(&Some(n)) {
+                    node.is_some_and(|n| match Ledger::parse(self.paths, &Some(n)) {
                         Ok(l) => l.quotes().iter().any(|(k, id)| confidential.holds(*k, id)),
                         // Of no use to anyone, and nobody can tell what is in it.
                         Err(_) => true,

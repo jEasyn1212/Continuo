@@ -67,7 +67,7 @@ fn remember(m: &Machine, change: impl FnOnce(&mut Vec<Record>)) {
     let (lock, writer) = (env.lock().unwrap(), Writer::new(env.paths()));
     let mut loaded = Ledger::load(env.paths(), &writer).unwrap();
     change(&mut loaded.ledger.records);
-    let ledger = loaded.ledger.change(env.paths(), &loaded.node).unwrap();
+    let ledger = loaded.ledger.change(&lock, &loaded.node).unwrap();
     let changes = Changeset {
         changes: vec![ledger],
         ..Default::default()

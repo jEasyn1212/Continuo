@@ -162,7 +162,13 @@ impl Lab {
     }
 
     fn ledger(&self) -> Value {
-        serde_json::from_slice(&fs::read(self.config().join("effective.json")).unwrap()).unwrap()
+        let paths = self.service.env().paths();
+        let loaded = continuo_core::v2::effective::Ledger::load(
+            paths,
+            &continuo_core::v2::writer::Writer::new(paths),
+        )
+        .unwrap();
+        serde_json::to_value(loaded.ledger).unwrap()
     }
 
     /// A library change that arrived reviewed (as a later sync would land it): committed in the

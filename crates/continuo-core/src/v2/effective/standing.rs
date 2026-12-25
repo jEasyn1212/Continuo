@@ -320,6 +320,17 @@ pub(in crate::v2) fn guard(lock: &TxLock, writer: &Writer, changes: &Changeset) 
 /// as such; the person confirms both. So are changes that only go on record: who a place belongs
 /// to, and what the ledger says of a landing.
 pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result<()> {
+    check_with(paths, writer, changes, None)
+}
+
+/// [`check`] with the planned next ledger already in memory, so a preview checks it without
+/// writing new landing texts to disk first.
+pub(crate) fn check_with(
+    paths: &LocalPaths,
+    writer: &Writer,
+    changes: &Changeset,
+    planned: Option<&Ledger>,
+) -> Result<()> {
     let config = paths.config_dir();
     let copies = held::root(paths);
     let native: Vec<&FileChange> = (changes.changes.iter())
@@ -348,9 +359,16 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
     // Where a landing is that this write brings along under a new name.
     let (next, stays) = match record {
         Some(change) => {
-            let next = Ledger::parse(&change.after)?;
-            keeps_closed(&ledger, &next, &takeover)?;
-            (next.landings, next.left)
+            let parsed;
+            let next = match planned {
+                Some(next) => next,
+                None => {
+                    parsed = Ledger::parse(paths, &change.after)?;
+                    &parsed
+                }
+            };
+            keeps_closed(&ledger, next, &takeover)?;
+            (next.landings.clone(), next.left.clone())
         }
         None => (BTreeMap::new(), ledger.left.clone()),
     };

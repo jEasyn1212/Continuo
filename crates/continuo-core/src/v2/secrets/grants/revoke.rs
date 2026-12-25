@@ -409,7 +409,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
     let mut next = effective.ledger.clone();
     next.released.retain(|key, _| !over.contains(key));
     if next != effective.ledger {
-        let change = next.change(ctx.env.paths(), &effective.node)?;
+        let change = next.change(&tx.lock, &effective.node)?;
         writes.0.changes.push(change);
     }
     let receipt = match ledger {

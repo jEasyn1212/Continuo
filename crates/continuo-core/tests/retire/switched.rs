@@ -80,7 +80,7 @@ fn a_record_that_names_the_layout_before_is_of_the_same_landing() {
             let landing = loaded.ledger.landings.get_mut(agent).unwrap();
             landing.target.layout = "default".into();
         }
-        let change = loaded.ledger.change(env.paths(), &loaded.node).unwrap();
+        let change = loaded.ledger.change(&lock, &loaded.node).unwrap();
         let changes = Changeset {
             changes: vec![change],
             reverts: None,

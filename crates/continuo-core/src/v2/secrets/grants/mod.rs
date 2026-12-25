@@ -684,7 +684,7 @@ fn release(
                 .released
                 .insert(keep::released_as(target, &route.server), evidence.clone());
         }
-        let known = live.ledger.change(env.paths(), &live.node)?;
+        let known = live.ledger.change(lock, &live.node)?;
         live.node.clone_from(&known.after);
         change.0.changes.push(known);
         Ok(Status::Granted)

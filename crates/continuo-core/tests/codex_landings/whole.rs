@@ -403,7 +403,7 @@ fn what_an_earlier_version_accepted_alone() {
         let landing = next.landings.get_mut("codex").unwrap();
         landing.commits.insert("mcp:crane".into(), lab.head());
         let changes = Changeset {
-            changes: vec![next.change(&paths, &loaded.node).unwrap()],
+            changes: vec![next.change(&lock, &loaded.node).unwrap()],
             ..Changeset::default()
         };
         writer.apply(&lock, &changes).unwrap();

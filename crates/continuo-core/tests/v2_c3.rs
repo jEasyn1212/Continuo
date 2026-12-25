@@ -298,7 +298,7 @@ impl Rig {
             .apply(
                 &lock,
                 &Changeset {
-                    changes: vec![loaded.ledger.change(paths, &loaded.node).unwrap()],
+                    changes: vec![loaded.ledger.change(&lock, &loaded.node).unwrap()],
                     ..Default::default()
                 },
             )

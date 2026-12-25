@@ -743,7 +743,7 @@ pub(super) struct Departure {
     pub connections: Vec<String>,
     pub stays: Vec<String>,
     /// The ledger without the places nothing is left at.
-    pub ledger: Option<FileChange>,
+    pub ledger: Option<crate::v2::effective::Staged>,
 }
 
 /// `None` when `params` name no such landing.
@@ -796,11 +796,14 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
         digest_json(&at)?,
         changes.digest()?,
     );
-    let mut files = Differ::new(env.home(), confidential).files(&changes, &owned);
-    files.retain(|f| f.change != Change::Unchanged);
     let mut next = ledger.clone();
     let recorded = left::after(&owned, &changes);
     left::keep(&mut next, [], &recorded, &host);
+    let staged_ledger = (&next != ledger)
+        .then(|| next.stage(env.paths(), &loaded.node, &confidential))
+        .transpose()?;
+    let mut files = Differ::new(env.home(), confidential).files(&changes, &owned);
+    files.retain(|f| f.change != Change::Unchanged);
     let layout = places.first().map(|p| p.left.place.target.layout.clone());
     let steps: Vec<String> = places.iter().flat_map(Place::steps).collect();
     Ok(Some(Departure {
@@ -808,9 +811,7 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
             .flat_map(|p| p.retired.connections())
             .collect(),
         stays: steps.clone(),
-        ledger: (&next != ledger)
-            .then(|| next.change(env.paths(), &loaded.node))
-            .transpose()?,
+        ledger: staged_ledger,
         preview: PlanPreview {
             layout: layout.unwrap_or_default(),
             targets: vec![target.to_owned()],

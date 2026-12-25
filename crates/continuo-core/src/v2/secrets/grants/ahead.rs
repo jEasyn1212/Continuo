@@ -228,7 +228,7 @@ impl Due {
         let (mut live, node) = match changes.iter().position(|c| c.path == at) {
             Some(n) => {
                 let change = changes.remove(n);
-                (effective::Ledger::parse(&change.after)?, change.before)
+                (effective::Ledger::parse(paths, &change.after)?, change.before)
             }
             None => {
                 let now = effective::Ledger::load(paths, &Writer::new(paths))?;
@@ -258,7 +258,7 @@ impl Due {
                 live.released.insert(key.to_string(), evidence.clone());
             }
         }
-        changes.push(live.change(paths, &node)?);
+        changes.push(live.change(lock, &node)?);
         changes.extend(self.ledger.change()?);
         Ok(())
     }

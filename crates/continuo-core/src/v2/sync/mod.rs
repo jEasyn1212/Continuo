@@ -577,7 +577,8 @@ impl Engine<'_> {
         planned: compute::Planned,
     ) -> Result<Prepared> {
         // One that cannot be written is not offered.
-        (planned.ledger).change(self.lock.paths(), &planned.loaded)?;
+        let confidential = Confidential::load(self.staging);
+        (planned.ledger).stage(self.lock.paths(), &planned.loaded, &confidential)?;
         Ok(Prepared {
             method: planned.method,
             binding: planned.binding.digest()?,
@@ -672,7 +673,8 @@ impl Engine<'_> {
         l: &Ledger,
         before: &Option<crate::v2::contract::NodeState>,
     ) -> Result<()> {
-        let change = l.change(self.lock.paths(), before)?;
+        let confidential = Confidential::load(self.staging);
+        let change = l.change_with(self.lock, before, &confidential)?;
         self.writer.apply(
             self.lock,
             &crate::v2::contract::Changeset {

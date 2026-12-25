@@ -1,0 +1,817 @@
+//! Integration tests for splitting the effective ledger and its texts.
+//!
+//! All tests use isolated temporary HOMEs, temporary bare Git remotes, and fictional
+//! configurations. Never touches real agent profiles, keychains, or 0.7 data.
+#![cfg(unix)]
+
+use age::secrecy::SecretString;
+use continuo_core::{
+    format_v1::Set,
+    v2::{
+        adapter::host::AdapterHost,
+        contract::{
+            owner::testing::approve, sha256_hex, Caller, ConfirmationRequest, Decision, Instance,
+            Layer, LegacyDirs, LocalConfirmer, LocalInput, LocalPaths, PathGuard, Policy, RepoBlob,
+            RepoChangeset, RepoFileChange, ResolvedNote, ResolvedTarget, Secret, SkillInstall,
+            TxLock,
+        },
+        effective::{self, standing::Standing, texts, Ledger},
+        effects::AutoApply,
+        git::{control::Git, publish::Staging},
+        library::Library,
+        service::{Service, ServiceEnv},
+        sync::{Engine, Hooks},
+        writer::{SwitchOutcome, Writer},
+    },
+    Result,
+};
+use serde_json::{json, Value};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+};
+use tempfile::TempDir;
+
+const NOW: u64 = 1_800_000_000;
+
+thread_local! {
+    static PASSPHRASE: RefCell<Option<SecretString>> = const { RefCell::new(None) };
+}
+
+/// Snapshot every file under `dir` (relative path -> sha256) so we can assert zero bytes changed.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, String> {
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, String>) {
+        let Ok(entries) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ft = entry.file_type().unwrap();
+            if ft.is_dir() {
+                walk(base, &path, out);
+            } else if ft.is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                out.insert(
+                    path.strip_prefix(base).unwrap().to_path_buf(),
+                    format!("link:{}", target.display()),
+                );
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                out.insert(
+                    path.strip_prefix(base).unwrap().to_path_buf(),
+                    sha256_hex(&bytes),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+struct Yes;
+impl LocalInput for Yes {
+    fn retype(&self, p: &SecretString) -> Result<SecretString> {
+        PASSPHRASE.set(Some(p.clone()));
+        Ok(p.clone())
+    }
+    fn passphrase(&self) -> Result<SecretString> {
+        Ok(PASSPHRASE.with_borrow(|p| p.clone()).unwrap())
+    }
+    fn value(&self, _: &str) -> Result<Secret> {
+        Ok(Secret::new(b"fictional-secret-value".to_vec()))
+    }
+}
+impl LocalConfirmer for Yes {
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        approve(r)
+    }
+    fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+        Some(Arc::new(Yes))
+    }
+}
+
+fn cli() -> Caller {
+    Caller::cli_interactive(Policy::FULL, Box::new(Yes))
+}
+
+fn write_file(home: &Path, rel: &str, text: &str) {
+    let path = home.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+struct Lab {
+    _tmp: TempDir,
+    home: PathBuf,
+    remote: PathBuf,
+    svc: Service,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let remote = root.join("remote.git");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&remote).unwrap();
+        Git::default()
+            .run(
+                &remote,
+                &["init", "--bare", "--template=", "--initial-branch=main"],
+                None,
+            )
+            .unwrap();
+        // Installed package metadata avoids spawning external binaries during version probes.
+        write_file(
+            &home,
+            ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        );
+        write_file(&home, ".claude/settings.json", "{}\n");
+        write_file(&home, ".claude-work/settings.json", "{}\n");
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let svc = Service::new(env);
+        let lab = Self {
+            _tmp: tmp,
+            home,
+            remote,
+            svc,
+        };
+        lab.init_repo();
+        lab
+    }
+
+    fn init_repo(&self) {
+        self.ok(
+            "repo.init",
+            json!({
+                "device": "desk",
+                "repo": "~/library",
+                "remote": self.remote,
+            }),
+        );
+        self.ok("sync.run", json!({}));
+        let layout = r#"
+[[targets]]
+id = "claude-code"
+agent = "claude-code"
+home = "~/.claude"
+set = "claude-only"
+
+[[targets]]
+id = "claude-work"
+agent = "claude-code"
+home = "~/.claude-work"
+set = "work-only"
+"#;
+        let lib = self.home.join("library");
+        self.ok(
+            "library.write",
+            json!({"kind": "note", "id": "shared", "content": "---\ntitle: Shared\n---\nShared rules.\n"}),
+        );
+        self.ok(
+            "library.write",
+            json!({"kind": "note", "id": "claude-note", "content": "---\ntitle: Claude\n---\nClaude rules v1.\n"}),
+        );
+        self.ok(
+            "library.write",
+            json!({"kind": "note", "id": "work-note", "content": "---\ntitle: Work\n---\nWork rules v1.\n"}),
+        );
+        let env = self.svc.env();
+        let lock = env.lock().unwrap();
+        let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
+        let base = staging.head().unwrap().unwrap();
+        let change = |path: &str, text: &str| {
+            let before = staging.show(&base, path).unwrap().map(|content| {
+                RepoBlob {
+                    content,
+                    executable: false,
+                }
+                .entry()
+            });
+            RepoFileChange {
+                path: path.into(),
+                before,
+                after: Some(RepoBlob::text(text)),
+            }
+        };
+        let changes = RepoChangeset {
+            message: "edit: setup two landings".into(),
+            parent: Some(base.clone()),
+            changes: vec![
+                change("sets/common.toml", "always = [\"shared\"]\n"),
+                change("sets/claude-only.toml", "always = [\"claude-note\"]\n"),
+                change("sets/work-only.toml", "always = [\"work-note\"]\n"),
+                change("layouts/default.toml", layout),
+            ],
+        };
+        let head = staging.commit(&lock, &changes).unwrap();
+        staging.checkout(&lock, &lib, &head).unwrap();
+        drop(lock);
+        let switch = self.ok("layout.preview_switch", json!({"layout": "default"}));
+        self.ok(
+            "layout.select",
+            json!({"layout": "default", "plan": switch["digest"]}),
+        );
+        self.ok("sync.acknowledge", json!({"kind": "disclosure"}));
+    }
+
+    fn paths(&self) -> &LocalPaths {
+        self.svc.env().paths()
+    }
+
+    fn ok(&self, method: &str, params: Value) -> Value {
+        self.svc
+            .call(&cli(), method, params)
+            .unwrap_or_else(|e| panic!("{method} failed: {e:?}"))
+    }
+
+    fn update_note(&self, id: &str, content: &str) {
+        let cur = self.ok("library.read", json!({"kind": "note", "id": id}));
+        self.ok(
+            "library.write",
+            json!({"kind": "note", "id": id, "content": content, "expected": cur["version"]}),
+        );
+    }
+
+    /// Commit a plain note directly to staging and worktree (without triggering an auto-apply
+    /// round) so `local.plan` / `local.apply` writes the transition itself.
+    fn commit_note_only(&self, id: &str, content: &str) {
+        let env = self.svc.env();
+        let lock = env.lock().unwrap();
+        let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
+        let base = staging.head().unwrap().unwrap();
+        let path = format!("notes/{id}.md");
+        let before = staging.show(&base, &path).unwrap().map(|b| {
+            RepoBlob {
+                content: b,
+                executable: false,
+            }
+            .entry()
+        });
+        let changes = RepoChangeset {
+            message: format!("edit: {id}"),
+            parent: Some(base),
+            changes: vec![RepoFileChange {
+                path,
+                before,
+                after: Some(RepoBlob::text(content)),
+            }],
+        };
+        let head = staging.commit(&lock, &changes).unwrap();
+        staging.checkout(&lock, &self.home.join("library"), &head).unwrap();
+    }
+
+    /// Push a new ciphertext commit for an already-encrypted note on the bare remote.
+    fn push_encrypted_note(&self, id: &str, plain: &str) {
+        use std::io::Write;
+        let path = format!("notes/{id}.md.age");
+        let git = Git::default();
+        let list_raw = git
+            .run(&self.remote, &["show", "main:secrets/recipients.toml"], None)
+            .unwrap();
+        let list: toml::Table = String::from_utf8(list_raw).unwrap().parse().unwrap();
+        let mut keys = vec![list["recovery"].as_str().unwrap().to_owned()];
+        for device in list["devices"].as_array().unwrap() {
+            keys.push(device["public_key"].as_str().unwrap().to_owned());
+        }
+        let keys: Vec<age::x25519::Recipient> = keys.iter().map(|k| k.parse().unwrap()).collect();
+        let mut w = age::Encryptor::with_recipients(keys.iter().map(|k| k as &dyn age::Recipient))
+            .unwrap()
+            .wrap_output(vec![])
+            .unwrap();
+        w.write_all(plain.as_bytes()).unwrap();
+        let ciphertext = w.finish().unwrap();
+
+        let manifest_raw = git
+            .run(&self.remote, &["show", "main:secrets/manifest.toml"], None)
+            .unwrap();
+        let mut manifest: toml::Table = String::from_utf8(manifest_raw).unwrap().parse().unwrap();
+        let rows = manifest["files"].as_array_mut().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|r| r.get("path").and_then(|v| v.as_str()) == Some(&path))
+            .unwrap();
+        row.as_table_mut().unwrap().insert(
+            "sha256".into(),
+            toml::Value::String(sha256_hex(&ciphertext)),
+        );
+        let manifest_bytes = toml_edit::ser::to_string(&manifest).unwrap().into_bytes();
+
+        let parent = String::from_utf8(
+            git.run(&self.remote, &["rev-parse", "refs/heads/main"], None)
+                .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let mut tree = String::from_utf8(
+            git.run(&self.remote, &["ls-tree", "-r", &parent], None)
+                .unwrap(),
+        )
+        .unwrap();
+        let mut lines: BTreeMap<String, String> = tree
+            .lines()
+            .filter_map(|l| {
+                let (meta, name) = l.split_once('\t')?;
+                Some((name.to_owned(), meta.to_owned()))
+            })
+            .collect();
+        for (p, bytes) in [
+            (path.clone(), ciphertext),
+            ("secrets/manifest.toml".to_owned(), manifest_bytes),
+        ] {
+            let oid = String::from_utf8(
+                git.run(&self.remote, &["hash-object", "-w", "--stdin"], Some(&bytes))
+                    .unwrap(),
+            )
+            .unwrap()
+            .trim()
+            .to_owned();
+            lines.insert(p, format!("100644 blob {oid}"));
+        }
+        // Build nested tree via temporary index in scratch dir inside TempDir.
+        let idx = self._tmp.path().join("push.index");
+        let _ = fs::remove_file(&idx);
+        let git_idx = Git::default();
+        let mut index_input = String::new();
+        for (name, meta) in &lines {
+            let parts: Vec<&str> = meta.split_whitespace().collect();
+            index_input.push_str(&format!("{} {}\t{}\n", parts[0], parts[2], name));
+        }
+        // Use git update-index --index-info with GIT_INDEX_FILE.
+        let out = std::process::Command::new("git")
+            .current_dir(&self.remote)
+            .env("GIT_INDEX_FILE", &idx)
+            .args(["update-index", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                c.stdin.take().unwrap().write_all(index_input.as_bytes())?;
+                c.wait_with_output()
+            })
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let tree_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&self.remote)
+                .env("GIT_INDEX_FILE", &idx)
+                .args(["write-tree"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let _ = fs::remove_file(&idx);
+        let _ = git_idx;
+        tree.clear();
+        let commit_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&self.remote)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(["commit-tree", &tree_oid, "-p", &parent, "-m", "edit sealed note"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        git.run(
+            &self.remote,
+            &["update-ref", "refs/heads/main", &commit_oid, &parent],
+            None,
+        )
+        .unwrap();
+    }
+
+    fn text_files(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let dir = texts::dir(self.paths());
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            if entry.file_type().unwrap().is_file() {
+                out.insert(name, fs::read(entry.path()).unwrap());
+            }
+        }
+        out
+    }
+}
+
+/// Commit 2: preview never writes a single byte anywhere under `~/.config/continuo/`,
+/// confirmation matches preview (even with encrypted `Kept::Apart` entries), re-syncing does
+/// zero writes, editing one landing leaves the other landing's file untouched, and rolling back
+/// restores the earlier ledger cleanly.
+#[test]
+fn commit2_preview_is_pure_sync_is_idempotent_and_rollback_works() {
+    let lab = Lab::new();
+
+    // 1. Preview of local.plan and local.takeover_preview must not write a single byte.
+    let before_plan = snapshot(lab.paths().config_dir());
+    let plan = lab.ok("local.plan", json!({"target": "claude-code"}));
+    assert_eq!(snapshot(lab.paths().config_dir()), before_plan);
+
+    let before_takeover = snapshot(lab.paths().config_dir());
+    let takeover_preview = lab.ok("local.takeover_preview", json!({}));
+    assert_eq!(snapshot(lab.paths().config_dir()), before_takeover);
+    assert_eq!(takeover_preview["ready"], true, "{takeover_preview}");
+
+    // 2. Apply claude-code using the exact binding from preview, then apply claude-work.
+    let apply_claude = lab.ok(
+        "local.apply",
+        json!({"target": "claude-code", "plan": plan["binding"]}),
+    );
+    assert!(apply_claude["receipt"].is_string());
+    let plan_work = lab.ok("local.plan", json!({"target": "claude-work"}));
+    let _apply_work = lab.ok(
+        "local.apply",
+        json!({"target": "claude-work", "plan": plan_work["binding"]}),
+    );
+
+    // Verify effective.json stores landing digests (format 2), not inline bodies.
+    let raw_ledger = fs::read_to_string(effective::ledger_path(lab.paths())).unwrap();
+    assert!(!raw_ledger.contains("Claude rules v1."));
+    assert!(!raw_ledger.contains("Work rules v1."));
+    let disk: Value = serde_json::from_str(&raw_ledger).unwrap();
+    assert_eq!(disk["format"], effective::FORMAT);
+
+    // 3. Re-sync with no changes produces zero writes.
+    lab.ok("sync.run", json!({}));
+    let writer = Writer::new(lab.paths());
+    let receipts_before = writer.receipts().unwrap().len();
+    let ledger_before = fs::read(effective::ledger_path(lab.paths())).unwrap();
+    let texts_before = lab.text_files();
+    lab.ok("sync.run", json!({}));
+    assert_eq!(writer.receipts().unwrap().len(), receipts_before);
+    assert_eq!(
+        fs::read(effective::ledger_path(lab.paths())).unwrap(),
+        ledger_before
+    );
+    assert_eq!(lab.text_files(), texts_before);
+
+    // 4. Editing a note used ONLY by claude-code leaves claude-work's landing file untouched.
+    let loaded_before = Ledger::load(lab.paths(), &writer).unwrap().ledger;
+    let ids_before = loaded_before.landing_text_ids();
+    let work_file = ids_before["claude-work"].path(lab.paths());
+    let work_mtime = fs::metadata(&work_file).unwrap().modified().unwrap();
+
+    lab.update_note(
+        "claude-note",
+        "---\ntitle: Claude\n---\nClaude rules v2.\n",
+    );
+    lab.ok("sync.run", json!({}));
+    let loaded_after = Ledger::load(lab.paths(), &writer).unwrap().ledger;
+    let ids_after = loaded_after.landing_text_ids();
+    assert_ne!(ids_after["claude-code"], ids_before["claude-code"]);
+    assert_eq!(ids_after["claude-work"], ids_before["claude-work"]);
+    assert_eq!(
+        fs::metadata(&work_file).unwrap().modified().unwrap(),
+        work_mtime
+    );
+
+    // 5. Encrypted entry (`Kept::Apart`): preview writes zero bytes, and confirmation matches!
+    lab.ok("device.setup", json!({"backend": "file"}));
+    lab.ok("recovery.create", json!({}));
+    lab.ok("sync.run", json!({}));
+    lab.ok(
+        "library.encrypt",
+        json!({"kind": "note", "id": "claude-note"}),
+    );
+    lab.push_encrypted_note(
+        "claude-note",
+        "---\ntitle: Claude\n---\nSecret Claude rules v3.\n",
+    );
+    lab.ok("sync.run", json!({}));
+
+    let enc_ids = Ledger::load(lab.paths(), &writer)
+        .unwrap()
+        .ledger
+        .landing_text_ids();
+    assert!(enc_ids["claude-code"].is_apart());
+    assert!(!enc_ids["claude-work"].is_apart());
+
+    // Preview of local.plan with encrypted note writes zero bytes; apply with that binding works.
+    let before_enc_plan = snapshot(lab.paths().config_dir());
+    let enc_plan = lab.ok("local.plan", json!({"target": "claude-code"}));
+    assert_eq!(snapshot(lab.paths().config_dir()), before_enc_plan);
+    lab.ok(
+        "local.apply",
+        json!({"target": "claude-code", "plan": enc_plan["binding"]}),
+    );
+
+    // Edit claude-work (plain) and apply v2, test direct rollback, then apply v3 and advance
+    // claude-code (encrypted) so rolling back v3 exercises `rebased_ledger` alongside `Apart`.
+    lab.commit_note_only(
+        "work-note",
+        "---\ntitle: Work\n---\nWork rules v2.\n",
+    );
+    let plan_v2 = lab.ok("local.plan", json!({"target": "claude-work"}));
+    let applied_v2 = lab.ok(
+        "local.apply",
+        json!({"target": "claude-work", "plan": plan_v2["binding"]}),
+    );
+    let receipt_v2 = applied_v2["receipt"].as_str().unwrap().to_owned();
+    assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
+        .unwrap()
+        .contains("Work rules v2."));
+
+    // Direct (non-rebased) rollback preview writes zero bytes and rollback restores v1.
+    let before_direct_rb = snapshot(lab.paths().config_dir());
+    let direct_rb_preview = lab.ok("local.rollback_preview", json!({"receipt": receipt_v2}));
+    assert_eq!(snapshot(lab.paths().config_dir()), before_direct_rb);
+    lab.ok(
+        "local.rollback",
+        json!({"receipt": receipt_v2, "plan": direct_rb_preview["binding"]}),
+    );
+    assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
+        .unwrap()
+        .contains("Work rules v1."));
+
+    // Re-apply v2, then v3, then sync claude-code (encrypted) so rolling back v3 must rebase.
+    let _reapplied_v2 = lab.ok("local.apply", json!({"target": "claude-work"}));
+    assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
+        .unwrap()
+        .contains("Work rules v2."));
+
+    lab.commit_note_only(
+        "work-note",
+        "---\ntitle: Work\n---\nWork rules v3.\n",
+    );
+    let applied_v3 = lab.ok("local.apply", json!({"target": "claude-work"}));
+    let receipt_v3 = applied_v3["receipt"].as_str().unwrap().to_owned();
+    assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
+        .unwrap()
+        .contains("Work rules v3."));
+
+    // Advance the ledger on claude-code so rolling back receipt_v3 must rebase the ledger!
+    lab.push_encrypted_note(
+        "claude-note",
+        "---\ntitle: Claude\n---\nSecret Claude rules v4.\n",
+    );
+    lab.ok("sync.run", json!({}));
+
+    // Rollback preview must not change a single byte under config_dir, and rollback with that
+    // exact binding must succeed even though claude-code uses `Kept::Apart`!
+    let before_rb_preview = snapshot(lab.paths().config_dir());
+    let rb_preview = lab.ok("local.rollback_preview", json!({"receipt": receipt_v3}));
+    assert_eq!(snapshot(lab.paths().config_dir()), before_rb_preview);
+    lab.ok(
+        "local.rollback",
+        json!({"receipt": receipt_v3, "plan": rb_preview["binding"]}),
+    );
+    assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
+        .unwrap()
+        .contains("Work rules v2."));
+}
+
+// --- Direct Engine + Writer fault-injection tests for Commit 2 ---
+
+struct EngineHooks<'a> {
+    home: &'a Path,
+    staging: &'a Staging,
+    fault_step: &'a str,
+    tripped: AtomicBool,
+}
+
+impl Hooks for EngineHooks<'_> {
+    fn landings(&self, commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>> {
+        let bytes = self.staging.show(commit, "notes/rules.md")?.unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let body = text.split("---\n").last().unwrap().to_owned();
+        let root = self.home.join(".claude");
+        let inst = Instance {
+            agent: "claude-code".into(),
+            home: root.clone(),
+            native_profile: None,
+            version: Some("2.1.143".into()),
+            read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
+        };
+        let target = ResolvedTarget {
+            layout: "default".into(),
+            id: "claude-code".into(),
+            agent: "claude-code".into(),
+            home: root,
+            native_profile: None,
+            persona: None,
+            install: SkillInstall::Symlink,
+            always: vec![ResolvedNote {
+                id: "rules".into(),
+                layer: Layer::Common,
+                title: "Rules".into(),
+                body,
+                sha256: sha256_hex(text.as_bytes()),
+            }],
+            on_demand: vec![],
+            manual: vec![],
+            skills: vec![],
+            mcp: vec![],
+            extension: Default::default(),
+        };
+        Ok(vec![(inst, target)])
+    }
+
+    fn granted(&self, _: &TxLock, _: &str, _: &str, _: &str) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn standing(&self, _: &Ledger, _: &str, _: &Instance) -> Standing {
+        Standing::Open
+    }
+
+    fn fault(&self, step: &str) -> bool {
+        step == self.fault_step && !self.tripped.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// Commit 2: interrupting while writing texts (`text`, `sync`), after texts before transaction
+/// (`after_texts`), and inside writer/switch transactions (`node/rename`, `checkout`) all leave
+/// data intact and recover cleanly.
+#[test]
+fn commit2_interruption_at_every_step_recovers_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap().join("home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    let paths = LocalPaths::for_home(&home);
+    let worktree = home.join("library");
+    let guard = PathGuard::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+    let staging = Staging::new(&paths, Git::default()).with_guard(guard.clone());
+    let lock = TxLock::acquire(&guard, &paths).unwrap();
+    staging.init(&lock).unwrap();
+    let repo_id = uuid::Uuid::new_v4().to_string();
+    let init = Library::init_changeset(&repo_id, "desk").unwrap();
+    staging.commit(&lock, &init).unwrap();
+
+    let commit_note = |body: &str| {
+        let base = staging.head().unwrap().unwrap();
+        let common = Set {
+            title: None,
+            always: vec!["rules".into()],
+            on_demand: vec![],
+            manual: vec![],
+            skills: vec![],
+            mcp: vec![],
+            only: Default::default(),
+        }
+        .canonical_toml()
+        .unwrap();
+        let change = |path: &str, text: String| {
+            let before = staging.show(&base, path).unwrap().map(|content| {
+                RepoBlob {
+                    content,
+                    executable: false,
+                }
+                .entry()
+            });
+            RepoFileChange {
+                path: path.into(),
+                before,
+                after: Some(RepoBlob::text(text)),
+            }
+        };
+        let changes = RepoChangeset {
+            message: format!("edit: {body}"),
+            parent: Some(base.clone()),
+            changes: vec![
+                change("sets/common.toml", common),
+                change("notes/rules.md", format!("---\ntitle: Rules\n---\n{body}\n")),
+            ],
+        };
+        staging.commit(&lock, &changes).unwrap()
+    };
+
+    let host = AdapterHost::new(home.clone());
+    let writer = Writer::new(&paths);
+
+    // Baseline round (v0): first landing is a LayoutChange, so accept it once; subsequent plain
+    // edits auto-apply.
+    let c0 = commit_note("Version 0.");
+    let hooks0 = EngineHooks {
+        home: &home,
+        staging: &staging,
+        fault_step: "",
+        tripped: AtomicBool::new(false),
+    };
+    let engine = Engine {
+        lock: &lock,
+        staging: &staging,
+        writer: &writer,
+        host: &host,
+        worktree: &worktree,
+        mode: AutoApply::Text,
+        hooks: &hooks0,
+        now: NOW,
+    };
+    let r0 = engine.round(&c0, Some(NOW)).unwrap();
+    if !r0.held.is_empty() {
+        let keys: Vec<_> = r0.held.iter().map(|h| h.key.clone()).collect();
+        let prep = engine.prepare_decide(&keys).unwrap();
+        let proof = engine.authorize(&cli(), &prep).unwrap();
+        engine.commit(prep, proof.as_ref()).unwrap();
+    }
+    assert!(fs::read_to_string(home.join(".claude/CLAUDE.md"))
+        .unwrap()
+        .contains("Version 0."));
+
+    // 1. Interrupt during text write (`text`, `sync`) and after text write before tx (`after_texts`).
+    for (idx, step) in ["text", "sync", "after_texts"].into_iter().enumerate() {
+        let ledger_before = fs::read(effective::ledger_path(&paths)).unwrap();
+        let native_before = fs::read(home.join(".claude/CLAUDE.md")).unwrap();
+        let c = commit_note(&format!("Version before-tx-{idx}."));
+        let hooks = EngineHooks {
+            home: &home,
+            staging: &staging,
+            fault_step: step,
+            tripped: AtomicBool::new(false),
+        };
+        let eng = Engine {
+            hooks: &hooks,
+            now: NOW + (idx as u64 + 1) * 10,
+            ..engine
+        };
+        assert!(eng.round(&c, Some(NOW)).is_err(), "step {step} should fail");
+        assert_eq!(
+            fs::read(effective::ledger_path(&paths)).unwrap(),
+            ledger_before,
+            "step {step} must not touch ledger"
+        );
+        assert_eq!(
+            fs::read(home.join(".claude/CLAUDE.md")).unwrap(),
+            native_before,
+            "step {step} must not touch native"
+        );
+        assert!(writer.settled().is_ok());
+
+        eng.round(&c, Some(NOW)).unwrap();
+        assert!(fs::read_to_string(home.join(".claude/CLAUDE.md"))
+            .unwrap()
+            .contains(&format!("Version before-tx-{idx}.")));
+    }
+
+    // 2. Interrupt inside writer transaction after writing CLAUDE.md, before renaming effective.json
+    // (2nd node fsync fails -> half-written tx -> recovery rolls back CLAUDE.md, then round finishes).
+    static FSYNCS: AtomicUsize = AtomicUsize::new(0);
+    let c_tx = commit_note("Version mid-writer.");
+    let before_tx_claude = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+    FSYNCS.store(0, Ordering::SeqCst);
+    let faulty_writer = Writer::new(&paths).with_fault(|phase, step| {
+        phase == "node" && step == "fsync" && FSYNCS.fetch_add(1, Ordering::SeqCst) == 1
+    });
+    let eng_writer_fault = Engine {
+        writer: &faulty_writer,
+        now: NOW + 100,
+        ..engine
+    };
+    assert!(eng_writer_fault.round(&c_tx, Some(NOW)).is_err());
+    // Recovery rolls back the half-written CLAUDE.md before the next round applies cleanly.
+    let recovered = engine.recover().unwrap();
+    assert_eq!(recovered, Some(SwitchOutcome::RolledBack));
+    assert_eq!(
+        fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap(),
+        before_tx_claude
+    );
+    engine.round(&c_tx, Some(NOW)).unwrap();
+    assert!(fs::read_to_string(home.join(".claude/CLAUDE.md"))
+        .unwrap()
+        .contains("Version mid-writer."));
+
+    // 3. Interrupt right before checkout -> recovery completes forward!
+    let c_co = commit_note("Version mid-checkout.");
+    let hooks_co = EngineHooks {
+        home: &home,
+        staging: &staging,
+        fault_step: "checkout",
+        tripped: AtomicBool::new(false),
+    };
+    let eng_co = Engine {
+        hooks: &hooks_co,
+        now: NOW + 200,
+        ..engine
+    };
+    assert!(eng_co.round(&c_co, Some(NOW)).is_err());
+    let recovered = engine.recover().unwrap();
+    assert_eq!(recovered, Some(SwitchOutcome::Completed));
+    assert!(fs::read_to_string(home.join(".claude/CLAUDE.md"))
+        .unwrap()
+        .contains("Version mid-checkout."));
+    assert_eq!(
+        Ledger::load(&paths, &writer).unwrap().ledger.checkout,
+        Some(c_co)
+    );
+}

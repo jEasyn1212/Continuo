@@ -52,8 +52,9 @@ impl House {
         let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(old.as_object_mut().unwrap().remove("started").is_some());
         let node = NodeState::file_mode(serde_json::to_vec(&old).unwrap(), 0o600);
+        let lock = env.lock().unwrap();
         let loaded = Ledger::load(env.paths(), &writer).unwrap();
-        let mut change = loaded.ledger.change(env.paths(), &loaded.node).unwrap();
+        let mut change = loaded.ledger.change(&lock, &loaded.node).unwrap();
         change.after = Some(node);
         let changes = vec![change];
         let set = Changeset {
@@ -61,7 +62,7 @@ impl House {
             links: Vec::new(),
             reverts: None,
         };
-        writer.apply(&env.lock().unwrap(), &set).unwrap();
+        writer.apply(&lock, &set).unwrap();
     }
 }
 
