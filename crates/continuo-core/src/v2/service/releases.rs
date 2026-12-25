@@ -138,6 +138,14 @@ impl Releases {
                     (targets, There::Leaves(words))
                 }
                 Found::Standing(targets) => {
+                    let node = node.as_ref().ok().and_then(Option::as_ref);
+                    if let Some(words) = node.and_then(|node| released.left_behind(&path, &f, node))
+                    {
+                        for target in &targets {
+                            let key = (target.clone(), entry.clone());
+                            behind.entry(key).or_default().insert(words.clone());
+                        }
+                    }
                     // The person may have written the next value somewhere else meanwhile.
                     let lapsed = targets.iter().any(|t| {
                         let mut all = uses.iter().flat_map(|uses| &uses.by);
@@ -146,7 +154,7 @@ impl Releases {
                         })
                     });
                     let beside = match (&node, lapsed || uses.is_none()) {
-                        (Ok(node), true) => released.beside(&path, &f, node.as_ref()),
+                        (Some(_), true) => released.beside(&path, &f, node),
                         _ => Vec::new(),
                     };
                     let beside: Vec<String> = beside.iter().map(usize::to_string).collect();

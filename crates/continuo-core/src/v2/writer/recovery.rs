@@ -488,7 +488,7 @@ impl Writer {
             };
             let gone = match left {
                 Left::Known(node) => self.replace("cleanup", &tmp, &node, &None, "", Some(step)),
-                Left::Unfinished(most) => self.discard(&tmp, most, &places),
+                Left::Unfinished(most) => self.drop_unfinished(&tmp, most, &places),
             };
             match gone {
                 Err(e) if e.message == INTERRUPTED => return Err(e),

@@ -21,7 +21,7 @@ use crate::{
             NodeState, Ownership, PathScope, Receipt, ReceiptEntry, SkillInstall,
         },
         effective::{self, Item, Ledger},
-        effects::Slot,
+        effects::{EntryKey, Slot},
         writer::Writer,
     },
     Result,
@@ -52,6 +52,11 @@ pub(super) struct Settled {
 }
 
 type Names = BTreeSet<String>;
+type Keys = BTreeSet<EntryKey>;
+
+fn names(keys: &Keys) -> Vec<String> {
+    keys.iter().map(EntryKey::to_string).collect()
+}
 
 /// A region that is there, as one record has it.
 fn live<'a>(fragments: &'a [Fragment], locator: &Option<String>) -> Option<&'a Fragment> {
@@ -186,14 +191,14 @@ impl Uses {
 }
 
 /// Places where `changes` turn a link back into a copy, or the other way round, although landings
-/// other than `back` approved the way it is installed now.
+/// other than `back` approved the way it is installed now, and those entries of theirs.
 fn reinstalled(
     changes: &Changeset,
     owned: &Ownership,
     now: &Ledger,
     back: &Names,
-) -> Vec<PlanConflict> {
-    let mut out = Vec::new();
+) -> (Vec<PlanConflict>, Keys) {
+    let (mut out, mut items) = (Vec::new(), Keys::new());
     for c in changes.changes.iter().filter(|c| c.swaps_kind()) {
         let link = matches!(c.after, Some(NodeState::Symlink { .. }));
         let otherwise = |target: &str, id: &str| {
@@ -205,12 +210,12 @@ fn reinstalled(
         };
         let mut targets = Names::new();
         for f in owned.get(&c.path).into_iter().flatten() {
-            let theirs = f.readers.iter().filter(|r| !back.contains(*r));
-            targets.extend(
-                theirs
-                    .filter(|r| f.sources.iter().any(|s| otherwise(r, &s.id)))
-                    .cloned(),
-            );
+            for r in f.readers.iter().filter(|r| !back.contains(*r)) {
+                for s in f.sources.iter().filter(|s| otherwise(r, &s.id)) {
+                    targets.insert(r.clone());
+                    items.insert(EntryKey::new(r, Slot::Skill, &s.id));
+                }
+            }
         }
         if !targets.is_empty() {
             out.push(PlanConflict::InstallMode {
@@ -222,7 +227,7 @@ fn reinstalled(
             });
         }
     }
-    out
+    (out, items)
 }
 
 /// Holds the inverse `changes` of `receipt` against what was recorded since. `now` is the
@@ -260,6 +265,8 @@ pub(super) fn settle(
     };
     let mut kept = Vec::new();
     let mut refused: Vec<Kept> = Vec::new();
+    // Their entries there.
+    let mut items = Keys::new();
     // Readers that leave regions whose bytes this rollback does not restore.
     let mut leave: BTreeMap<Region, Names> = BTreeMap::new();
     for mut change in changes.changes {
@@ -321,7 +328,7 @@ pub(super) fn settle(
         let uses = uses.as_ref().expect("set above");
         let mut stays = !entry.written;
         if entry.written {
-            let mut needs = Names::new();
+            let (mut needs, mut theirs) = (Names::new(), Keys::new());
             let (mut all, mut fresh) = (true, true);
             let mut fragments = Vec::new();
             for ((at, s), approved) in seen.iter().zip(&approved) {
@@ -333,6 +340,12 @@ pub(super) fn settle(
                 need.retain(|t| !readers(s.at).contains(t) || approved.contains(t));
                 all &= !need.is_empty();
                 fresh &= s.was.is_none();
+                for source in s.at.into_iter().chain(s.now).flat_map(|f| &f.sources) {
+                    for slot in Slot::of(source.kind) {
+                        let keys = need.iter().map(|t| EntryKey::new(t, *slot, &source.id));
+                        theirs.extend(keys.filter(|k| now.item(k).is_some()));
+                    }
+                }
                 needs.append(&mut need);
                 fragments.extend(s.restored());
             }
@@ -343,6 +356,7 @@ pub(super) fn settle(
                 };
                 if !(all && fresh) {
                     refused.push(found);
+                    items.append(&mut theirs);
                     continue;
                 }
                 kept.push(found);
@@ -377,15 +391,17 @@ pub(super) fn settle(
             .details(json!({
                 "targets": targets,
                 "paths": paths,
+                "items": names(&items),
                 "next": "先退回这些落点后来的写入，或者改知识库里的内容再应用",
             })));
     }
-    let conflicts = reinstalled(&out, owned, now, &back);
+    let (conflicts, items) = reinstalled(&out, owned, now, &back);
     if !conflicts.is_empty() {
         return Err(Code::Blocked
             .err("那次以后，别的落点换了这个技能的装法，不能单独退回")
             .details(json!({
                 "conflicts": conflicts,
+                "items": names(&items),
                 "next": "先退回这些落点后来的写入，或者给它们改成同一种装法再应用",
             })));
     }

@@ -146,6 +146,8 @@ fn rolling_back_leaves_the_code() {
         assert_eq!(e.code, "blocked");
         assert_eq!(details["item"], CRANE);
         assert_eq!(details["holding"][0]["item"], CRANE);
+        // No later write is the reason.
+        assert_eq!(details["first"], Value::Null);
         assert!(details["next"]
             .as_str()
             .unwrap()

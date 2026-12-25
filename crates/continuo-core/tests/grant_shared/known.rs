@@ -131,8 +131,13 @@ pub(super) fn renew(desk: &Desk, entry: &str, value: &'static str) {
 
 /// A new value that stays on this device.
 pub(super) fn draft(desk: &Desk, entry: &str, value: &'static str) {
+    draft_as(desk, desk.secret(entry), value);
+}
+
+/// The same for the secret `id`, new or not.
+pub(super) fn draft_as(desk: &Desk, id: &str, value: &'static str) {
     let caller = Caller::cli_interactive(Policy::FULL, Box::new(Renews(value)));
-    let params = json!({ "id": desk.secret(entry) });
+    let params = json!({ "id": id });
     desk.d.svc.call(&caller, "secret.set", params).unwrap();
 }
 

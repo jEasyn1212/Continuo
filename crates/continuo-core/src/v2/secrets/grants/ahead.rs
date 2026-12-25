@@ -257,6 +257,8 @@ impl Due {
                 let key = EntryKey::new(reader, EntrySlot::Mcp, &route.server);
                 live.released.insert(key.to_string(), evidence.clone());
             }
+            let secrets = route.asks.slots.iter().map(|s| s.id.clone());
+            traces::note(&mut live, paths, &route.path, secrets)?;
         }
         changes.push(live.change(paths, &node)?);
         changes.extend(self.ledger.change()?);

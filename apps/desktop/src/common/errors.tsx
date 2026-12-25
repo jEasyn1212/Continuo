@@ -303,7 +303,39 @@ const CLOSED: Record<string, [title: string, next: string]> = {
     "这台电脑的接管记录不见了，先不写任何落点",
     "分不清哪些落点你已经退回。从备份放回状态目录里的 takeover/state.json，或者到本机应用页重新接管。",
   ],
+  backup_lost: [
+    "撤回要用的备份丢了或者不完整，没有做任何改动",
+    "别的写入照常能退。要让文件回到知识库里的内容，到「本机应用」重新应用这个落点。",
+  ],
+  source_changed: [
+    "知识库里的内容和那次写入以前不一样了，没有撤回",
+    "那次写入动过密钥的放行，撤回要照知识库现在的内容核对。先把这条连接改回当时的内容再撤回；只想用现在的内容，到「本机应用」重新应用这个落点。",
+  ],
 };
+
+/** A later write that has to be taken back before the one asked for (`details.first`, the
+ * newest first), and which entries of it are in the way. */
+interface Later {
+  kind: "apply" | "round" | "takeover";
+  /** Seconds since 1970. */
+  at?: number;
+  items: string[];
+}
+const LATER: Record<Later["kind"], [string, string]> = {
+  apply: ["写入", "到「本机应用」打开这个落点，在「回滚」里退回"],
+  round: ["同步后写入", "到「同步」页「最近的应用记录」里撤回"],
+  takeover: ["接管", "到「本机应用」的「接管」里整批退回"],
+};
+function laterText({ kind, at, items }: Later, title: Title): string {
+  const [what, where] = LATER[kind];
+  const when =
+    at !== undefined &&
+    new Date(at * 1000).toLocaleString("zh-CN", {
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
+  return `${when ? `${when} 的` : ""}${what}（${some(items.map((item) => entryText(item, title)))}），${where}`;
+}
 
 interface Version {
   agent: string;
@@ -469,6 +501,16 @@ export function describeError(
   if (code === "confirmation_declined" && details.assurance === "owner") {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
+  }
+  if (code === "out_of_scope" && details.path && details.reason) {
+    const [what, ...then] = String(details.reason).split("；");
+    return {
+      title: `${details.path}：${what}`,
+      next: then.length
+        ? `${then.join("；")}。`
+        : "把它换成普通目录，里面放链接指向的内容，再试一次。",
+      detail: detailOf(code, message, details),
+    };
   }
   // Which agent, where it was looked for and what to do: core knows, and says it.
   const said = typeof details.next === "string" ? details.next : "";
@@ -690,6 +732,18 @@ export function describeError(
     return {
       title: "写入中途出过错，后来已经写完",
       next: RELOAD,
+      detail: detailOf(code, message, details),
+    };
+  const first = details.first as Later[] | undefined;
+  if (Array.isArray(first) && first.length)
+    return {
+      title: `后来还有 ${first.length} 次写入要先撤回，没有做任何改动`,
+      next: `${first.length > 1 ? "从最近的一次开始：" : ""}${first
+        .slice(0, 3)
+        .map((later) => laterText(later, title))
+        .join(
+          "；",
+        )}${first.length > 3 ? `；再往前还有 ${first.length - 3} 次，退完这几次再试会接着列` : ""}。然后再来撤回这一次。`,
       detail: detailOf(code, message, details),
     };
   const holding = details.holding as Holding[] | undefined;

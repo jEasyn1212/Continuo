@@ -60,15 +60,18 @@ mod publication;
 mod resolve;
 pub(crate) mod revoke;
 mod spots;
+mod traces;
 pub use ahead::{due, waits, Due};
 pub(crate) use found::Found;
 pub(crate) use keep::{connection, server, Keep, Kept, Left, Readers, Released};
 use ledger::Ledger;
-pub use ledger::{rollback_plan, rollback_plan_except, undone};
+pub use ledger::{record_path, rollback_plan, rollback_plan_except, undone};
 use place::Route;
 pub use publication::{Publication, PublicationState};
 use resolve::Batch;
 pub(crate) use resolve::When;
+pub(crate) use traces::{carry, follow, settle};
+pub use traces::{Trace, Traces};
 
 const WAIT: &str = "待配置";
 /// The folder of the library is not as it was published.
@@ -693,6 +696,8 @@ fn release(
                 .released
                 .insert(keep::released_as(target, &route.server), evidence.clone());
         }
+        let secrets = route.asks.slots.iter().map(|s| s.id.clone());
+        traces::note(&mut live.ledger, env.paths(), &route.path, secrets)?;
         let known = live.ledger.change(env.paths(), &live.node)?;
         live.node.clone_from(&known.after);
         change.0.changes.push(known);

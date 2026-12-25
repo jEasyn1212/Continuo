@@ -69,16 +69,18 @@ pub(super) struct Known {
 struct Kept {
     /// Which of the receipts it is.
     at: usize,
-    /// The file before it, and where in it Continuo's own members are.
-    text: Zeroizing<String>,
+    /// The file before it, and where in it Continuo's own members are. `None` when no copy says
+    /// what the person had there.
+    text: Option<Zeroizing<String>>,
     ours: Vec<String>,
     values: private::Pairs,
 }
 
 impl Kept {
-    /// The settings of the person that had `value` then.
+    /// The settings of the person that had `value` then, as far as a copy says.
     fn own(&self, format: StructFormat, value: &str) -> BTreeSet<Key> {
-        let keys = spots(format, &self.text, value).into_iter();
+        let text = self.text.as_ref().map_or("", |text| text.as_str());
+        let keys = spots(format, text, value).into_iter();
         keys.flat_map(|spot| spot.keys)
             .filter(|key| !self.ours.iter().any(|at| key.within(at)))
             .collect()
@@ -216,13 +218,14 @@ impl Released<'_> {
             let before = private::Node(before.0.clone().or_else(after));
             let text = match &before.0 {
                 Some(NodeState::File { content, .. }) => String::from_utf8(content.clone()).ok(),
-                _ => None,
+                // There was no file, or its copy is gone.
+                _ => release.entry.before.is_none().then(String::new),
             };
             let ours = release.entry.fragments.iter();
             let ours = ours.filter(|g| g.sha256.is_some());
             kept.push(Kept {
                 at: release.at,
-                text: Zeroizing::new(text.unwrap_or_default()),
+                text: text.map(Zeroizing::new),
                 ours: ours.filter_map(|g| g.locator.clone()).collect(),
                 values: all,
             });
@@ -241,12 +244,13 @@ impl Released<'_> {
                 if known.any(|t| &t.name == name && *t.text == *value) {
                     continue;
                 }
+                let (own, guessed) = self.own(path, format, &kept[n..], value);
                 out.tokens.push(Token {
                     name: name.clone(),
                     text: Zeroizing::new(value.clone()),
-                    own: self.own(path, format, &kept[n..], value),
+                    own,
                     times,
-                    guessed: false,
+                    guessed,
                     ahead: false,
                     draft: false,
                     vague: false,
@@ -259,6 +263,12 @@ impl Released<'_> {
         let mut ids = symbolic.map(secret_ids).unwrap_or_default();
         ids.extend(self.uses(f));
         ids.extend(out.tokens.iter().map(|t| t.name.clone()));
+        // What else was released into this file. One nobody can look for any more may still be
+        // there, however the connection itself stands.
+        let mut earlier = self.strays(path);
+        earlier.retain(|id| !ids.contains(id));
+        ids.extend(earlier.iter().cloned());
+        let mut looked = true;
         let open = || self.env.and_then(Library::open);
         let library = self.library.get_or_init(open);
         let mut whole = !ids.is_empty();
@@ -274,12 +284,15 @@ impl Released<'_> {
                 continue;
             }
             let values = (all.as_ref()).and_then(|all| library.as_ref()?.values(all));
+            let stray = earlier.contains(id);
             if values.is_none() {
                 whole = false;
-                out.closed |= changed;
+                looked &= !stray;
+                out.closed |= changed || stray;
             }
             if draft.is_err() {
                 whole = false;
+                looked &= !stray;
                 out.closed = true;
             }
             let places = |value: &Value| value.to_string().matches(&handle(id)).count();
@@ -288,7 +301,7 @@ impl Released<'_> {
             // Without the copies nobody knows which was released: the newest is called new only
             // where there is another value.
             let differ = values.iter().any(|value| *value != values[0]);
-            let ahead = |n: usize| match lost {
+            let ahead = |n: usize| match lost || stray {
                 true => differ && n == 0,
                 false => changed,
             };
@@ -296,11 +309,16 @@ impl Released<'_> {
             let values = values.map(|(n, value)| (value, ahead(n), false));
             let draft = draft.unwrap_or_default().map(|value| (value, false, true));
             for (value, ahead, draft) in values.chain(draft) {
-                if out.tokens.iter().any(|t| t.text == value) {
+                if let Some(known) = out.tokens.iter_mut().find(|t| t.text == value) {
+                    // The copies of another release do not say whose it was before that one.
+                    if stray {
+                        known.own.clear();
+                        known.guessed = true;
+                    }
                     continue;
                 }
-                let own = match lost {
-                    true => BTreeSet::new(),
+                let (own, guessed) = match lost || stray {
+                    true => (BTreeSet::new(), true),
                     false => self.own(path, format, &kept, &value),
                 };
                 let vague = draft && common([&around, &at], &value);
@@ -309,7 +327,7 @@ impl Released<'_> {
                     text: value,
                     own,
                     times,
-                    guessed: lost,
+                    guessed,
                     ahead,
                     draft,
                     vague,
@@ -319,16 +337,27 @@ impl Released<'_> {
         if lost {
             out.sure = whole;
         }
+        out.sure &= looked;
         out
     }
 
     /// The settings that had `value` before the first of the releases `kept`, newest first: what
     /// is put there while one of them stands is none of the person's own. Once Continuo wrote
-    /// the file without any of it, whatever has it later is theirs.
-    fn own(&self, path: &Path, format: StructFormat, kept: &[Kept], value: &str) -> BTreeSet<Key> {
+    /// the file without any of it, whatever has it later is theirs. Whether nobody can say it,
+    /// because a copy that would is gone, is the second: then none is called theirs.
+    fn own(
+        &self,
+        path: &Path,
+        format: StructFormat,
+        kept: &[Kept],
+        value: &str,
+    ) -> (BTreeSet<Key>, bool) {
         let Some(last) = kept.first() else {
-            return BTreeSet::new();
+            return (BTreeSet::new(), false);
         };
+        if last.text.is_none() {
+            return (BTreeSet::new(), true);
+        }
         let (mut own, mut since) = (last.own(format, value), last.at);
         for one in &kept[1..] {
             if own.is_empty() {
@@ -338,11 +367,14 @@ impl Released<'_> {
             if later.any(|r| self.gone(r, path, format, one, value)) {
                 break;
             }
+            if one.text.is_none() {
+                return (BTreeSet::new(), true);
+            }
             let had = one.own(format, value);
             own.retain(|key| had.contains(key));
             since = one.at;
         }
-        own
+        (own, false)
     }
 
     /// `receipt` left neither a value of the release `one` nor `value` in the file.
@@ -388,7 +420,7 @@ impl Released<'_> {
     /// The times a value was written at `pointer`, oldest first. Only a release writes there and
     /// in its own record; what was only put back or taken out is seen by what it says.
     fn releases(&self, path: &Path, pointer: &str) -> Vec<Release<'_>> {
-        let record = ledger::file(self.paths);
+        let record = ledger::record_path(self.paths);
         let mut out: Vec<Release> = Vec::new();
         let mut was = None;
         for (at, receipt) in self.receipts().iter().enumerate() {

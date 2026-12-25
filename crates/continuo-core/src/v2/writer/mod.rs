@@ -30,12 +30,15 @@ mod nodes;
 mod places;
 mod progress;
 mod recovery;
+mod retain;
 mod state;
 mod switch;
 
 pub(in crate::v2) use recovery::begun;
 pub use recovery::{Found, Unfinished};
+pub use retain::Side;
 pub use state::Earlier;
+pub use state::{is_lost, past};
 pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
@@ -420,24 +423,28 @@ impl Writer {
         Ok(())
     }
 
-    /// When each receipt was stored, by its ID, in seconds since the epoch; for display only.
+    /// When each receipt was stored, by its ID, in seconds since the epoch.
     pub fn stored_at(&self) -> Result<BTreeMap<String, u64>> {
         let mut out = BTreeMap::new();
         for (_, name) in self.receipt_files()? {
-            let written = std::fs::symlink_metadata(self.dir.join(&name))?.modified();
-            let at = written
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
             // `receipt-<20 digits>-<id>.json`, checked by `receipt_files`.
             let id = name
                 .splitn(3, '-')
                 .nth(2)
                 .and_then(|n| n.strip_suffix(".json"));
-            if let (Some(id), Some(at)) = (id, at) {
-                out.insert(id.to_owned(), at.as_secs());
+            if let (Some(id), Some(at)) = (id, self.written_at(&name)?) {
+                out.insert(id.to_owned(), at);
             }
         }
         Ok(out)
+    }
+
+    fn written_at(&self, name: &str) -> Result<Option<u64>> {
+        let written = std::fs::symlink_metadata(self.dir.join(name))?.modified();
+        Ok(written
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()))
     }
 
     /// The node receipt `id` left at `path`, as stored when it was written: what a later hand
@@ -501,10 +508,7 @@ impl Writer {
 
     /// All stored receipts, oldest first.
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
-        self.receipt_files()?
-            .into_iter()
-            .map(|(_, name)| self.stored(&name))
-            .collect()
+        self.all_stored()
     }
 }
 

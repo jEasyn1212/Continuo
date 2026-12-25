@@ -639,6 +639,10 @@ fn diagnose(error: &Value) {
     for path in details["paths"].as_array().into_iter().flatten() {
         let _ = writeln!(err, "  unresolved {}", bounded(&text(path), DETAIL_LIMIT));
     }
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
+    for line in earlier(details, now) {
+        let _ = writeln!(err, "  first: {line}");
+    }
     let commands = finish_batch(details);
     for command in &commands {
         let _ = writeln!(err, "  {command}");
@@ -723,6 +727,37 @@ fn finish_batch(details: &Value) -> Vec<String> {
         out.push(call(revert, stay, back, "original"));
     }
     out
+}
+
+/// What has to be taken back first (`details.first`), in that order: the command for each, how
+/// long ago it was and which entries it is about.
+fn earlier(details: &Value, now: u64) -> Vec<String> {
+    let rows = details["first"].as_array().into_iter().flatten();
+    rows.filter_map(|row| {
+        let id = |name: &str| row[name].as_str();
+        let command = match row["kind"].as_str()? {
+            "apply" => format!("continuo rollback --receipt {}", id("receipt")?),
+            "round" => format!("continuo undo --record {}", id("record")?),
+            "takeover" => format!(
+                "continuo call local.takeover_revert --input <(printf %s '{}')",
+                json!({ "batch": id("batch")? })
+            ),
+            _ => return None,
+        };
+        let when = row["at"]
+            .as_u64()
+            .map(|at| match now.saturating_sub(at) / 60 {
+                0 => "刚才，".to_owned(),
+                m @ 1..=59 => format!("{m} 分钟前，"),
+                m @ 60..=1439 => format!("{} 小时前，", m / 60),
+                m => format!("{} 天前，", m / 1440),
+            });
+        let items = row["items"].as_array().into_iter().flatten();
+        let items: Vec<&str> = items.filter_map(Value::as_str).collect();
+        let when = when.unwrap_or_default();
+        Some(format!("{command}  （{when}{}）", items.join("、")))
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -813,6 +848,28 @@ mod tests {
         let marked = json!({"batch_id": "b1", "paths": [], "next": "local.takeover_revert"});
         assert_eq!(finish_batch(&marked), ["continuo recover"]);
         assert!(finish_batch(&json!({"next": "sync.run"})).is_empty());
+    }
+
+    #[test]
+    fn what_has_to_go_back_first_is_a_command_each() {
+        let first = json!([
+            {"kind": "round", "record": "r", "at": 9_000, "items": ["codex:always:a", "b:mcp:c"]},
+            {"kind": "apply", "receipt": "x", "at": 1_000, "items": ["codex:skill:s"]},
+            {"kind": "takeover", "batch": "t", "items": ["codex:skill:s"]},
+            {"kind": "of a later version", "items": []},
+        ]);
+        assert_eq!(
+            earlier(&json!({ "first": first }), 9_010),
+            [
+                "continuo undo --record r  （刚才，codex:always:a、b:mcp:c）",
+                "continuo rollback --receipt x  （2 小时前，codex:skill:s）",
+                "continuo call local.takeover_revert --input <(printf %s '{\"batch\":\"t\"}')  （codex:skill:s）",
+            ]
+        );
+        assert!(earlier(&json!({"next": "x"}), 0).is_empty());
+        for line in ["undo --record r", "rollback --receipt x"] {
+            assert!(parse(&args(line)).is_ok());
+        }
     }
 
     #[test]

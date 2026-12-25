@@ -4,7 +4,7 @@
 use super::*;
 use crate::v2::{
     adapter::planner::retire::Region,
-    contract::{EntryKind, FieldRule, LocalPaths, Ownership, Plan, Receipt},
+    contract::{paths::physical_path, EntryKind, FieldRule, LocalPaths, Ownership, Plan, Receipt},
 };
 use found::{longer, numbers, vague, Apart, Rest};
 use known::{member, Known, Library};
@@ -61,6 +61,8 @@ pub(crate) struct Released<'a> {
     pub(super) library: OnceCell<Option<Library<'a>>>,
     /// By file and member.
     pub(super) known: RefCell<BTreeMap<(PathBuf, Option<String>), Rc<Known>>>,
+    /// By file ([`Self::strays`]).
+    pub(super) strays: RefCell<BTreeMap<PathBuf, BTreeSet<String>>>,
 }
 
 impl<'a> Released<'a> {
@@ -80,6 +82,7 @@ impl<'a> Released<'a> {
             here: OnceCell::new(),
             library: OnceCell::new(),
             known: RefCell::default(),
+            strays: RefCell::default(),
         }
     }
 
@@ -93,12 +96,12 @@ impl<'a> Released<'a> {
     /// connection in with a release on record: a value may be there however it was given up.
     /// The last of them have no digest.
     pub fn places(&self, owned: &Ownership) -> Vec<(PathBuf, Fragment)> {
-        if self.live.released.is_empty() {
+        if self.live.nothing_released() {
             return Vec::new();
         }
         let mut out = BTreeMap::new();
         let mut note = |path: &PathBuf, f: &Fragment, sha256: Option<String>| {
-            if self.has(f) {
+            if self.has(path, f) {
                 let at = (path.clone(), f.locator.clone());
                 let f = f.clone();
                 out.insert(at, Fragment { sha256, ..f });
@@ -112,6 +115,28 @@ impl<'a> Released<'a> {
         for (path, all) in owned {
             for f in all.iter().filter(|f| f.sha256.is_some()) {
                 note(path, f, f.sha256.clone());
+            }
+        }
+        // A file may have been given another name since something was released into it.
+        let files = self.fields().iter().map(|field| &field.path);
+        let files: BTreeSet<&PathBuf> = files
+            .chain(
+                self.live
+                    .released_secrets
+                    .iter()
+                    .flatten()
+                    .map(|trace| &trace.at),
+            )
+            .collect();
+        for path in files {
+            let Some(f) = self.bearer(path) else {
+                continue;
+            };
+            let known = |(p, at): &(PathBuf, Option<String>)| {
+                *at == f.locator && (p == path || physical_path(p) == physical_path(path))
+            };
+            if !out.keys().any(known) {
+                out.insert((path.clone(), f.locator.clone()), f);
             }
         }
         let out = out.into_iter();
@@ -162,8 +187,14 @@ impl<'a> Released<'a> {
         })
     }
 
+    /// Something was released into the file at `path`, and `f` is the connection that answers for
+    /// it: the one it was released for, or the last of the file when no other does.
+    pub fn has(&self, path: &Path, f: &Fragment) -> bool {
+        self.evident(f) || self.bears(path, f)
+    }
+
     /// Something was released for the connection `f` is about, and never taken back.
-    pub fn has(&self, f: &Fragment) -> bool {
+    pub(super) fn evident(&self, f: &Fragment) -> bool {
         let evidence = |server: String| {
             let mut readers = f.readers.iter();
             readers.any(|r| self.evidence(r, &server).is_some())
@@ -195,7 +226,7 @@ impl<'a> Released<'a> {
         f: &Fragment,
         node: Option<&NodeState>,
     ) -> Result<Vec<String>> {
-        match self.op(path, f).filter(|_| self.has(f)) {
+        match self.op(path, f).filter(|_| self.evident(f)) {
             Some(op) => self.standing_as(&op, f, node),
             None => Ok(vec![]),
         }
@@ -378,7 +409,7 @@ impl Keep<'_> {
         moving: &dyn Fn(&EntryKey) -> bool,
     ) -> Result<Kept> {
         let mut kept = Kept::default();
-        if self.released.live.released.is_empty() {
+        if self.released.live.nothing_released() {
             return Ok(kept);
         }
         for op in plans.iter().flat_map(|p| &p.ops) {
@@ -389,10 +420,17 @@ impl Keep<'_> {
 
     /// Take back what the change leaves in a file somebody new comes to read.
     pub fn strangers(&self, changes: &mut Changeset, kept: &mut Kept) -> Result<()> {
-        if self.released.live.released.is_empty() {
+        if self.released.live.nothing_released() {
             return Ok(());
         }
-        for (path, f) in self.released.places(self.owned) {
+        let mut places = self.released.places(self.owned);
+        // What somebody comes to read may be one of those files under another name.
+        let known: BTreeSet<PathBuf> = places.iter().map(|(path, _)| path.clone()).collect();
+        let files: BTreeSet<&PathBuf> = self.readers.0.iter().flat_map(|(_, all)| all).collect();
+        for path in files.into_iter().filter(|path| !known.contains(*path)) {
+            places.extend(self.released.bearer(path).map(|f| (path.clone(), f)));
+        }
+        for (path, f) in places {
             let at = (path.clone(), f.locator.clone().unwrap_or_default());
             if !kept.planned.contains(&at) {
                 self.unplanned(&path, &f, changes, kept)?;
@@ -517,12 +555,13 @@ impl Keep<'_> {
         };
         let server = server.as_str();
         let evidence = |r: &String| self.released.evidence(r, server);
-        let Some(first) = f.readers.iter().find_map(evidence) else {
+        let first = f.readers.iter().find_map(evidence);
+        if first.is_none() && !self.released.bears(path, f) {
             return Ok(());
-        };
+        }
         let place = self.place(path, f, server);
         let lacks: Vec<&str> = (place.readers.iter())
-            .filter(|r| !self.known(r) || evidence(r) != Some(first))
+            .filter(|r| first.is_none() || !self.known(r) || evidence(r) != first)
             .map(String::as_str)
             .collect();
         if lacks.is_empty() {
@@ -562,7 +601,10 @@ impl Keep<'_> {
                 holds: BTreeSet::new(),
             });
         };
-        match self.released.found(path, f, &node) {
+        // No connection there has a release: what the change takes out is gone.
+        let then = known.filter(|_| first.is_none());
+        let then = then.map(|at| Ok(changes.changes[at].after.clone()));
+        match self.released.found(path, f, then.as_ref().unwrap_or(&node)) {
             Found::Nothing(_) => return Ok(()),
             Found::Unsure(unsure) => {
                 stuck(unsure.error(), kept);

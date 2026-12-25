@@ -2,6 +2,8 @@
 //! rollback, a hand edit and a takeover revert, the binding each one hands to the operation,
 //! and the takeover state in `local.status`. A preview never writes, never shows a credential
 //! or a path of this machine in a diff, and never lets the operation do something else.
+mod retention;
+
 use super::*;
 use continuo_core::v2::{
     contract::{LocalPaths, PathGuard, TxLock},

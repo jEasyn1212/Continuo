@@ -593,3 +593,35 @@ fn a_revert_that_dies_is_finished_with_its_round() {
     house.follows();
     assert_eq!(everything(&house), original);
 }
+
+/// A takeover wrote more into a file that an apply had made. Giving the takeover back makes the
+/// landing the person's, so that apply does not go back after it either, and nothing says so.
+#[test]
+fn a_takeover_is_not_named_before_an_earlier_apply_of_its_landing() {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.import_all();
+    fs::remove_dir_all(house.home.join("paper/cc")).unwrap();
+    fs::create_dir_all(house.home.join("paper/cc")).unwrap();
+    let first = house.ok("local.apply", json!({"target": "claude-code"}));
+    let text = "Run `date` first: !`date`\n";
+    house.pushed_by_another("notes/claude-code-instructions.md", text);
+    // It runs a command, so it waits; taking the landings over brings it.
+    house.ok("sync.run", json!({}));
+    assert_eq!(house.times("paper/cc/CLAUDE.md", "!`date`"), 0);
+    let batch = house.take_over();
+    assert_eq!(house.times("paper/cc/CLAUDE.md", "!`date`"), 1);
+    let e = house
+        .call("local.rollback", json!({"receipt": first["receipt"]}))
+        .unwrap_err();
+    let details = e.details.clone().unwrap_or_default();
+    assert_eq!(details["first"], Value::Null, "{details:#}");
+    // It would not help: the landing is the person's from then on.
+    house.give_back(&batch);
+    let e = house
+        .call("local.rollback", json!({"receipt": first["receipt"]}))
+        .unwrap_err();
+    assert_eq!(e.details.unwrap()["reason"], "given_back");
+}
