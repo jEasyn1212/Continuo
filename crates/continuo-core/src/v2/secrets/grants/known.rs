@@ -371,7 +371,7 @@ impl Released<'_> {
     /// The times a value was written at `pointer`, oldest first. Only a release writes there and
     /// in its own record; what was only put back or taken out is seen by what it says.
     fn releases(&self, path: &Path, pointer: &str) -> Vec<Release<'_>> {
-        let record = ledger::file(self.paths);
+        let record = ledger::record_path(self.paths);
         let mut out: Vec<Release> = Vec::new();
         let mut was = None;
         for (at, receipt) in self.receipts().iter().enumerate() {

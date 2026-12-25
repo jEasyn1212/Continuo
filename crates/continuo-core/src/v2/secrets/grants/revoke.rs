@@ -84,7 +84,7 @@ struct Revoke {
     notice: Option<String>,
 }
 
-const BACKUPS: &str = "Continuo 的备份里还有旧的密钥，只有这个账户能读，不会自动删。要彻底作废，得去服务那边换一个新密钥";
+const BACKUPS: &str = "Continuo 的备份里还有旧的密钥，只有这个账户能读，满 30 天清掉；接管时留的备份不会自动删。要彻底作废，得去服务那边换一个新密钥";
 
 fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let id = params["id"].as_str().ok_or_else(pending)?;

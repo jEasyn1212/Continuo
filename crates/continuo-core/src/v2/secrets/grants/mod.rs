@@ -63,7 +63,7 @@ pub use ahead::{due, waits, Due};
 pub(crate) use found::Found;
 pub(crate) use keep::{connection, server, Keep, Kept, Left, Readers, Released};
 use ledger::Ledger;
-pub use ledger::{rollback_plan, rollback_plan_except, undone};
+pub use ledger::{record_path, rollback_plan, rollback_plan_except, undone};
 use place::Route;
 pub use publication::{Publication, PublicationState};
 use resolve::Batch;

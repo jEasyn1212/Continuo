@@ -607,7 +607,6 @@ fn settle_apart(
     Ok(())
 }
 
-/// What the landings of `l` hold, entry by entry.
 /// What undoing `ch` leaves of its entry, which is `current` (version `now`) by now.
 fn reverted(
     current: Option<&Versioned>,
@@ -679,6 +678,7 @@ impl Back {
     }
 }
 
+/// What the landings of `l` hold, entry by entry.
 pub(super) fn approved(l: &Ledger) -> Entries {
     let mut out = Entries::new();
     for (tid, landing) in &l.landings {
@@ -2556,7 +2556,10 @@ impl Engine<'_> {
                         }
                     }
                     let vc = current.map(Versioned::version).transpose()?;
-                    let reverted = reverted(current, &vc, ch, !r.replaced.is_empty())?;
+                    let reverted =
+                        reverted(current, &vc, ch, !r.replaced.is_empty()).map_err(|e| {
+                            e.details(serde_json::json!({ "items": [ch.key.to_string()] }))
+                        })?;
                     let vr = reverted.as_ref().map(Versioned::version).transpose()?;
                     let mut ce = self.content_effects(&ch.key, current, reverted.as_ref())?;
                     if brought_back.contains(&ch.key.target) {

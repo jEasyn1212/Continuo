@@ -486,6 +486,57 @@ fn a_dozen_links_of_each_agent_go_checked_or_chosen_and_come_back() {
     assert_eq!(tree(&a.at("hub")), hub);
 }
 
+/// A skills directory, or a whole configuration directory, that is itself a link is not read
+/// through. The refusal names it and says what to do, whichever way the import was asked for.
+#[test]
+fn an_import_names_the_linked_directory_it_will_not_read_through() {
+    let a = Device::with_agents();
+    let real = a.at("elsewhere/skills");
+    fs::create_dir_all(real.join("fold")).unwrap();
+    fs::write(real.join("fold/SKILL.md"), "---\nname: fold\n---\n").unwrap();
+    let batch = |agent: &str, root: &str| {
+        a.call(
+            "import.batch_preview",
+            json!({"sources": [{"agent": agent, "root": root}]}),
+        )
+    };
+    let refused = |result: Result<Value>, link: &str| {
+        let e = result.unwrap_err();
+        let details = e.details.clone().unwrap();
+        assert_eq!(e.code, "out_of_scope", "{e}");
+        assert_eq!(details["path"], link);
+        assert!(details["reason"].as_str().unwrap().contains("链接"));
+        let shown = format!("{} {details}", e.message);
+        assert!(!shown.contains(a.home.to_str().unwrap()), "{shown}");
+        assert!(!shown.contains("elsewhere"), "{shown}");
+    };
+    let skills = a.at(".claude/skills");
+    let _ = fs::remove_dir_all(&skills);
+    std::os::unix::fs::symlink(&real, &skills).unwrap();
+    let before = tree(&a.at(".claude"));
+    refused(batch("claude-code", "~/.claude"), "~/.claude/skills");
+    refused(
+        a.call(
+            "import.preview",
+            json!({"agent": "claude-code", "root": "~/.claude"}),
+        ),
+        "~/.claude/skills",
+    );
+    assert_eq!(tree(&a.at(".claude")), before);
+    // The other agents are not held up by it.
+    batch("codex", "~/.codex").unwrap();
+    // As it says: a real directory with the same content.
+    fs::remove_file(&skills).unwrap();
+    fs::rename(&real, &skills).unwrap();
+    let found = batch("claude-code", "~/.claude").unwrap();
+    let items = found["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["id"] == "fold"), "{found}");
+
+    fs::rename(a.at(".codex"), a.at("elsewhere/codex")).unwrap();
+    std::os::unix::fs::symlink(a.at("elsewhere/codex"), a.at(".codex")).unwrap();
+    refused(batch("codex", "~/.codex"), "~/.codex");
+}
+
 /// A link to a directory with a part Codex keeps to itself (`skills/.system`): that part is not
 /// read, not even to find out that it is what the library has.
 #[test]

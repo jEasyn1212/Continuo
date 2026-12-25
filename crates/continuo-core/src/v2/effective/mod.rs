@@ -27,9 +27,9 @@ use crate::{
     v2::{
         adapter::{host::AdapterHost, onlookers::Told, transforms},
         contract::{
-            digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
-            NodeState, Receipt, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill,
-            ResolvedTarget,
+            digest_json, paths::physical_path, Code, Effects, EntryKind, FileChange, Instance,
+            LocalPaths, NodeState, Receipt, ResolvedMcp, ResolvedNote, ResolvedOnDemand,
+            ResolvedSkill, ResolvedTarget,
         },
         effects::{Class, EntryKey, Reason, Slot},
         writer::Writer,
@@ -671,6 +671,21 @@ impl Ledger {
             after: Some(self.node()?),
             fragments: Vec::new(),
         })
+    }
+
+    /// Entries whose words this ledger carries: notes it has the text of, approved or moved by
+    /// a record, and whatever the effects of a waiting entry may quote.
+    pub fn quotes(&self) -> BTreeSet<(EntryKind, &str)> {
+        let notes = self.landings.values().flat_map(|l| {
+            let always = l.target.always.iter().map(|n| n.id.as_str());
+            always.chain(l.target.on_demand.iter().map(|n| n.id.as_str()))
+        });
+        let moved = self.records.iter().flat_map(|r| &r.changes);
+        (notes.map(|id| (EntryKind::Note, id)))
+            .chain(moved.map(|c| (c.key.slot.kind(), c.key.id.as_str())))
+            .filter(|(kind, _)| *kind == EntryKind::Note)
+            .chain((self.held.iter()).map(|h| (h.key.slot.kind(), h.key.id.as_str())))
+            .collect()
     }
 
     /// Whether the person has the landing `target` at `instance` written on this machine. The

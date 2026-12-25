@@ -679,7 +679,15 @@ fn rollback_restores_only_handles_and_never_the_old_grant() {
             grants::rollback_plan(a.env(), id)
         })
     };
-    assert!(plan().is_err());
+    let refused = plan().unwrap_err();
+    assert_eq!(refused.code, "blocked");
+    for part in ["archive", "改回当时的内容", "什么都没改"] {
+        assert!(refused.message.contains(part), "{}", refused.message);
+    }
+    clean(&refused.message);
+    let details = refused.details.unwrap();
+    assert_eq!(details["reason"], "source_changed");
+    clean(&details.to_string());
     // Keep the effective ledger of this receipt while checking the inverse.
     let head = a.commit(&[(MCP, &http("original"))]);
     a.s.push(&a.lock()).unwrap();
