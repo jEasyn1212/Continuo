@@ -1992,6 +1992,8 @@ impl Takeover<'_> {
             replaced: Vec::new(),
         });
         next_ledger.prune(self.now);
+        // Said before anything is paused or backed up.
+        next_ledger.change(self.paths, &loaded_ledger.node)?;
 
         // Build preview summaries, links, ownership, and backed nodes.
         let mut resources = Vec::with_capacity(native_changeset.changes.len());

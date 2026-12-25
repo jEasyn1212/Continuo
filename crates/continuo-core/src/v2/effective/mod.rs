@@ -27,9 +27,9 @@ use crate::{
     v2::{
         adapter::{host::AdapterHost, onlookers::Told, transforms},
         contract::{
-            digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
-            NodeState, Ownership, Receipt, ResolvedMcp, ResolvedNote, ResolvedOnDemand,
-            ResolvedSkill, ResolvedTarget,
+            digest_json, limits, paths::physical_path, plan::file_sha256, Code, Effects,
+            FileChange, Instance, LocalPaths, NodeState, Ownership, Receipt, ResolvedMcp,
+            ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
         },
         drift::left,
         effects::{Class, EntryKey, Reason, Slot},
@@ -48,12 +48,10 @@ use std::{
 };
 
 pub const FORMAT: u32 = 1;
-const LEDGER: &str = "effective.json";
-/// Largest ledger accepted (it carries note bodies of every landing).
-const LIMIT: u64 = 32 * 1024 * 1024;
+const NAME: &str = "effective.json";
 
 pub fn ledger_path(paths: &LocalPaths) -> PathBuf {
-    paths.config_dir().join(LEDGER)
+    paths.config_dir().join(NAME)
 }
 
 /// One resolved entry of a target, at one version.
@@ -645,7 +643,8 @@ impl Ledger {
         ledger_path(paths)
     }
 
-    /// Read and verify against the newest writer receipt for the ledger path.
+    /// Read and verify against the newest writer receipt for the ledger path. One of ours is read
+    /// whatever its size: earlier versions wrote ones that are too large ([`Self::change`]).
     pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
         Self::load_among(paths, writer, &writer.receipts()?)
     }
@@ -653,7 +652,6 @@ impl Ledger {
     /// [`Self::load`] with all receipts (oldest first) read already.
     pub fn load_among(paths: &LocalPaths, writer: &Writer, receipts: &[Receipt]) -> Result<Loaded> {
         let path = ledger_path(paths);
-        let mut node = read_private(&path)?;
         let latest = receipts
             .iter()
             .rev()
@@ -662,6 +660,8 @@ impl Ledger {
             let actual = node.as_ref().map(NodeState::sha256);
             latest.map_or(actual.is_none(), |e| e.after == actual)
         };
+        let known = latest.and_then(|e| e.after.as_deref());
+        let mut node = read_private(&path, known)?;
         if !trusted(&node) {
             // An interrupted transaction got as far as the ledger: until it is finished, the
             // one before is in force.
@@ -677,7 +677,7 @@ impl Ledger {
     /// What the file says while a write is unfinished, for a read that says so: nothing in it
     /// counts.
     pub fn unfinished(paths: &LocalPaths) -> Result<Ledger> {
-        Self::parse(&read_private(&ledger_path(paths))?)
+        Self::parse(&read_private(&ledger_path(paths), None)?)
     }
 
     /// The ledger a node holds (an empty one when there is none). Callers verify the node
@@ -749,14 +749,17 @@ impl Ledger {
         Ok(NodeState::file_mode(serde_json::to_vec(self)?, 0o600))
     }
 
-    /// The ledger write as one node of a writer change set.
+    /// The ledger write as one node of a writer change set. Refused when the ledger gets too
+    /// large; plans ask for it before anything else is written.
     pub fn change(&self, paths: &LocalPaths, before: &Option<NodeState>) -> Result<FileChange> {
-        Ok(FileChange {
+        let change = FileChange {
             path: ledger_path(paths),
             before: before.clone(),
             after: Some(self.node()?),
             fragments: Vec::new(),
-        })
+        };
+        limits::LEDGER.change(&change)?;
+        Ok(change)
     }
 
     /// Whether the person has the landing `target` at `instance` written on this machine. The
@@ -859,14 +862,15 @@ impl Ledger {
     }
 }
 
-/// Read a private state node without following a final link.
-pub(crate) fn read_private(path: &Path) -> Result<Option<NodeState>> {
+/// Read the ledger's node without following a final link. One larger than the limit is read when
+/// its digest is `known`; nothing else gets that much memory.
+fn read_private(path: &Path, known: Option<&str>) -> Result<Option<NodeState>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    if !meta.is_file() || meta.len() > LIMIT {
+    if !meta.is_file() {
         return Err(untrusted());
     }
     #[cfg(unix)]
@@ -876,5 +880,8 @@ pub(crate) fn read_private(path: &Path) -> Result<Option<NodeState>> {
     };
     #[cfg(not(unix))]
     let mode = 0o600;
+    if meta.len() > limits::LEDGER.most && Some(file_sha256(path, mode)?.as_str()) != known {
+        return Err(untrusted());
+    }
     Ok(Some(NodeState::file_mode(fs::read(path)?, mode)))
 }

@@ -456,9 +456,7 @@ pub(super) fn repair_commit(
     let s = trusted_staging(ctx.env, &state(ctx)?);
     let commit = s.repair(&tx.lock, &plan, &proof.ok_or_else(missing)?)?;
     if let Some(expected) = plan.abandoned_record() {
-        let path = ctx.env.paths().import_state().join("pending.toml");
-        checked(ctx.env, &path)?;
-        let evidence = super::state::read_state(ctx.env, &path)?;
+        let evidence = super::state::read_pending(ctx.env)?;
         if evidence
             .as_deref()
             .map(|v| sha256_hex(v.as_bytes()))

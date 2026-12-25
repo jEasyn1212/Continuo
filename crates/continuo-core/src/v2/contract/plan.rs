@@ -9,6 +9,7 @@ use super::{b64, digest_json, effects::Effects, import::EntryKind, sha256_hex, t
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -289,6 +290,15 @@ impl NodeState {
             NodeState::Dir | NodeState::DirMode { .. } => sha256_hex(b"D"),
         }
     }
+}
+
+/// `NodeState::sha256()` of the file at `path` with `mode`, without holding it in memory.
+pub(crate) fn file_sha256(path: &std::path::Path, mode: u32) -> crate::Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(b"F");
+    digest.update(mode.to_be_bytes());
+    std::io::copy(&mut std::fs::File::open(path)?, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 /// `NodeState::sha256()` of an optional node; absent stays `None`.

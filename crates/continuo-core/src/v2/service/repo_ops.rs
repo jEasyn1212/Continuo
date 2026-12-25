@@ -2,8 +2,8 @@
 use super::{
     round_ops::{with, UNANSWERED},
     state::{
-        active, check_commit_identity, checked, expand_path, pending_file, pending_import,
-        read_state, remote_dir, staging, trusted_staging, Active, Pending, RemoteState, RepoState,
+        active, check_commit_identity, checked, expand_path, pending_import, read_pending,
+        remote_dir, staging, trusted_staging, Active, Pending, RemoteState, RepoState,
         DEFAULT_LAYOUT,
     },
     Ctx, Prepared, Tx,
@@ -540,7 +540,7 @@ fn repair_needed(
     match pending_import(ctx.env, &active.state, staging, head)? {
         Pending::Resumable(_) => return Ok(None),
         Pending::Foreign => {
-            let record = read_state(ctx.env, &pending_file(ctx.env))?.unwrap_or_default();
+            let record = read_pending(ctx.env)?.unwrap_or_default();
             return Ok(Some(
                 match staging.resumable(&record, &active.state.repo_id, head) {
                     true => "resume_import",

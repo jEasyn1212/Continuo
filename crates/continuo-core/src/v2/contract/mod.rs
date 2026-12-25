@@ -12,6 +12,7 @@ pub mod display;
 pub mod effects;
 pub mod error;
 pub mod import;
+pub(crate) mod limits;
 pub mod links;
 mod lock_line;
 pub mod overview;

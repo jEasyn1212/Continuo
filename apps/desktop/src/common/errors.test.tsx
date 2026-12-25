@@ -119,6 +119,21 @@ test("A write that failed halfway says what became of the files", () => {
   expect(unknown.next).toContain("先关掉正在用这个知识库的 Git 程序");
 });
 
+test("A record of our own that got too large says so, and what helps", () => {
+  const { title, next } = describeError(
+    new ServiceError("too_large", "生效账本会有 33.0 MB，所以什么都没有写", {
+      path: "~/.config/continuo/effective.json",
+      most: 33554432,
+      next: "满 30 天以后再试",
+    }),
+  );
+  expect(title).toBe("生效账本会有 33.0 MB，所以什么都没有写");
+  expect(next).toBe("满 30 天以后再试。");
+  expect(describeError(new ServiceError("too_large", "raw", {})).title).toBe(
+    ERRORS.too_large[0],
+  );
+});
+
 test("A file changed after it was written says what to put back, and where that is", () => {
   const said = (before: object[]) =>
     describeError(new ServiceError("journal_pending", "raw", { before }));

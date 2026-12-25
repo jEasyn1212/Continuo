@@ -12,7 +12,12 @@ use super::{
 use crate::{
     format_v1,
     v2::{
-        contract::{error::Code, is_id, paths, sha256_hex, RepoChangeset, TxLock},
+        contract::{
+            error::Code,
+            is_id,
+            limits::{IMPORT, SETTINGS},
+            paths, sha256_hex, RepoChangeset, TxLock,
+        },
         effective::{
             status::{Status, Unreachable},
             Held, Ledger,
@@ -411,7 +416,14 @@ pub(super) fn held_back(env: &ServiceEnv, state: &RepoState) -> Result<Option<He
 /// Read a small local state file without following a link at the leaf. `None` when absent.
 pub(super) fn read_state(env: &ServiceEnv, path: &Path) -> Result<Option<String>> {
     env.check_path(path)?;
-    paths::read_private(env.guard(), path)
+    paths::read_private(env.guard(), path, &SETTINGS)
+}
+
+/// `state/import/pending.toml` as text. It lists every file of the import.
+pub(super) fn read_pending(env: &ServiceEnv) -> Result<Option<String>> {
+    let path = pending_file(env);
+    env.check_path(&path)?;
+    paths::read_private(env.guard(), &path, &IMPORT)
 }
 
 /// What files are called that `write_private` did not finish, see `paths::write_private`.
@@ -428,7 +440,7 @@ pub(super) fn sweep(lock: &TxLock) {
 /// Write `text` to `path` as a private file (0600) in a private directory (0700): same-directory
 /// temporary file, fsync, rename, directory fsync. Only called from `commit` under the lock.
 pub(super) fn write_private(env: &ServiceEnv, path: &Path, text: &str) -> Result<()> {
-    paths::write_private(env.guard(), path, text, UNFINISHED)
+    paths::write_private(env.guard(), path, text, UNFINISHED, &SETTINGS)
 }
 
 fn quoted(value: &str) -> String {
@@ -616,7 +628,7 @@ impl PendingImport {
     }
 
     pub fn load(env: &ServiceEnv, state: &RepoState) -> Result<Option<Self>> {
-        let Some(text) = read_state(env, &pending_file(env))? else {
+        let Some(text) = read_pending(env)? else {
             return Ok(None);
         };
         let record: Self = toml::from_str(&text)
@@ -654,7 +666,7 @@ impl PendingImport {
             }
             text.push_str(&format!("executable = {}\n", f.executable));
         }
-        write_private(env, &pending_file(env), &text)
+        paths::write_private(env.guard(), &pending_file(env), &text, UNFINISHED, &IMPORT)
     }
 
     /// Remove the record (the import is complete or never committed).
@@ -818,6 +830,37 @@ mod tests {
     #![cfg(unix)]
     use super::*;
     use crate::v2::contract::LegacyDirs;
+
+    /// An import that stopped is found again, however many files it has.
+    #[test]
+    fn the_record_of_a_large_import_is_read_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let state = RepoState {
+            repo: home.join("library"),
+            repo_id: "lab".into(),
+            device: "desk".into(),
+        };
+        let mut record = PendingImport::new(
+            &state,
+            &RepoChangeset::default(),
+            "preview",
+            "claude-code",
+            &home,
+            None,
+            None,
+        );
+        let file = |n| PendingFile {
+            path: format!("skills/fold/pages/page-{n}.md"),
+            sha256: Some("0".repeat(64)),
+            executable: false,
+        };
+        record.files = (0..5000).map(file).collect();
+        record.save(&env).unwrap();
+        let read = PendingImport::load(&env, &state).unwrap().unwrap();
+        assert_eq!(read.files.len(), 5000);
+    }
 
     #[test]
     fn whoever_gets_the_lock_takes_away_what_a_killed_write_left() {

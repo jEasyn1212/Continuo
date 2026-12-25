@@ -13,8 +13,12 @@ use super::legacy::LegacyEntry;
 use crate::{
     v2::{
         contract::{
-            digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Code, Instance,
-            LocalPaths, NodeState, Ownership, TxLock,
+            digest_json,
+            limits::{Limit, TAKEOVER, TAKEOVER_BACKUP},
+            node_sha256,
+            plan::dir_mode_changed,
+            redact::redact,
+            Code, Instance, LocalPaths, NodeState, Ownership, TxLock,
         },
         effective::{same_place, Ledger},
         writer::Writer,
@@ -31,8 +35,8 @@ use std::{
 
 const STATE_FILE: &str = "state.json";
 const BACKUP_FILE: &str = "backup.json";
-const STATE_LIMIT: u64 = 16 * 1024 * 1024;
-const BACKUP_LIMIT: u64 = 64 * 1024 * 1024;
+/// Left free by a backup that is new: it gets the ID of its receipt after everything is written.
+const RECEIPT_ROOM: usize = 4096;
 
 pub fn root(paths: &LocalPaths) -> PathBuf {
     paths.takeover_state()
@@ -416,14 +420,17 @@ fn damaged(msg: &str) -> crate::Error {
     Code::Io.err(msg)
 }
 
-fn read_checked<T: Serialize + DeserializeOwned>(path: &Path, limit: u64) -> Result<Option<T>> {
+fn read_checked<T: Serialize + DeserializeOwned>(path: &Path, limit: &Limit) -> Result<Option<T>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    if !meta.is_file() || meta.len() > limit {
+    if !meta.is_file() {
         return Err(damaged("takeover state file is not a regular file"));
+    }
+    if meta.len() > limit.most {
+        return Err(limit.unreadable(path, meta.len()));
     }
     #[cfg(unix)]
     {
@@ -445,7 +452,8 @@ fn write_checked<T: Serialize + DeserializeOwned>(
     lock: &TxLock,
     path: &Path,
     data: &T,
-    limit: u64,
+    limit: &Limit,
+    spare: usize,
 ) -> Result<()> {
     let dir = path
         .parent()
@@ -457,6 +465,7 @@ fn write_checked<T: Serialize + DeserializeOwned>(
         data,
     };
     let bytes = serde_json::to_vec(&checked)?;
+    limit.room(path, bytes.len() + spare)?;
     let tmp = dir.join(format!(".takeover-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -488,7 +497,7 @@ fn write_checked<T: Serialize + DeserializeOwned>(
 /// Read-only load of `state/takeover/state.json`. Never writes anything. A machine without the
 /// file was never taken over, unless a backup or a receipt says otherwise.
 pub fn load_state(paths: &LocalPaths) -> Result<TakeoverState> {
-    Ok(match read_checked(&state_file(paths), STATE_LIMIT)? {
+    Ok(match read_checked(&state_file(paths), &TAKEOVER)? {
         Some(state) => state,
         None => TakeoverState {
             lost: taken_over_before(paths)?,
@@ -524,19 +533,20 @@ pub fn save_state(lock: &TxLock, state: &TakeoverState) -> Result<()> {
     for alert in &mut sanitized.writeback_alerts {
         alert.marker = redact(&alert.marker);
     }
-    write_checked(lock, &state_file(lock.paths()), &sanitized, STATE_LIMIT)
+    write_checked(lock, &state_file(lock.paths()), &sanitized, &TAKEOVER, 0)
 }
 
 /// Read-only load of a permanent takeover backup.
 pub fn load_backup(paths: &LocalPaths, batch_id: &str) -> Result<Option<TakeoverBackup>> {
     let path = backup_file(paths, batch_id)?;
-    read_checked(&path, BACKUP_LIMIT)
+    read_checked(&path, &TAKEOVER_BACKUP)
 }
 
 /// Persist and read-back-verify a permanent takeover backup under `state/takeover/<batch_id>/`.
 pub fn save_backup(lock: &TxLock, backup: &TakeoverBackup) -> Result<PathBuf> {
     let path = backup_file(lock.paths(), &backup.batch_id)?;
-    write_checked(lock, &path, backup, BACKUP_LIMIT)?;
+    let spare = backup.receipt_id.as_ref().map_or(RECEIPT_ROOM, |_| 0);
+    write_checked(lock, &path, backup, &TAKEOVER_BACKUP, spare)?;
     Ok(path)
 }
 
