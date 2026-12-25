@@ -566,7 +566,6 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }];
     let mut details = vec![format!("设备名单第 {} 代", batch.generation)];
     let (mut files, mut operations, mut scope) = (Vec::new(), Vec::new(), BTreeSet::new());
-    let mut given = Vec::new();
     for (index, l, renewed) in &all {
         let route = &batch.routes[*index];
         let slots: Vec<usize> = (0..route.asks.slots.len()).collect();
@@ -575,9 +574,14 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             ids.concat()
         };
         let users = route.recorded().join("、");
+        // One line for each place, so that what a long confirmation leaves out counts places.
         let mut line = format!(
-            "{}密钥{}给连接「{}」，落点 {users}。去向：{}。{}",
+            "{}{}密钥{}给连接「{}」，落点 {users}。去向：{}。{}",
             mark(l),
+            match renewed.is_empty() {
+                true => "",
+                false => "【新值】",
+            },
             quoted(&l.ids),
             l.entry,
             route.display,
@@ -600,22 +604,19 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             None => line.push_str(&format!("。不算数的原因：{}", l.words())),
             Some(_) => line.push_str(&format!("。{}", l.words())),
         }
-        summary.push(line);
-        // What else it sends or is given, as for one that is released alone.
-        let more = settings(&route.asks.entry).into_iter().filter(|_| new(l));
-        given.extend(
-            more.filter(|(name, _)| !["命令", "地址", "工作目录"].contains(&name.as_str()))
-                .map(|(name, value)| {
-                    format!("连接「{}」（落点 {users}）的{name}：{value}", l.entry)
-                }),
-        );
         if !renewed.is_empty() {
-            summary.push(format!(
-                "【新值】连接「{}」（落点 {users}）的密钥{}换了新值，这次写进去的是知识库里现在的值",
-                l.entry,
+            line.push_str(&format!(
+                "。密钥{}换了新值，这次写进去的是知识库里现在的值",
                 quoted(renewed)
             ));
         }
+        // What else it sends or is given, as for one that is released alone.
+        for (name, value) in settings(&route.asks.entry) {
+            if new(l) && !["命令", "地址", "工作目录"].contains(&name.as_str()) {
+                line.push_str(&format!("。{name}：{value}"));
+            }
+        }
+        summary.push(line);
         for id in &l.ids {
             effects.push(
                 EffectKind::SecretDestination,
@@ -652,7 +653,6 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         None,
         "连接的密钥写进 agent 的配置",
     );
-    summary.extend(given);
     summary.extend(
         said.into_iter()
             .map(|said| format!("不在这一批，要单独放行（命令行是 secret.grant）：{said}")),

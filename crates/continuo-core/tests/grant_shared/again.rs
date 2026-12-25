@@ -187,8 +187,9 @@ fn new_values_are_named_and_written_place_by_place() {
     let new: Vec<&str> = shown.lines().filter(|l| l.contains("新值")).collect();
     assert_eq!(new.len(), 2, "{shown}");
     for line in new {
-        says(line, &["「press」", &desk.press]);
+        says(line, &["【新值】密钥", "「press」", &desk.press]);
     }
+    assert_eq!(shown.lines().count(), 1 + THREE.len(), "{shown}");
     assert!(!shown.contains(NEW), "{shown}");
     let files = [ACCOUNT, CONFIG].map(|p| desk.text(p));
     assert_eq!(files.each_ref().map(|t| t.matches(NEW).count()), [1, 1]);

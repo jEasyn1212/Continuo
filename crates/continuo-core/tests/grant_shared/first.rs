@@ -115,6 +115,8 @@ fn the_first_releases_go_together_once_each_is_named() {
     assert_eq!(results[5]["targets"], json!(CODEX));
     let all_of_it = shown.join("\n");
     says(&shown[0], &["放行 9 处", "9 处是第一次"]);
+    // A line for each, so that what a long question leaves out is told as so many places.
+    assert_eq!(shown.len(), 1 + 9, "{all_of_it}");
     for (target, entry) in &PLACES[..9] {
         let secret = format!("密钥「{}」", desk.secret(entry));
         let connection = format!("连接「{entry}」");
