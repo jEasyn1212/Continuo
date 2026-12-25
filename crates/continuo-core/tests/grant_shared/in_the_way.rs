@@ -94,7 +94,7 @@ fn a_link_in_the_way_of_an_apply_is_named() {
     // The folder.
     fs::rename(&folder, home.join("moved")).unwrap();
     symlink(home.join("moved"), &folder).unwrap();
-    refused(&[".claude-personal", "是一个链接", "moved"]);
+    refused(&[".claude-personal", "是一个链接", "换回原来的目录"]);
     fs::remove_file(&folder).unwrap();
     fs::rename(home.join("moved"), &folder).unwrap();
     // The file, and a second name for it.

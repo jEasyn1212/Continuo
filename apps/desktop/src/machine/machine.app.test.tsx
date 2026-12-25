@@ -373,9 +373,12 @@ test("What waits for an answer is not listed as left to the agent", async () => 
       ],
     },
   ];
-  status.held_back = { items: ["claude-code:skill:crane"] };
+  sync = { held: ["claude-code:skill:crane"] };
+  answers["sync.held"] = () =>
+    ok({ held: [{ item: sync.held![0], reasons: [{ reason: "own" }] }] });
+  status.held_back = { items: sync.held };
   await open();
-  await screen.findByRole("button", { name: "去同步页" });
+  await screen.findByRole("button", { name: "去同步页决定" });
   expect(text()).not.toContain("归 agent 自己管");
 });
 

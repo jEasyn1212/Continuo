@@ -44,51 +44,35 @@ fn renamed([target, old, new, _]: Case, as_well: impl Fn(&Path, &Path)) -> Desk 
     desk
 }
 
-fn way_back(case: Case, as_well: impl Fn(&Path, &Path), now: &str) {
+/// Nobody accepts what waits: everything stays as it is, and the old name can come back. Where
+/// the two names are one place, what went along with the new one is asked about again.
+fn way_back(case: Case, as_well: impl Fn(&Path, &Path), one_place: bool) {
     let [target, old, new, file] = case;
     let desk = renamed(case, as_well);
     let [from, to] = [old, new].map(|dir| desk.d.home.join(dir));
     let whole = fs::read_to_string(to.join(file)).unwrap();
     assert!(whole.contains(PRIVATE));
-    let way = [
-        &format!("原来的目录 ~/{old} {now}"),
-        &format!("新的目录 ~/{new} 里有 Continuo 以前写的、这台电脑没有记录的内容"),
-        &format!("把目录和布局都改回 ~/{old} 就能继续"),
-    ];
-    let way = way.map(String::as_str);
     let held = desk.ok("sync.held", json!({}))["held"].clone();
     let mut mine = held.as_array().unwrap().iter();
-    let e = match mine.find(|h| h["key"]["target"] == target) {
-        Some(h) => {
-            let accept = json!({"item": h["item"], "decision": "accept"});
-            desk.call("sync.decide", accept).unwrap_err()
-        }
-        // The old name still finds it: the round stops before anything can wait.
-        None => {
-            let status = desk.ok("sync.status", json!({}));
-            says(status["last_error"]["message"].as_str().unwrap(), &way);
-            let apply = json!({ "target": target });
-            desk.call("local.apply", apply).unwrap_err()
-        }
-    };
-    assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
-    says(&e.message, &way);
-    let preview = desk.ok("local.takeover_preview", json!({}));
-    assert_eq!(preview["ready"], false);
-    says(&preview["blockers"].to_string(), &way);
+    assert!(mine.any(|h| h["key"]["target"] == target), "{held:#}");
     assert_eq!(fs::read_to_string(to.join(file)).unwrap(), whole);
 
-    // What it says goes on: nothing waits and nothing is written. The layout went there and
-    // back, so the value, which is still in the file, is released once more.
+    // Nothing waits and nothing is written. The layout went there and back, so the value, which
+    // is still in the file, is released once more.
     if from.is_symlink() {
         fs::remove_file(&from).unwrap();
     }
     fs::rename(&to, &from).unwrap();
     point(&desk, new, old);
-    assert_eq!(desk.ok("sync.held", json!({}))["held"], json!([]));
-    let (state, said) = row(&desk, target, "press");
-    assert_eq!(state, "lapsed");
-    says(&said, &["换了布局", "重新放行一次"]);
+    if one_place {
+        desk.accept_all();
+        assert_eq!(row(&desk, target, "press").0, "pending");
+    } else {
+        assert_eq!(desk.ok("sync.held", json!({}))["held"], json!([]));
+        let (state, said) = row(&desk, target, "press");
+        assert_eq!(state, "lapsed");
+        says(&said, &["换了布局", "重新放行一次"]);
+    }
     desk.release(target, "press");
     let granted = ("granted".into(), String::new());
     assert_eq!(row(&desk, target, "press"), granted);
@@ -96,40 +80,44 @@ fn way_back(case: Case, as_well: impl Fn(&Path, &Path), now: &str) {
     assert_eq!(fs::read_to_string(from.join(file)).unwrap(), whole);
 }
 
-const GONE: &str = "现在不在";
 #[test]
-fn a_renamed_directory_is_told_and_goes_back_with_claude_code() {
-    way_back(CLAUDE, |_, _| (), GONE);
+fn a_renamed_directory_waits_and_goes_back_with_claude_code() {
+    way_back(CLAUDE, |_, _| (), false);
 }
 #[test]
-fn a_renamed_directory_is_told_and_goes_back_with_codex() {
-    way_back(OF_CODEX, |_, _| (), GONE);
+fn a_renamed_directory_waits_and_goes_back_with_codex() {
+    way_back(OF_CODEX, |_, _| (), false);
 }
 #[test]
-fn a_renamed_directory_is_told_and_goes_back_with_hermes() {
-    way_back(OF_HERMES, |_, _| (), GONE);
+fn a_renamed_directory_waits_and_goes_back_with_hermes() {
+    way_back(OF_HERMES, |_, _| (), false);
 }
 /// The old name is left as a link to it.
 #[test]
-fn a_directory_that_moved_behind_a_link_is_told_and_goes_back() {
-    let link = |from: &Path, to: &Path| std::os::unix::fs::symlink(to, from).unwrap();
-    way_back(CLAUDE, link, "和新的是同一处");
+fn a_directory_that_moved_behind_a_link_waits_and_goes_back() {
+    way_back(CLAUDE, linked, true);
+}
+#[test]
+fn a_directory_that_moved_behind_a_link_can_be_accepted() {
+    goes_on(CLAUDE, linked);
+}
+fn linked(from: &Path, to: &Path) {
+    std::os::unix::fs::symlink(to, from).unwrap();
 }
 
 /// Only the case is another one.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_directory_under_another_spelling_is_told_and_goes_back() {
+fn a_directory_under_another_spelling_waits_and_goes_back() {
     let [target, old, _, file] = CLAUDE;
-    let case = [target, old, ".Claude-Personal", file];
-    way_back(case, |_, _| (), "和新的是同一处");
+    way_back([target, old, ".Claude-Personal", file], |_, _| (), true);
 }
 
 /// The way on with the new name: what stands there is accepted, the value is released once
 /// more, and what is on record at the old name is let go of.
-fn goes_on(case: Case) {
+fn goes_on(case: Case, as_well: impl Fn(&Path, &Path)) {
     let [target, old, new, file] = case;
-    let desk = renamed(case, |_, _| ());
+    let desk = renamed(case, as_well);
     let text = || fs::read_to_string(desk.d.home.join(new).join(file)).unwrap();
     let had = text();
     // Each of its landings waits, and says that this is the agent's own.
@@ -174,18 +162,17 @@ fn goes_on(case: Case) {
     assert!(last.contains(PRIVATE));
 }
 
-// These three wait for `m1-own-copy` to be merged: there, content with Continuo's marks and no
-// record on this machine no longer refuses the write, but is listed in `sync.held` (reason
-// `own`) and replaced, after a backup, once it is accepted. Take `ignore` off with the merge.
+// Content with Continuo's marks and no record on this machine does not refuse the write: it is
+// listed in `sync.held` (reason `own`) and replaced, after a backup, once it is accepted.
 #[test]
 fn a_renamed_directory_can_be_accepted_with_claude_code() {
-    goes_on(CLAUDE);
+    goes_on(CLAUDE, |_, _| ());
 }
 #[test]
 fn a_renamed_directory_can_be_accepted_with_codex() {
-    goes_on(OF_CODEX);
+    goes_on(OF_CODEX, |_, _| ());
 }
 #[test]
 fn a_renamed_directory_can_be_accepted_with_hermes() {
-    goes_on(OF_HERMES);
+    goes_on(OF_HERMES, |_, _| ());
 }

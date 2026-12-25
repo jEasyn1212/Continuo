@@ -30,6 +30,7 @@ impl House {
             (&json!("waiting"), &json!(true))
         );
         let why = places[0]["why"].as_str().unwrap().to_owned();
+        let short = format!("~/{at}");
         let at = self.home.join(at);
         assert!(why.contains(at.to_str().unwrap()), "{why}");
         assert!(row["effects"].to_string().contains(&why), "{row:#}");
@@ -37,10 +38,13 @@ impl House {
             ("sync.decide", json!({"item": item, "decision": "accept"})),
             ("local.apply", json!({"target": target})),
         ];
+        let said = |text: &str| text.replace(at.to_str().unwrap(), &short);
         for (method, ask) in asks {
             let e = self.call(method, ask).unwrap_err();
-            assert_eq!((e.code.as_str(), &e.message), ("blocked", &why), "{method}");
-            assert_eq!(e.details.unwrap()["path"], json!(at), "{method}");
+            assert_eq!(e.code, "blocked", "{method}");
+            assert_eq!(said(&e.message), said(&why), "{method}");
+            let path = e.details.unwrap()["path"].as_str().map(said);
+            assert_eq!(path.as_deref(), Some(short.as_str()), "{method}");
         }
         why
     }

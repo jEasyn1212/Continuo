@@ -205,7 +205,7 @@ fn a_folder_whose_copy_was_updated_since() {
     assert_eq!(house.read(&format!("{at}/SKILL.md")), NEWER);
     let undo = json!({"record": done["record"]});
     let e = house.call("sync.undo_apply", undo.clone()).unwrap_err();
-    assert!(e.message.contains("undo the later apply first"), "{e}");
+    assert!(e.message.contains("先撤销后来的那次"), "{e}");
     let later = house.list("records").remove(0);
     house.ok("sync.undo_apply", json!({"record": later["id"]}));
     assert_eq!(all_of(&house.home.join(at)), accepted);
