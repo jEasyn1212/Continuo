@@ -490,11 +490,13 @@ impl PathGuard {
                 Err(e) => return Err(e.into()),
             };
             if unapproved(&self.home, &prefix, &meta) {
-                let shown = match prefix.strip_prefix(&self.home) {
+                let short = |path: &Path| match path.strip_prefix(&self.home) {
                     Ok(rest) => format!("~/{}", rest.display()),
-                    Err(_) => prefix.display().to_string(),
+                    Err(_) => path.display().to_string(),
                 };
-                return Err(Code::OutOfScope.err(a_link(&shown, fs::read_link(&prefix).ok().as_deref())).details(
+                let shown = short(&prefix);
+                let to = fs::read_link(&prefix).ok().map(|to| short(&to));
+                return Err(Code::OutOfScope.err(a_link(&shown, to.as_deref().map(Path::new))).details(
                     json!({ "path": shown, "reason": "它是一个链接，不顺着它读写", "why": "link" }),
                 ));
             }
