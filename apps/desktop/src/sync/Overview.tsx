@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import {
+  Damaged,
   type Beside,
   besideStep,
   besideText,
@@ -402,9 +403,17 @@ function Todos({
     ]);
   }
   const apart = status.disagreeing ?? [];
-  if (!rows.length && !status.external_changes && !apart.length) return null;
+  const { damaged } = status;
+  if (!damaged && !rows.length && !status.external_changes && !apart.length)
+    return null;
   return (
     <Panel title="等你处理">
+      {/* As a write that stopped halfway: every other write waits for it. */}
+      {damaged && (
+        <div role="group" aria-label="读不了的记录">
+          <Damaged damaged={damaged} />
+        </div>
+      )}
       {rows.map(([text, action, go]) => (
         <Todo key={text} text={text} action={action} onClick={go} />
       ))}

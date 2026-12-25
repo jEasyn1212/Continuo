@@ -1,10 +1,18 @@
 // A sync whose process ends halfway, settled in the App against the real service (see
 // `real.testing.tsx`): the library folder is still at the commit before, so the layouts are not
 // readable either until it is settled and synced again.
-import { cleanup } from "@testing-library/react";
+import { cleanup, screen } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { Lab, ownerDouble } from "../common/lab.testing";
-import { answer, click, machine, page, region, says } from "./real.testing";
+import {
+  answer,
+  click,
+  LONG,
+  machine,
+  page,
+  region,
+  says,
+} from "./real.testing";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -36,6 +44,24 @@ test.runIf(ownerDouble())(
       expected: version,
     }).catch(() => null);
     for (const file of FILES) expect(lab.read(file)).toContain("动手之前");
+
+    // While the record of it cannot be read, the overview opens and says which file that is.
+    const journal = ".config/continuo/state/writer/journal.json";
+    const record = lab.read(journal);
+    lab.put(journal, "{");
+    await machine();
+    const here = await region("读不了的记录");
+    expect(here.textContent).toContain("从备份放回这个文件，再同步一次");
+    await says(/处理好上面这份记录/);
+    await click("同步");
+    const lost = { name: "读不了的记录" };
+    const group = await screen.findByRole("group", lost, LONG);
+    expect(group.textContent).toContain("上一次写入停在半路，它的记录读不了");
+    expect(group.textContent).toContain("writer/journal.json");
+    expect(group.textContent).toContain("从备份放回这个文件，再同步一次");
+    expect(page()).toContain("有一份记录读不了，先不写新内容");
+    expect(page()).not.toContain("写到一半停了");
+    lab.put(journal, record);
 
     await machine();
     // The overview says it first, and leads here.

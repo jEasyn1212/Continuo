@@ -2186,6 +2186,30 @@ test("A sync cut short is settled here though the layouts cannot be read, and sa
   expect(text()).not.toContain("这里才会列出各个落点");
 });
 
+test("A record that cannot be read is named here, instead of a sync that would not help", async () => {
+  const file = "~/.config/continuo/state/takeover/state.json";
+  sync = {
+    damaged: {
+      message: `这台电脑的接管记录读不了：${file}。它读得了以前，不会再往 agent 的文件里写新内容`,
+      file,
+      next: "从备份放回这个文件",
+    },
+  };
+  answers["local.status"] = () => no("io_error");
+  await open("读不了的记录");
+  const said = await region_("读不了的记录");
+  expect(said.textContent).toContain("接管记录读不了");
+  expect(said.textContent).toContain("takeover/state.json");
+  expect(said.textContent).toContain("从备份放回这个文件。");
+  expect(text()).not.toContain("检查磁盘空间");
+  // A sync cut short as well: the layouts cannot be read, and a sync is not what is next.
+  cleanup();
+  answers["layout.list"] = () => no("blocked", { commit: "c1" });
+  await open("读不了的记录");
+  await screen.findByText(/处理好上面这份记录/);
+  expect(text()).not.toContain("点「立即同步」");
+});
+
 test("An old tool writing again is said once per file", async () => {
   const alert = {
     batch_id: "batch-1",

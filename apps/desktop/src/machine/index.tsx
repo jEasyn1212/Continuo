@@ -7,6 +7,7 @@ import {
 } from "react";
 import {
   call,
+  Damaged,
   Empty,
   ErrorNotice,
   LandingLabel,
@@ -54,6 +55,8 @@ export function MachinePage() {
   );
   // While a write is open the service says what stopped, not how the landings are.
   const machine = status.data ?? stoppedWrite(status.error);
+  // Then the overview knows which file it is; the errors here would send people to a sync.
+  const damaged = machine ? undefined : sync?.damaged;
   const { reload } = status;
   const again = useCallback(() => {
     reload();
@@ -119,10 +122,17 @@ export function MachinePage() {
       }
     >
       <Interrupted status={machine} round={round} reread={reread} />
+      {damaged && (
+        <Panel title="读不了的记录">
+          <Damaged damaged={damaged} />
+        </Panel>
+      )}
       {layoutsError ? (
-        machine?.interrupted ? (
+        machine?.interrupted || damaged ? (
           <p className="muted">
-            处理好上面这次写入，再同步一次，这里才会列出各个落点。
+            {damaged
+              ? "处理好上面这份记录，再同步一次，这里才会列出各个落点。"
+              : "处理好上面这次写入，再同步一次，这里才会列出各个落点。"}
           </p>
         ) : (
           <ErrorNotice error={layoutsError} />
@@ -155,7 +165,7 @@ export function MachinePage() {
                     Web 并加上 --allow-admin 就能看到。
                   </p>
                 )}
-                {!machine && !!status.error && (
+                {!machine && !damaged && !!status.error && (
                   <ErrorNotice error={status.error} />
                 )}
                 <ul className="machine-list" ref={list}>

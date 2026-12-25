@@ -1356,6 +1356,29 @@ test("A write that stopped halfway is the first thing on the overview", async ()
   await screen.findByRole("heading", { level: 1, name: "本机应用" });
 });
 
+test("A record that cannot be read is named first on the overview, with what to do", async () => {
+  const file = "~/.config/continuo/state/writer/journal.json";
+  answers["sync.status"] = status({
+    damaged: {
+      message: `上一次写入停在半路，它的记录读不了：${file}。它读得了以前，不会再往 agent 的文件里写新内容`,
+      file,
+      next: "从备份放回这个文件，再同步一次。没有备份就先留着它，不要删",
+    },
+    notices: [{ record: "r1", at: 1, entries: [HELD.item] }],
+  });
+  // Nothing that needs the record is answered.
+  answers["local.status"] = new No("journal_pending");
+  await open();
+  const group = screen.getByRole("group", { name: "读不了的记录" });
+  expect(group.textContent).toContain(file);
+  expect(group.textContent).toContain("没有备份就先留着它，不要删。");
+  expect(
+    group.compareDocumentPosition(document.querySelector(".sync-todo")!),
+  ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  expect(panel()).toContain("有一份记录读不了，先不写新内容");
+  expect(panel()).not.toContain("原生文件已写");
+});
+
 test("Where it cannot be asked again right away, the page says to sync first", async () => {
   turnedDown();
   answers["sync.unpin"] = { items: DECLINED.items, code_changes: null };

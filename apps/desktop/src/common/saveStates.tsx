@@ -6,6 +6,7 @@ import {
   type LinkInTheWay,
   type Unreached,
 } from "./held";
+import { Said } from "./plain";
 import type { Stopped } from "./stopped";
 
 /** `sync.status`. Times are seconds since 1970. */
@@ -50,6 +51,11 @@ export interface SyncStatus {
   remote_configured?: boolean;
   /** As in `LocalStatus`; also left out while another operation is at work. */
   interrupted?: { method: string; changed: number };
+  /**
+   * A record of a takeover or of a write cannot be read, and nothing is written until it can.
+   * There is no `interrupted` then. `file` is null where nobody can say which one it is.
+   */
+  damaged?: { message: string; file: string | null; next: string };
   /** What is applied without asking, until the person has acknowledged it once. */
   disclosure?: string[] | null;
 }
@@ -231,6 +237,20 @@ export function saveStates(
   };
 }
 
+/** Which record cannot be read, and what the person does about it. */
+export function Damaged({ damaged }: Required<Pick<SyncStatus, "damaged">>) {
+  return (
+    <>
+      <p className="warn-text">
+        <Said text={damaged.message} />。
+      </p>
+      <p>
+        <Said text={damaged.next} />。
+      </p>
+    </>
+  );
+}
+
 function native(
   sync: SyncStatus,
   local?: LocalStatus,
@@ -238,6 +258,8 @@ function native(
 ): SaveState {
   if (sync.interrupted)
     return { tone: "warn", text: "上次写到一半停了，要先收好" };
+  if (sync.damaged)
+    return { tone: "warn", text: "有一份记录读不了，先不写新内容" };
   if (!local) {
     if (!sync.applied) return { tone: "unknown", text: "还没有写入记录" };
     return sync.applied === sync.head && !sync.held.length
