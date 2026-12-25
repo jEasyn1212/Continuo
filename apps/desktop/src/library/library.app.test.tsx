@@ -1345,7 +1345,7 @@ test("A script is added to a skill with its name, its text and that it can be ru
   await type("新文件的内容", RUN);
   await screen.findByText("先写上文件名。", { selector: "[role=status]" });
   await type("文件名", "notes.md");
-  await screen.findByText("技能里已经有这个文件了，换个名字。", {
+  await screen.findByText(/技能里已经有这个文件了。要改它，在下面打开/, {
     selector: "[role=alert]",
   });
   expect(plans).toBe(0);

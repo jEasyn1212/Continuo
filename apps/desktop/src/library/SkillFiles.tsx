@@ -216,7 +216,6 @@ function FileEditor({
   const blank = useMemo(() => ({ ...entry, content: "" }), [entry]);
   const draft = useText(path === null ? blank : read.data);
   const { base, text, theirs } = draft;
-  const acting = useActing(reread);
   const [name, setName] = useState(path ?? "");
   /** What was chosen; `undefined` as long as it stays as it is in the library. */
   const [run, setRun] = useState<boolean>();
@@ -228,12 +227,15 @@ function FileEditor({
   const wanted = name.trim().normalize("NFC");
   const moved = wanted !== (path ?? "");
   const dirty = draft.dirty || moved || executable !== was;
+  const acting = useActing(reread, [dirty, theirs?.version, entry.files]);
   const gone =
     read.error instanceof ServiceError && read.error.code === "not_found";
   const problem = !wanted
     ? "先写上文件名。"
     : moved && entry.files?.some((f) => f.path === wanted)
-      ? "技能里已经有这个文件了，换个名字。"
+      ? path === null
+        ? "技能里已经有这个文件了。要改它，在下面打开；要另加一个，换个名字。"
+        : "技能里已经有这个文件了，换个名字。"
       : "";
   const ask = useDraft(
     dirty,
