@@ -45,7 +45,7 @@ use crate::{
             Instance, LocalPaths, NodeState, Ownership, Plan, Receipt, ReceiptEntry, Recovery,
             ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, TxLock,
         },
-        diff::Differ,
+        diff::{format_of, Differ},
         drift::{left, Drift},
         effective::{
             self, exec, held,
@@ -495,6 +495,7 @@ pub(super) fn exclude_unmanaged(
         staging: &staging,
         targets: &pairs,
         lock,
+        records: None,
     };
     drift.exclude_unmanaged(plan, skills)
 }
@@ -516,7 +517,8 @@ fn check_readable(changes: &Changeset) -> Result<()> {
 
 /// A note whose text is still in the file outside the managed block is read twice by the
 /// agent until takeover (C5) replaces the original with the block. Only text outside the block
-/// counts: the markers and the block's own copy never do.
+/// counts: the markers and the block's own copy never do, nor does a key that is Continuo's as a
+/// whole (the instructions of a Codex profile).
 /// So is one whose text was edited in the library since: the agent then reads both versions.
 fn duplicate_steps(
     ctx: &Ctx,
@@ -534,7 +536,18 @@ fn duplicate_steps(
         let Ok(text) = std::str::from_utf8(content) else {
             continue;
         };
-        let Ok(outside) = splice(Some(text), START, END, None) else {
+        let keys = c.fragments.iter().filter(|f| f.sha256.is_some());
+        let mut keys = keys
+            .filter_map(|f| f.locator.as_deref().filter(|at| at.starts_with('/')))
+            .peekable();
+        let outside = match format_of(&c.path) {
+            Some(format) if keys.peek().is_some() => keys.try_fold(text.to_owned(), |text, key| {
+                let rest = transforms::structured::apply(format, Some(&text), key, None);
+                rest.map(Option::unwrap_or_default)
+            }),
+            _ => splice(Some(text), START, END, None),
+        };
+        let Ok(outside) = outside else {
             continue;
         };
         for note in &target.always {

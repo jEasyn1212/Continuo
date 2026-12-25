@@ -22,12 +22,13 @@ use crate::{
     v2::{
         adapter::host::AdapterHost,
         contract::{
-            error::Code, Changeset, Confirmation, EffectKind, Instance, ResolvedTarget, TxLock,
+            error::Code, Changeset, Confirmation, EffectKind, Instance, Ownership, ResolvedTarget,
+            TxLock,
         },
         diff::{Differ, Shown},
         drift::{
             left::{self, Left},
-            Action, Drift, Review, Status,
+            Action, Drift, Records, Review, Status,
         },
         effective::{standing::Standing, Landing, Ledger},
         effects::EntryKey,
@@ -38,7 +39,10 @@ use crate::{
     Error, Result,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 type Pairs = Vec<(Instance, ResolvedTarget)>;
 
@@ -55,6 +59,8 @@ struct Inputs {
     /// While C4 holds the active worktree back, what it waits on: the fragments are judged
     /// against what this machine has live, the effective ledger's landings (review B N2).
     held_back: Option<Value>,
+    /// Only `status`, which writes nothing, reads the receipts once for all landings.
+    records: Option<Records>,
 }
 
 /// The entries whose version of the library cannot be read, as the last round left them waiting:
@@ -101,6 +107,7 @@ impl Inputs {
                 writer,
                 pairs,
                 unavailable,
+                records: None,
             });
         }
         let approved = Approved::load(ctx.env)?;
@@ -139,6 +146,14 @@ impl Inputs {
             unreadable,
             unavailable,
             held_back: None,
+            records: None,
+        })
+    }
+
+    fn ownership(&self) -> Result<Cow<'_, Ownership>> {
+        Ok(match &self.records {
+            Some(read) => Cow::Borrowed(&read.owned),
+            None => Cow::Owned(self.writer.ownership()?),
         })
     }
 
@@ -186,6 +201,7 @@ impl Inputs {
             staging: &staging,
             targets,
             lock,
+            records: self.records.as_ref(),
         };
         call(&drift)
     }
@@ -208,9 +224,10 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             e
         })?;
     }
-    let inputs = Inputs::load(ctx)?;
+    let mut inputs = Inputs::load(ctx)?;
+    inputs.records = Some(Records::read(&inputs.writer, lock)?);
     let ledger = effective_ops::ledger(ctx.env)?;
-    let behind = left::left(&ledger, &inputs.writer.ownership()?, &inputs.host);
+    let behind = left::left(&ledger, &*inputs.ownership()?, &inputs.host);
     let takeover = load_state(ctx.env.paths())?;
     let releases = match ledger.released.is_empty() {
         true => None,
@@ -311,7 +328,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     // Files that hold encrypted content and that another program opened to other users again.
     // This is not a hand edit: the next write makes them private.
     let staging = trusted_staging(ctx.env, &inputs.active.state);
-    let exposed = Confidential::load(&staging).exposed(&inputs.writer.ownership()?);
+    let exposed = Confidential::load(&staging).exposed(&*inputs.ownership()?);
     if !exposed.is_empty() {
         out["readable_by_others"] = json!({
             "paths": exposed,

@@ -1170,6 +1170,7 @@ impl Engine<'_> {
             staging: self.staging,
             targets: approved,
             lock: self.lock,
+            records: None,
         };
         let next = Drift {
             targets: candidate,
@@ -1567,6 +1568,7 @@ impl Engine<'_> {
             staging: self.staging,
             targets: approved,
             lock: self.lock,
+            records: None,
         };
         let receipts = self.writer.receipts()?;
         let mut users = Users::new(&receipts);

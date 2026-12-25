@@ -156,8 +156,8 @@ fn found(
         let mut ops = plan.ops.iter();
         ops.any(|p| p.op.path() == path && &p.op.locator() == at)
     };
-    let receipts = drift.writer.receipts()?;
-    let mut owned = drift.writer.ownership()?;
+    let receipts = drift.receipts()?;
+    let mut owned = drift.ownership()?.into_owned();
     left::recall(
         &mut owned, &receipts, drift.host, &target.id, instance, renders,
     );
