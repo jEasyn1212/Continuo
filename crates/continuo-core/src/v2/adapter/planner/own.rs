@@ -403,21 +403,51 @@ fn over<'r>(receipts: &'r [Receipt], (path, at): &Place) -> Option<&'r Receipt> 
     found
 }
 
-/// What was at `path` before `from`, which recorded it: what the first write there since backed up
-/// or, where nothing was written, what is there now.
+/// What was at `path` before `from`, which recorded it. When that wrote nothing there, it is what
+/// `from` found: its own copy, or else what a later write backed up or what is there now (`now`),
+/// if that is still the same. A hand edit that was thrown away since is backed up like the rest
+/// and is not it. With `op`, only its region has to be the same.
 fn before(
     receipts: &[Receipt],
     from: &Receipt,
     path: &Path,
+    op: Option<&FileOp>,
     now: Option<NodeState>,
     writer: &Writer,
 ) -> Result<Option<NodeState>> {
-    let since = receipts.iter().skip_while(|r| r.id != from.id);
-    let wrote = |r: &&Receipt| r.entries.iter().any(|e| e.written && e.path == path);
-    match since.into_iter().find(wrote) {
-        Some(r) => writer.backed_up(&r.id, path),
-        None => Ok(now),
+    let entry = |r: &Receipt| r.entries.iter().find(|e| e.path == path).cloned();
+    let lost = || {
+        Code::NotFound
+            .err(format!(
+                "没有找到 {} 接受以前的内容：以后的备份和现在的内容都和当时的记录对不上，没有撤回，文件没有动",
+                path.display()
+            ))
+            .details(serde_json::json!({ "path": path }))
+    };
+    let found = entry(from).ok_or_else(lost)?;
+    if found.written {
+        return writer.backed_up(&from.id, path);
     }
+    if let Ok(Some(node)) = writer.baseline(&from.id, path) {
+        return Ok(Some(node));
+    }
+    let since = receipts.iter().skip_while(|r| r.id != from.id).skip(1);
+    let wrote = since.filter(|r| entry(r).is_some_and(|e| e.written));
+    let backups = wrote.filter_map(|r| writer.backed_up(&r.id, path).ok());
+    let all: Vec<_> = backups.chain([now]).collect();
+    let same = |node: &&Option<NodeState>| node.as_ref().map(NodeState::sha256) == found.before;
+    if let Some(node) = all.iter().find(same) {
+        return Ok(node.clone());
+    }
+    let op = op.ok_or_else(lost)?;
+    let mut regions = found.fragments.iter();
+    let region = regions.find(|f| f.locator == op.locator());
+    let sha256 = region.and_then(|f| f.sha256.clone()).ok_or_else(lost)?;
+    let same = |node: &Option<NodeState>| {
+        let there = transforms::fragment_sha256(op, node.as_ref());
+        there.is_ok_and(|there| there.as_ref() == Some(&sha256))
+    };
+    all.into_iter().find(same).ok_or_else(lost)
 }
 
 /// Give `places` back to the agent: what stood there before the person had the library's version
@@ -463,7 +493,8 @@ pub fn put_back(
             all
         };
         if at.is_some() {
-            let old = before(&receipts, from, path, view.current(op)?, writer)?;
+            let now = view.current(op)?;
+            let old = before(&receipts, from, path, Some(op), now, writer)?;
             let op = region(op, old.as_ref())?;
             let at_place = |c: &&mut FileChange| &c.path == path;
             let index = match changes.changes.iter_mut().position(|c| at_place(&c)) {
@@ -516,7 +547,7 @@ pub fn put_back(
         for entry in &from.entries {
             if entry.path.starts_with(path) && entry.before.is_some() {
                 let there = now.get(&entry.path).cloned();
-                let old = before(&receipts, from, &entry.path, there, writer)?;
+                let old = before(&receipts, from, &entry.path, None, there, writer)?;
                 then.insert(entry.path.clone(), old);
             }
         }

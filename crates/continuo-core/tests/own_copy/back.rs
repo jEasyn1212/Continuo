@@ -246,6 +246,107 @@ fn a_marked_part_of_a_file() {
     }
 }
 
+impl House {
+    /// The copies of `file` go that writes kept which left it as it was: they are cleared after
+    /// a time.
+    fn copies_expire(&self, file: &str) {
+        let state = self.home.join(".config/continuo/state/writer");
+        let mut gone = 0;
+        for name in fs::read_dir(&state).unwrap().map(|e| e.unwrap().path()) {
+            let receipt = name.file_name().unwrap().to_str().unwrap();
+            if !receipt.starts_with("receipt-") {
+                continue;
+            }
+            let receipt: Value = serde_json::from_slice(&fs::read(&name).unwrap()).unwrap();
+            for entry in receipt["data"]["entries"].as_array().unwrap() {
+                let here = entry["path"].as_str().unwrap().ends_with(file);
+                if let (true, false, Some(copy)) =
+                    (here, entry["written"] == true, entry["baseline"].as_str())
+                {
+                    fs::remove_file(state.join(copy)).unwrap();
+                    gone += 1;
+                }
+            }
+        }
+        assert!(gone > 0);
+    }
+}
+
+/// Accepted, edited by hand, and the edit thrown away: an undo brings back what was there before
+/// the decision, not the edit. `at` is the file or folder, `file` what is edited in it.
+fn edited_since(make: fn() -> House, item: &str, at: &str, file: &str, (from, to): (&str, &str)) {
+    for expired in [false, true] {
+        let house = make();
+        let before = all_of(&house.home.join(at));
+        house.goes_on("Everything else goes on.");
+        let (done, _) = house.chooses(item, "accept");
+        let written = house.read(file);
+        assert!(written.contains(from), "{written}");
+        house.put(file, &written.replace(from, to));
+        let (target, _) = item.split_once(':').unwrap();
+        let status = house.ok("local.status", json!({}));
+        let mut targets = status["targets"].as_array().unwrap().iter();
+        let regions = targets.find(|t| t["target"] == target).unwrap()["regions"].clone();
+        let mut edits = regions.as_array().unwrap().iter();
+        let edit = edits.find(|r| r["actions"].to_string().contains("restore"));
+        let edit = &edit.unwrap_or_else(|| panic!("{regions:#}"))["region"];
+        let mut ask = json!({"target": target, "path": edit["path"], "action": "restore"});
+        if edit["locator"].is_string() {
+            ask["locator"] = edit["locator"].clone();
+        }
+        house.ok("local.reclaim", ask);
+        assert_eq!(house.read(file), written);
+        if expired {
+            house.copies_expire(file);
+        }
+        house.ok("sync.undo_apply", json!({"record": done["record"]}));
+        assert_eq!(all_of(&house.home.join(at)), before, "{item} {expired}");
+    }
+}
+
+#[test]
+fn an_edit_that_was_thrown_away_in_a_file_does_not_come_back() {
+    const AT: &str = "paper/hm/skills/crane";
+    let make = || {
+        let house = furnished();
+        house.take_over();
+        mixed(&house.home.join(AT));
+        house.gets_crane("hermes");
+        house
+    };
+    let file = format!("{AT}/SKILL.md");
+    let edit = (THEIRS, "Edited.\n");
+    edited_since(make, "hermes:skill:crane", AT, &file, edit);
+}
+
+#[test]
+fn an_edit_that_was_thrown_away_in_a_part_does_not_come_back() {
+    let make = || {
+        let house = House::without_soul();
+        house.put(SOUL, &format!("Mine.\n\n{FIRST}Tail.\n"));
+        house.gets_first();
+        house
+    };
+    let edit = ("First.", "Edited.");
+    edited_since(make, "hermes:always:first", SOUL, SOUL, edit);
+}
+
+#[test]
+fn an_edit_that_was_thrown_away_in_a_connection_does_not_come_back() {
+    const FILE: &str = "paper/cx/config.toml";
+    let make = || {
+        let house = furnished();
+        house.take_over();
+        let _ = fs::remove_file(house.home.join(FILE));
+        let press = "[mcp_servers.press]\ncommand = \"theirs\"\nargs = [\"--fast\"]\n";
+        house.put(FILE, &format!("# mine\n{press}"));
+        house.gets_press("codex");
+        house
+    };
+    let edit = ("theirs", "thrown-away");
+    edited_since(make, "codex:mcp:press", FILE, FILE, edit);
+}
+
 fn connection(target: &str, file: &str, text: &str) {
     for text in [text.to_owned(), text.replace("theirs", "mine")] {
         let house = furnished();
