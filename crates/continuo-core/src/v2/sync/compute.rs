@@ -1319,7 +1319,10 @@ impl Engine<'_> {
                 if let Some(o) = self.host.root_obstacle(old) {
                     return Err(self.host.barred(id, &landing.agent, &o));
                 }
-                if let Some(stopped) = stopped.get(by) {
+                // One the layout dropped whose agent is not on this machine any more is told what
+                // to do with its directory: no version will come.
+                let gone = by == id && self.host.not_here(&landing.agent);
+                if let Some(stopped) = stopped.get(by).filter(|_| !gone) {
                     let mut e = self.host.refusal(stopped);
                     if let Some(details) = e.details.as_mut() {
                         details["target"] = serde_json::json!(id);
