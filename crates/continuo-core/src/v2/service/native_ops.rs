@@ -2051,10 +2051,11 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str, asked: Option<&str>) -
             targets.join("、")
         )
     }));
-    let mut summary = summary_lines(
-        &format!("把落点 {whose} 那次应用退回去，文件恢复成应用以前的样子"),
-        &files,
-    );
+    let back = match files.iter().any(|f| f.change != Change::Unchanged) {
+        true => "文件恢复成应用以前的样子",
+        false => "只退回这台电脑上的记录",
+    };
+    let mut summary = summary_lines(&format!("把落点 {whose} 那次应用退回去，{back}"), &files);
     summary.extend(changes.linked(ctx.env.home()));
     summary.extend(settled.stays.iter().cloned());
     Ok(Prepared {

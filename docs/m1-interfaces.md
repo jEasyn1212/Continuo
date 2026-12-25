@@ -1989,10 +1989,11 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 几个落点读同一个技能目录、同一份 `AGENTS.md` 时，那里只能有一种内容。以前 `sync.decide` 一次只接受一个落点，另外几个仍是旧版本，于是每一条都互相挡着，返回 `blocked`，`local.apply` 又要求先决定，没有出路。换装法、改成整文件加密、技能脚本变了、共用文字里多了动态命令，都会这样。
 
 - 接受一条时，把其他落点里**同一位置、同一条目、等的是同一个版本**（内容和装法都相同）的等待项一起放进这次确认。确认摘要列出全部落点，绑定包含每个落点各自的版本，验证档位按合起来的效果算。一次事务写入，一起记为已接受；中途失败就一起退回，都继续等。
+- 一条笔记对几个落点都是新的、要写进同一处时也算共用，那个文件里还没有托管文字时同样算（按各落点将要写的位置比）。比的是同一条笔记写到哪里：两个 Codex 各有自己的 `AGENTS.md`、只共用技能目录的，按需笔记一起接受，常驻笔记各自决定。
 - 只并入那一条。那些落点在等的其他条目不动，继续等。原来因为布局变化才等的，之后仍按布局变化等你决定，不会因为接受了一部分就自动应用。例外有两个，都是整个落点一起接受：落点整个换了目录；落点已经移出布局，而它的目录现在不在（只去掉一部分的话，剩下的没法判断，几个 Codex 落点会互相挡着，哪个都移不掉）。
 - 直接接受某个落点的布局变化，照旧是这个落点的所有布局项一起接受。其中每一项又各自并入共用同一处的其他落点。
 - `defer`、`revoke`、`sync.unpin` 不并入，只作用于选中的那几条。例外是直接读知识库目录的连接，它们只能一起决定，见下面「同一处代码变化一次决定」。
-- 有落点在那里要别的内容或别的装法，照旧返回 `blocked`，不确认、不写入。`details.others[]` 逐个列出：`item`、`target`；`state` 是 `waiting`（它自己也在等决定）、`kept`（本机撤销过或不要那个候选，保持原样）或 `unchanged`；`wants` 是它现在要的：`{install?: "symlink"|"copy", same_content}`，要移除时是 `{removed: true}`，判断不了时是 `null`。`details.next` 说明怎么办，`details.conflicts` 和以前一样。
+- 有落点在那里要别的内容或别的装法，照旧返回 `blocked`，不确认、不写入。`details.others[]` 逐个列出：`item`、`target`；`state` 是 `waiting`（它自己也在等决定）、`kept`（本机撤销过或不要那个候选，保持原样）或 `unchanged`；`wants` 是它现在要的：`{install?: "symlink"|"copy", same_content}`，要移除时是 `{removed: true}`，判断不了时是 `null`。`details.next` 说明怎么办，`details.conflicts` 和以前一样。有落点是 `kept` 时，`message` 点名是哪一条选过不要，`next` 写明先对它恢复跟随、同步一次、再接受，带着能直接照抄的命令。
 - 人看确认框期间，其中任何一个落点等的版本变了，整次作废，都不写：版本变了返回 `confirmation_stale`；带了 `version` 而等待项变了返回 `plan_changed`；某个落点已经不再要这个版本，返回 `blocked` 并点名。
 - 这样接受的是一条应用记录。`sync.undo_apply` 撤销它，所有落点一起回到原样，各留一个钉住项。只解除其中一个再接受，会返回 `blocked`，`others` 里另外几个是 `kept`；都解除后就能再次一起接受。
 
@@ -2001,7 +2002,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `sync.held` 的 `held[].with` | 接受这一条时会一起接受的其他条目，格式同 `item`（`落点:槽位:ID`），没有就是空数组。包括同一落点的其他布局项、布局里接手同一处文件的落点，和共用同一处的落点。`version` 的摘要也把它们算在内 |
 | `sync.decide` 接受后的 `with` | 这次实际一起接受了哪些，格式相同。`revoke`、`defer` 没有这个字段 |
 
-用例：`v2_library_ops` 的 `codex_landings::decide`（换装法、一个落点要的不一样、确认期间变化、写入失败、脚本和共用文字）、`v2_sealed::a_package_several_landings_link_becomes_a_private_copy_for_all_at_once`（改成加密）。
+用例：`v2_library_ops` 的 `codex_landings::decide`（换装法、一个落点要的不一样、确认期间变化、写入失败、脚本和共用文字）、`v2_import_layout` 的 `beside`（两边都新的笔记、文件里的第一条、另一边选过不要）、`v2_sealed::a_package_several_landings_link_becomes_a_private_copy_for_all_at_once`（改成加密）。
 
 **同一处代码变化一次决定**（`Engine::one_change`）
 
@@ -3438,7 +3439,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 
   `complete` 为真时文件都写好了，只补记录。没有中断时只有 `{"files": []}`；中断的是接管或退回时另有 `batch`、`paths`（之后被改过、要选留着还是换回的文件）、`restorable`（其中能换回的）、`edited_copies` 和 `next`。
 
-**`local.recover`**（WA，每次都要在本机确认）　参数 `plan` 可选，是预览给的摘要；看过以后文件又变了，返回 `plan_changed`。恢复的内容里有脚本、连接这类高风险内容时要机主验证。返回 `{method, finished, restored, kept}`。没有中断返回 `not_found`；中断的是接管或退回时返回 `blocked`，带同样的几项。MCP、后台、批处理只得到 `needs_local_confirmation`。CLI 是 `continuo recover [--plan SHA256]`；中断的是接管或退回时，它打印几条可以直接照抄执行的命令（先看、留着改过的、换回改过的），参数已经填好，bash 和 zsh 都能用。
+**`local.recover`**（WA，每次都要在本机确认）　参数 `plan` 可选，是预览给的摘要；看过以后文件又变了，返回 `plan_changed`。恢复的内容里有脚本、连接这类高风险内容时要机主验证。返回 `{method, finished, restored, kept}`。没有中断返回 `not_found`；中断的是接管或退回时返回 `blocked`，带同样的几项。MCP、后台、批处理只得到 `needs_local_confirmation`。CLI 是 `continuo recover [--plan SHA256]`；中断的是接管或退回时，它打印几条可以直接照抄执行的命令（先看、留着改过的、换回改过的），参数已经填好，bash 和 zsh 都能用；路径里有改变显示方向的、看不见的字符时，写成 `\u202e` 这样的编号，看到的就是实际执行的。
 
 已经退完的批次再退一次，`details.reason` 是 `reverted`；没做成、已经恢复原样的接管是 `rolled_back`。
 

@@ -331,12 +331,16 @@ fn others<'a>(
             .flat_map(|f| f.sources.iter().map(|s| (s.kind, s.id.as_str())))
             .collect();
         for (k, new) in moving {
-            if !targets.contains(&k.target) || !there.contains(&(k.slot.kind(), &k.id)) {
+            if !targets.contains(&k.target) {
                 continue;
             }
+            let written = there.contains(&(k.slot.kind(), &k.id));
             for target in targets {
                 let other = key_of(target, k.slot, &k.id);
-                if moving.contains_key(&other) {
+                // Nothing is written there of an entry that is new, and one landing may have
+                // said no to it.
+                let asked = l.held(&other).is_some() || l.pin(&other).is_some();
+                if moving.contains_key(&other) || !(written || asked) {
                     continue;
                 }
                 let state = match (l.held(&other), l.pin(&other)) {
@@ -2959,6 +2963,7 @@ impl Engine<'_> {
                 }) {
                     return Err(left.error.clone());
                 } else if !rendered.conflicts.is_empty() {
+                    let mut said = "几个落点对同一个位置的要求不一样，什么都没写".to_owned();
                     let mut details = serde_json::json!({ "conflicts": rendered.conflicts });
                     if let Request::Decide { .. } = request {
                         let listed = |t: &str| pairs.iter().any(|(_, r)| r.id == t);
@@ -2971,13 +2976,25 @@ impl Engine<'_> {
                             }
                         });
                         if !others.is_empty() {
+                            let mut next = "这几个落点用同一个位置，想放的内容却不一样：给它们同一个版本、同一种装法，或者先决定它们各自在等的改动".to_owned();
+                            // Whoever said no is named, and how to take that back.
+                            let kept = others.iter().filter(|o| o["state"] == "kept");
+                            let kept: Vec<_> = kept.filter_map(|o| o["item"].as_str()).collect();
+                            if !kept.is_empty() {
+                                let back = kept.iter();
+                                let back = back.map(|item| format!("continuo unpin --item {item}"));
+                                let back = back.collect::<Vec<_>>().join("；");
+                                let kept = kept.join("、");
+                                said = format!("你在这台电脑上选过不要 {kept} 的改动，它和这一项用同一个位置，只能一起换。什么都没写");
+                                next = format!(
+                                    "先对 {kept} 恢复跟随，同步一次，再接受这一项。在 App 里是同步页的「记录」；在终端里依次运行：{back}；continuo sync"
+                                );
+                            }
                             details["others"] = serde_json::json!(others);
-                            details["next"] = "这几个落点用同一个位置，想放的内容却不一样：给它们同一个版本、同一种装法，或者先决定它们各自在等的改动".into();
+                            details["next"] = next.into();
                         }
                     }
-                    return Err(Code::Blocked
-                        .err("几个落点对同一个位置的要求不一样，什么都没写")
-                        .details(details));
+                    return Err(Code::Blocked.err(said).details(details));
                 } else if !rendered.dropped.is_empty()
                     && rendered.dropped.iter().any(|(t, kind, id)| {
                         !keys_for(t, *kind, id, |k| moving_keys.contains(k)).is_empty()

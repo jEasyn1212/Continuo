@@ -187,14 +187,16 @@ interface Other {
 }
 const STATE = {
   waiting: "，它自己也在等你决定",
-  kept: "，因为你在这台电脑上没要新版本",
+  kept: "，因为你在这台电脑上选过不要这次改动",
   unchanged: "",
 };
 function otherText({ target, state, wants }: Other, title: Title) {
   const what = !wants
     ? "要什么现在还判断不了"
     : wants.removed
-      ? "要移除这一项"
+      ? state === "kept"
+        ? "没有这一项"
+        : "要移除这一项"
       : [
           wants.install && (wants.install === "copy" ? "要副本" : "要软链"),
           !wants.same_content && "要的内容是另一个版本",
@@ -684,7 +686,11 @@ export function describeError(
     return {
       title: "几个落点共用这个位置，要的不一样，没有做任何改动",
       next: others?.length
-        ? `${others.map((o) => otherText(o, title)).join("；")}。让它们用同一个版本、同一种装法，或者先决定它们在等的改动，再来接受这一项。`
+        ? `${others.map((o) => otherText(o, title)).join("；")}。${
+            others.some((o) => o.state === "kept")
+              ? "要接受，先到同步页的「记录」里对它点「恢复跟随」，同步一次，再来接受这一项。"
+              : "让它们用同一个版本、同一种装法，或者先决定它们在等的改动，再来接受这一项。"
+          }`
         : `${mode!.targets!.map(title).join("、")} 读的是同一个位置，要用同一种装法。把它们改成一样的，再试一次。`,
       detail: detailOf(code, message, details),
     };

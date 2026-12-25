@@ -38,6 +38,8 @@ struct Walk {
     texts: usize,
     /// Whether the person agreed in this step to have something written.
     agreed: bool,
+    /// What another device pushed and no round fetched yet.
+    elsewhere: BTreeSet<String>,
 }
 
 impl Drop for Walk {
@@ -96,6 +98,7 @@ impl Walk {
             batches: Vec::new(),
             texts: 0,
             agreed: false,
+            elsewhere: BTreeSet::new(),
         };
         let layout = walk.house.at_main(LAYOUT).unwrap();
         walk.push_light(&layout);
@@ -174,6 +177,7 @@ impl Walk {
         assert_eq!(done["head"], done["apply"]["checkout"], "{done:#}");
         let status = self.house.ok("sync.status", json!({}));
         assert_eq!(status["failure"], Value::Null, "{status:#}");
+        self.elsewhere.clear();
     }
 
     /// The next round, whatever this step left, gets through as well. Everything is put back
@@ -190,7 +194,9 @@ impl Walk {
         };
         copy(&home, &saved);
         self.log("  and a round");
+        let elsewhere = self.elsewhere.clone();
         self.round();
+        self.elsewhere = elsewhere;
         self.steps.pop();
         copy(&saved, &home);
     }
@@ -323,6 +329,7 @@ impl Walk {
         }
         let was = self.house.at_main(path).unwrap_or_default();
         self.house.pushed_by_another(path, &change(&was));
+        self.elsewhere.insert(path.to_owned());
     }
 
     fn text(&mut self) -> String {
@@ -540,6 +547,11 @@ impl Walk {
                     self.log(format!("push {id} {text:?}"));
                     self.push(&path, |_| text.clone());
                 } else {
+                    if self.elsewhere.contains(&path) {
+                        // Two texts of one note stop at `sync.resolve`, which is another walk.
+                        self.log("  (sync first)");
+                        self.round();
+                    }
                     self.log(format!("write {id} {text:?}"));
                     self.house.write_note(id, &text);
                 }
