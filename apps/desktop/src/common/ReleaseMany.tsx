@@ -50,9 +50,10 @@ export interface Released {
 }
 
 const placeOf = ({ target, entry }: ReleaseRow) => `${target}\0${entry}`;
-/** What the person looked at: a row that says something else now has to be ticked again. */
-const seen = ({ target, entry, to, writes, message }: ReleaseRow) =>
-  JSON.stringify([target, entry, to, writes, message]);
+/** Each place as it was last on screen: everything it said, and whether it was ticked. */
+type Looked = ReadonlyMap<string, { said: string; on: boolean }>;
+/** All of the row, so that nothing it says can become another without being ticked again. */
+const saidBy = (row: ReleaseRow) => JSON.stringify(row);
 
 export const releaseItems = (rows: ReleaseRow[]) => ({
   items: rows.map(({ target, entry }) => ({ target, entry })),
@@ -124,7 +125,7 @@ export function ReleaseMany({
   const title = useTitle();
   const nameOf = useNames();
   const { can } = useConnection();
-  const [chosen, setChosen] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const [looked, setLooked] = useState<Looked>(new Map());
   const rows = [
     ...again.map((row) => ({
       row,
@@ -133,17 +134,29 @@ export function ReleaseMany({
     })),
     ...first.map((row) => ({ row, tick: row.before, unsure: false })),
   ];
-  const on = ({ row, tick }: (typeof rows)[number]) =>
-    chosen.get(seen(row)) ?? tick;
+  // Only the first look at a place ticks it by itself.
+  const on = ({ row, tick }: (typeof rows)[number]) => {
+    const last = looked.get(placeOf(row));
+    return last ? last.on && last.said === saidBy(row) : tick;
+  };
   const picked = rows.filter(on);
   const renews = picked.every(({ row }) => again.some((a) => a === row));
+  const look = (item: (typeof rows)[number], ticked: boolean) =>
+    [placeOf(item.row), { said: saidBy(item.row), on: ticked }] as const;
   const choose = (which: typeof rows, value: boolean) =>
-    setChosen(
-      new Map([
-        ...chosen,
-        ...which.map(({ row }) => [seen(row), value] as const),
-      ]),
-    );
+    setLooked(new Map([...looked, ...which.map((item) => look(item, value))]));
+  // While it is read again nothing is listed; a place that is gone then is forgotten.
+  const read = !!(list.again || list.first);
+  const now: Looked = new Map(rows.map((item) => look(item, on(item))));
+  const same =
+    now.size === looked.size &&
+    [...now].every(([place, { said, on }]) => {
+      const last = looked.get(place);
+      return last?.said === said && last.on === on;
+    });
+  useEffect(() => {
+    if (read && !same) setLooked(now);
+  });
   const all = useRef<HTMLInputElement>(null);
   const some = picked.length > 0 && picked.length < rows.length;
   useEffect(() => {

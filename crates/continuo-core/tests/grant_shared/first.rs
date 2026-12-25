@@ -287,6 +287,33 @@ fn a_change_meanwhile_stops_the_first_ones_too() {
         assert_eq!(desk.files(), files);
         assert_eq!(names(&first(&desk)), PLACES);
     }
+    // Which secret it is, and who else reads the file, are part of what was confirmed.
+    let of_claude = [(CLAUDE, "press")];
+    let stale = |happens: Arc<dyn Fn() + Send + Sync>| {
+        let person = Person {
+            meanwhile: Some(happens),
+            ..Person::default()
+        };
+        let e = desk.by(&person, "secret.grant_again", items(&of_claude));
+        assert_eq!(e.unwrap_err().code, "confirmation_stale");
+        assert_eq!(desk.has("press"), all(&[]));
+    };
+    let (link, account) = (desk.d.home.join(HERMES), desk.d.home.join(ACCOUNT));
+    let own = fs::read(&link).unwrap();
+    let to = link.clone();
+    stale(Arc::new(move || {
+        fs::remove_file(&to).unwrap();
+        symlink(&account, &to).unwrap();
+    }));
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, own).unwrap();
+    let (root, dir) = (desk.d.root(), desk.d.s.dir().to_owned());
+    let connection = fs::read_to_string(root.join("mcp/press.toml")).unwrap();
+    let other = connection.replace(&desk.press, &desk.fold);
+    assert_ne!(other, connection);
+    stale(Arc::new(move || {
+        raw(&dir, "mcp/press.toml", other.as_bytes(), "100644");
+    }));
 }
 
 const CLAUDE: &str = "claude-code-work";
