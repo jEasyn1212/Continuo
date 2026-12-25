@@ -361,6 +361,18 @@ fn still(case: &mut Case, name: &str, m: &Machine) {
         json!(vec![0; 7]),
         json!(writes),
     );
+    let twice: Vec<_> = (LANDINGS.iter())
+        .flat_map(|target| {
+            let plan = m.ok("local.plan", json!({"target": target}));
+            plan["manual_steps"].as_array().unwrap().clone()
+        })
+        .filter(|step| step.as_str().unwrap().contains("原文仍在"))
+        .collect();
+    case.fact(
+        &format!("{name}: no text is said to be there twice"),
+        json!([]),
+        json!(twice),
+    );
     m.alone();
     case.tree(&format!("{name}: synced again"), &before, &m.agents());
 }

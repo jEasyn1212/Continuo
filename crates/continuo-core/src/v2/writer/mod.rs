@@ -456,11 +456,15 @@ impl Writer {
 
     /// Ownership from receipts older than `stop` (all receipts when `None`).
     fn ownership_until(&self, stop: Option<&str>) -> Result<Ownership> {
+        let receipts = self.receipts()?;
+        let before = receipts.into_iter().take_while(|r| stop != Some(&r.id));
+        Ok(Self::owned(before))
+    }
+
+    /// Ownership from these receipts, oldest first.
+    pub fn owned(receipts: impl IntoIterator<Item = Receipt>) -> Ownership {
         let mut owned = Ownership::new();
-        for receipt in self.receipts()? {
-            if stop == Some(receipt.id.as_str()) {
-                break;
-            }
+        for receipt in receipts {
             for mut entry in receipt.entries {
                 // What a hand edit made of a directory is not its record: only a write, or the
                 // first record of it, says what its permissions are.
@@ -475,7 +479,7 @@ impl Writer {
                 owned.insert(entry.path, entry.fragments);
             }
         }
-        Ok(owned)
+        owned
     }
 
     /// One stored receipt. An untrusted ID is never used as a path.
