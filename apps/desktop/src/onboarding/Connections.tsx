@@ -1,15 +1,30 @@
+import { useState } from "react";
 import {
   ReadsAlong,
   call,
   LandingLabel,
+  Listed,
+  type Releasable,
+  type Released,
+  releaseItems,
+  ReleaseMany,
+  type ReleaseRow,
+  SyncFirst,
   useLocalAction,
   useNames,
+  useReleased,
   useShell,
   useTitle,
 } from "../common";
 import { dependentKey } from "./labels";
 import type { Dependent, Progress, Update } from "./progress";
 import { Ended, Needs, useChange, useFresh } from "./steps";
+import type { SyncRun } from "./types";
+
+interface Secrets extends Releasable {
+  published: string[];
+  uses?: Use[];
+}
 
 /** Connections that wait for a secret: release each one, or say plainly what will not work. */
 export function Connections({
@@ -28,8 +43,12 @@ export function Connections({
   const nameOf = useNames();
   const title = useTitle();
   const secrets = useFresh(sync ? `secrets@${sync.head}` : null, () =>
-    call<{ published: string[]; uses?: Use[] }>("secret.list"),
+    call<Secrets>("secret.list"),
   );
+  const run = useLocalAction();
+  const change = useChange();
+  const released = useReleased();
+  const [ended, setEnded] = useState<ReturnType<typeof released>>();
   const waiting = progress.connections.filter(
     (d) => !progress.granted.includes(dependentKey(d)),
   );
@@ -65,28 +84,114 @@ export function Connections({
         )}
       </>
     );
+  // What this wizard wrote; the page of the devices has the others too.
+  const about = (row: ReleaseRow) => (d: Dependent) =>
+    d.connection === row.entry &&
+    [row.target, ...row.with].includes(d.target) &&
+    row.ids.includes(d.secret);
+  const mine = (row: ReleaseRow) => progress.connections.some(about(row));
+  const list = {
+    ...secrets.data,
+    again: secrets.data?.again?.filter(mine),
+    alone: secrets.data?.alone?.filter(mine),
+    first: secrets.data?.first?.filter(mine),
+  };
+  const together = [
+    ...(list.again ?? []),
+    ...(list.alone ?? []),
+    ...(list.first ?? []),
+  ];
+  const rest = progress.connections.filter(
+    (d) => !together.some((row) => about(row)(d)),
+  );
+  const mark = (keys: string[]) =>
+    update((old) => ({ granted: [...new Set([...old.granted, ...keys])] }));
+  const release = (rows: ReleaseRow[], again: boolean) => {
+    setEnded(undefined);
+    void change.go(
+      () => run<Released>("secret.grant_again", releaseItems(rows)),
+      (done) => {
+        setEnded(released(done, again));
+        mark(
+          done.results
+            .filter((row) => row.status === "已放行")
+            .flatMap(({ target, targets, entry, ids = [] }) =>
+              [target, ...(targets ?? [])].flatMap((target) =>
+                ids.map((secret) =>
+                  dependentKey({
+                    ...{ target, agent: "", connection: entry, secret },
+                  }),
+                ),
+              ),
+            ),
+        );
+      },
+    );
+  };
+  const one = (use: { id: string; target: string; entry: string }) => {
+    setEnded(undefined);
+    void change.go(
+      () => run<{ targets?: string[] }>("secret.grant", use),
+      (done) =>
+        mark(
+          [use.target, ...(done?.targets ?? [])].map((target) =>
+            dependentKey({
+              ...{ target, agent: "", connection: use.entry, secret: use.id },
+            }),
+          ),
+        ),
+    );
+  };
   return (
     <Needs methods={["secret.grant"]}>
       <p>
-        这些连接要用密钥。逐个核对去向再放行，密钥才会写进那个 agent
+        这些连接要用密钥。核对去向再放行，密钥才会写进那个 agent
         的配置；没放行之前，连接不能用。
       </p>
-      <ul className="ob-items" aria-label="要放行的连接">
-        {progress.connections.map((d) => (
-          <Release
-            key={dependentKey(d)}
-            dependent={d}
-            granted={progress.granted.includes(dependentKey(d))}
-            use={secrets.data?.uses?.find(
-              (use) =>
-                use.id === d.secret &&
-                use.entry === d.connection &&
-                use.target === d.target,
-            )}
-            update={update}
-          />
-        ))}
-      </ul>
+      {list.sync_first && (
+        <SyncFirst
+          busy={change.busy}
+          sync={() => {
+            setEnded(undefined);
+            void change.go(() => run<SyncRun>("sync.run"));
+          }}
+        />
+      )}
+      <ReleaseMany
+        list={list}
+        busy={change.busy}
+        release={release}
+        alone={one}
+      />
+      {ended && (
+        <div className="notice" role="status">
+          <p>{ended.text}</p>
+          <Listed title="这些没有放行" items={ended.failed} />
+        </div>
+      )}
+      <Ended
+        change={change}
+        now="没有显示放行成功的连接，先当作不能用。重新放行一次是安全的。"
+      />
+      {rest.length > 0 && (
+        <ul className="ob-items" aria-label="其余的连接">
+          {rest.map((d) => (
+            <Release
+              key={dependentKey(d)}
+              dependent={d}
+              granted={progress.granted.includes(dependentKey(d))}
+              use={secrets.data?.uses?.find(
+                (use) =>
+                  use.id === d.secret &&
+                  use.entry === d.connection &&
+                  use.target === d.target,
+              )}
+              wait={!!list.sync_first}
+              update={update}
+            />
+          ))}
+        </ul>
+      )}
     </Needs>
   );
 }
@@ -115,10 +220,13 @@ function Release({
   dependent,
   granted,
   use,
+  wait,
   update,
 }: {
   dependent: Dependent;
   granted: boolean;
+  /** Nothing can be released before the next sync. */
+  wait: boolean;
   /** Its row in `secret.list`. */
   use?: Use;
   update: Update;
@@ -143,7 +251,7 @@ function Release({
         ) : (
           <button
             type="button"
-            disabled={change.busy}
+            disabled={change.busy || wait}
             onClick={() =>
               void change.go(
                 () =>

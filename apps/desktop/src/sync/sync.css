@@ -190,18 +190,6 @@ details > .muted {
   gap: 6px 16px;
   padding: 6px 0 0 24px;
 }
-/* Beside the tick, not below it, however long the reason is. */
-.sync-again label {
-  display: flex;
-  flex: 1 1 260px;
-  align-items: flex-start;
-  gap: 9px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.sync-again label > span {
-  min-width: 0;
-}
 .sync-pick {
   min-width: 0;
   margin: 0;

@@ -1,0 +1,292 @@
+import { useEffect, useRef, useState } from "react";
+import { useNames, useTitle } from "./agents";
+import { useConnection } from "./connection";
+import { Said, secretName } from "./plain";
+import { oneLine } from "./visible";
+
+/** One connection in the file it is written to; `target` and `entry` are what
+ * `secret.grant_again` takes. */
+export interface ReleaseRow {
+  target: string;
+  /** Other landings that read the same place. */
+  with: string[];
+  entry: string;
+  /** The secrets the connection uses. */
+  ids: string[];
+  /** Why it is here, in words. */
+  message: string;
+  /** Which program or address the secrets go to, and where they are written. `null`: nobody can
+   * tell now. */
+  to?: string | null;
+  writes?: string[] | null;
+  /** Those of `with` who do not have the connection. */
+  only_read?: string[] | null;
+  /** Agents that read the file through a link of their own, in words. */
+  beside?: string[] | null;
+}
+/** The part of `secret.list` this is about. */
+export interface Releasable {
+  uses?: { id: string; entry?: string }[];
+  /** Releases that no longer hold and can be renewed with one confirmation. `new_value`: `null`
+   * where nobody compared the values yet; the confirmation does. */
+  again?: (ReleaseRow & { new_value: boolean | null })[];
+  /** Those that can only be renewed one by one. */
+  alone?: ReleaseRow[];
+  /** No release is in the file. `before`: there was one, and it only left with its landing. */
+  first?: (ReleaseRow & { before: boolean })[];
+  /** Nothing can be told before the next sync. */
+  sync_first?: boolean;
+}
+/** `secret.grant_again`: one row for each place, and only those that say so were written. */
+export interface Released {
+  results: {
+    target: string;
+    entry: string;
+    ids?: string[];
+    targets?: string[];
+    status: "已放行" | "待配置";
+    message?: string;
+  }[];
+}
+
+const placeOf = ({ target, entry }: ReleaseRow) => `${target}\0${entry}`;
+/** What the person looked at: a row that says something else now has to be ticked again. */
+const seen = ({ target, entry, to, writes, message }: ReleaseRow) =>
+  JSON.stringify([target, entry, to, writes, message]);
+
+export const releaseItems = (rows: ReleaseRow[]) => ({
+  items: rows.map(({ target, entry }) => ({ target, entry })),
+});
+
+/** How a batch ended: how many were written, and for each other one why not. */
+export function useReleased() {
+  const title = useTitle();
+  const nameOf = useNames();
+  return ({ results }: Released, again = false) => {
+    const failed = results.filter((row) => row.status !== "已放行");
+    const done = results.length - failed.length;
+    return {
+      text: done
+        ? `${again ? "重新放行" : "放行"}了 ${done} 条，已经写进配置文件。在 agent 里开一个新会话就能用。`
+        : "一条都没有放行。",
+      failed: failed.map(
+        (row) =>
+          `${(row.targets?.length ? row.targets : [row.target]).map(title).join("、")} 的 ${nameOf("mcp", row.entry)}：${row.message ?? "没有写进去"}`,
+      ),
+    };
+  };
+}
+
+/** Nothing about a release can be told while the library here is not the published one. */
+export function SyncFirst({ busy, sync }: { busy: boolean; sync: () => void }) {
+  const { can } = useConnection();
+  return (
+    <div className="notice" role="status" aria-label="先同步再放行">
+      <p>
+        这台电脑上有改动还没同步，放行现在说不准。
+        {can("sync.run") === "ready"
+          ? "先同步一次，再回来放行。"
+          : "先在 Continuo App 里同步一次，再回来放行。"}
+      </p>
+      {can("sync.run") === "ready" && (
+        <div className="actions">
+          <button
+            type="button"
+            className="primary"
+            disabled={busy}
+            onClick={sync}
+          >
+            先同步
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Connections that wait for a release. Each says what gets which secret, where it is written and
+ * who can read it there; the ticked ones are released with one confirmation. Only what was
+ * released before and says the same as then is ticked already.
+ */
+export function ReleaseMany({
+  list,
+  busy,
+  release,
+  alone: one,
+}: {
+  list: Releasable;
+  busy: boolean;
+  release: (rows: ReleaseRow[], again: boolean) => void;
+  alone: (use: { id: string; target: string; entry: string }) => void;
+}) {
+  const { again = [], alone = [], first = [] } = list;
+  const title = useTitle();
+  const nameOf = useNames();
+  const { can } = useConnection();
+  const [chosen, setChosen] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const rows = [
+    ...again.map((row) => ({
+      row,
+      tick: true,
+      unsure: row.new_value === null,
+    })),
+    ...first.map((row) => ({ row, tick: row.before, unsure: false })),
+  ];
+  const on = ({ row, tick }: (typeof rows)[number]) =>
+    chosen.get(seen(row)) ?? tick;
+  const picked = rows.filter(on);
+  const renews = picked.every(({ row }) => again.some((a) => a === row));
+  const choose = (which: typeof rows, value: boolean) =>
+    setChosen(
+      new Map([
+        ...chosen,
+        ...which.map(({ row }) => [seen(row), value] as const),
+      ]),
+    );
+  const all = useRef<HTMLInputElement>(null);
+  const some = picked.length > 0 && picked.length < rows.length;
+  useEffect(() => {
+    if (all.current) all.current.indeterminate = some;
+  }, [some]);
+  if (!rows.length && !alone.length) return null;
+  const about = (row: ReleaseRow) => {
+    const only = row.only_read ?? [];
+    const users = [row.target, ...row.with.filter((id) => !only.includes(id))];
+    return (
+      <span>
+        <strong>{nameOf("mcp", row.entry)}</strong>
+        <small>{users.map(title).join("、")}</small>
+        <small>
+          密钥：
+          {row.ids.map((id) => secretName(id, list.uses, nameOf)).join("、")}
+        </small>
+        {row.to && <small>交给：{oneLine(row.to)}</small>}
+        {row.writes?.map((where) => (
+          <small key={where}>
+            写到：
+            <Said text={where} />
+          </small>
+        ))}
+        {only.length > 0 && (
+          <small>
+            没有这条连接、但也读得到密钥：{only.map(title).join("、")}
+          </small>
+        )}
+        {row.beside?.map((who) => (
+          <small key={who}>
+            <Said text={who} />
+          </small>
+        ))}
+        <small>
+          <Said text={row.message} />
+        </small>
+      </span>
+    );
+  };
+  const lapsed = again.length + alone.length;
+  const known = first.filter((row) => row.before).length;
+  return (
+    <section className="notice" aria-label="要放行的连接">
+      <strong>
+        {[
+          lapsed && `有 ${lapsed} 条连接的放行失效了`,
+          first.length && `有 ${first.length} 条连接还没有放行`,
+        ]
+          .filter(Boolean)
+          .join("，")}
+      </strong>
+      {rows.length > 0 && can("secret.grant_again") === "ready" && (
+        <>
+          <p>
+            {first.length > 0
+              ? `逐条核对密钥交给谁、写到哪里，勾上的一次放行，只验证一次。${known > 0 ? "以前放行过、内容没变的已经勾上；" : ""}不勾的不会写。`
+              : "核对一遍，勾上的可以一次重新放行。不想再给的，去掉勾就不会写。"}
+          </p>
+          {rows.length > 1 && (
+            <label className="release-all">
+              <input
+                ref={all}
+                type="checkbox"
+                checked={picked.length === rows.length}
+                disabled={busy}
+                onChange={(event) => choose(rows, event.target.checked)}
+              />
+              全选（{rows.length} 条）
+            </label>
+          )}
+          <ul className="rows release-many">
+            {rows.map((item) => (
+              <li key={placeOf(item.row)}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={on(item)}
+                    disabled={busy}
+                    onChange={(event) => choose([item], event.target.checked)}
+                  />
+                  {about(item.row)}
+                </label>
+                {item.unsure && (
+                  <span className="muted">换没换新值还没比过</span>
+                )}
+              </li>
+            ))}
+          </ul>
+          {rows.some((item) => item.unsure) && (
+            <p className="muted">
+              这里不解开密钥，所以比不了；换过的，确认框里会写明。
+            </p>
+          )}
+          <div className="actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={busy || !picked.length}
+              onClick={() =>
+                release(
+                  picked.map(({ row }) => row),
+                  renews,
+                )
+              }
+            >
+              {picked.length
+                ? `${renews ? "重新放行" : "放行"}这 ${picked.length} 条`
+                : "先勾上要放行的"}
+            </button>
+          </div>
+        </>
+      )}
+      {alone.length > 0 && (
+        <>
+          <h4>这些要一条一条放行</h4>
+          <ul className="rows release-many">
+            {alone.map((row) => (
+              <li key={placeOf(row)}>
+                {about(row)}
+                {can("secret.grant") === "ready" && (
+                  <span className="actions">
+                    {row.ids.map((id) => (
+                      <button
+                        key={id}
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          one({ id, target: row.target, entry: row.entry })
+                        }
+                      >
+                        {row.ids.length > 1
+                          ? `重新放行 ${oneLine(id)}`
+                          : "重新放行"}
+                      </button>
+                    ))}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+}

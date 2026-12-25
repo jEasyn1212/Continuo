@@ -5,22 +5,28 @@ import {
   oneLine,
   Panel,
   ReadsAlong,
+  type Released,
+  releaseItems,
+  ReleaseMany,
+  type ReleaseRow,
   Said,
   secretName,
+  SyncFirst,
   useAgents,
   useConnection,
   useNames,
+  useReleased,
   useTitle,
   visible,
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
 import {
   type DeviceList,
-  type GrantedAgain,
-  type LapsedRelease,
   type Recipients,
+  type RunReport,
   type SecretList,
 } from "./model";
+import { runText } from "./runText";
 
 /** An RFC 3339 time as the service stores it; shown as is when it is not one. */
 const joined = (at?: string | number) => {
@@ -581,125 +587,12 @@ function Release({
   );
 }
 
-const placeOf = ({ target, entry }: { target: string; entry: string }) =>
-  `${target}\0${entry}`;
-/** Releases that no longer hold: ticked ones are renewed with one confirmation. */
-function Lapsed({
-  list: { again = [], alone = [] },
-  busy,
-  renew,
-  grant,
-}: {
-  list: SecretList;
-  busy: boolean;
-  renew: (rows: LapsedRelease[]) => void;
-  grant: (use: { id: string; target: string; entry: string }) => void;
-}) {
-  const title = useTitle();
-  const nameOf = useNames();
-  const { can } = useConnection();
-  const [off, setOff] = useState<ReadonlySet<string>>(new Set());
-  const picked = again.filter((row) => !off.has(placeOf(row)));
-  const about = (row: LapsedRelease) => (
-    <span>
-      <strong>{nameOf("mcp", row.entry)}</strong>
-      <small>{[row.target, ...row.with].map(title).join("、")}</small>
-      <small>
-        <Said text={row.message} />
-      </small>
-    </span>
-  );
-  if (!again.length && !alone.length) return null;
-  return (
-    <section className="notice" aria-label="放行已失效的连接">
-      <strong>有 {again.length + alone.length} 条连接的放行失效了</strong>
-      {again.length > 0 && (
-        <>
-          <p>核对一遍，勾上的可以一次重新放行。不想再给的，去掉勾就不会写。</p>
-          <ul className="rows sync-again">
-            {again.map((row) => {
-              const place = placeOf(row);
-              return (
-                <li key={place}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={!off.has(place)}
-                      disabled={busy}
-                      onChange={(event) => {
-                        const next = new Set(off);
-                        if (event.target.checked) next.delete(place);
-                        else next.add(place);
-                        setOff(next);
-                      }}
-                    />
-                    {about(row)}
-                  </label>
-                  {row.new_value === null && (
-                    <span className="muted">换没换新值还没比过</span>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-          {again.some((row) => row.new_value === null) && (
-            <p className="muted">
-              这里不解开密钥，所以比不了；换过的，确认框里会写明。
-            </p>
-          )}
-          <Can method="secret.grant_again">
-            <div className="actions">
-              <button
-                type="button"
-                className="primary"
-                disabled={busy || !picked.length}
-                onClick={() => renew(picked)}
-              >
-                重新放行这 {picked.length} 条
-              </button>
-            </div>
-          </Can>
-        </>
-      )}
-      {alone.length > 0 && (
-        <>
-          <h4>这些要一条一条放行</h4>
-          <ul className="rows sync-again">
-            {alone.map((row) => (
-              <li key={placeOf(row)}>
-                {about(row)}
-                {can("secret.grant") === "ready" && (
-                  <span className="actions">
-                    {row.ids.map((id) => (
-                      <button
-                        key={id}
-                        type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          grant({ id, target: row.target, entry: row.entry })
-                        }
-                      >
-                        {row.ids.length > 1
-                          ? `重新放行 ${oneLine(id)}`
-                          : "重新放行"}
-                      </button>
-                    ))}
-                  </span>
-                )}
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </section>
-  );
-}
-
 function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const change = useChange(reread, list);
   const { layout } = useAgents();
   const title = useTitle();
   const nameOf = useNames();
+  const released = useReleased();
   const { can } = useConnection();
   const [name, setName] = useState("");
   const [target, setTarget] = useState("");
@@ -741,26 +634,13 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
         return `${named(use.id)} 可以在这台电脑上给 ${who}用了，已经写进配置文件。在 agent 里开一个新会话就能用。`;
       },
     );
-  const renew = (rows: LapsedRelease[]) =>
+  const release = (rows: ReleaseRow[], again: boolean) =>
     void change.change(
-      () =>
-        change.run<GrantedAgain>("secret.grant_again", {
-          items: rows.map(({ target, entry }) => ({ target, entry })),
-        }),
-      ({ results }) => {
-        const failed = results.filter((row) => row.status !== "已放行");
-        const done = results.length - failed.length;
-        return {
-          text: done
-            ? `重新放行了 ${done} 条，已经写进配置文件。在 agent 里开一个新会话就能用。`
-            : "一条都没有放行。",
-          failed: failed.map(
-            (row) =>
-              `${users(row, row.targets)} 的 ${nameOf("mcp", row.entry)}：${row.message ?? "没有写进去"}`,
-          ),
-        };
-      },
+      () => change.run<Released>("secret.grant_again", releaseItems(rows)),
+      (done) => released(done, again),
     );
+  const sync = () =>
+    void change.change(() => change.run<RunReport>("sync.run"), runText);
   const revoke = (use: Use) =>
     void change.change(
       () =>
@@ -786,7 +666,13 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
         </p>
       )}
       <Outcome of={change} />
-      <Lapsed list={list} busy={change.busy} renew={renew} grant={grant} />
+      {list.sync_first && <SyncFirst busy={change.busy} sync={sync} />}
+      <ReleaseMany
+        list={list}
+        busy={change.busy}
+        release={release}
+        alone={grant}
+      />
       {list.drafts.length > 0 && (
         <div className="sync-todo">
           <span>{list.drafts.length} 个填好了还没发布，别的电脑用不了</span>
