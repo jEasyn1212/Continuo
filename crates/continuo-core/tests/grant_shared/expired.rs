@@ -49,23 +49,29 @@ impl Desk {
         }
     }
 
-    /// A write to `press`'s file and not to `press`, approved for all three landings that read
-    /// it; its receipt.
+    /// An apply that writes `press`'s file and not `press`: a connection without a secret that
+    /// only `codex/work` has, so nobody else has to agree. Its receipt.
     fn beside(&self, args: &str) -> String {
-        let text = fs::read_to_string(self.d.root().join("mcp/fold.toml")).unwrap();
-        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let read = |path: &str| -> toml_edit::DocumentMut {
+            let text = fs::read_to_string(self.d.root().join(path)).unwrap();
+            text.parse().unwrap()
+        };
+        let mut doc = read("mcp/fold.toml");
+        doc.remove("env");
         doc["args"] = toml_edit::value(toml_edit::Array::from_iter([args]));
-        self.d.reviewed("mcp/fold.toml", &doc.to_string());
-        self.d.timed().unwrap();
-        self.ok(
-            "sync.decide",
-            json!({"item": "codex:mcp:fold", "decision": "accept"}),
-        );
+        self.d.reviewed("mcp/tally.toml", &doc.to_string());
+        let mut set = read("sets/solo.toml");
+        let all = set
+            .entry("mcp")
+            .or_insert(toml_edit::value(toml_edit::Array::new()));
+        let all = all.as_array_mut().unwrap();
+        if all.iter().all(|v| v.as_str() != Some("tally")) {
+            all.push("tally");
+            self.d.reviewed("sets/solo.toml", &set.to_string());
+        }
+        let done = self.ok("local.apply", json!({ "target": TARGET }));
         assert!(self.text(CONFIG).contains(args));
-        let receipts = Writer::new(self.d.svc.env().paths()).receipts().unwrap();
-        let last = receipts.last().unwrap();
-        assert!(last.entries.iter().any(|e| e.path.ends_with(CONFIG)));
-        last.id.clone()
+        done["receipt"].as_str().unwrap().to_owned()
     }
 
     fn listed(&self) -> Vec<String> {
@@ -117,6 +123,7 @@ fn a_released_value_goes_after_a_month_and_until_it_is_taken_back() {
     let release = desk.release(TARGET, "press")["receipt"].clone();
     let apply = desk.beside("--odd");
     let last = desk.beside("--both");
+    desk.d.timed().unwrap();
     for receipt in [&last, &plain] {
         let seen = desk.call("local.rollback_preview", json!({ "receipt": receipt }));
         assert!(desk.listed().contains(receipt), "{seen:?}");

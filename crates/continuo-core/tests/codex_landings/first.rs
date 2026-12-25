@@ -66,9 +66,7 @@ fn rules(lab: &Lab, text: &str) {
 #[test]
 fn applies_of_other_landings_are_named_newest_first() {
     let lab = house();
-    for target in ["codex", "codex/work"] {
-        apply(&lab, target);
-    }
+    apply(&lab, "codex");
     let old = text(&lab, AGENTS);
     rules(&lab, "Sweep first.\n");
     let newer = apply(&lab, "codex");
@@ -95,9 +93,7 @@ fn applies_of_other_landings_are_named_newest_first() {
 #[test]
 fn nothing_is_named_when_one_of_them_cannot_go_back() {
     let lab = house();
-    for target in ["codex", "codex/work"] {
-        apply(&lab, target);
-    }
+    apply(&lab, "codex");
     rules(&lab, "Sweep first.\n");
     let newer = apply(&lab, "codex");
     apply(&lab, "codex/work");

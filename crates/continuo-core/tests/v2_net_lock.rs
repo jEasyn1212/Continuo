@@ -486,6 +486,8 @@ fn a_slow_fetch_blocks_nobody_and_the_round_continues_from_the_new_head() {
             ("local.receipts", json!({})),
             ("sync.held", json!({})),
             ("adapter.list", json!({})),
+            ("layout.list", json!({})),
+            ("layout.vars", json!({})),
         ] {
             // A call that had to wait for the round would run out at once.
             lab.with(SHORT, method, params)
@@ -506,6 +508,30 @@ fn a_slow_fetch_blocks_nobody_and_the_round_continues_from_the_new_head() {
         theirs,
         "one merge of what was saved and what arrived"
     );
+}
+
+/// For a moment `main` is ahead of the library's folder in every round. The layouts are not read
+/// in the middle of that: they wait for it to end, instead of saying that something stopped.
+#[test]
+fn the_layouts_are_not_read_in_the_middle_of_a_write() {
+    let lab = Lab::live();
+    let staging = lab.staging_dir();
+    let before = lab.head();
+    let next = git(
+        &staging,
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", "next"],
+    );
+    let lock = lab.lock();
+    git(&staging, &["update-ref", "refs/heads/main", &next]);
+    for method in ["layout.list", "layout.vars"] {
+        let e = lab.with(SHORT, method, json!({})).expect_err(method);
+        assert_eq!(e.code, "busy", "{method}: {e}");
+    }
+    git(&staging, &["update-ref", "refs/heads/main", &before]);
+    drop(lock);
+    for method in ["layout.list", "layout.vars"] {
+        lab.ok(method, json!({}));
+    }
 }
 
 /// The same while the commits themselves arrive: a waiting change is decided and applied.

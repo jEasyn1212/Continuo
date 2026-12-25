@@ -586,10 +586,10 @@ fn a_revert_that_dies_is_finished_with_its_round() {
     assert_eq!(everything(&house), original);
 }
 
-/// A takeover wrote more into a file that an apply had made: that apply goes back once the
-/// takeover has.
+/// A takeover wrote more into a file that an apply had made. Giving the takeover back makes the
+/// landing the person's, so that apply does not go back after it either, and nothing says so.
 #[test]
-fn a_takeover_is_named_before_an_earlier_apply() {
+fn a_takeover_is_not_named_before_an_earlier_apply_of_its_landing() {
     let house = House::new();
     house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
     house.put("paper/cx/AGENTS.md", "Codex rules.\n");
@@ -609,9 +609,11 @@ fn a_takeover_is_named_before_an_earlier_apply() {
         .call("local.rollback", json!({"receipt": first["receipt"]}))
         .unwrap_err();
     let details = e.details.clone().unwrap_or_default();
-    assert_eq!(details["first"][0]["kind"], "takeover", "{details:#}");
-    assert_eq!(details["first"][0]["batch"], batch);
+    assert_eq!(details["first"], Value::Null, "{details:#}");
+    // It would not help: the landing is the person's from then on.
     house.give_back(&batch);
-    house.ok("local.rollback", json!({"receipt": first["receipt"]}));
-    assert!(!house.home.join("paper/cc/CLAUDE.md").exists());
+    let e = house
+        .call("local.rollback", json!({"receipt": first["receipt"]}))
+        .unwrap_err();
+    assert_eq!(e.details.unwrap()["reason"], "given_back");
 }

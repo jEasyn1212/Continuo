@@ -1303,6 +1303,9 @@ impl Engine<'_> {
                 .iter()
                 .find(|(by, home)| by == id || home.as_ref().filter(same).is_some())
             {
+                if let Some(o) = self.host.root_obstacle(old) {
+                    return Err(self.host.barred(id, &landing.agent, &o));
+                }
                 if let Some(stopped) = stopped.get(by) {
                     let mut e = self.host.refusal(stopped);
                     if let Some(details) = e.details.as_mut() {
@@ -1310,9 +1313,6 @@ impl Engine<'_> {
                         details["waits_for"] = serde_json::json!(by);
                     }
                     return Err(e);
-                }
-                if let Some(o) = self.host.root_obstacle(old) {
-                    return Err(self.host.barred(id, &landing.agent, &o));
                 }
                 let (message, reason, next) = if by == id {
                     (

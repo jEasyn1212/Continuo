@@ -111,6 +111,7 @@ impl<'a> Writes<'a> {
         let Some(mut left) = self.blocking(at, details)? else {
             return Ok(None);
         };
+        let its = self.landings(at)?;
         // What each of them is once the writes named so far are back.
         let mut then = BTreeMap::new();
         for key in &left {
@@ -123,7 +124,7 @@ impl<'a> Writes<'a> {
             if hit.is_empty() {
                 continue;
             }
-            match self.way(i)? {
+            match self.way(i, &its)? {
                 Way::Done => continue,
                 Way::None => return Ok(None),
                 Way::Back(row) => out.push(with_items(row, hit.keys())),
@@ -225,6 +226,7 @@ impl<'a> Writes<'a> {
     fn over(&self, at: usize) -> Result<Option<Vec<Value>>> {
         let config = self.ctx.env.paths().config_dir();
         let entries = &self.receipts[at].entries;
+        let its = self.landings(at)?;
         let managed = entries.iter().map(|e| e.path.as_path()).collect();
         let left = |i: usize, e: &ReceiptEntry| {
             let after = tightened(&self.receipts[i + 1..], &e.path, &e.after);
@@ -252,7 +254,7 @@ impl<'a> Writes<'a> {
             if here.is_empty() {
                 continue;
             }
-            let row = match self.way(i)? {
+            let row = match self.way(i, &its)? {
                 Way::Done => continue,
                 Way::None => return Ok(None),
                 Way::Back(row) => row,
@@ -294,7 +296,16 @@ impl<'a> Writes<'a> {
         Ok((then == own).then_some(out))
     }
 
-    fn way(&self, i: usize) -> Result<Way> {
+    /// The landings write `i` was for, or that read what it wrote.
+    fn landings(&self, i: usize) -> Result<BTreeSet<String>> {
+        let changed = self.changed(i)?.into_keys().map(|k| k.target);
+        let entries = self.receipts[i].entries.iter().filter(|e| e.written);
+        let readers = entries.flat_map(|e| &e.fragments).flat_map(|f| &f.readers);
+        Ok(changed.chain(readers.cloned()).collect())
+    }
+
+    /// How write `i` goes back, for one that is about the landings `its`.
+    fn way(&self, i: usize, its: &BTreeSet<String>) -> Result<Way> {
         let r = &self.receipts[i];
         Ok(match self.owner(r) {
             Some(SwitchOwner::Round(id)) => match self.now.record(&id) {
@@ -310,6 +321,9 @@ impl<'a> Writes<'a> {
                 let mut batches = self.batches.iter();
                 let batch = batches.find(|b| b.receipt_id.as_ref() == Some(&r.id));
                 match batch.filter(|b| b.revertible()) {
+                    // A landing that was given back is the person's (§12.38): nothing earlier
+                    // of it could go back after that.
+                    Some(b) if b.targets.iter().any(|t| its.contains(t)) => Way::None,
                     Some(b) => Way::Back(json!({
                         "kind": "takeover", "batch": b.batch_id, "at": b.created_at,
                     })),
