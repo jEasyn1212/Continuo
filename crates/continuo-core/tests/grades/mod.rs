@@ -132,6 +132,9 @@ pub const TABLE: &[Row] = &[
     row("library.write layout", &[("library.write", Presence)]),
     row("library.delete", &[("library.delete", Presence)]),
     row("library.rename_id", &[("library.rename_id", Presence)]),
+    // Somebody else's skills come in only when the person says so, even if they are only words.
+    row("vendor.add text", &[("vendor.add", Presence)]),
+    row("vendor.add script", &[("vendor.add", Owner)]),
     // A third-party snapshot is replaced only when the person says so, even if only words change.
     row("vendor.update text", &[("vendor.update", Presence)]),
     row("vendor.update script", &[("vendor.update", Owner)]),

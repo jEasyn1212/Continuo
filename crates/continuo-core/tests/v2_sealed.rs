@@ -2019,6 +2019,10 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "device.setup" => vec![json!({"backend":"file"})],
         "device.approve" | "device.revoke" => vec![json!({"device":"bravo"})],
         "device.confirm_recipient" => vec![json!({"generation":1})],
+        "vendor.preview_add" => vec![json!({"link":"https://source.invalid/art/kit"})],
+        "vendor.add" => vec![json!({
+            "link":"https://source.invalid/art/kit","commit":"0".repeat(40),"skills":[{"path":"."}],
+        })],
         "vendor.preview_update" => vec![json!({"id":"paper"})],
         "vendor.update" => vec![json!({"id":"paper","commit":"0".repeat(40)})],
         "adapter.install" | "merge_driver.register" => vec![json!({"id":"lamp"})],

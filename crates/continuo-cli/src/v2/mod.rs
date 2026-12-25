@@ -45,6 +45,9 @@ continuo layout list | preview --layout ID | select --layout ID --plan SHA256
 continuo layout vars [--layout ID]
 continuo layout set [NAME=VALUE]... [--unset NAME]... [--plan SHA256]
 continuo encrypt notes/ID.md | skills/ID
+continuo vendor add LINK [--skill FOLDER[=ID]]... [--set ID] [--only AGENT]...
+continuo vendor add REPO --commit OID --skill FOLDER[=ID]... [--branch NAME] [--set ID]
+                    [--only AGENT]... [--plan SHA256]
 continuo vendor update ID [--branch NAME] [--commit OID [--plan SHA256]]
 continuo sync [--background]
 continuo sync status | check
@@ -349,6 +352,50 @@ pub fn parse(args: &[String]) -> Result<Command> {
             "sync.rebuild",
             flags(&rest[1..], &[("--path", "paths", true)], &[])?,
         ),
+        // Without a commit: fetch and show which skills there are, or what adding some would do.
+        "vendor" if rest.first().is_some_and(|s| s == "add") => {
+            let (link, rest) = rest[1..]
+                .split_first()
+                .filter(|(link, _)| !link.starts_with("--"))
+                .ok_or_else(|| usage("vendor add needs the address of a repository"))?;
+            let (mut params, set) = flags(
+                rest,
+                &[
+                    ("--skill", "skills", true),
+                    ("--branch", "branch", false),
+                    ("--commit", "commit", false),
+                    ("--set", "set", false),
+                    ("--only", "only", true),
+                    ("--plan", "plan", false),
+                ],
+                &[],
+            )?;
+            params.insert("link".into(), json!(link));
+            for skill in params
+                .get_mut("skills")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let named = skill.as_str().unwrap_or_default().to_owned();
+                *skill = match named.rsplit_once('=') {
+                    Some((path, id)) => json!({"path": path, "id": id}),
+                    None => json!({ "path": named }),
+                };
+            }
+            let add = params.contains_key("commit");
+            if add {
+                require(&params, &["skills"])?;
+            } else if params.contains_key("plan") {
+                return Err(usage("vendor add takes --plan only with --commit"));
+            }
+            let method = if add {
+                "vendor.add"
+            } else {
+                "vendor.preview_add"
+            };
+            (method, (params, set))
+        }
         // Without a commit: fetch and show what would change, and the commit to confirm.
         "vendor" if rest.first().is_some_and(|s| s == "update") => {
             let (id, rest) = rest[1..]
@@ -797,6 +844,27 @@ mod tests {
             follow.params,
             json!({"id": "fold", "commit": "abc", "branch": "next"})
         );
+        let look = parse(&args("vendor add https://source.invalid/art/kit")).unwrap();
+        assert_eq!(look.method, "vendor.preview_add");
+        assert_eq!(
+            look.params,
+            json!({"link": "https://source.invalid/art/kit"})
+        );
+        let add = "vendor add https://source.invalid/art/kit --commit abc --skill skills/fold \
+                   --skill skills/cut=paper-cut --set common --only codex";
+        let add = parse(&args(add)).unwrap();
+        assert_eq!(add.method, "vendor.add");
+        assert_eq!(
+            add.params,
+            json!({
+                "link": "https://source.invalid/art/kit", "commit": "abc", "set": "common",
+                "skills": [{"path": "skills/fold"}, {"path": "skills/cut", "id": "paper-cut"}],
+                "only": ["codex"],
+            })
+        );
+        for bad in ["", " --skill x", " kit --commit abc", " kit --plan x"] {
+            assert!(parse(&args(&format!("vendor add{bad}"))).is_err());
+        }
         for bad in ["", " --commit abc", " fold --plan x"] {
             assert!(parse(&args(&format!("vendor update{bad}"))).is_err());
         }

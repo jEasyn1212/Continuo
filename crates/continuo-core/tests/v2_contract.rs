@@ -197,6 +197,7 @@ fn catalog_is_complete_and_consistent() {
         "sync.acknowledge",
         "sync.resolve",
         // Someone else's text and code replaces what is stored: never without the person.
+        "vendor.add",
         "vendor.update",
     ];
     for op in ops {

@@ -33,6 +33,7 @@ mod installs;
 mod interrupted;
 mod leaving;
 mod library_ops;
+mod link_ops;
 mod native_ops;
 mod onlookers;
 mod receipts;
@@ -512,10 +513,10 @@ impl Service {
 /// Operations that must not run beside a sync round: they publish, rewrite unpublished history,
 /// or change the remote or the confirmed recipients. They still hold the transaction lock for
 /// their network part, because their steps (record, commit, push, finish) may not be entered by
-/// another commit. An update of a third-party skill only reads from the network, and from
+/// another commit. Adding or updating a third-party skill only reads from the network, and from
 /// somewhere else: its commit stays here like any other edit.
 fn excludes_rounds(op: &Operation) -> bool {
-    (op.access.write && op.access.network && op.method != "vendor.update")
+    (op.access.write && op.access.network && !matches!(op.method, "vendor.add" | "vendor.update"))
         || op.method == "device.confirm_recipient"
 }
 
@@ -536,6 +537,7 @@ fn ends_in_round(op: &Operation, params: &Value) -> bool {
         | "local.takeover_revert"
         | "sync.resolve"
         | "sync.unpin"
+        | "vendor.add"
         | "vendor.update" => true,
         _ => false,
     }

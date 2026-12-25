@@ -17,6 +17,8 @@ export const OPERATIONS = {
   "library.rename_id": "修改条目名",
   "library.encrypt": "整份加密",
   "compose.preview": "查看组合结果",
+  "vendor.preview_add": "看链接里有哪些技能",
+  "vendor.add": "从链接添加技能",
   "vendor.preview_update": "预览第三方技能的更新",
   "vendor.update": "更新第三方技能",
   "local.scan": "查找本机 agent",

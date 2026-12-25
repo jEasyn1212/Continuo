@@ -23,8 +23,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DEFAULT: &str = "default";
-const NOT_A_BRANCH: &str = "分支名不能用：只写名字，比如 main，不带 refs/heads/";
+pub(super) const DEFAULT: &str = "default";
+pub(super) const NOT_A_BRANCH: &str = "分支名不能用：只写名字，比如 main，不带 refs/heads/";
 
 /// What `vendors` of a batch import came to.
 #[derive(Default)]
@@ -136,7 +136,7 @@ fn locate(env: &ServiceEnv, path: &Path) -> Result<Option<(PathBuf, String)>> {
 }
 
 /// `host/owner/name` of an address, to compare SSH and HTTPS spellings of one repository.
-fn identity(repo: &str) -> String {
+pub(super) fn identity(repo: &str) -> String {
     let rest = repo
         .strip_prefix("git@")
         .map(|r| r.replacen(':', "/", 1))

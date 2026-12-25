@@ -241,6 +241,7 @@ const ELSEWHERE: [(&str, &[&str]); 5] = [
             "library.delete",
             "library.rename_id",
             "library.encrypt",
+            "vendor.add",
             "vendor.update",
             "import.commit",
             "import.batch_commit",

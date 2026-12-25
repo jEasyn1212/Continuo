@@ -7,8 +7,10 @@
 //! its effects and use Writer::apply under the host lock, then bind_copy.
 //! No path, source credential or Git diagnostic belongs in a portable lock.
 mod fetch;
+mod look;
 
-pub(crate) use fetch::{discard, fetch, Want};
+pub(crate) use fetch::{branches, discard, fetch, sweep, Named, Want};
+pub(crate) use look::{committed, skills, FileKind, Skill, ADD_LIMIT};
 
 use crate::{
     format_v1::{self, is_id, SnapshotFile, SnapshotVerifier},
@@ -958,6 +960,7 @@ fn capture(
         ],
     )?;
     let mut expected = Map::new();
+    let mut left_out = Names::new();
     for record in tree.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         let (head, path) = std::str::from_utf8(record)
             .ok()
@@ -966,6 +969,13 @@ fn capture(
         let (mode, hash) = head
             .split_once(" blob ")
             .ok_or_else(|| bad("nested Git repository or unsupported object"))?;
+        if let Some(name) = path
+            .strip_prefix(&prefix)
+            .filter(|name| look::left_out(name, mode))
+        {
+            left_out.insert(name.to_owned());
+            continue;
+        }
         let name = path
             .strip_prefix(&prefix)
             .filter(|s| relative(s) && !part_name(s))
@@ -985,6 +995,9 @@ fn capture(
                 continue;
             }
             let path = format!("{dir}{leaf}");
+            if left_out.contains(&path) {
+                continue;
+            }
             if !relative(&path) {
                 return Err(bad("nested Git metadata or unsafe source path"));
             }
