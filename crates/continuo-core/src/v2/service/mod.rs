@@ -34,6 +34,7 @@ mod interrupted;
 mod later;
 mod leaving;
 mod library_ops;
+mod link_ops;
 mod native_ops;
 pub(crate) mod onlookers;
 mod own_places;
@@ -311,6 +312,7 @@ pub struct Ctx<'a> {
     pub lock: Option<&'a TxLock>,
     /// The first `prepare` of this call, for the second one: what the person has confirmed.
     pub confirmed: Option<&'a Prepared>,
+    source: &'a vendor_ops::Source,
 }
 
 /// Output of a mutating handler's side-effect-free first phase.
@@ -461,12 +463,14 @@ impl Service {
         } else {
             own
         };
+        let source = vendor_ops::Source::default();
         let ctx = Ctx {
             env,
             caller,
             op,
             lock: None,
             confirmed: None,
+            source: &source,
         };
         match handler {
             Handler::Read(read) => read(&ctx, &params),
@@ -523,10 +527,10 @@ impl Service {
 /// Operations that must not run beside a sync round: they publish, rewrite unpublished history,
 /// or change the remote or the confirmed recipients. They still hold the transaction lock for
 /// their network part, because their steps (record, commit, push, finish) may not be entered by
-/// another commit. An update of a third-party skill only reads from the network, and from
+/// another commit. Adding or updating a third-party skill only reads from the network, and from
 /// somewhere else: its commit stays here like any other edit.
 fn excludes_rounds(op: &Operation) -> bool {
-    (op.access.write && op.access.network && op.method != "vendor.update")
+    (op.access.write && op.access.network && !matches!(op.method, "vendor.add" | "vendor.update"))
         || op.method == "device.confirm_recipient"
 }
 
@@ -547,6 +551,7 @@ fn ends_in_round(op: &Operation, params: &Value) -> bool {
         | "local.takeover_revert"
         | "sync.resolve"
         | "sync.unpin"
+        | "vendor.add"
         | "vendor.update" => true,
         _ => false,
     }
@@ -641,25 +646,33 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // The lock is never held while a person reads and answers the confirmation, or while an
     // agent is asked for its version.
     let mut early: Option<RecoveryReport> = None;
-    let prepared = asked_first(env, || {
-        let lock = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
-            let lock = env.lock_for(op)?;
-            let report = interrupted::settle(ctx, params, &lock)?;
-            if report.action != Recovery::None {
-                early = Some(report);
-            }
-            Some(lock)
-        } else {
-            None
-        };
-        prepare(
-            &Ctx {
-                lock: lock.as_ref(),
-                ..*ctx
-            },
-            params,
-        )
-    })?;
+    let mut plan = || {
+        asked_first(env, || {
+            let lock = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
+                let lock = env.lock_for(op)?;
+                let report = interrupted::settle(ctx, params, &lock)?;
+                if report.action != Recovery::None {
+                    early = Some(report);
+                }
+                Some(lock)
+            } else {
+                None
+            };
+            prepare(
+                &Ctx {
+                    lock: lock.as_ref(),
+                    ..*ctx
+                },
+                params,
+            )
+        })
+    };
+    // A plan that needs a source of a skill says so and gives the lock back: a slow source holds
+    // nobody else up. With the source at hand it is made again from the beginning.
+    let prepared = match plan() {
+        Err(_) if ctx.source.bring(env) => plan()?,
+        planned => planned?,
+    };
     let (effects, summary) = readable(env.home(), &prepared.effects, &prepared.summary);
     let confirmation: Option<Confirmation> = authorize_with(
         op.confirm,

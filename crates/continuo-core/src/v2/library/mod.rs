@@ -4,8 +4,10 @@
 //! `RepoFileChange`s for A5 to commit, never written into the active worktree directly.
 //! `materialize` writes a change set into a plain directory for tests and fresh trees.
 //! Reuse `crate::format_v1` for parsing and validation (A1 owns `format_v1/` in batch 1).
+mod files;
 pub mod head;
 
+pub(crate) use files::TEXT_LIMIT;
 use head::BadHead;
 
 use crate::{
@@ -314,6 +316,8 @@ pub struct Edit<'a> {
     pub path: Option<&'a str>,
     /// Execute bit of a skill file; an existing file keeps its own when absent.
     pub executable: Option<bool>,
+    /// The skill file this one replaces: it is renamed to `path` with this content.
+    pub from: Option<&'a str>,
 }
 
 /// Pinned to a host-provided approved inventory. Never derive this inventory
@@ -882,6 +886,48 @@ impl Reviewed<'_> {
         edit: Edit<'_>,
         expected: Option<&str>,
     ) -> Result<RepoChangeset> {
+        self.check_editable(kind, id, expected)?;
+        let changes = match kind {
+            EntryKind::Skill => self.write_file(id, edit)?,
+            _ if edit.path.is_some() || edit.executable.is_some() || edit.from.is_some() => {
+                return Err(Code::InvalidParams
+                    .err("path, from and executable only address the files of a skill"))
+            }
+            _ => vec![self.write_entry(kind, id, edit.content)?],
+        };
+        Ok(RepoChangeset {
+            message: format!("library: write {}/{id}", kind.dir()),
+            parent: Some(parent.to_owned()),
+            changes,
+        })
+    }
+
+    /// The one file of an entry that is no skill, with this content.
+    fn write_entry(&self, kind: EntryKind, id: &str, content: &str) -> Result<RepoFileChange> {
+        let path = match kind {
+            EntryKind::Note => format!("notes/{id}.md"),
+            _ => format!("{}/{id}.toml", kind.dir()),
+        };
+        checked_file(&self.library.root, &path)?;
+        let before = self.entries.get(&path).cloned();
+        let content = match kind {
+            EntryKind::Set => self.set_text(id, &path, content)?,
+            _ => content.to_owned(),
+        };
+        let blob = RepoBlob {
+            content: content.into_bytes(),
+            executable: before.as_ref().is_some_and(|b| b.executable),
+        };
+        Ok(RepoFileChange {
+            path,
+            before,
+            after: Some(blob),
+        })
+    }
+
+    /// Whether an edit of the entry may be made: it is stored as plain text and is the version
+    /// the caller read, or is not there yet and nobody expected it to be.
+    fn check_editable(&self, kind: EntryKind, id: &str, expected: Option<&str>) -> Result<()> {
         check_id(id)?;
         let dir = kind.dir();
         match self.stored().get(&(kind, id.to_owned())) {
@@ -915,36 +961,7 @@ impl Reviewed<'_> {
                 Some(_) => {}
             },
         }
-        if kind != EntryKind::Skill && (edit.path.is_some() || edit.executable.is_some()) {
-            return Err(Code::InvalidParams.err("path and executable only address skill files"));
-        }
-        let path = match kind {
-            EntryKind::Note => format!("notes/{id}.md"),
-            EntryKind::Skill => format!("skills/{id}/{}", edit.path.unwrap_or("SKILL.md")),
-            _ => format!("{dir}/{id}.toml"),
-        };
-        // Refuses `..`, `.git`, links and a file used as a directory.
-        checked_file(&self.library.root, &path)?;
-        let before = self.entries.get(&path).cloned();
-        let content = match kind {
-            EntryKind::Set => self.set_text(id, &path, edit.content)?,
-            _ => edit.content.to_owned(),
-        };
-        let blob = RepoBlob {
-            content: content.into_bytes(),
-            executable: edit
-                .executable
-                .unwrap_or_else(|| before.as_ref().is_some_and(|b| b.executable)),
-        };
-        Ok(RepoChangeset {
-            message: format!("library: write {dir}/{id}"),
-            parent: Some(parent.to_owned()),
-            changes: vec![RepoFileChange {
-                path,
-                before,
-                after: Some(blob),
-            }],
-        })
+        Ok(())
     }
 
     /// The canonical form of a written set. An entry taken out of the set takes its limit with

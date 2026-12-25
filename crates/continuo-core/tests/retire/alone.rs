@@ -954,7 +954,7 @@ fn accept_the_rest(lab: &Lab) {
 #[test]
 fn what_is_to_mend_is_where_the_directory_was() {
     let lab = furnished();
-    let [at, link] = ["~/.claude/skills", ".claude/skills/fold"];
+    let at = "~/.claude/skills";
     let here = lab.home.join(".claude/skills");
     let away = lab.home.join("away");
     for why in [FILE, CLOSED] {
@@ -971,14 +971,16 @@ fn what_is_to_mend_is_where_the_directory_was() {
         accept_the_rest(&lab);
         round(&lab);
         let back = lab.ok("local.status", json!({}))["held_back"].clone();
-        let links = back["links"].as_array().unwrap();
-        assert_eq!(links.len(), 1, "{back:#}");
-        assert!(links[0]["path"].as_str().unwrap().ends_with(link));
-        let next = links[0]["next"].as_str().unwrap();
-        names(&links[0]["next"], [at, why]);
+        // Once, by its link or as a place nobody can look into.
+        let rows = |of: &str| back[of].as_array().cloned().unwrap_or_default();
+        let (row, next) = match (&rows("links")[..], &rows("unreachable")[..]) {
+            ([one], []) => (one.clone(), one["next"].clone()),
+            ([], [one]) => (one.clone(), one["reason"].clone()),
+            _ => panic!("{why}: {back:#}"),
+        };
+        names(&row, [at, why]);
+        let next = next.as_str().unwrap();
         assert!(!next.contains("fold") && !next.contains("删掉"), "{next}");
-        // Once: the place is told by its link.
-        assert!(back["unreachable"].is_null(), "{back:#}");
         let switch = json!({"layout": "default"});
         let e = lab.batch("layout.preview_switch", switch).unwrap_err();
         names(&json!(e.message), [at, why]);

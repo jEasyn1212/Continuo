@@ -150,6 +150,11 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: entry_ops::rename_prepare,
             commit: entry_ops::commit,
         },
+        "vendor.preview_add" => Handler::Read(entry_ops::add_preview),
+        "vendor.add" => Handler::Mutate {
+            prepare: entry_ops::add_prepare,
+            commit: entry_ops::commit,
+        },
         "vendor.preview_update" => Handler::Read(entry_ops::update_preview),
         "vendor.update" => Handler::Mutate {
             prepare: entry_ops::update_prepare,
@@ -233,6 +238,7 @@ pub(super) fn with_grant_host<T>(
             | "library.write"
             | "library.delete"
             | "library.rename_id"
+            | "vendor.add"
             | "vendor.update"
     ) {
         return Ok(call());

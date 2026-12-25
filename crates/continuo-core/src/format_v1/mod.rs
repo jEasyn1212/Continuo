@@ -272,6 +272,18 @@ pub(crate) fn parse<T: DeserializeOwned>(path: &str, text: &str) -> Result<T> {
     })
 }
 
+/// Names no folder of a library holds: Git reads them itself, or Finder leaves them behind.
+pub(crate) fn unlisted(name: &str) -> bool {
+    git_metadata(name) || name == ".DS_Store"
+}
+
+fn git_metadata(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".git" | ".gitattributes" | ".gitignore" | ".gitmodules" | ".lfsconfig"
+    )
+}
+
 /// Repository names must have one portable spelling before touching a filesystem.
 pub(crate) fn nfc(path: &str) -> std::borrow::Cow<'_, str> {
     icu_normalizer::ComposingNormalizer::new_nfc().normalize(path)
@@ -310,12 +322,7 @@ impl<'a> Tree<'a> {
                 if name == ".DS_Store" && kind.is_file() {
                     continue;
                 }
-                if !dir.is_empty()
-                    && matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        ".git" | ".gitattributes" | ".gitignore" | ".gitmodules" | ".lfsconfig"
-                    )
-                {
+                if !dir.is_empty() && git_metadata(&name) {
                     return Err(invalid(&path, "nested Git metadata is forbidden"));
                 }
                 if name.contains(['\\', ':']) || kind.is_symlink() {

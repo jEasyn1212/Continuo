@@ -53,7 +53,7 @@ export function Records({
             )}
             reread={reread}
           />
-          <StillOld changes={held.declined} />
+          <StillOld changes={held.declined} together />
           <History
             records={held.records}
             unseen={status.notices.map((n) => n.record)}

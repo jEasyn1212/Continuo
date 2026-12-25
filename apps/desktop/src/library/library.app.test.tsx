@@ -1286,3 +1286,536 @@ test("What waits for a version is written by itself only when nothing else asks"
   expect(asks[0]).toBe("认不出 agent 的版本，版本对了以后会先问你");
   expect(asks.join()).not.toContain("自动写入");
 });
+
+const RUN = "#!/bin/sh\necho one\n";
+/** A skill with a script, a text and a picture. `package_` is what the library has of it. */
+let package_: Record<string, { text: string | null; executable?: boolean }>;
+function packaged(more: Partial<Row> = {}) {
+  package_ = {
+    "SKILL.md": { text: "---\nname: fold\n---\nFold.\n" },
+    "assets/crane.png": { text: null },
+    "notes.md": { text: "Thin.\n" },
+    "scripts/run.sh": { text: RUN, executable: true },
+  };
+  rows.push(row("skill", "fold", { title: "折纸", ...more }));
+  localStorage.setItem("continuo.library.open", "skill/fold");
+  const read = answers["library.read"];
+  answers["library.read"] = (params) => {
+    if (params.id !== "fold") return read(params);
+    const path = (params.path as string | undefined) ?? "SKILL.md";
+    const file = package_[path];
+    if (!file) return no("not_found");
+    return ok({
+      ...rows.find((r) => r.id === "fold"),
+      path: `skills/fold/${path}`,
+      content: file.text,
+      unavailable: file.text === null ? "binary" : undefined,
+      files: Object.entries(package_).map(([path, { executable }]) => ({
+        path,
+        sha256: "",
+        executable: !!executable,
+        len: 1,
+      })),
+    });
+  };
+}
+/** Another version of the skill, as an edit somewhere else leaves it. */
+const moved = (version: string) => {
+  rows = rows.map((r) => (r.id === "fold" ? { ...r, version } : r));
+};
+const filesOf = () => screen.findByRole("region", { name: "技能里的文件" });
+const pathsShown = async () =>
+  within(await filesOf())
+    .getAllByRole("listitem")
+    .flatMap((li) => li.querySelector(":scope > code")?.textContent ?? []);
+const field = (label: string) =>
+  screen.findByLabelText(label) as Promise<HTMLTextAreaElement>;
+const tick = async () =>
+  act(async () => fireEvent.click(await screen.findByLabelText(/^可执行/)));
+
+test("A script is added to a skill with its name, its text and that it can be run", async () => {
+  packaged();
+  await open();
+  expect(await pathsShown()).toEqual(Object.keys(package_));
+  const panel = await filesOf();
+  // The skill's own text has its editor above.
+  expect(within(panel).queryByRole("button", { name: /SKILL\.md/ })).toBeNull();
+  await click("新增文件", panel);
+  expect(document.activeElement).toBe(await field("文件名"));
+  await type("新文件的内容", RUN);
+  await screen.findByText("先写上文件名。", { selector: "[role=status]" });
+  await type("文件名", "notes.md");
+  await screen.findByText(/技能里已经有这个文件了。要改它，在下面打开/, {
+    selector: "[role=alert]",
+  });
+  expect(plans).toBe(0);
+  await type("文件名", " bin/fold.sh ");
+  await tick();
+  answers["library.write"] = (params) => {
+    package_[params.path as string] = { text: RUN, executable: true };
+    moved("fold-2");
+    return written({ version: "fold-2" });
+  };
+  await save();
+  await toast("bin/fold.sh 加进「折纸」了");
+  expect(calls("library.write")[0].params).toEqual({
+    kind: "skill",
+    id: "fold",
+    path: "bin/fold.sh",
+    content: RUN,
+    executable: true,
+    expected: "fold-1",
+    plan: `plan-${plans}`,
+  });
+  // It stays open, now as a file of the library with nothing left to save.
+  expect((await field("bin/fold.sh 的内容")).value).toBe(RUN);
+  expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+});
+
+test("Another name, another text and the execute bit are saved together or alone", async () => {
+  packaged();
+  await open();
+  await click("打开 scripts/run.sh");
+  expect((await field("scripts/run.sh 的内容")).value).toBe(RUN);
+  await tick();
+  answers["library.write"] = (params) => {
+    const { from, path, content, executable } = params as Record<string, never>;
+    const old = package_[from ?? path];
+    delete package_[from];
+    package_[path] = {
+      text: content,
+      executable: executable ?? old.executable,
+    };
+    moved(`${rows.find((r) => r.id === "fold")!.version}+`);
+    return written({ version: rows.find((r) => r.id === "fold")!.version });
+  };
+  await save();
+  await toast("scripts/run.sh 改好了");
+  expect(calls("library.write")[0].params).toMatchObject({
+    path: "scripts/run.sh",
+    content: RUN,
+    executable: false,
+  });
+  expect(calls("library.write")[0].params).not.toHaveProperty("from");
+  expect(
+    (await screen.findByLabelText(/^可执行/)) as HTMLInputElement,
+  ).toHaveProperty("checked", false);
+
+  await type("文件名", "scripts/fold.sh");
+  await type("scripts/run.sh 的内容", "#!/bin/sh\necho two\n");
+  await screen.findByText(/写着旧名字的地方不会跟着改/);
+  await save();
+  await toast("scripts/run.sh 改名为 scripts/fold.sh 了");
+  const { params } = calls("library.write")[1];
+  expect(params).toMatchObject({
+    from: "scripts/run.sh",
+    path: "scripts/fold.sh",
+    content: "#!/bin/sh\necho two\n",
+    expected: "fold-1+",
+  });
+  // The bit goes along by itself.
+  expect(params).not.toHaveProperty("executable");
+  await field("scripts/fold.sh 的内容");
+  expect(await pathsShown()).not.toContain("scripts/run.sh");
+});
+
+test("Leaving a file asks about that file only; leaving the skill about everything", async () => {
+  packaged();
+  await open();
+  await type("「折纸」的正文", "Fold twice.\n");
+  await click("打开 notes.md");
+  await type("notes.md 的内容", "Thick.\n");
+  // What is done with the whole skill waits for both.
+  expect((await manage()).textContent).toContain("先保存或放弃正在改的内容");
+
+  await click("打开 scripts/run.sh");
+  let asked = await screen.findByRole("alertdialog");
+  expect(asked.textContent).toContain("离开后，「折纸」的 notes.md里没保存");
+  await click("继续编辑", asked);
+  expect((await field("notes.md 的内容")).value).toBe("Thick.\n");
+  await click(/^规矩/);
+  asked = await screen.findByRole("alertdialog");
+  expect(asked.textContent).toMatch(/「折纸」.*notes\.md/);
+  await click("继续编辑", asked);
+
+  await click("收起 notes.md");
+  await click("放弃修改", await screen.findByRole("alertdialog"));
+  await waitFor(() =>
+    expect(screen.queryByLabelText("notes.md 的内容")).toBeNull(),
+  );
+  // The editor above never went away.
+  expect((await field("「折纸」的正文")).value).toBe("Fold twice.\n");
+  await click("打开 notes.md");
+  expect((await field("notes.md 的内容")).value).toBe("Thin.\n");
+});
+
+test("What somebody else did to the skill meanwhile never costs what is typed", async () => {
+  packaged();
+  await open();
+  await click("打开 notes.md");
+  await type("notes.md 的内容", "Mine.\n");
+  // Another file: this one goes on against the new version.
+  package_["scripts/run.sh"].text = "#!/bin/sh\necho two\n";
+  moved("fold-2");
+  await click("刷新");
+  await waitFor(() =>
+    expect(calls("library.preview").at(-1)?.params).toMatchObject({
+      path: "notes.md",
+      content: "Mine.\n",
+      expected: "fold-2",
+    }),
+  );
+  expect(screen.queryByText(/在别处改过了/)).toBeNull();
+
+  // The same file: both are shown, and one is chosen.
+  package_["notes.md"].text = "Theirs.\n";
+  moved("fold-3");
+  await click("刷新");
+  await screen.findByText("你编辑的时候，这个文件在别处改过了");
+  await click("留我写的，接着改");
+  await waitFor(() =>
+    expect(calls("library.preview").at(-1)?.params).toMatchObject({
+      content: "Mine.\n",
+      expected: "fold-3",
+    }),
+  );
+
+  // Gone: the row and the text stay until the person lets them go.
+  delete package_["notes.md"];
+  moved("fold-4");
+  await click("刷新");
+  await screen.findByText("这个文件已经在别处删掉或改名了");
+  expect((await field("notes.md 的内容")).value).toBe("Mine.\n");
+  expect(
+    ((await screen.findByRole("button", { name: "保存" })) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+  await click("放弃修改");
+  await click("放弃修改", await screen.findByRole("alertdialog"));
+  await waitFor(async () =>
+    expect(await pathsShown()).not.toContain("notes.md"),
+  );
+});
+
+test("What is no text can only be deleted, after its impact was shown", async () => {
+  packaged();
+  await open();
+  await click("打开 assets/crane.png");
+  await screen.findByText(/这不是文字文件，这里不显示，也不能改，只能删掉/);
+  expect(screen.queryByLabelText("文件名")).toBeNull();
+  await click("删除这个文件");
+  await screen.findByText(/从技能「折纸」里删掉 assets\/crane\.png/);
+  answers["library.delete"] = needs("library.delete");
+  confirmed = () => {
+    delete package_["assets/crane.png"];
+    moved("fold-2");
+    return written();
+  };
+  await waitFor(() => expect(plans).toBe(1));
+  await click("删除 assets/crane.png");
+  await act(async () =>
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getAllByRole("button").at(-1)!,
+    ),
+  );
+  await toast("assets/crane.png 已经从「折纸」里删掉");
+  expect(calls("library.delete", "api_confirm")[0].params).toEqual({
+    kind: "skill",
+    id: "fold",
+    path: "assets/crane.png",
+    expected: "fold-1",
+    plan: "plan-1",
+  });
+  await waitFor(async () =>
+    expect(await pathsShown()).not.toContain("assets/crane.png"),
+  );
+});
+
+test("A name the library does not take says why, and cannot be saved", async () => {
+  packaged();
+  await open();
+  await click("新增文件");
+  answers["library.preview"] = () =>
+    no(
+      "out_of_scope",
+      { reason: "skill_file", next: "从技能目录开始写" },
+      "这个位置不在技能自己的目录里",
+    );
+  await type("文件名", "../run.sh");
+  const why = await screen.findByText(/这个位置不在技能自己的目录里/);
+  expect(why.getAttribute("role")).toBe("alert");
+  expect(why.textContent).toBe(
+    "这个位置不在技能自己的目录里。从技能目录开始写。",
+  );
+  // The same question again would get the same answer.
+  expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+  await screen.findByText("还没填好，现在不能保存");
+  expect(
+    (screen.getByRole("button", { name: "保存" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+  await click("不加了");
+  await click("放弃修改", await screen.findByRole("alertdialog"));
+  await waitFor(() => expect(screen.queryByLabelText("文件名")).toBeNull());
+  expect(document.activeElement?.textContent).toBe("新增文件");
+});
+
+test("Only the execute bit changes: the impact says so instead of an empty difference", async () => {
+  packaged();
+  await open();
+  answers["library.preview"] = () =>
+    ok({
+      plan: "p",
+      version: "1",
+      unchanged: false,
+      assurance: "owner",
+      effects: [],
+      changes: [
+        {
+          path: "skills/fold/notes.md",
+          change: "modify",
+          executable: true,
+        },
+      ],
+      sets: [],
+      layouts: [],
+      targets: [],
+    });
+  await click("打开 notes.md");
+  await tick();
+  const files = await screen.findByRole("list", {
+    name: "知识库里改的文件",
+    hidden: true,
+  });
+  expect(files.textContent).toContain("以后可以直接运行。");
+  expect(files.textContent).not.toContain("没有可以显示的差异");
+});
+
+test("The files of somebody else's skill are only looked at", async () => {
+  packaged({ vendor: true });
+  await open();
+  const panel = await filesOf();
+  expect(panel.textContent).toContain("第三方技能要和来源一致");
+  expect(within(panel).queryByRole("button", { name: "新增文件" })).toBeNull();
+  await click("看 scripts/run.sh", panel);
+  await waitFor(() => expect(panel.textContent).toContain("echo one"));
+  expect(within(panel).queryByRole("textbox")).toBeNull();
+});
+
+const KIT = {
+  repo: "https://github.com/art/paper-kit.git",
+  host: "github.com",
+  name: "art/paper-kit",
+  branch: null,
+  tag: null,
+  commit: "c".repeat(40),
+  date: "2026-12-20",
+  folder: ".",
+};
+const offer = (id: string, more: object = {}) => ({
+  path: `skills/${id}`,
+  id,
+  name: id,
+  description: `${id} 的说明`,
+  files: [{ path: "SKILL.md", size: 120, kind: "text" }],
+  size: 120,
+  programs: 0,
+  binaries: 0,
+  license: "MIT",
+  needs: [],
+  left_out: [],
+  pointers: [],
+  problem: null,
+  stored_as: null,
+  taken: null,
+  ...more,
+});
+/** What an address leads to, and the place to paste it, already looked at. */
+async function pasted(skills: object[], source: object = {}) {
+  answers["vendor.preview_add"] = (params) =>
+    params.skills
+      ? ok({
+          ...(answers["library.preview"]({}).data as object),
+          assurance: "owner",
+        })
+      : ok({ source: { ...KIT, ...source }, skills, more: 0 });
+  await open();
+  await click("从链接添加");
+  const panel = await screen.findByRole("region", { name: "从链接添加技能" });
+  await type("链接", " https://github.com/art/paper-kit ");
+  await click("看一看", panel);
+  await within(panel).findByText("art/paper-kit");
+  return panel;
+}
+const FOLD = offer("fold", {
+  files: [
+    { path: "SKILL.md", size: 900, kind: "text" },
+    { path: "scripts/fold.sh", size: 20_000, kind: "program" },
+    { path: "crease.png", size: 2_000_000, kind: "binary" },
+  ],
+  size: 2_020_900,
+  programs: 1,
+  binaries: 1,
+  needs: [{ what: "environment", text: "Needs macOS" }],
+  left_out: [".gitignore"],
+});
+
+test("Skills behind a pasted link are looked at, chosen and added where the person says", async () => {
+  answers["vendor.add"] = needs("vendor.add");
+  confirmed = () => written();
+  const panel = await pasted([
+    offer("cut"),
+    FOLD,
+    offer("keyed", { problem: "「notes.md」里有像密钥的内容" }),
+  ]);
+  expect(calls("vendor.preview_add").map((c) => c.params)).toEqual([
+    { link: "https://github.com/art/paper-kit" },
+  ]);
+  expect(panel.textContent).toContain("c".repeat(40));
+  expect(panel.textContent).toContain("不能添加：「notes.md」里有像密钥的内容");
+  const box = (name: RegExp) =>
+    within(panel).getByRole<HTMLInputElement>("checkbox", { name });
+  expect(box(/^keyed/).disabled).toBe(true);
+  // Nothing is chosen for the person.
+  const add = within(panel).getByRole<HTMLButtonElement>("button", {
+    name: "添加",
+  });
+  expect(add.disabled).toBe(true);
+
+  await act(async () => fireEvent.click(box(/^fold/)));
+  const inside = within(panel).getByRole("region", { name: "fold" });
+  expect(inside.textContent).toContain(
+    "有 1 个，agent 用这个技能时可能会运行：scripts/fold.sh",
+  );
+  expect(inside.textContent).toContain("1 个不是文字：crease.png");
+  expect(inside.textContent).toContain("环境：Needs macOS");
+  expect(inside.textContent).toContain("3 个文件，共 2.0 MB");
+  await act(async () => fireEvent.click(box(/^cut/)));
+  await type("放进哪个组合", "common");
+  await act(async () =>
+    fireEvent.click(
+      within(panel).getByRole("radio", { name: /只给选中的 agent/ }),
+    ),
+  );
+  expect(panel.textContent).toContain("至少选一个");
+  await act(async () => fireEvent.click(box(/desk/i)));
+  const button = await within(panel).findByRole<HTMLButtonElement>("button", {
+    name: "添加这 2 个技能",
+  });
+  await waitFor(() => expect(button.disabled).toBe(false));
+  await act(async () => fireEvent.click(button));
+  await act(async () =>
+    fireEvent.click(
+      within(await screen.findByRole("dialog"))
+        .getAllByRole("button")
+        .at(-1)!,
+    ),
+  );
+  await toast("「cut」「fold」存进了知识库，也放进了「共用」");
+  const params = {
+    link: KIT.repo,
+    branch: "",
+    commit: KIT.commit,
+    skills: [
+      { path: "skills/cut", id: "cut" },
+      { path: "skills/fold", id: "fold" },
+    ],
+    set: "common",
+    only: ["desk"],
+  };
+  expect(calls("vendor.preview_add").at(-1)!.params).toEqual(params);
+  expect(calls("vendor.add", "api_confirm")[0].params).toEqual({
+    ...params,
+    plan: `plan-${plans}`,
+  });
+});
+
+test("The only skill of a link is chosen already; a name that is taken is changed first", async () => {
+  answers["vendor.add"] = () => written();
+  rows = [...rows, row("skill", "fold")];
+  const panel = await pasted([{ ...FOLD, taken: "used" }], { branch: "next" });
+  expect(panel.textContent).toContain("跟「next」分支");
+  expect(within(panel).queryByRole("checkbox")).toBeNull();
+  expect(panel.textContent).toContain("知识库里已经有叫这个的技能");
+  expect(calls("vendor.preview_add")).toHaveLength(1);
+  await type("在知识库里叫什么（英文，用作文件夹名）", "Paper");
+  expect(panel.textContent).toContain("只能用小写字母");
+  await type("在知识库里叫什么（英文，用作文件夹名）", "paper-fold");
+  await waitFor(() => expect(calls("vendor.preview_add")).toHaveLength(2));
+  await waitFor(() =>
+    expect(
+      within(panel).getByRole<HTMLButtonElement>("button", { name: "添加" })
+        .disabled,
+    ).toBe(false),
+  );
+  await click("添加", panel);
+  await screen.findByText(/^「paper-fold」存进了知识库，还没有 agent 在用/);
+  expect(calls("vendor.add")[0].params).toEqual({
+    link: KIT.repo,
+    branch: "next",
+    commit: KIT.commit,
+    skills: [{ path: "skills/fold", id: "paper-fold" }],
+    plan: `plan-${plans}`,
+  });
+});
+
+test("A skill that is there already leads to where it is updated", async () => {
+  rows = [...rows, row("skill", "old-fold", { vendor: true })];
+  const panel = await pasted([{ ...FOLD, stored_as: "old-fold" }]);
+  expect(panel.textContent).toContain("已经在知识库里了，叫「old-fold」");
+  await click("打开它", panel);
+  await screen.findByRole("region", { name: "old-fold" });
+
+  // What was chosen and not added yet is not lost by a click elsewhere.
+  await click("从链接添加");
+  answers["vendor.preview_add"] = () =>
+    ok({ source: KIT, skills: [offer("cut")], more: 0 });
+  await type("链接", KIT.repo);
+  await click("看一看");
+  await type("在知识库里叫什么（英文，用作文件夹名）", "snip");
+  await click(/^规矩/);
+  await click("继续编辑", await screen.findByRole("alertdialog"));
+  expect(
+    screen.getByLabelText<HTMLInputElement>(
+      "在知识库里叫什么（英文，用作文件夹名）",
+    ).value,
+  ).toBe("snip");
+});
+
+test("What is wrong with a link is said in the service's own words, and looking can be stopped", async () => {
+  await open();
+  await click("从链接添加");
+  const panel = await screen.findByRole("region", { name: "从链接添加技能" });
+  answers["vendor.preview_add"] = () =>
+    no(
+      "git_failed",
+      { reason: "link", next: "检查网络，过几分钟再试一次" },
+      "连不上来源",
+    );
+  await type("链接", "https://github.com/art/paper-kit");
+  await click("看一看", panel);
+  const alert = await within(panel).findByRole("alert");
+  expect(alert.textContent).toContain("连不上来源");
+  expect(alert.textContent).toContain("检查网络，过几分钟再试一次。");
+
+  const before = invoke.getMockImplementation()!;
+  let stop = (_: unknown) => {};
+  invoke.mockImplementation(async (command: string, args) => {
+    if (command === "api_cancel") return stop(args.ticket);
+    if (args.method !== "vendor.preview_add") return before(command, args);
+    return new Promise((resolve) => {
+      stop = (ticket) => {
+        expect(ticket).toBe(args.ticket);
+        resolve({ api_version: "2", ...no("cancelled") });
+      };
+    });
+  });
+  await click("重试", alert);
+  await within(panel).findByText(/正在从来源拉取/);
+  await click("停下", panel);
+  await within(panel).findByRole("button", { name: "看一看" });
+  expect(within(panel).queryByRole("alert")).toBeNull();
+  expect(
+    within(panel).getByLabelText<HTMLInputElement>("链接").value,
+  ).toContain("paper-kit");
+});

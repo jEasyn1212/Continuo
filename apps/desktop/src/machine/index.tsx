@@ -7,18 +7,23 @@ import {
 } from "react";
 import {
   call,
+  Damaged,
   Empty,
   ErrorNotice,
   LandingLabel,
+  LinksInTheWay,
+  StaysBack,
   Page,
   Panel,
   patient,
   Reload,
   sharersOf,
+  SyncAgain,
   useAgents,
   useConnection,
   useLoad,
   useShell,
+  useTitle,
 } from "../common";
 import { Interrupted } from "./Interrupted";
 import { LandingDetail, type Waiting } from "./LandingDetail";
@@ -33,7 +38,8 @@ import { Variables } from "./Variables";
 /** 本机应用: what each landing looks like now, and every change to the native files. */
 export function MachinePage() {
   const { can } = useConnection();
-  const { sync, refresh, refreshing, openEntry } = useShell();
+  const title = useTitle();
+  const { sync, refresh, refreshing, openEntry, openPage } = useShell();
   const { layout, layouts, layoutsError, loading } = useAgents();
   const [round, setRound] = useState(0);
   const [picked, setPicked] = useState<string | null>(null);
@@ -49,6 +55,8 @@ export function MachinePage() {
   );
   // While a write is open the service says what stopped, not how the landings are.
   const machine = status.data ?? stoppedWrite(status.error);
+  // Then the overview knows which file it is; the errors here would send people to a sync.
+  const damaged = machine ? undefined : sync?.damaged;
   const { reload } = status;
   const again = useCallback(() => {
     reload();
@@ -114,10 +122,17 @@ export function MachinePage() {
       }
     >
       <Interrupted status={machine} round={round} reread={reread} />
+      {damaged && (
+        <Panel title="读不了的记录">
+          <Damaged damaged={damaged} />
+        </Panel>
+      )}
       {layoutsError ? (
-        machine?.interrupted ? (
+        machine?.interrupted || damaged ? (
           <p className="muted">
-            处理好上面这次写入，再同步一次，这里才会列出各个落点。
+            {damaged
+              ? "处理好上面这份记录，再同步一次，这里才会列出各个落点。"
+              : "处理好上面这次写入，再同步一次，这里才会列出各个落点。"}
           </p>
         ) : (
           <ErrorNotice error={layoutsError} />
@@ -125,6 +140,19 @@ export function MachinePage() {
       ) : (
         <>
           {status.data?.takeover && <Alerts takeover={status.data.takeover} />}
+          <StaysBack back={status.data?.held_back}>
+            {!!status.data?.held_back?.items.length && (
+              <button
+                type="button"
+                onClick={() =>
+                  openPage("sync", "waiting", status.data!.held_back!.items[0])
+                }
+              >
+                去同步页
+              </button>
+            )}
+          </StaysBack>
+          <LinksInTheWay status={status.data} action={<SyncAgain />} />
           {layout && (
             <div className="machine-landings">
               <Panel
@@ -137,7 +165,7 @@ export function MachinePage() {
                     Web 并加上 --allow-admin 就能看到。
                   </p>
                 )}
-                {!machine && !!status.error && (
+                {!machine && !damaged && !!status.error && (
                   <ErrorNotice error={status.error} />
                 )}
                 <ul className="machine-list" ref={list}>
@@ -146,6 +174,7 @@ export function MachinePage() {
                       <button
                         type="button"
                         className="row"
+                        title={title(landing.id)}
                         aria-current={landing === shown?.landing}
                         onClick={() => {
                           setPicked(landing.id);

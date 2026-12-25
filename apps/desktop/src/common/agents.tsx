@@ -219,7 +219,8 @@ export function AgentLabel({
       <AgentLogo agent={agent} />
       <span>
         <strong>{agentName(agent)}</strong>
-        {landing && landing !== agent && <small>{landing}</small>}
+        {/* Apart also where both are on one line. */}
+        {landing && landing !== agent && <small> {landing}</small>}
       </span>
     </span>
   );
@@ -251,6 +252,16 @@ export function useTitleIn() {
     return found.id === found.agent ? agent : `${agent}（${oneLine(landing)}）`;
   };
 }
+/** The agent of a landing, for what is the same in all of its landings, like its version. */
+export function useAgentOf() {
+  const { layout } = useContext(RegistryContext) ?? {};
+  const title = useTitle();
+  return (landing: string) => {
+    const agent = layout?.targets.find((t) => t.id === landing)?.agent;
+    return agent ? agentName(agent) : title(landing);
+  };
+}
+
 /** What to do with a landing whose agent has not read the new content yet. Core names it with its
  * agent: `work（claude-code）`. */
 export function useReopen() {

@@ -662,7 +662,7 @@ impl Ledger {
             let actual = node.as_ref().map(NodeState::sha256);
             latest.map_or(actual.is_none(), |e| e.after == actual)
         };
-        let known = latest.as_ref().and_then(|e| e.after.as_deref());
+        let known = latest.and_then(|e| e.after.as_deref());
         let mut node = read_private(&path, known)?;
         if !trusted(&node) {
             // An interrupted transaction got as far as the ledger: until it is finished, the

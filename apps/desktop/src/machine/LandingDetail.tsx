@@ -37,6 +37,7 @@ import {
   useShell,
   useTitle,
   Versions,
+  visible,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { History } from "./History";
@@ -140,6 +141,7 @@ export function LandingDetail({
             byHand={fresh || givenBack(status, id)}
           />
         )}
+        {row?.newer && <p className="muted">{visible(row.newer.what)}</p>}
         {landing.status.state === "blocked" && (
           <p className="muted">
             <Said text={landing.status.reason} />
@@ -160,9 +162,11 @@ export function LandingDetail({
         )}
         {version.length > 0 && !stopped && (
           <div className="notice">
-            {[...new Set(version.map(agentText))].map((said) => (
-              <p key={said}>{said}</p>
-            ))}
+            {[...new Set(version.map((h) => agentText(h, true)))].map(
+              (said) => (
+                <p key={said}>{said}</p>
+              ),
+            )}
             <SyncAgain />
           </div>
         )}
@@ -173,7 +177,7 @@ export function LandingDetail({
               {tied.map((h) => itemName(h.item).name).join("、")}{" "}
               先用旧的，现在不用你决定。
             </p>
-            <StandsStill rows={tied} />
+            <StandsStill rows={tied} stopped={waits?.stopped} />
             <p>{SAME_COPY}</p>
             {tied.some((h) => !h.tied!.unreachable) && <SyncAgain />}
           </div>
@@ -266,6 +270,7 @@ export function LandingDetail({
 export interface Waiting {
   held: HeldEntry[];
   code_changes?: CodeChange[];
+  stopped?: { target: string }[];
 }
 /** Where the agent keeps something of its own, and how to have the library's there instead. */
 function OwnPlaces({

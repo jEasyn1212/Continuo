@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { call, patient, useLoad, type Loaded } from "../common";
+import type { Method } from "../common";
 import type { Preview } from "./types";
 
 /**
@@ -34,6 +35,8 @@ export type Edit = Record<string, unknown> & {
   kind: string;
   id: string;
 };
+/** Parameters of an operation that answers like `library.preview`. */
+export type Params = Record<string, unknown>;
 export interface Impact {
   /** The last answer; what it says is only about the text on screen when `fresh`. */
   data?: Preview;
@@ -47,7 +50,12 @@ export interface Impact {
  * What an edit would do, following the text as it is typed. One question at a time: a preview
  * holds the machine's lock, so the next one starts when the last has answered.
  */
-export function useImpact(edit: Edit | null, when: string, delay = 0): Impact {
+export function useImpact(
+  edit: Params | null,
+  when: string,
+  delay = 0,
+  method: Method = "library.preview",
+): Impact {
   const [round, setRound] = useState(0);
   const key = edit && `${round} ${when} ${JSON.stringify(edit)}`;
   const [answer, setAnswer] = useState<{
@@ -63,7 +71,7 @@ export function useImpact(edit: Edit | null, when: string, delay = 0): Impact {
     if (!key || asking || done) return;
     const timer = setTimeout(() => {
       setAsking(true);
-      patient(() => call<Preview>("library.preview", current.current!))
+      patient(() => call<Preview>(method, current.current!))
         .then(
           (data) => ({ key, data }),
           (error: unknown) => ({ key, error }),
@@ -74,7 +82,7 @@ export function useImpact(edit: Edit | null, when: string, delay = 0): Impact {
         });
     }, delay);
     return () => clearTimeout(timer);
-  }, [key, asking, done, delay]);
+  }, [key, asking, done, delay, method]);
   return {
     data: key ? answer?.data : undefined,
     error: key && done ? answer?.error : undefined,

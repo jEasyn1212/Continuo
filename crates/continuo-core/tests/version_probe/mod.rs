@@ -4,6 +4,7 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 mod ahead;
+mod newer;
 mod stopped;
 
 const FAKE: &str = r#"#!/bin/sh

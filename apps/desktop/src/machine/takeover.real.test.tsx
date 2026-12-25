@@ -193,7 +193,7 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     expect((await radios()).filter((one) => one.checked)).toHaveLength(0);
     expect(await radios()).toHaveLength(4);
     const go = () => screen.queryByRole("button", { name: "整批退回接管前" });
-    await says("上面每一处都有了决定，才能整批退回。");
+    await says("上面列出的都处理好或者有了决定，才能整批退回。");
     expect(go()).toBeNull();
     await fate(/AGENTS\.md/, "留现在的");
     await waitFor(

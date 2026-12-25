@@ -179,6 +179,8 @@ export interface RevertPreview {
   ready: boolean;
   /** Changed by something else since the takeover; overwritten only when chosen. */
   external_conflicts: string[];
+  /** Those of them that cannot be written now, and what helps. */
+  unwritable?: { path: string; reason: string }[];
   /** Those of them that can go back to what they were before it. */
   restorable?: string[];
   /** Written by an attempt that stopped: put back first, as before that write. */

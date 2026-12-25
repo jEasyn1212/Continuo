@@ -11,6 +11,12 @@ impl FileLease {
         Ok(Self(file))
     }
 
+    /// Take the lock, waiting for whoever has it.
+    pub(crate) fn exclusive(file: File) -> io::Result<Self> {
+        file.lock_exclusive()?;
+        Ok(Self(file))
+    }
+
     /// A second descriptor of the same open file, as a child forked by another thread holds
     /// until it executes its program.
     #[cfg(test)]

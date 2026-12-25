@@ -292,6 +292,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             row["stopped"] = json!(stopped);
         }
         if standing == Standing::Open {
+            if let Some(newer) = targets::newer(ctx.env, instance) {
+                row["newer"] = json!(newer);
+            }
             let look = |d: &Drift<'_>| Ok(own_places::rows(d, &ledger, (instance, target)));
             let own = inputs.with(ctx, lock, look)?;
             if !own.is_empty() {
@@ -487,8 +490,8 @@ struct LettingGo {
 
 impl LettingGo {
     /// What a person does who wants it back. A place with a released secret is not taken back
-    /// as it was: the release has to go first. A takeover is not named: it stops at instructions
-    /// that nobody has on record.
+    /// as it was: the release has to go first. A takeover is not named: it would put
+    /// the library's text there instead.
     fn next(&self) -> String {
         let gone = "记录去掉了，文件没有动；这个落点回来以后也不会写那里";
         let undo = "命令行是 local.rollback，只写 receipt，不写 target";
@@ -575,9 +578,11 @@ fn basis(ctx: &Ctx, inputs: &Inputs, ledger: &Ledger, params: &Value) -> Result<
     let path = expand_path(ctx.env, path)?;
     let owned = inputs.writer.ownership()?;
     let behind = left::left(ledger, &owned, &inputs.host).into_iter();
+    let locator = text(params, "locator");
+    let named = |of: &Option<String>| locator.is_none() || of.as_deref() == locator;
     let place = behind
         .filter(|l| l.place.target.id == target)
-        .find(|l| l.regions.iter().any(|(at, _)| *at == path));
+        .find(|l| (l.regions.iter()).any(|(at, of)| *at == path && named(of)));
     let place = match place {
         Some(left) => left.place,
         None if inputs.leaving(ledger, target) => {

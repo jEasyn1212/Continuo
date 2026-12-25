@@ -214,6 +214,48 @@ fn what_was_refused_is_refused_for_both() {
     house.follows();
 }
 
+/// An old tool writes into the instructions of Claude Code, which stops as a whole. What nobody
+/// said yes to does not reach Codex because of that: refused, waiting, or come only then.
+#[test]
+fn a_landing_written_back_lets_nothing_through() {
+    const BLOCK: &str =
+        "\n<!-- my-hub:identity:start -->\nBe brief.\n<!-- my-hub:identity:end -->\n";
+    for (refused, later) in [(true, false), (false, false), (false, true)] {
+        let house = beside_it(MINE, FOLDER);
+        if !later {
+            house.new_script(RUN);
+        }
+        if refused {
+            house.revokes(ITEM);
+        }
+        house.put(SHARED, &(house.read(SHARED) + BLOCK));
+        house.round();
+        if later {
+            house.new_script(RUN);
+        }
+        let neither = |at: &str| {
+            let runs = |dir: &str| house.has(&format!("{dir}/run.sh"));
+            assert!(!runs(MINE) && !runs(CLAUDE), "{refused} {later}: {at}");
+        };
+        neither("written back");
+        house.pushed_by_another(NOTE, &format!("{DESK}Fourth.\n"));
+        house.round();
+        neither("and text came");
+        // The tool is stopped: the text comes, the script is asked about as before.
+        house.put(SHARED, &house.read(SHARED).replace(BLOCK, ""));
+        house.round();
+        neither("the tool is gone");
+        assert_eq!(house.times(SHARED, "Fourth."), 1);
+        if refused {
+            assert_eq!(house.waiting(), Vec::<Value>::new());
+            continue;
+        }
+        house.accepts_for_both(ITEM, MINE);
+        assert_eq!(house.read(&format!("{MINE}/run.sh")), RUN);
+        house.follows();
+    }
+}
+
 /// The link goes: nobody reads the folder itself any more, so it moves, refused or not.
 #[test]
 fn without_the_link_the_folder_goes_on() {
@@ -292,31 +334,13 @@ fn an_imported_script_waits_as_well() {
         assert!(!house.has(mine), "{agent}");
         house.ok("sync.unpin", json!({"item": item}));
         house.round();
-        // The folder there is the agent's own until it is taken over once more.
-        let accept = json!({"item": item, "decision": "accept"});
-        let e = house.call("sync.decide", accept).unwrap_err();
-        assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
-        let details = e.details.unwrap();
-        for said in [&details["next"], &details["holding"][0]["reason"]] {
-            let said = said.as_str().unwrap();
-            assert!(
-                said.contains(&format!("把 ~/{crane} 移到别处，再接受")),
-                "{said}"
-            );
-            assert!(
-                said.contains("移开链接 ~/paper/cx/skills，同步一次"),
-                "{said}"
-            );
-            assert!(said.contains("接管一次"), "{said}");
-        }
         assert!(!house.has(mine), "{agent}");
         if agent == "claude-code" {
-            // Either way goes on: its own folder is put away,
-            fs::remove_dir_all(house.home.join(&crane)).unwrap();
+            // Either way goes on: its own folder is taken for the library's, after a backup,
             house.accepts_for_both(&item, "paper/cx/skills");
             assert_eq!(house.read(mine), RUN);
         } else {
-            // or the link is.
+            // or the link is put away.
             fs::remove_file(house.home.join("paper/cx/skills")).unwrap();
             house.round();
             let plan = house.without("codex");

@@ -3,6 +3,7 @@
 //! lock has to record and says what is missing. Nothing is read before the folder is named, and
 //! a grant from MCP or a background run is refused: an agent cannot open a folder to itself.
 use super::{
+    entry_ops::with_main,
     repo_ops::text,
     state::{checked, expand_path},
     Ctx, ServiceEnv,
@@ -12,19 +13,21 @@ use crate::{
     v2::{
         contract::{caller::Origin, Code, PathScope, ReadOnlyView, ScopedView},
         import::batch::{external_entry, vendor_problem, ListedSource},
-        vendor::{self, Checkout, Pin, Want},
+        vendor::{self, Checkout, Isolated, Pin, Want},
     },
     Error, Result,
 };
 use serde_json::{json, Value};
 use std::{
+    cell::OnceCell,
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-const DEFAULT: &str = "default";
-const NOT_A_BRANCH: &str = "分支名不能用：只写名字，比如 main，不带 refs/heads/";
+pub(super) const DEFAULT: &str = "default";
+pub(super) const NOT_A_BRANCH: &str = "分支名不能用：只写名字，比如 main，不带 refs/heads/";
 
 /// What `vendors` of a batch import came to.
 #[derive(Default)]
@@ -136,7 +139,7 @@ fn locate(env: &ServiceEnv, path: &Path) -> Result<Option<(PathBuf, String)>> {
 }
 
 /// `host/owner/name` of an address, to compare SSH and HTTPS spellings of one repository.
-fn identity(repo: &str) -> String {
+pub(super) fn identity(repo: &str) -> String {
     let rest = repo
         .strip_prefix("git@")
         .map(|r| r.replacen(':', "/", 1))
@@ -340,9 +343,65 @@ pub(super) fn branch(pins: &[Pin], given: Option<&str>) -> Result<Option<String>
     }
 }
 
+/// The third-party source a call looks at: fetched once, while the lock is free, and gone with
+/// the call.
+#[derive(Default)]
+pub(super) struct Source {
+    held: OnceCell<Result<Isolated>>,
+    /// Repository and commit a plan under the lock needs.
+    wanted: OnceCell<(String, String)>,
+}
+
+impl Source {
+    /// Fetch what the plan that was just given up needed. The lock is free again. `false`: that
+    /// was not why it was given up.
+    pub fn bring(&self, env: &ServiceEnv) -> bool {
+        let Some((repo, commit)) = self.wanted.get() else {
+            return false;
+        };
+        let mut fetched = false;
+        self.held.get_or_init(|| {
+            fetched = true;
+            fetch(env, repo, &Want::Commit(commit))
+        });
+        fetched
+    }
+}
+
+/// How long a source may take.
+pub(super) fn patience(env: &ServiceEnv) -> Duration {
+    env.network.unwrap_or(vendor::PATIENCE)
+}
+
+fn fetch(env: &ServiceEnv, repo: &str, want: &Want<'_>) -> Result<Isolated> {
+    let (guard, paths, url) = (env.guard(), env.paths(), env.upstream_url(repo));
+    vendor::fetch(guard, paths, repo, url, want, patience(env))
+}
+
+/// The commit of `repo` this call looks at, in isolation. Under the lock nothing is fetched: the
+/// plan is given up, and made again once `Source::bring` has it.
+pub(super) fn isolated<'a>(ctx: &Ctx<'a>, repo: &str, want: &Want<'_>) -> Result<&'a Isolated> {
+    let source = ctx.source;
+    if let Want::Commit(commit) = want {
+        if ctx.lock.is_some() && source.held.get().is_none() {
+            let _ = source.wanted.set((repo.to_owned(), (*commit).to_owned()));
+            return Err(Code::Busy.err("the source of this skill is fetched first"));
+        }
+    }
+    let held = source.held.get_or_init(|| fetch(ctx.env, repo, want));
+    let held = held.as_ref().map_err(Error::clone)?;
+    match want {
+        Want::Commit(commit) if held.repo() != repo || held.commit() != *commit => {
+            Err(Code::PlanChanged.err("等待的时候知识库里的来源变了，请重新来一次"))
+        }
+        _ => Ok(held),
+    }
+}
+
 /// The stored variants of a skill checked out again at one commit, for an update.
 pub(super) fn upstream(
-    env: &ServiceEnv,
+    ctx: &Ctx,
+    id: &str,
     pins: &[Pin],
     want: &Want<'_>,
     branch: Option<&str>,
@@ -354,17 +413,24 @@ pub(super) fn upstream(
                 .err("the variants of this skill come from different sources; import them again"))
         }
     };
-    let url = env.upstream_url(repo);
-    let (checkout, commit) = vendor::fetch(env.guard(), env.paths(), repo, url, want)?;
+    let source = isolated(ctx, repo, want)?;
+    let (checkout, commit) = (source.path(), source.commit().to_owned());
+    let guard = ctx.env.guard();
     let mut out = Vec::new();
     for pin in pins {
-        if !checkout.join(&pin.subdir).join("SKILL.md").exists() {
+        let Some(files) = vendor::unpack(source, &pin.subdir)? else {
             return Err(Code::NotFound
                 .err(format!(
                     "the source has no skill at {} any more; the stored snapshot keeps working",
                     pin.subdir
                 ))
                 .details(json!({"commit": commit, "subdir": pin.subdir})));
+        };
+        if !files.is_empty() {
+            let root = format!("vendor/{id}/{}", pin.variant);
+            with_main(ctx, true, |main| {
+                vendor::no_news(main.view, &root, source, &pin.subdir, &files)
+            })?;
         }
         let mut next = Checkout {
             checkout: checkout.clone(),
@@ -377,7 +443,7 @@ pub(super) fn upstream(
             binary_sha256: BTreeMap::new(),
             declared: false,
         };
-        next.binary_sha256 = vendor::binaries(env.guard(), &next)?;
+        next.binary_sha256 = vendor::binaries(guard, &next)?;
         out.push(next);
     }
     Ok(out)

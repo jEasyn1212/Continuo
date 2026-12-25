@@ -279,7 +279,9 @@ fn unverified_version_or_capability_and_missing_profile_stop_writes() {
         None,
         Some("unknown"),
         Some("0.133.0"),
-        Some("0.177.5"),
+        Some("0.177.3"),
+        Some("1.0.0"),
+        Some("0.178.0-alpha.1"),
         Some("0.177.4-rc.1"),
         Some("0.177.4"),
     ] {

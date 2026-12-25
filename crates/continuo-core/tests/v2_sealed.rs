@@ -1514,7 +1514,7 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     #[test]
     fn and_nothing_else_is_written_before_automatic_writing_was_explained() {
         for a in [open(), explained()] {
-            codex(&a, "0.99.0");
+            codex(&a, "1.0.0");
             with_news(&a);
             assert_eq!(news(&a), [true, false, true]);
             codex(&a, "0.177.4");
@@ -1536,7 +1536,7 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     #[test]
     fn and_an_agent_that_cannot_be_written_to_waits_alone() {
         let a = explained();
-        codex(&a, "0.99.0");
+        codex(&a, "1.0.0");
         with_news(&a);
         codex(&a, "0.177.4");
         a.chmod(".codex/AGENTS.md", 0o600);
@@ -1553,7 +1553,7 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     #[test]
     fn and_a_round_that_fails_says_when_the_plain_text_goes() {
         let a = explained();
-        codex(&a, "0.99.0");
+        codex(&a, "1.0.0");
         with_news(&a);
         codex(&a, "0.177.4");
         a.write(".config/continuo/programs.toml", "[programs.codex\n", 0o600);
@@ -1618,7 +1618,7 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     #[test]
     fn and_an_agent_of_a_version_nobody_knows_is_left_alone() {
         let a = explained();
-        codex(&a, "0.99.0");
+        codex(&a, "1.0.0");
         with_news(&a);
         let apply = encrypted(&a);
         assert_eq!(apply["stopped"][0]["target"], "codex", "{apply}");
@@ -2029,6 +2029,10 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "device.setup" => vec![json!({"backend":"file"})],
         "device.approve" | "device.revoke" => vec![json!({"device":"bravo"})],
         "device.confirm_recipient" => vec![json!({"generation":1})],
+        "vendor.preview_add" => vec![json!({"link":"https://source.invalid/art/kit"})],
+        "vendor.add" => vec![json!({
+            "link":"https://source.invalid/art/kit","commit":"0".repeat(40),"skills":[{"path":"."}],
+        })],
         "vendor.preview_update" => vec![json!({"id":"paper"})],
         "vendor.update" => vec![json!({"id":"paper","commit":"0".repeat(40)})],
         "adapter.install" | "merge_driver.register" => vec![json!({"id":"lamp"})],

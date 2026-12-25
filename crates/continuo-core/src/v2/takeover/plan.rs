@@ -423,7 +423,8 @@ fn default_unverified_capabilities(landings: &[TakeoverLanding]) -> Vec<Unverifi
         out.push(UnverifiedCapability {
             agent: "codex".into(),
             capability: "live-codex-version-and-shared-skills-runtime".into(),
-            reason: "仅对清单核验版本 =0.177.4 启用写入；真实 Codex 进程加载 ~/.agents/skills 与 profile 配置需在目标机器手工复核。".into(),
+            reason: "真实 Codex 进程加载 ~/.agents/skills 与 profile 配置需在目标机器手工复核。"
+                .into(),
         });
     }
     if agents.contains("hermes") {

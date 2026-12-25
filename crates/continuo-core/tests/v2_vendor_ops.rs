@@ -355,8 +355,36 @@ fn what_is_missing_or_wrong_stays_with_that_skill() {
     assert_eq!(found["vendors"][0]["missing"], json!(["checkout"]));
 }
 
+/// The address in a lock comes with the library, from another machine: the same rule as for a
+/// pasted one.
 #[test]
-fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source() {
+fn an_update_never_asks_an_address_on_this_machine() {
+    let studio = Studio::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let checkout = studio.home.join(VENDOR);
+    let here = format!("https://127.0.0.1:{port}/art/paper-kit.git");
+    git(&checkout, &["remote", "set-url", "origin", &here]);
+    let mut grant = studio.grant(&studio.preview(json!([]), json!({})));
+    grant.as_object_mut().unwrap().remove("manifest");
+    studio.import(&grant);
+    let commit = git(&checkout, &["rev-parse", "HEAD"]);
+    for (method, params) in [
+        ("vendor.preview_update", json!({"id": "fold"})),
+        ("vendor.update", json!({"id": "fold", "commit": commit})),
+    ] {
+        let (e, asked) = studio.asked(method, params);
+        let e = e.unwrap_err();
+        assert_eq!(e.code, "blocked", "{method}: {e}");
+        assert!(e.message.contains("IP"), "{method}: {e}");
+        assert!(asked.is_empty());
+    }
+    assert!(listener.accept().is_err(), "nobody came");
+}
+
+#[test]
+fn an_update_is_previewed_and_confirmed_and_the_snapshot_outlives_its_source() {
     let studio = Studio::new();
     let grant = studio.grant(&studio.preview(json!([]), json!({})));
     studio.import(&grant);
@@ -415,10 +443,15 @@ fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source
             .unwrap_err();
         assert_eq!(e.code, "needs_local_confirmation");
     }
-    // The source goes away between the preview and the confirmation.
+    // The source goes away between the preview and the confirmation: nothing of the preview is
+    // kept to go on with.
     let source = studio.home.join("source.git");
     let away = studio.home.join("away.git");
     fs::rename(&source, &away).unwrap();
+    let (e, _) = studio.asked("vendor.update", edit.clone());
+    assert_eq!(e.unwrap_err().code, "git_failed");
+    assert_eq!(reads(), skill("Fold twice."));
+    fs::rename(&away, &source).unwrap();
     let done = grades::check("vendor.update text", || studio.ok("vendor.update", edit));
     assert_eq!(done["written"], true);
     assert_eq!(reads(), skill("Fold three times."));
@@ -427,7 +460,8 @@ fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source
         .unwrap()
         .contains(&second));
 
-    // Still gone: said so, and what is stored keeps working.
+    // Gone again: said so, and what is stored keeps working.
+    fs::rename(&source, &away).unwrap();
     let (e, _) = studio.asked("vendor.preview_update", json!({"id": "fold"}));
     assert_eq!(e.unwrap_err().code, "git_failed");
     assert_eq!(reads(), skill("Fold three times."));
@@ -463,6 +497,59 @@ fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source
     studio.publish("moved");
     let (e, _) = studio.asked("vendor.preview_update", json!({"id": "fold"}));
     assert_eq!(e.unwrap_err().code, "not_found");
+}
+
+/// A new version is where somebody else gets to write into what an agent reads: what nobody sees
+/// is refused by the name of its file. A line that was stored with one before is no news.
+#[test]
+fn an_update_brings_nothing_hidden_that_was_not_there_before() {
+    let studio = Studio::new();
+    let at = |path: &str| studio.home.join(VENDOR).join("claude/fold").join(path);
+    let old = "Keep\u{200b} dry.\nFold flat.\n";
+    fs::write(at("notes.md"), old).unwrap();
+    studio.publish("an old mark");
+    let grant = studio.grant(&studio.preview(json!([]), json!({})));
+    studio.import(&grant);
+    let stored = || studio.at_main("vendor/fold/default/notes.md").unwrap();
+    assert_eq!(stored(), old);
+
+    let more = format!("{old}Press\u{200b} hard.\n");
+    let twice = format!("{old}Keep\u{200b} dry.\n");
+    for (path, text, named) in [
+        ("notes.md", more.as_str(), "「notes.md」第 3 行"),
+        ("notes.md", &twice, "「notes.md」第 3 行"),
+        ("more.dat", "Turn\u{200b} over.\n", "「more.md」第 1 行"),
+        ("turn.sh", "echo \u{202e}flat\n", "「turn.sh」第 1 行"),
+    ] {
+        fs::write(at(path), text).unwrap();
+        if path == "more.dat" {
+            std::os::unix::fs::symlink(path, at("more.md")).unwrap();
+        }
+        let commit = studio.publish(named);
+        let update = json!({"id": "fold", "commit": commit});
+        for (method, params) in [
+            ("vendor.preview_update", json!({"id": "fold"})),
+            ("vendor.update", update),
+        ] {
+            let (e, asked) = studio.asked(method, params);
+            let e = e.unwrap_err();
+            assert_eq!(e.code, "blocked", "{method} {path}: {e}");
+            assert!(e.message.contains(named), "{method} {path}: {e}");
+            assert!(e.message.contains("看不见的字符"), "{e}");
+            assert!(asked.is_empty());
+        }
+        fs::remove_file(at(path)).unwrap();
+        let _ = fs::remove_file(at("more.md"));
+        fs::write(at("notes.md"), old).unwrap();
+    }
+    assert_eq!(stored(), old);
+
+    // The old line stays where it is while others change.
+    let next = "Press.\nKeep\u{200b} dry.\nFold twice.\n";
+    fs::write(at("notes.md"), next).unwrap();
+    let commit = studio.publish("around it");
+    studio.ok("vendor.update", json!({"id": "fold", "commit": commit}));
+    assert_eq!(stored(), next);
 }
 
 /// The branch an update looks at is written down only when the person names or confirms it, and

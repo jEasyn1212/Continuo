@@ -1139,7 +1139,7 @@ test.each([
     "version",
     { reasons: [{ reason: "version_unknown" }] },
     "因为版本，先不写",
-    "codex：agent 的版本现在不能用",
+    "codex 的版本现在不能用",
   ],
 ] as const)(
   "Connections that run one copy of the code wait together for the %s of one of them",
@@ -1509,8 +1509,8 @@ test("Code that was turned down stays in sight, is not counted, and is asked aga
   // Entry by entry it cannot be taken back.
   await tab(/^记录/);
   expect(screen.queryByRole("button", { name: "恢复跟随" })).toBeNull();
-  screen.getByRole("tab", { name: "等你处理" });
-  await tab(/^等你处理/);
+  expect(panel()).toContain("这几项不能单独恢复，要一起重新决定");
+  await click("重新决定");
   const card = within(
     screen.getByRole("article", { name: "还在用旧代码的一处" }),
   );
@@ -1519,6 +1519,53 @@ test("Code that was turned down stays in sight, is not counted, and is asked aga
   expect(confirmed("sync.unpin")).toHaveLength(1);
   expect(made("sync.unpin")[0].params).toEqual({ items: DECLINED.items });
   expect(panel()).toContain("回到「等你确认」里了");
+});
+
+test("A write that stopped halfway is the first thing on the overview", async () => {
+  const cut = (changed: number) =>
+    status({
+      interrupted: { method: "sync.run", changed },
+      notices: [{ record: "r1", at: 1, entries: [HELD.item] }],
+    });
+  answers["sync.status"] = cut(0);
+  await open();
+  const first = () => document.querySelector(".sync-todo")!;
+  expect(first().textContent).toContain(
+    "上次「同步」写到一半停了，下次同步会先把它收好",
+  );
+  expect(panel()).toContain("上次写到一半停了，要先收好");
+  cleanup();
+
+  answers["sync.status"] = cut(2);
+  await open();
+  expect(first().textContent).toContain(
+    "有 2 个文件后来又被改过，要你看过再决定",
+  );
+  await click("去本机应用", within(first() as HTMLElement));
+  await screen.findByRole("heading", { level: 1, name: "本机应用" });
+});
+
+test("A record that cannot be read is named first on the overview, with what to do", async () => {
+  const file = "~/.config/continuo/state/writer/journal.json";
+  answers["sync.status"] = status({
+    damaged: {
+      message: `上一次写入停在半路，它的记录读不了：${file}。它读得了以前，不会再往 agent 的文件里写新内容`,
+      file,
+      next: "从备份放回这个文件，再同步一次。没有备份就先留着它，不要删",
+    },
+    notices: [{ record: "r1", at: 1, entries: [HELD.item] }],
+  });
+  // Nothing that needs the record is answered.
+  answers["local.status"] = new No("journal_pending");
+  await open();
+  const group = screen.getByRole("group", { name: "读不了的记录" });
+  expect(group.textContent).toContain(file);
+  expect(group.textContent).toContain("没有备份就先留着它，不要删。");
+  expect(
+    group.compareDocumentPosition(document.querySelector(".sync-todo")!),
+  ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  expect(panel()).toContain("有一份记录读不了，先不写新内容");
+  expect(panel()).not.toContain("原生文件已写");
 });
 
 test("Where it cannot be asked again right away, the page says to sync first", async () => {
@@ -2204,6 +2251,111 @@ test("Landings that read one place are one row, and one release is for all of th
   );
 });
 
+test("A secret still in the file of a landing that left is listed until it is taken back", async () => {
+  const left = (id: string, target: string, step: string) => ({
+    ...{ id, target, entry: "press", status: "unknown", with: [] },
+    manual_steps: [step],
+  });
+  answers["secret.list"] = {
+    published: ["github-token"],
+    local_only: [],
+    drafts: [],
+    paused: false,
+    uses: [
+      left(
+        "github-token",
+        "codex/old-desk",
+        "连接「press」写在 /tmp/config.toml，这里已经用不到它了，放行过的密钥还在里面。接受移除就一起拿掉",
+      ),
+      // This one is not even in the library any more.
+      left(
+        "forgotten",
+        "codex/old-desk",
+        "现在读不到这个文件，里面可能还有放行过的密钥",
+      ),
+      {
+        ...{ id: "never-set", target: "codex", entry: "github" },
+        ...{ status: "pending", with: [] },
+      },
+    ],
+  };
+  await open();
+  await tab(/^设备与密钥/);
+  const row = (id: string) => screen.getByText(id).closest("li")!;
+  await click("放行和移除", within(row("github-token")));
+  expect(row("github-token").textContent).toContain("codex/old-desk");
+  within(row("github-token")).getByText("密钥还在");
+  within(row("github-token")).getByRole("button", { name: "收回" });
+  within(row("github-token")).getByRole("button", { name: "移除" });
+
+  await click("放行和移除", within(row("forgotten")));
+  expect(row("forgotten").textContent).toContain("知识库里没有它");
+  within(row("forgotten")).getByText("现在说不准");
+  within(row("forgotten")).getByRole("button", { name: "收回" });
+  expect(
+    within(row("forgotten")).queryByRole("button", { name: "移除" }),
+  ).toBeNull();
+  expect(screen.queryByText("never-set")).toBeNull();
+});
+
+test("Lapsed releases are renewed with one confirmation, and each that failed says why", async () => {
+  const row = (entry: string, more: object = {}) => ({
+    ...{ target: "codex", with: ["codex/work"], entry, ids: ["github-token"] },
+    ...{ because: ["device_list"], new_value: false, message: "设备名单变了" },
+    ...more,
+  });
+  answers["secret.list"] = {
+    published: ["github-token"],
+    local_only: [],
+    drafts: [],
+    paused: false,
+    uses: [],
+    again: [row("press"), row("mirror", { new_value: null }), row("kite")],
+    alone: [
+      row("post", { ids: ["one", "two"], message: "它的命令变了，要单独核对" }),
+    ],
+  };
+  answers["secret.grant_again"] = new Ask({
+    results: [
+      { ...row("press"), targets: ["codex", "codex/work"], status: "已放行" },
+      {
+        ...{ ...row("mirror"), targets: ["codex"], status: "待配置" },
+        message: "这个文件上了锁",
+      },
+    ],
+  });
+  answers["secret.grant"] = new Ask({ targets: ["codex"] });
+  await open();
+  await tab(/^设备与密钥/);
+  const part = () => screen.getByRole("region", { name: "放行已失效的连接" });
+  expect(part().textContent).toContain("有 4 条连接的放行失效了");
+  expect(part().textContent).toContain("设备名单变了");
+  // The list cannot tell whether the value is a new one, and does not say that it is not.
+  expect(part().textContent!.split("换没换新值还没比过")).toHaveLength(2);
+  const boxes = within(part()).getAllByRole<HTMLInputElement>("checkbox");
+  expect(boxes.map((box) => box.checked)).toEqual([true, true, true]);
+  await act(async () => fireEvent.click(boxes[2]));
+  await click("重新放行这 2 条");
+  await click("去确认");
+  expect(confirmed("secret.grant_again")).toHaveLength(1);
+  expect(confirmed("secret.grant_again")[0].params).toEqual({
+    items: ["press", "mirror"].map((entry) => ({ target: "codex", entry })),
+  });
+  expect(panel()).toContain("重新放行了 1 条，已经写进配置文件");
+  expect(
+    screen.getByRole("region", { name: "这些没有做成" }).textContent,
+  ).toMatch(/的 mirror：这个文件上了锁/);
+
+  // What has to be looked at by itself is released with the ordinary operation, one secret each.
+  expect(part().textContent).toContain("它的命令变了，要单独核对");
+  await click("重新放行 two");
+  await click("去确认");
+  expect(confirmed("secret.grant")[0].params).toEqual({
+    ...{ id: "two", target: "codex", entry: "post" },
+  });
+  expect(screen.queryByRole("region", { name: "这些没有做成" })).toBeNull();
+});
+
 const LINKED =
   "Codex（Continuo 也在写它；它读的 /Users/ann/.codex/config.toml 经链接指到这里）";
 test("A release that no longer holds is told apart, and can be renewed or taken back", async () => {
@@ -2249,7 +2401,7 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
       }),
       use("post", "unknown", {
         manual_steps: [
-          "连接「post」写在 /tmp/config.toml，被手工改过，第 7 行还有放行过的密钥。可以收回放行（命令行是 secret.revoke），只去掉密钥",
+          "连接「post」写在 /tmp/config.toml，被手工改过，第 7 行有这个密钥存好、还没发布的新值。还要用就先发布新值（命令行是 secret.publish），再重新放行一次（命令行是 secret.grant），不用了就收回放行（secret.revoke），只去掉密钥",
         ],
       }),
     ],
@@ -2281,7 +2433,9 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
   expect(buttons("github")).toEqual(["收回"]);
   expect(buttons("mail")).toEqual(["收回"]);
   // Edited by hand: where it stands, not that a change waits.
-  expect(row("post").textContent).toContain("第 7 行还有放行过的密钥");
+  expect(row("post").textContent).toContain(
+    "第 7 行有这个密钥存好、还没发布的新值。还要用就先发布新值，再重新放行一次，不用了就收回放行，只去掉密钥",
+  );
   expect(row("post").textContent).toContain("被手工改过，密钥还在");
   expect(row("post").textContent).not.toContain("说不准");
   expect(row("gone").textContent).toContain("密钥还在");
@@ -2429,14 +2583,12 @@ test("One landing that stands still is named with what helps, and the sync did n
   await tab(/^等你处理$/);
   expect(panel()).toContain("2 项，不用你确认");
   expect(panel()).not.toContain("等你确认");
-  const [own, shared] = screen.getAllByRole("article");
-  for (const card of [own, shared]) {
-    expect(card.textContent).toContain("先停着，现在不用你决定");
-    expect(card.textContent).toContain(AWAY.reason);
-    expect(within(card).queryAllByRole("button")).toHaveLength(0);
-  }
-  expect(own.textContent).not.toContain("一起停着");
-  expect(shared.textContent).toMatch(/和 .+ 用同一个位置，一起停着/);
+  // One skill, one reason, two landings: one card.
+  const card = screen.getByRole("article");
+  expect(card.textContent).toContain("先停着，现在不用你决定");
+  expect(card.textContent!.split(AWAY.reason)).toHaveLength(2);
+  expect(card.textContent).toMatch(/codex 和 .+ 用同一个位置，一起停着/i);
+  expect(within(card).queryAllByRole("button")).toHaveLength(0);
 });
 
 test("How many landings stand still is said once the list of what waits is read", async () => {
@@ -2469,6 +2621,32 @@ test("How many landings stand still is said once the list of what waits is read"
   await screen.findByText("有 2 个落点停着，没有写");
 });
 
+test("A place the library waits for as well is not said to leave the rest as usual", async () => {
+  answers["sync.status"] = status({
+    last_error: {
+      at: 1_797_000_000,
+      code: "blocked",
+      message: "raw",
+      landings: [{ ...AWAY, library: true }],
+    },
+  });
+  await open();
+  await screen.findByText(
+    "1 个落点这次没有更新，知识库也先停在这台电脑确认过的版本",
+  );
+  expect(panel()).not.toContain("别的都正常");
+  answers["sync.run"] = {
+    remote: "r",
+    pushed: true,
+    apply: { unreachable: [{ ...AWAY, library: true }] },
+  };
+  await click("立即同步");
+  expect(panel()).toContain(
+    "原因写在上面，知识库也先停在这台电脑确认过的版本。",
+  );
+  expect(panel()).not.toContain("别的都正常");
+});
+
 test("What waits for a decision is counted without what stands still", async () => {
   const other = { ...HELD, item: "codex:skill:git-flow" };
   answers["sync.status"] = status({
@@ -2490,6 +2668,39 @@ test("What waits for a decision is counted without what stands still", async () 
     within(screen.getByRole("region", { name })).getAllByRole("article");
   expect(card("等你确认")).toHaveLength(1);
   expect(card("先停着")).toHaveLength(1);
+});
+
+test("Each link that keeps the library back is told with its agent, why and what helps", async () => {
+  const at = (path: string) => ({ region: { path } });
+  answers["local.status"] = {
+    targets: [
+      { target: "codex", agent: "codex", regions: [at("/Users/me/.codex/a")] },
+    ],
+    left: [
+      {
+        ...{ target: "claude-two", agent: "claude-code" },
+        ...{ home: "/Users/me/.claude-two", regions: [] },
+      },
+    ],
+    unavailable: [],
+    held_back: {
+      items: [],
+      links: ["/Users/me/.codex/a", "/Users/me/.claude-two/b", "/opt/c"].map(
+        (path) => ({ path, reason: "它现在读不到", next: "删掉它" }),
+      ),
+    },
+  };
+  await open();
+  const part = await screen.findByRole("region", { name: "挡着更新的链接" });
+  const rows = within(part)
+    .getAllByRole("listitem")
+    .map((row) => row.textContent);
+  expect(rows).toHaveLength(3);
+  expect(rows[0]).toMatch(/^codex 的 ~\/\.codex\/a/i);
+  expect(rows[1]).toMatch(/^Claude Code（claude-two） 的 ~\/\.claude-two\/b/);
+  expect(rows[2]).toMatch(/^\/opt\/c/);
+  for (const row of rows)
+    expect(row).toMatch(/为什么停着：.*但 它现在读不到。怎么处理：删掉它。$/);
 });
 
 test("A round that wrote nothing at all says why, once", async () => {

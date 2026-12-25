@@ -1,9 +1,12 @@
+import { OPERATIONS, type Method } from "../operations";
 import {
   standStill,
   type DeclinedHere,
   type HeldEntry,
+  type LinkInTheWay,
   type Unreached,
 } from "./held";
+import { Said } from "./plain";
 import type { Stopped } from "./stopped";
 import type { Unread } from "./unread";
 
@@ -47,9 +50,21 @@ export interface SyncStatus {
     landings: Unreached[];
   } | null;
   remote_configured?: boolean;
+  /** As in `LocalStatus`; also left out while another operation is at work. */
+  interrupted?: { method: string; changed: number };
+  /**
+   * A record of a takeover or of a write cannot be read, and nothing is written until it can.
+   * There is no `interrupted` then. `file` is null where nobody can say which one it is.
+   */
+  damaged?: { message: string; file: string | null; next: string };
   /** What is applied without asking, until the person has acknowledged it once. */
   disclosure?: string[] | null;
 }
+/** Named by what it was part of. */
+export const cutShort = (method: string | undefined) => {
+  const name = method && OPERATIONS[method as Method];
+  return `上次${name ? `「${name}」` : ""}写到一半停了`;
+};
 /** Why no sync writes a landing, by the reason a preview gives: the person starts it. */
 export const BY_HAND: Record<string, string> = {
   given_back: "你退回了它的接管，重新应用或重新接管以后才写",
@@ -109,17 +124,39 @@ export interface LocalStatus {
     own?: OwnPlace[];
     /** Nothing is written because of the version of the agent; nothing else is wrong. */
     stopped?: Stopped;
+    /** The agent is newer than what was tried. It is written for, and nobody has to act. */
+    newer?: { agent: string; version: string; what: string };
   }[];
   unavailable: {
     target: string;
     error: {
       code: string;
       message: string;
-      /** For the person, when the service has it: what is in the way, and why. */
-      details?: { path?: string; reason?: string } | null;
+      /**
+       * For the person, when the service has it: what is in the way, and why.
+       * `missing_directory`: with `not_found`, where the landing is and nothing is there now.
+       */
+      details?: {
+        path?: string;
+        reason?: string;
+        missing_directory?: string;
+      } | null;
     };
   }[];
-  held_back?: { items: string[] };
+  /** What landings left behind, by moving or by leaving the layout. */
+  left?: {
+    target: string;
+    agent: string;
+    home: string;
+    regions: { region: { path: string } }[];
+  }[];
+  /** The library of this machine stays at an earlier version. `links`: those that keep it there. */
+  held_back?: {
+    items: string[];
+    /** What lets the library's folder go on, for the person. */
+    next?: string;
+    links?: LinkInTheWay[];
+  };
   /** Files with encrypted content that other accounts can read; the next write tightens them. */
   readable_by_others?: { paths: string[] };
   /** A write that stopped halfway. One of a takeover that needs the person is in `takeover`. */
@@ -226,11 +263,29 @@ export function saveStates(
   };
 }
 
+/** Which record cannot be read, and what the person does about it. */
+export function Damaged({ damaged }: Required<Pick<SyncStatus, "damaged">>) {
+  return (
+    <>
+      <p className="warn-text">
+        <Said text={damaged.message} />。
+      </p>
+      <p>
+        <Said text={damaged.next} />。
+      </p>
+    </>
+  );
+}
+
 function native(
   sync: SyncStatus,
   local?: LocalStatus,
   held?: HeldEntry[],
 ): SaveState {
+  if (sync.interrupted)
+    return { tone: "warn", text: "上次写到一半停了，要先收好" };
+  if (sync.damaged)
+    return { tone: "warn", text: "有一份记录读不了，先不写新内容" };
   if (!local) {
     if (!sync.applied) return { tone: "unknown", text: "还没有写入记录" };
     return sync.applied === sync.head && !sync.held.length
@@ -304,10 +359,9 @@ function native(
         .filter(Boolean)
         .join("、")}还没写入`,
     };
-  const never = targets.filter((t) => !t.regions.length).length;
-  if (never === targets.length)
-    return { tone: "unknown", text: "还没有写入过" };
-  if (never) return { tone: "todo", text: `还有 ${never} 个落点没写入` };
+  if (!targets.length) return { tone: "unknown", text: "还没有写入过" };
+  // Those never written are left out above: the library has nothing for these now.
+  if (!regions.length) return { tone: "done", text: "现在没有要写的内容" };
   return { tone: "done", text: "原生文件已写" };
 }
 

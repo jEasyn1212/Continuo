@@ -9,6 +9,7 @@ mod away;
 mod copies;
 mod decide;
 mod doors;
+mod files;
 mod first;
 mod halfway;
 mod heads;

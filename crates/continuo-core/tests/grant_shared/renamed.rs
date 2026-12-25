@@ -151,6 +151,50 @@ fn a_directory_under_another_spelling_waits_and_goes_back() {
     way_back([target, old, ".Claude-Personal", file], |_, _| (), true);
 }
 
+/// The old spelling finds the same files, so what is on record under it is what the landing has
+/// now. Nothing was left behind there, and nothing there is offered or taken away.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_directory_under_another_spelling_leaves_nothing_behind() {
+    let [target, old, _, file] = CLAUDE;
+    let new = ".Claude-Personal";
+    let desk = renamed([target, old, new, file], |_, _| ());
+    let text = || fs::read_to_string(desk.d.home.join(new).join(file)).unwrap();
+    let left = || desk.ok("local.status", json!({}))["left"].clone();
+    let remove = |entry: &str| {
+        let (path, locator) = (format!("~/{old}/{file}"), format!("/mcpServers/{entry}"));
+        let at = json!({"target": target, "path": path, "locator": locator, "action": "restore"});
+        desk.call("local.reclaim", at)
+    };
+    desk.accept_all();
+    // The value it had is not in the file, and that is no hand edit at the old spelling.
+    assert_eq!(left(), json!([]));
+    desk.release(target, "press");
+    let whole = text();
+    assert!(whole.contains(PRIVATE));
+    assert_eq!(left(), json!([]));
+    for entry in ["press", "fold"] {
+        let done = remove(entry).map_err(|e| e.code);
+        assert_eq!(text(), whole, "{entry}: {done:?}");
+        assert_eq!(done, Err("not_found".into()), "{entry}");
+    }
+    desk.settled(beside(target));
+    assert_eq!(text(), whole);
+
+    // What the library drops goes, and is not looked for under the old spelling.
+    let common = fs::read_to_string(desk.d.root().join("sets/common.toml")).unwrap();
+    let mut common: toml_edit::DocumentMut = common.parse().unwrap();
+    let mcp = common["mcp"].as_array_mut().unwrap();
+    mcp.retain(|id| id.as_str() != Some("fold"));
+    desk.d.reviewed("sets/common.toml", &common.to_string());
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    assert!(!text().contains("fold"), "{}", text());
+    assert!(text().contains(PRIVATE));
+    assert_eq!(left(), json!([]));
+    desk.settled(beside(target));
+}
+
 /// The way on with the new name: what stands there is accepted, the value is released once
 /// more, and what is on record at the old name is let go of.
 fn goes_on(case: Case, as_well: impl Fn(&Path, &Path)) {

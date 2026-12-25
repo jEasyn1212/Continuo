@@ -331,12 +331,19 @@ impl Drift<'_> {
     }
 
     pub fn inspect(&self, target: &str) -> Result<Vec<Review>> {
-        self.target(target)?;
+        let (instance, _) = self.target(target)?;
         let latest = self.latest()?;
+        let now = self.host.scope(instance).map(|s| s.write);
+        let now = now.unwrap_or_default();
+        let owned = || (latest.iter()).map(|(p, r)| (p, r.entries[0].fragments.as_slice()));
         let mut rows = Vec::new();
         for (path, receipt) in latest.iter() {
             for fragment in &receipt.entries[0].fragments {
                 if fragment.sha256.is_none() || !fragment.readers.iter().any(|r| r == target) {
+                    continue;
+                }
+                // The file is judged under the name it has now.
+                if left::respelled(owned(), &now, path).is_some() {
                     continue;
                 }
                 let region = Region {

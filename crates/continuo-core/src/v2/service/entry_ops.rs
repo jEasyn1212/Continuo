@@ -13,7 +13,7 @@
 use super::{
     adapter_ops, effective_ops,
     file_view::{self, FileView, Unavailable},
-    leaving, native_ops,
+    leaving, link_ops, native_ops,
     repo_ops::{downcast, settled_head, text},
     state::{active, check_commit_identity, trusted_staging, Active, RepoState},
     targets::{self, Resolved},
@@ -27,9 +27,9 @@ use crate::{
             api::{Change, FileSummary},
             digest_json,
             error::Code,
-            redact, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, EntryKind,
-            FileChange, Layer, RepoChangeset, RepoEntry, ResolvedMcp, ResolvedTarget, SkillInstall,
-            TxLock,
+            redact, Assurance, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects,
+            EntryKind, FileChange, Layer, RepoChangeset, RepoEntry, ResolvedMcp, ResolvedTarget,
+            SkillInstall, TxLock,
         },
         diff::Differ,
         effective::{self, exec, held, standing::Standing, Item, Ledger},
@@ -451,9 +451,13 @@ pub(super) fn read(ctx: &Ctx, params: &Value) -> Result<Value> {
 enum Action {
     Write,
     Delete,
+    /// One file of a skill (`library.delete` with `path`).
+    DeleteFile,
     Rename,
     /// A third-party snapshot from its source.
     Update,
+    /// Third-party skills from an address the person pasted, several at once.
+    Add,
     /// The same entry as ciphertext. Only previewed here: `secrets::publish` does it.
     Encrypt,
 }
@@ -472,9 +476,10 @@ impl Action {
     fn method(self) -> &'static str {
         match self {
             Self::Write => "library.write",
-            Self::Delete => "library.delete",
+            Self::Delete | Self::DeleteFile => "library.delete",
             Self::Rename => "library.rename_id",
             Self::Update => "vendor.update",
+            Self::Add => "vendor.add",
             Self::Encrypt => "library.encrypt",
         }
     }
@@ -502,8 +507,11 @@ struct Planned {
     layouts: BTreeSet<String>,
     reached: Vec<Value>,
     unresolved: Vec<Unresolved>,
-    /// Of an update: where the snapshot comes from and which commits it moves between.
+    /// Of an update: where the snapshot comes from and which commits it moves between. Of an
+    /// addition: where the skills come from.
     source: Option<Value>,
+    /// Of an addition: every skill, `id` being the first.
+    added: Vec<Value>,
     /// Of an encryption: what it does not undo, the landings that use the entry, and the files
     /// other accounts stop reading.
     sealed: Option<(&'static str, Vec<String>, Tighten)>,
@@ -753,16 +761,26 @@ fn written_effects(
             fx::note_effects(id, text(before)?.as_deref(), text(after)?.as_deref())
         }
         EntryKind::Skill => {
-            let old = before.package(id);
-            let dir = match after.contains(&format!("vendor/{id}/lock.toml")) {
-                true => "vendor",
-                false => "skills",
+            let (mut old, mut new) = (before.package(id), after.package(id));
+            let mut dir = match after.contains(&format!("vendor/{id}/lock.toml")) {
+                true => format!("vendor/{id}/"),
+                false => format!("skills/{id}/"),
             };
+            // A snapshot every agent shares is named as they have it. The landings that use it
+            // say the same then, and it is said once.
+            let shared = format!("{}/", vendor_ops::DEFAULT);
+            let mut files = old.iter().chain(&new);
+            if dir.starts_with("vendor/") && files.all(|f| f.path.starts_with(&shared)) {
+                for f in old.iter_mut().chain(&mut new) {
+                    f.path.drain(..shared.len());
+                }
+                dir.push_str(&shared);
+            }
             fx::skill_effects(
                 id,
                 (!old.is_empty()).then_some(old.as_slice()),
-                Some(&after.package(id)),
-                &mut |side, path| read(side, &format!("{dir}/{id}/{path}")),
+                Some(&new),
+                &mut |side, path| read(side, &format!("{dir}{path}")),
             )?
         }
         EntryKind::Mcp => fx::mcp_effects(
@@ -824,9 +842,25 @@ fn refuse_followed_layout(active: &Active, kind: EntryKind, id: &str) -> Result<
 
 fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Planned> {
     let kind = kind_of(params)?;
-    let id = id_of(params, "id")?;
+    let adding = match action {
+        Action::Add => Some(link_ops::adding(ctx, params, !impact)?),
+        _ => None,
+    };
+    let ids = match &adding {
+        Some(adding) => adding.ids(),
+        None => vec![id_of(params, "id")?.to_owned()],
+    };
+    let id = ids[0].as_str();
     let expected = text(params, "expected");
-    // Fetched before the library is locked: a slow source holds nothing up.
+    let file = text(params, "path");
+    let action = match action {
+        Action::Delete if file.is_some() => Action::DeleteFile,
+        other => other,
+    };
+    if action == Action::DeleteFile && kind != EntryKind::Skill {
+        return Err(Code::InvalidParams.err("path only addresses the files of a skill"));
+    }
+    let from = text(params, "from");
     let upstream = match action {
         Action::Update => Some(upstream(ctx, id, params, impact)?),
         _ => None,
@@ -859,8 +893,9 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 let content = written(kind, params)?;
                 let edit = Edit {
                     content: &content,
-                    path: text(params, "path"),
+                    path: file,
                     executable: params["executable"].as_bool(),
+                    from,
                 };
                 (
                     main.view.write(main.head, kind, id, edit, expected)?,
@@ -877,6 +912,20 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 };
                 plan.message = format!("update: vendor/{id}");
                 (plan, Some(id.to_owned()))
+            }
+            Action::DeleteFile => {
+                let expected = expected.ok_or_else(missing)?;
+                let file = file.unwrap_or_default();
+                let changes = main.view.delete_file(main.head, id, file, expected)?;
+                (changes, Some(id.to_owned()))
+            }
+            Action::Add => {
+                let adding = adding.as_ref().ok_or_else(missing)?;
+                let guard = ctx.env.guard();
+                (
+                    adding.changes(guard, main.view, main.head)?,
+                    Some(id.to_owned()),
+                )
             }
             Action::Delete | Action::Rename => {
                 unchanged(before.as_deref(), expected)?;
@@ -929,8 +978,28 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 .as_ref()
                 .map(|s| s.effects.clone())
                 .unwrap_or_default(),
-            Action::Write | Action::Update => {
-                written_effects(kind, id, main.view, &view, &mut read)?
+            Action::Write | Action::DeleteFile | Action::Update | Action::Add => {
+                let mut effects = Effects::none();
+                for id in &ids {
+                    effects.extend(written_effects(kind, id, main.view, &view, &mut read)?);
+                }
+                // `skill_effects` reports a script that goes, not a text. Whoever takes one out
+                // of the library confirms it like any other deletion.
+                let gone = match action {
+                    Action::DeleteFile => file.map(|f| (f, format!("从技能「{id}」里删掉 {f}"))),
+                    _ => from
+                        .zip(file)
+                        .map(|(old, new)| (old, format!("技能「{id}」里的 {old} 改名为 {new}"))),
+                };
+                if let Some((file, detail)) = gone {
+                    effects.0.push(Effect {
+                        kind: EffectKind::Deletion,
+                        path: Some(format!("{id}/{file}")),
+                        entry: Some(id.to_owned()),
+                        detail,
+                    });
+                }
+                effects
             }
             _ => Effects(vec![Effect {
                 kind: EffectKind::Deletion,
@@ -987,7 +1056,13 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     .as_ref()
                     .and_then(|_| read(Side::Approved, &c.path).ok()?);
                 let after = c.after.as_ref().map(|b| b.content.as_slice());
-                file_view::file_view(&c.path, before.as_deref(), after, &differ)
+                let was = c.before.as_ref().is_some_and(|b| b.executable);
+                let bit = c.after.as_ref().map(|b| b.executable);
+                let bit = bit.filter(|now| *now != was);
+                let mut view = file_view::file_view(&c.path, before.as_deref(), after, &differ)
+                    .or_else(|| bit.map(|_| FileView::same(&c.path)))?;
+                view.executable = bit;
+                Some(view)
             })
             .collect();
         if sealing.is_some() {
@@ -995,6 +1070,14 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         }
         let mut summary = vec![match (action, &new_id) {
             (Action::Encrypt, _) => format!("把{}「{id}」整份加密", kind.label()),
+            (Action::DeleteFile, _) => {
+                format!("从技能「{id}」里删掉 {}", file.unwrap_or_default())
+            }
+            (Action::Write, _) if from.is_some() => format!(
+                "把技能「{id}」里的 {} 改名为 {}",
+                from.unwrap_or_default(),
+                file.unwrap_or_default()
+            ),
             (Action::Write, _) if before.is_none() => format!("新建{}「{id}」", kind.label()),
             (Action::Write, _) => format!("保存{}「{id}」的改动", kind.label()),
             (Action::Update, _)
@@ -1006,18 +1089,32 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 format!("第三方技能「{id}」的版本不变，只改来源记录")
             }
             (Action::Update, _) => format!("把第三方技能「{id}」更新到来源里的新版本"),
+            (Action::Add, _) => format!("添加第三方技能「{}」", ids.join("」「")),
             (_, Some(to)) => format!("把{}「{id}」改名为「{to}」", kind.label()),
             (_, None) => format!("从知识库删除{}「{id}」", kind.label()),
         }];
         let mut details = Vec::new();
-        summary.extend(files.iter().map(|f| {
+        if let Some(adding) = &adding {
+            adding.describe(&mut summary, &mut details);
+        }
+        let named = files.iter().map(|f| {
             let verb = match f.change {
                 Change::Create => "新建",
                 Change::Remove => "删除",
                 _ => "修改",
             };
-            format!("{verb} {}", f.path)
-        }));
+            let bit = match f.executable {
+                Some(true) => "，以后可以直接运行",
+                Some(false) => "，以后不能直接运行",
+                None => "",
+            };
+            format!("{verb} {}{bit}", f.path)
+        });
+        // Every file of a new package is new; how many there are is said above.
+        match action {
+            Action::Add => details.extend(named),
+            _ => summary.extend(named),
+        }
         if kind == EntryKind::Mcp && action == Action::Write {
             grants::describe(
                 &mut summary,
@@ -1068,6 +1165,10 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 }
             }
         }
+        let (source, added) = match &adding {
+            Some(adding) => adding.view().map(|(from, rows)| (Some(from), rows))?,
+            None => (source, Vec::new()),
+        };
         let index = Index::new(main.view)?;
         let (sets, layouts) = (index.sets(kind, id), index.layouts(kind, id));
         if matches!(action, Action::Delete | Action::Rename) {
@@ -1100,12 +1201,15 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         let after = match &new_id {
             // Another ciphertext every time: nothing to compare with.
             _ if sealing.is_some() => None,
+            _ if adding.is_some() => adding.as_ref().map(|a| a.version(&view)).transpose()?,
             Some(id) => Some(view.previous(kind, id)?),
             None => None,
         };
         let binding = ConfirmationBinding::new(
             action.method(),
-            vec![format!("{}/{id}", kind_name(kind))],
+            ids.iter()
+                .map(|id| format!("{}/{id}", kind_name(kind)))
+                .collect(),
             digest_json(&(main.head, &before))?,
             after.clone().unwrap_or_default(),
             changes.digest()?,
@@ -1142,6 +1246,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             reached: rows,
             unresolved,
             source,
+            added,
             sealed,
         })
     })
@@ -1188,7 +1293,7 @@ fn upstream(
         (None, Some(branch)) => Want::Branch(branch),
         (None, None) => Want::Latest,
     };
-    let sources = vendor_ops::upstream(ctx.env, &pins, &want, branch.as_deref())?;
+    let sources = vendor_ops::upstream(ctx, id, &pins, &want, branch.as_deref())?;
     Ok((pins, sources))
 }
 
@@ -1229,6 +1334,7 @@ pub(super) fn rows(
             op: ctx.op,
             lock: Some(main.lock),
             confirmed: None,
+            source: ctx.source,
         },
         main,
         view: edited.view,
@@ -1600,8 +1706,7 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     show(params, planned(ctx, action, params, true)?)
 }
 
-/// `preview` of a third-party snapshot moved to another commit of its source. The checkout stays
-/// in isolation until the update is confirmed, so confirming needs no network.
+/// `preview` of a third-party snapshot moved to another commit of its source.
 pub(super) fn update_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let params = json!({
         "kind": "skill",
@@ -1615,6 +1720,29 @@ pub(super) fn update_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = show(&params, p)?;
     out["source"] = json!(source);
     Ok(out)
+}
+
+/// What an address leads to, and once skills are chosen, what adding them would do.
+pub(super) fn add_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
+    if params.get("skills").is_none() {
+        return link_ops::look(ctx, params);
+    }
+    let mut p = planned(ctx, Action::Add, &adds(params), true)?;
+    let (source, skills) = (p.source.take(), std::mem::take(&mut p.added));
+    let mut out = show(&json!({"action": "add"}), p)?;
+    out["source"] = json!(source);
+    out["skills"] = json!(skills);
+    // Words alone are confirmed as well when they are somebody else's.
+    if out["assurance"].is_null() {
+        out["assurance"] = json!(Assurance::Presence);
+    }
+    Ok(out)
+}
+
+fn adds(params: &Value) -> Value {
+    let mut params = params.clone();
+    params["kind"] = json!("skill");
+    params
 }
 
 fn show(params: &Value, p: Planned) -> Result<Value> {
@@ -1688,6 +1816,10 @@ pub(super) fn update_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     prepare(ctx, &params, Action::Update)
 }
 
+pub(super) fn add_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    prepare(ctx, &adds(params), Action::Add)
+}
+
 pub(super) fn delete_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     prepare(ctx, params, Action::Delete)
 }
@@ -1710,10 +1842,6 @@ pub(super) fn commit(
     let staging = trusted_staging(ctx.env, &p.state);
     let commit = staging.commit_confirmed(&tx.lock, &p.changes, &p.state.repo)?;
     let written = commit != p.head;
-    if let Some(repo) = p.source.as_ref().and_then(|s| s["repo"].as_str()) {
-        // Only a cache: what cannot be removed is overwritten by the next preview.
-        let _ = vendor::discard(ctx.env.guard(), ctx.env.paths(), repo);
-    }
     let apply = match written {
         false => Value::Null,
         true => match effective_ops::round(ctx.env, &tx.lock, &commit, None) {
@@ -1721,7 +1849,7 @@ pub(super) fn commit(
             Err(e) => json!({"error": e}),
         },
     };
-    Ok(json!({
+    let mut out = json!({
         "kind": p.kind,
         "id": p.new_id.as_ref().unwrap_or(&p.id),
         "commit": commit,
@@ -1733,5 +1861,9 @@ pub(super) fn commit(
             .collect::<Vec<_>>(),
         "apply": apply,
         "next": "the commit stays on this machine until sync.run publishes it",
-    }))
+    });
+    if !p.added.is_empty() {
+        out["ids"] = p.added.iter().map(|skill| skill["id"].clone()).collect();
+    }
+    Ok(out)
 }
