@@ -133,6 +133,54 @@ export interface Update extends Preview {
   };
 }
 
+/** Where skills behind an address come from. */
+export interface Origin {
+  /** The repository alone, as the lock records it. */
+  repo: string;
+  host: string;
+  name: string;
+  /** What a later update looks at; `null`: the default one. */
+  branch: string | null;
+  tag: string | null;
+  commit: string;
+  date: string | null;
+  folder: string;
+}
+/** One skill in somebody else's repository. */
+export interface Offer {
+  path: string;
+  /** The ID it would get. */
+  id: string;
+  name: string | null;
+  description: string | null;
+  files: {
+    path: string;
+    size: number;
+    kind: "text" | "program" | "binary" | "link";
+  }[];
+  size: number;
+  programs: number;
+  binaries: number;
+  license: string;
+  needs: { what: string; text: string }[];
+  /** Git's own settings, which are not stored. */
+  left_out: string[];
+  /** Files that only name what Git LFS holds elsewhere. */
+  pointers: string[];
+  /** Why it cannot be stored. */
+  problem: string | null;
+  /** The ID it already has in the library. */
+  stored_as: string | null;
+  taken: "used" | "deleted" | null;
+}
+/** `vendor.preview_add` before skills are chosen. */
+export interface Seen {
+  source: Origin;
+  skills: Offer[];
+  /** Skills that are not listed. */
+  more: number;
+}
+
 /** `library.write`, `delete` and `rename_id`. `apply` is `null` when nothing was written. */
 export interface Written {
   written: boolean;

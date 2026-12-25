@@ -305,6 +305,24 @@ export class Lab {
     const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
     execFileSync("git", [...bare, this.remote], { env: this.env() });
   }
+  /**
+   * Somebody publishes files at `page`, an address that does not exist: the Git of this HOME
+   * goes to a repository next to it instead. Once more is another version.
+   */
+  author(page: string, files: Record<string, string>) {
+    const [there, source] = ["../author", path.join(this.dir, "source.git")];
+    if (!existsSync(source)) {
+      const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
+      execFileSync("git", [...bare, source], { env: this.env() });
+      this.put(".gitconfig", `[url "${source}"]\n\tinsteadOf = ${page}.git\n`);
+      this.git(".", "init", "--quiet", "--initial-branch=main", there);
+    }
+    for (const [file, text] of Object.entries(files))
+      this.put(`${there}/${file}`, text);
+    this.git(there, "add", "--", ".");
+    this.git(there, "commit", "--quiet", "-m", "publish");
+    this.git(there, "push", "--quiet", source, "HEAD:main");
+  }
   /** Files another machine changed and pushed to the private repository. */
   elsewhere(files: Record<string, (old: string) => string>) {
     const there = "../elsewhere";

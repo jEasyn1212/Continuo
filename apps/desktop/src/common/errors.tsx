@@ -369,6 +369,13 @@ export function describeError(
       next: "没有做任何改动。联网后到「同步」页点「立即同步」，核对完再来；不想做了，也可以在那里放弃这次操作。",
     };
   }
+  // Core says in the person's words what is wrong with an address or a skill behind it.
+  if (details.reason === "link")
+    return {
+      title: message,
+      next: `${String(details.next)}。`,
+      detail: details.stderr ? detailOf(code, message, details) : undefined,
+    };
   if (details.reason === "publication_arrived")
     return {
       title: "这次操作已经推上去过，放弃不了",

@@ -192,17 +192,41 @@ export async function lastCheck(): Promise<LastCheck | null> {
   );
 }
 
+let tickets = 0;
+const stopped = () => new ServiceError("cancelled", "stopped by the person");
+/** The time a browser waits for an answer, or less when `signal` says so. */
+function patience(signal?: AbortSignal): AbortSignal {
+  const limit = AbortSignal.timeout(125_000);
+  if (!signal) return limit;
+  const either = new AbortController();
+  for (const one of [signal, limit])
+    one.addEventListener("abort", () => either.abort(), { once: true });
+  return either.signal;
+}
+
 async function send<T>(
   command: "api_call" | "api_confirm",
   method: Method,
   params: Params,
   binding?: string,
+  signal?: AbortSignal,
 ): Promise<Envelope<T>> {
+  if (signal?.aborted) throw stopped();
   if (desktopAvailable) {
+    const ticket = signal && `${Date.now()}-${++tickets}`;
+    const cancel = () => void invoke("api_cancel", { ticket }).catch(() => {});
+    signal?.addEventListener("abort", cancel, { once: true });
     try {
-      return await invoke<Envelope<T>>(command, { method, params, binding });
+      return await invoke<Envelope<T>>(command, {
+        method,
+        params,
+        binding,
+        ...(ticket && { ticket }),
+      });
     } catch {
       throw new ServiceError("service_unavailable", "invoke failed");
+    } finally {
+      signal?.removeEventListener("abort", cancel);
     }
   }
   if (!webToken)
@@ -212,7 +236,7 @@ async function send<T>(
       method: "POST",
       headers: headers(),
       body: JSON.stringify({ method, params }),
-      signal: AbortSignal.timeout(125_000),
+      signal: patience(signal),
     });
     const result = await response.json();
     if (response.status === 401) forgetSession();
@@ -220,6 +244,7 @@ async function send<T>(
       throw new Error("invalid response");
     return result;
   } catch {
+    if (signal?.aborted) throw stopped();
     throw new ServiceError("connection_lost", "no answer from the local Web");
   }
 }
@@ -251,9 +276,19 @@ function unwrap<T>(method: Method, result: Envelope<T>): T {
   });
 }
 
-/** One catalog operation through `Service::call`. */
-export async function call<T>(method: Method, params: Params = {}): Promise<T> {
-  return unwrap(method, await send<T>("api_call", method, params));
+/**
+ * One catalog operation through `Service::call`. Aborting `signal` stops it, unless its changes
+ * are being made already; the answer is then `cancelled`.
+ */
+export async function call<T>(
+  method: Method,
+  params: Params = {},
+  signal?: AbortSignal,
+): Promise<T> {
+  return unwrap(
+    method,
+    await send<T>("api_call", method, params, undefined, signal),
+  );
 }
 
 /**

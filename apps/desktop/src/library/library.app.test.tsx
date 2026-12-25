@@ -1286,3 +1286,221 @@ test("What waits for a version is written by itself only when nothing else asks"
   expect(asks[0]).toBe("认不出 agent 的版本，版本对了以后会先问你");
   expect(asks.join()).not.toContain("自动写入");
 });
+
+const KIT = {
+  repo: "https://github.com/art/paper-kit.git",
+  host: "github.com",
+  name: "art/paper-kit",
+  branch: null,
+  tag: null,
+  commit: "c".repeat(40),
+  date: "2026-12-20",
+  folder: ".",
+};
+const offer = (id: string, more: object = {}) => ({
+  path: `skills/${id}`,
+  id,
+  name: id,
+  description: `${id} 的说明`,
+  files: [{ path: "SKILL.md", size: 120, kind: "text" }],
+  size: 120,
+  programs: 0,
+  binaries: 0,
+  license: "MIT",
+  needs: [],
+  left_out: [],
+  pointers: [],
+  problem: null,
+  stored_as: null,
+  taken: null,
+  ...more,
+});
+/** What an address leads to, and the place to paste it, already looked at. */
+async function pasted(skills: object[], source: object = {}) {
+  answers["vendor.preview_add"] = (params) =>
+    params.skills
+      ? ok({
+          ...(answers["library.preview"]({}).data as object),
+          assurance: "owner",
+        })
+      : ok({ source: { ...KIT, ...source }, skills, more: 0 });
+  await open();
+  await click("从链接添加");
+  const panel = await screen.findByRole("region", { name: "从链接添加技能" });
+  await type("链接", " https://github.com/art/paper-kit ");
+  await click("看一看", panel);
+  await within(panel).findByText("art/paper-kit");
+  return panel;
+}
+const FOLD = offer("fold", {
+  files: [
+    { path: "SKILL.md", size: 900, kind: "text" },
+    { path: "scripts/fold.sh", size: 20_000, kind: "program" },
+    { path: "crease.png", size: 2_000_000, kind: "binary" },
+  ],
+  size: 2_020_900,
+  programs: 1,
+  binaries: 1,
+  needs: [{ what: "environment", text: "Needs macOS" }],
+  left_out: [".gitignore"],
+});
+
+test("Skills behind a pasted link are looked at, chosen and added where the person says", async () => {
+  answers["vendor.add"] = needs("vendor.add");
+  confirmed = () => written();
+  const panel = await pasted([
+    offer("cut"),
+    FOLD,
+    offer("keyed", { problem: "「notes.md」里有像密钥的内容" }),
+  ]);
+  expect(calls("vendor.preview_add").map((c) => c.params)).toEqual([
+    { link: "https://github.com/art/paper-kit" },
+  ]);
+  expect(panel.textContent).toContain("c".repeat(40));
+  expect(panel.textContent).toContain("不能添加：「notes.md」里有像密钥的内容");
+  const box = (name: RegExp) =>
+    within(panel).getByRole<HTMLInputElement>("checkbox", { name });
+  expect(box(/^keyed/).disabled).toBe(true);
+  // Nothing is chosen for the person.
+  const add = within(panel).getByRole<HTMLButtonElement>("button", {
+    name: "添加",
+  });
+  expect(add.disabled).toBe(true);
+
+  await act(async () => fireEvent.click(box(/^fold/)));
+  const inside = within(panel).getByRole("region", { name: "fold" });
+  expect(inside.textContent).toContain(
+    "有 1 个，agent 用这个技能时可能会运行：scripts/fold.sh",
+  );
+  expect(inside.textContent).toContain("1 个不是文字：crease.png");
+  expect(inside.textContent).toContain("环境：Needs macOS");
+  expect(inside.textContent).toContain("3 个文件，共 2.0 MB");
+  await act(async () => fireEvent.click(box(/^cut/)));
+  await type("放进哪个组合", "common");
+  await act(async () =>
+    fireEvent.click(
+      within(panel).getByRole("radio", { name: /只给选中的 agent/ }),
+    ),
+  );
+  expect(panel.textContent).toContain("至少选一个");
+  await act(async () => fireEvent.click(box(/desk/i)));
+  const button = await within(panel).findByRole<HTMLButtonElement>("button", {
+    name: "添加这 2 个技能",
+  });
+  await waitFor(() => expect(button.disabled).toBe(false));
+  await act(async () => fireEvent.click(button));
+  await act(async () =>
+    fireEvent.click(
+      within(await screen.findByRole("dialog"))
+        .getAllByRole("button")
+        .at(-1)!,
+    ),
+  );
+  await toast("「cut」「fold」存进了知识库，也放进了「共用」");
+  const params = {
+    link: KIT.repo,
+    branch: "",
+    commit: KIT.commit,
+    skills: [
+      { path: "skills/cut", id: "cut" },
+      { path: "skills/fold", id: "fold" },
+    ],
+    set: "common",
+    only: ["desk"],
+  };
+  expect(calls("vendor.preview_add").at(-1)!.params).toEqual(params);
+  expect(calls("vendor.add", "api_confirm")[0].params).toEqual({
+    ...params,
+    plan: `plan-${plans}`,
+  });
+});
+
+test("The only skill of a link is chosen already; a name that is taken is changed first", async () => {
+  answers["vendor.add"] = () => written();
+  rows = [...rows, row("skill", "fold")];
+  const panel = await pasted([{ ...FOLD, taken: "used" }], { branch: "next" });
+  expect(panel.textContent).toContain("跟「next」分支");
+  expect(within(panel).queryByRole("checkbox")).toBeNull();
+  expect(panel.textContent).toContain("知识库里已经有叫这个的技能");
+  expect(calls("vendor.preview_add")).toHaveLength(1);
+  await type("在知识库里叫什么（英文，用作文件夹名）", "Paper");
+  expect(panel.textContent).toContain("只能用小写字母");
+  await type("在知识库里叫什么（英文，用作文件夹名）", "paper-fold");
+  await waitFor(() => expect(calls("vendor.preview_add")).toHaveLength(2));
+  await waitFor(() =>
+    expect(
+      within(panel).getByRole<HTMLButtonElement>("button", { name: "添加" })
+        .disabled,
+    ).toBe(false),
+  );
+  await click("添加", panel);
+  await screen.findByText(/^「paper-fold」存进了知识库，还没有 agent 在用/);
+  expect(calls("vendor.add")[0].params).toEqual({
+    link: KIT.repo,
+    branch: "next",
+    commit: KIT.commit,
+    skills: [{ path: "skills/fold", id: "paper-fold" }],
+    plan: `plan-${plans}`,
+  });
+});
+
+test("A skill that is there already leads to where it is updated", async () => {
+  rows = [...rows, row("skill", "old-fold", { vendor: true })];
+  const panel = await pasted([{ ...FOLD, stored_as: "old-fold" }]);
+  expect(panel.textContent).toContain("已经在知识库里了，叫「old-fold」");
+  await click("打开它", panel);
+  await screen.findByRole("region", { name: "old-fold" });
+
+  // What was chosen and not added yet is not lost by a click elsewhere.
+  await click("从链接添加");
+  answers["vendor.preview_add"] = () =>
+    ok({ source: KIT, skills: [offer("cut")], more: 0 });
+  await type("链接", KIT.repo);
+  await click("看一看");
+  await type("在知识库里叫什么（英文，用作文件夹名）", "snip");
+  await click(/^规矩/);
+  await click("继续编辑", await screen.findByRole("alertdialog"));
+  expect(
+    screen.getByLabelText<HTMLInputElement>(
+      "在知识库里叫什么（英文，用作文件夹名）",
+    ).value,
+  ).toBe("snip");
+});
+
+test("What is wrong with a link is said in the service's own words, and looking can be stopped", async () => {
+  await open();
+  await click("从链接添加");
+  const panel = await screen.findByRole("region", { name: "从链接添加技能" });
+  answers["vendor.preview_add"] = () =>
+    no(
+      "git_failed",
+      { reason: "link", next: "检查网络，过几分钟再试一次" },
+      "连不上来源",
+    );
+  await type("链接", "https://github.com/art/paper-kit");
+  await click("看一看", panel);
+  const alert = await within(panel).findByRole("alert");
+  expect(alert.textContent).toContain("连不上来源");
+  expect(alert.textContent).toContain("检查网络，过几分钟再试一次。");
+
+  const before = invoke.getMockImplementation()!;
+  let stop = (_: unknown) => {};
+  invoke.mockImplementation(async (command: string, args) => {
+    if (command === "api_cancel") return stop(args.ticket);
+    if (args.method !== "vendor.preview_add") return before(command, args);
+    return new Promise((resolve) => {
+      stop = (ticket) => {
+        expect(ticket).toBe(args.ticket);
+        resolve({ api_version: "2", ...no("cancelled") });
+      };
+    });
+  });
+  await click("重试", alert);
+  await within(panel).findByText(/正在从来源拉取/);
+  await click("停下", panel);
+  await within(panel).findByRole("button", { name: "看一看" });
+  expect(within(panel).queryByRole("alert")).toBeNull();
+  expect(
+    within(panel).getByLabelText<HTMLInputElement>("链接").value,
+  ).toContain("paper-kit");
+});
