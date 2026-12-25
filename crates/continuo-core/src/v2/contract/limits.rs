@@ -43,6 +43,13 @@ pub(crate) const LEDGER: Limit = Limit {
            账本里留着每次应用前后的全文，不在最近 50 次里的记录满 30 天以后，下一轮同步会清掉它们，再把没写进去的写好",
     unread: KEEP,
 };
+/// One file under `state/texts/`.
+pub(crate) const TEXT: Limit = Limit {
+    most: 64 * MB,
+    what: "一份正文的留底",
+    next: "把这份内容分成几份，或者去掉用不到的部分再试",
+    unread: KEEP,
+};
 pub(crate) const GRANTS: Limit = Limit {
     most: crate::v2::secrets::MAX as u64,
     what: "密钥放行记录",

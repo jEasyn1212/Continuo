@@ -17,11 +17,13 @@
 //! `held`: content-addressed approved copies under `out/held/<resource>/<digest>/`;
 //! `status`: volatile sync bookkeeping (last remote check, offline summary, failure count,
 //! notices) under `state/effective/`; `exec`: execution entries (`${skill_dir:}` in MCP
-//! commands and merge drivers) and the reader inventory used before freezing.
+//! commands and merge drivers) and the reader inventory used before freezing;
+//! `texts`: whole texts under `state/texts/`, each kept once, for records that name them.
 pub mod exec;
 pub mod held;
 pub mod standing;
 pub mod status;
+pub mod texts;
 
 use crate::{
     v2::{

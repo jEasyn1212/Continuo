@@ -574,6 +574,17 @@ pub(crate) fn write_private(
         .ok_or_else(|| Code::Internal.err("a state file needs a directory"))?;
     guard.create_dir_all(dir)?;
     guard.verify_node(path)?;
+    write_file(path, text.as_bytes(), unfinished)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// The file alone, as [`write_private`] writes it: its directory, which exists and was verified,
+/// is still to be synced.
+pub(crate) fn write_file(path: &Path, bytes: &[u8], unfinished: &str) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Code::Internal.err("a state file needs a directory"))?;
     let mut file = tempfile::Builder::new()
         .prefix(unfinished)
         .rand_bytes(RANDOM)
@@ -583,11 +594,10 @@ pub(crate) fn write_private(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(text.as_bytes())?;
+    file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(path)
         .map_err(|e| crate::Error::from(e.error))?;
-    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
