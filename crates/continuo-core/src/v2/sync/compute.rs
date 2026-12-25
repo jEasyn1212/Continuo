@@ -2521,7 +2521,13 @@ impl Engine<'_> {
                         .filter(|k| hand.keys.contains_key(k) || stand.asks(k) && !leaves(k)),
                 )?;
                 if !away.is_empty() {
-                    return Err(self.without(&away, false));
+                    let e = self.without(&away, false);
+                    let mut keys = away.iter().flat_map(|a| &a.keys);
+                    let goes = keys.find_map(|k| pairs.iter().find(|(_, t)| t.id == k.target));
+                    return Err(match goes {
+                        Some((i, t)) => l.emptied(self.host, &owned, (&t.id, i), e),
+                        None => e,
+                    });
                 }
                 // A released value may still be in what the person edited where `k` is written.
                 let now = pairs.iter().chain(&approved_rendered);

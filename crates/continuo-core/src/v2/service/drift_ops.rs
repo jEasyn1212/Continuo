@@ -490,8 +490,8 @@ struct LettingGo {
 
 impl LettingGo {
     /// What a person does who wants it back. A place with a released secret is not taken back
-    /// as it was: the release has to go first. A takeover is not named: it stops at instructions
-    /// that nobody has on record.
+    /// as it was: the release has to go first. A takeover is not named: it would put
+    /// the library's text there instead.
     fn next(&self) -> String {
         let gone = "记录去掉了，文件没有动；这个落点回来以后也不会写那里";
         let undo = "命令行是 local.rollback，只写 receipt，不写 target";

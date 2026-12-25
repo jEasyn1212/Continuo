@@ -300,6 +300,10 @@ impl HeldBack {
             steps.push("`links` 里的链接还指着知识库文件夹，照每一条写的办法处理好，再同步一次（sync.run）".into());
         }
         if steps.is_empty() {
+            // Also for who reads the library's folder itself: what was refused stays there.
+            if !(self.ledger.held.is_empty() && self.ledger.pins.is_empty()) {
+                steps.push(self.ledger.settle(None).into());
+            }
             steps.push("再同步一次（sync.run）就会跟上".into());
         }
         steps.push(meanwhile.into());

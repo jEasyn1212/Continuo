@@ -292,31 +292,13 @@ fn an_imported_script_waits_as_well() {
         assert!(!house.has(mine), "{agent}");
         house.ok("sync.unpin", json!({"item": item}));
         house.round();
-        // The folder there is the agent's own until it is taken over once more.
-        let accept = json!({"item": item, "decision": "accept"});
-        let e = house.call("sync.decide", accept).unwrap_err();
-        assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
-        let details = e.details.unwrap();
-        for said in [&details["next"], &details["holding"][0]["reason"]] {
-            let said = said.as_str().unwrap();
-            assert!(
-                said.contains(&format!("把 ~/{crane} 移到别处，再接受")),
-                "{said}"
-            );
-            assert!(
-                said.contains("移开链接 ~/paper/cx/skills，同步一次"),
-                "{said}"
-            );
-            assert!(said.contains("接管一次"), "{said}");
-        }
         assert!(!house.has(mine), "{agent}");
         if agent == "claude-code" {
-            // Either way goes on: its own folder is put away,
-            fs::remove_dir_all(house.home.join(&crane)).unwrap();
+            // Either way goes on: its own folder is taken for the library's, after a backup,
             house.accepts_for_both(&item, "paper/cx/skills");
             assert_eq!(house.read(mine), RUN);
         } else {
-            // or the link is.
+            // or the link is put away.
             fs::remove_file(house.home.join("paper/cx/skills")).unwrap();
             house.round();
             let plan = house.without("codex");

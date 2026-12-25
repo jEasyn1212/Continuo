@@ -971,7 +971,8 @@ fn what_is_to_mend_is_where_the_directory_was() {
         accept_the_rest(&lab);
         round(&lab);
         let back = lab.ok("local.status", json!({}))["held_back"].clone();
-        let links = back["links"].as_array().unwrap();
+        let links = back["links"].as_array();
+        let links = links.unwrap_or_else(|| panic!("{why}: {back:#}"));
         assert_eq!(links.len(), 1, "{back:#}");
         assert!(links[0]["path"].as_str().unwrap().ends_with(link));
         let next = links[0]["next"].as_str().unwrap();

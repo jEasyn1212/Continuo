@@ -188,11 +188,12 @@ fn what_was_let_go_of_comes_back_by_undoing_that() {
     round(&lab);
     accept_all(&lab);
     assert_eq!(recorded(&lab), BTreeSet::new());
+    // A takeover would not leave it to the person either: it says that it replaces it.
     let preview = lab.ok("local.takeover_preview", json!({}));
-    assert_eq!(preview["ready"], false);
-    let stops = preview["blockers"].to_string();
-    let words = ["planner_conflict", "/.hermes/SOUL.md", "没有写过它的记录"];
-    assert!(words.iter().all(|w| stops.contains(w)), "{stops}");
+    assert_eq!(preview["ready"], true, "{:#}", preview["blockers"]);
+    let says = preview["summary"].to_string();
+    let words = [".hermes/SOUL.md", "没有写过它的记录"];
+    assert!(words.iter().all(|w| says.contains(w)), "{says}");
 
     let native = files(&natives(&lab));
     does(&lab, "local.rollback", json!({"receipt": done["receipt"]}));
