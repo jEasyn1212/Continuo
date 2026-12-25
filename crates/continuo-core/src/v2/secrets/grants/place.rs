@@ -52,7 +52,7 @@ pub(super) struct Route {
     /// Landings that take the connection here, with how each is bound. `None`: its live
     /// version is another one, or it has none yet.
     pub takers: BTreeMap<String, Option<String>>,
-    /// The same digests of all of them, live or not, each with the one [`Earlier`] is about.
+    /// The same of all of them, live or not, with its parts.
     pub bound: BTreeMap<String, Bound>,
     /// Who reads the file too: a landing that is switched off or leaves, waits for a decision,
     /// or has no such connection.
@@ -155,9 +155,8 @@ pub(super) fn differences(takers: &[&Taker]) -> Result<Option<Vec<String>>> {
 #[derive(Clone)]
 pub(super) struct Bound {
     pub now: String,
-    /// As versions before this one recorded it, without the sets: they bound a release to every
-    /// change below `sets/`.
-    pub earlier: String,
+    /// The part of the landing itself and of the layout.
+    pub layout: String,
     /// The part of the sets.
     pub sets: String,
 }
@@ -170,7 +169,7 @@ pub(super) fn bound(
     common: &str,
     history: &mut History,
 ) -> Result<Bound> {
-    let earlier = digest_json(&(
+    let layout = digest_json(&(
         &target.id,
         &target.layout,
         &target.agent,
@@ -182,8 +181,8 @@ pub(super) fn bound(
     ))?;
     let sets = history.sets(target, mcp, common)?;
     Ok(Bound {
-        now: digest_json(&("by set", &earlier, common, &sets))?,
-        earlier,
+        now: digest_json(&("by set", &layout, common, &sets))?,
+        layout,
         sets: digest_json(&(common, sets))?,
     })
 }

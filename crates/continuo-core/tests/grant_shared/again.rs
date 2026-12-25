@@ -42,6 +42,22 @@ fn names(rows: &[Value]) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// Which ones are on their own, and why.
+fn alone(rows: &[Value]) -> Vec<(String, String, String)> {
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    let all = rows
+        .iter()
+        .inspect(|r| assert!(!text(&r["message"]).is_empty()));
+    all.map(|r| (text(&r["target"]), text(&r["entry"]), text(&r["reason"])))
+        .collect()
+}
+
+/// One of [`THREE`], as [`alone`] has it.
+fn is(n: usize, reason: &str) -> (String, String, String) {
+    let (target, entry) = THREE[n];
+    (target.to_owned(), entry.to_owned(), reason.to_owned())
+}
+
 /// The device list is another one from now on, and every secret is encrypted again.
 fn new_list(desk: &Desk) {
     desk.ok("recovery.create", json!({}));
@@ -402,18 +418,6 @@ fn what_is_not_the_same_any_more_is_released_alone() {
     let desk = three();
     new_list(&desk);
     let start = Kept::of(&desk);
-    let alone = |rows: &[Value]| -> Vec<(String, String, String)> {
-        let text = |v: &Value| v.as_str().unwrap().to_owned();
-        let all = rows
-            .iter()
-            .inspect(|r| assert!(!text(&r["message"]).is_empty()));
-        all.map(|r| (text(&r["target"]), text(&r["entry"]), text(&r["reason"])))
-            .collect()
-    };
-    let is = |n: usize, reason: &str| {
-        let (target, entry) = THREE[n];
-        (target.to_owned(), entry.to_owned(), reason.to_owned())
-    };
 
     // Another program, and the new value by hand in another file.
     renew(&desk, "press", NEW);
@@ -479,4 +483,69 @@ fn what_is_not_the_same_any_more_is_released_alone() {
     let (rows, rest) = lists(&desk);
     assert_eq!(names(&rows), THREE[2..]);
     assert_eq!(alone(&rest), none[..2]);
+}
+
+/// Versions before this one bound a release to every change below `sets/`. What they recorded
+/// reads as never released: each place is released on its own once more, and nothing else stops.
+#[test]
+fn what_an_earlier_version_recorded_is_released_once_more() {
+    let desk = three();
+    let env = desk.d.svc.env();
+    let path = env.paths().config_dir().join("grants.json");
+    let now = fs::read(&path).unwrap();
+    let mut records: Value = serde_json::from_slice(&now).unwrap();
+    for record in records.as_object_mut().unwrap().values_mut() {
+        // They wrote the digest of the layout alone for each landing, and no `was`.
+        let was = record.as_object_mut().unwrap().remove("was").unwrap();
+        assert_ne!(record["readers"], was["layouts"]);
+        record["readers"] = was["layouts"].clone();
+    }
+    let node = |bytes| Some(NodeState::file_mode(bytes, 0o600));
+    let change = FileChange {
+        path: path.clone(),
+        before: node(now),
+        after: node(serde_json::to_vec(&records).unwrap()),
+        fragments: vec![],
+    };
+    let changes = Changeset {
+        changes: vec![change],
+        ..Default::default()
+    };
+    let lock = env.lock().unwrap();
+    Writer::new(env.paths()).apply(&lock, &changes).unwrap();
+    drop(lock);
+
+    let files = desk.files();
+    let none = [0, 1, 2].map(|n| is(n, "no_record"));
+    let not_released = || {
+        let (rows, rest) = lists(&desk);
+        assert_eq!(rows, [] as [Value; 0]);
+        assert_eq!(alone(&rest), none);
+        for entry in ["press", "fold"] {
+            assert_eq!(desk.has(entry), all(&[]), "{entry}");
+        }
+        assert_eq!(desk.files(), files);
+    };
+    not_released();
+    let e = desk.call("secret.grant_again", json!({})).unwrap_err();
+    assert_eq!(e.details.unwrap()["reason"], "none_together");
+    // Neither an edit nor a round is held up, and neither brings one back.
+    let note = json!({"kind": "note", "id": "scissors", "content": "Put them away.\n"});
+    desk.ok("library.write", note);
+    for _ in 0..2 {
+        desk.d.timed().unwrap();
+        not_released();
+    }
+
+    desk.asked();
+    for (target, entry) in THREE {
+        desk.release(target, entry);
+    }
+    assert_eq!(desk.asked().len(), 3);
+    assert_eq!(lists(&desk), (vec![], vec![]));
+    assert_eq!(desk.files(), files);
+    // From here on they are like any other.
+    new_list(&desk);
+    let (rows, rest) = lists(&desk);
+    assert_eq!((names(&rows), rest), (THREE.to_vec(), vec![]));
 }

@@ -18,10 +18,6 @@ struct Record {
     /// The receipt whose rollback left this record alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kept: Option<String>,
-    /// How each landing comes to the connection is in `readers`. Without it the record is of an
-    /// earlier version, which bound it to every change below `sets/` ([`Ledger::renew`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    by_set: bool,
     /// What the last release rested on. It stays when the release does not count any more, and
     /// allows nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,8 +33,9 @@ fn at(path: &Path, pointer: &str) -> Result<String> {
 }
 fn parse(node: &Option<NodeState>) -> Records {
     match node {
-        // Our own file, as the receipt says. What an earlier version wrote does not say who
-        // reads a place, so nothing of it counts.
+        // Our own file, as the receipt says. What earlier versions wrote does not count: the
+        // first did not say who reads a place, the next bound it to every change below `sets/`,
+        // with digests that match none of this version.
         Some(NodeState::File { content, .. }) => {
             serde_json::from_slice(content).unwrap_or_default()
         }
@@ -111,7 +108,6 @@ impl Record {
     fn new(r: &Route, was: Option<Basis>) -> Result<Self> {
         Ok(Self {
             readers: readers(r)?,
-            by_set: true,
             was,
             ..Self::default()
         })
@@ -138,39 +134,6 @@ impl Record {
                 _ => confirmed.is_some(),
             }
         })
-    }
-
-    /// A record of an earlier version, as this one writes it. Only one that still counts by its
-    /// own rule, here and now: everybody confirmed as they were bound then, and what is there
-    /// released with nothing changed since, not even in a set that has nothing to do with it.
-    fn renewed(&self, r: &Route, batch: &Batch) -> Result<Option<Self>> {
-        if self.by_set || self.grants.is_empty() {
-            return Ok(None);
-        }
-        let mut readers = self.readers.clone();
-        for id in r.readers() {
-            let live = r.takers.get(id).is_some_and(Option::is_some);
-            let now = readers.get_mut(&sha256_hex(id.as_bytes()));
-            match (now, r.bound.get(id)) {
-                (Some(now), Some(bound)) if *now == bound.earlier => now.clone_from(&bound.now),
-                (Some(_), _) if !live => {}
-                _ => return Ok(None),
-            }
-        }
-        let earlier = batch.earlier(r)?;
-        let mut grants = BTreeMap::new();
-        for n in 0..r.asks.slots.len() {
-            if self.grants.get(&digest_json(&(&earlier, n))?) == Some(&r.current) {
-                grants.insert(r.key(n)?, r.current.clone());
-            }
-        }
-        Ok((!grants.is_empty()).then(|| Self {
-            readers,
-            grants,
-            kept: self.kept.clone(),
-            by_set: true,
-            was: self.was.clone(),
-        }))
     }
 }
 #[derive(Clone)]
@@ -327,25 +290,7 @@ impl Ledger {
             fragments: vec![],
         }))
     }
-    /// Any record of an earlier version that may still count.
-    pub fn earlier(&self) -> bool {
-        let mut all = self.grants.values();
-        all.any(|r| !r.by_set && !r.grants.is_empty())
-    }
-    /// Write the records of an earlier version the way this one does, as far as they count. The
-    /// others stay what they are.
-    pub fn renew(&mut self, batch: &Batch) -> Result<()> {
-        for r in &batch.routes {
-            if let Some(record) = self.grants.get_mut(&place(r)?) {
-                if let Some(renewed) = record.renewed(r, batch)? {
-                    *record = renewed;
-                }
-            }
-        }
-        Ok(())
-    }
     pub fn retain(&mut self, batch: &Batch) -> Result<()> {
-        self.renew(batch)?;
         let mut live = Records::new();
         let known = &batch.effective.ledger;
         let known = known.landings.values().chain(&known.left);
@@ -625,289 +570,4 @@ fn failed_release_reverts_both_ledgers_and_native_file_before_returning() {
     assert_eq!(RENAMES.load(Ordering::SeqCst), 2);
     assert!(changes.changes.iter().all(|c| !c.path.exists()));
     assert!(writer.receipts().unwrap().is_empty());
-}
-
-/// Releases an earlier version recorded. It bound them to every change below `sets/`.
-#[cfg(test)]
-mod tests {
-    #![cfg(unix)]
-    use super::*;
-    use crate::v2::{
-        contract::{
-            owner::testing::approve, Caller, ConfirmationRequest, Decision, LegacyDirs,
-            LocalConfirmer, Policy,
-        },
-        git::control::Git,
-        secrets::envelope::{LocalInput, Secret},
-        service::Service,
-    };
-    use age::secrecy::SecretString;
-    use std::{
-        fs,
-        sync::{Arc, Mutex},
-    };
-
-    const TOKEN: &str = "fictional-paper-token";
-    const SET: &str = "sets/common.toml";
-    /// The last two read one file.
-    const LANDINGS: [(&str, &str); 3] = [
-        ("claude-code", "2.1.143"),
-        ("codex", "0.177.4"),
-        ("codex/work", "0.177.4"),
-    ];
-
-    #[derive(Clone, Default)]
-    struct Person(Arc<Mutex<Option<SecretString>>>);
-    impl LocalConfirmer for Person {
-        fn confirm(&self, request: &ConfirmationRequest) -> Decision {
-            approve(request)
-        }
-        fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
-            Some(Arc::new(self.clone()))
-        }
-    }
-    impl LocalInput for Person {
-        fn retype(&self, passphrase: &SecretString) -> Result<SecretString> {
-            *self.0.lock().unwrap() = Some(passphrase.clone());
-            Ok(passphrase.clone())
-        }
-        fn passphrase(&self) -> Result<SecretString> {
-            Ok(self.0.lock().unwrap().clone().unwrap())
-        }
-        fn value(&self, _: &str) -> Result<Secret> {
-            unreachable!()
-        }
-    }
-
-    struct Lab {
-        _tmp: tempfile::TempDir,
-        home: PathBuf,
-        service: Service,
-        person: Person,
-        secret: String,
-    }
-
-    impl Lab {
-        /// One connection with a secret in the set every landing has, released to all of them
-        /// and recorded the way versions did that bound it to all of `sets/`.
-        fn new() -> Self {
-            let tmp = tempfile::tempdir().unwrap();
-            let home = tmp.path().canonicalize().unwrap().join("home");
-            let npm = ".local/lib/node_modules";
-            let press = json!({"mcpServers": {"press": {"type": "http",
-                "url": "https://press.paper.invalid/mcp",
-                "headers": {"Authorization": format!("Bearer {TOKEN}")}}}});
-            for (path, text) in [
-                (
-                    format!("{npm}/@anthropic-ai/claude-code/package.json"),
-                    r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#.to_owned(),
-                ),
-                (
-                    format!("{npm}/@openai/codex/package.json"),
-                    r#"{"name":"@openai/codex","version":"0.177.4"}"#.to_owned(),
-                ),
-                (".claude/CLAUDE.md".into(), "Sort by size.\n".into()),
-                (".claude.json".into(), press.to_string()),
-                (".codex/AGENTS.md".into(), "Label every folder.\n".into()),
-                (".codex/config.toml".into(), "model = \"paper\"\n".into()),
-                (
-                    ".codex/work.config.toml".into(),
-                    "model = \"card\"\n".into(),
-                ),
-            ] {
-                let path = home.join(path);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, text).unwrap();
-            }
-            let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
-            let mut lab = Self {
-                _tmp: tmp,
-                home,
-                service: Service::new(env),
-                person: Person::default(),
-                secret: String::new(),
-            };
-            let bare = [
-                "init",
-                "-q",
-                "--bare",
-                "--initial-branch=main",
-                "origin.git",
-            ];
-            lab.git("", &bare);
-            let origin = lab.home.join("origin.git");
-            lab.ok(
-                "repo.init",
-                json!({"repo": "~/library", "device": "desk", "remote": origin}),
-            );
-            lab.ok("sync.run", json!({}));
-            lab.ok("device.setup", json!({"backend": "file"}));
-            lab.ok("recovery.create", json!({}));
-            lab.import();
-            let preview = lab.ok("local.takeover_preview", json!({}));
-            assert_eq!(preview["ready"], true, "{:#}", preview["blockers"]);
-            lab.ok("local.takeover", json!({"plan": preview["plan"]}));
-            let list = lab.ok("secret.list", json!({}));
-            lab.secret = list["uses"][0]["id"].as_str().unwrap().to_owned();
-            lab.release("claude-code");
-            lab.release("codex");
-            assert_eq!(lab.has(), ["claude-code", "codex", "codex/work"]);
-            lab.as_before();
-            assert_eq!(lab.has(), ["claude-code", "codex", "codex/work"]);
-            lab
-        }
-
-        fn import(&self) {
-            let mut params = json!({"sources": [
-                {"agent": "claude-code", "root": "~/.claude"},
-                {"agent": "codex", "root": "~/.codex"},
-                {"agent": "codex", "root": "~/.codex", "native_profile": "work"}
-            ]});
-            let found = self.ok("import.batch_preview", params.clone());
-            let mut choices = json!({});
-            for (n, row) in found["items"].as_array().unwrap().iter().enumerate() {
-                let id = match row["kind"] == "mcp" {
-                    true => "press".to_owned(),
-                    false => format!("note-{n}"),
-                };
-                let mut secrets = json!({});
-                for field in row["secrets"].as_array().unwrap() {
-                    secrets[field["key"].as_str().unwrap()] = json!("encrypted");
-                }
-                choices[row["key"].as_str().unwrap()] =
-                    json!({"id": id, "set": "common", "encrypt": false, "secrets": secrets});
-            }
-            params["choices"] = choices;
-            let preview = self.ok("import.batch_preview", params.clone());
-            params["preview"] = preview["digest"].clone();
-            self.ok("import.batch_commit", params);
-        }
-
-        fn ok(&self, method: &str, params: Value) -> Value {
-            let caller = Caller::cli_interactive(Policy::FULL, Box::new(self.person.clone()));
-            let result = self.service.call(&caller, method, params);
-            assert!(!format!("{result:?}").contains(TOKEN), "{method}");
-            result.unwrap_or_else(|e| panic!("{method}: {e} {:?}", e.details))
-        }
-
-        fn git(&self, dir: &str, args: &[&str]) -> String {
-            let out = Git::default().run(&self.home.join(dir), args, None);
-            String::from_utf8(out.unwrap()).unwrap().trim().to_owned()
-        }
-
-        fn release(&self, target: &str) {
-            let params = json!({"target": target, "id": self.secret});
-            let done = self.ok("secret.grant", params);
-            assert_eq!(done["status"], "已放行", "{done}");
-        }
-
-        /// Landings the connection is released to.
-        fn has(&self) -> Vec<String> {
-            let list = self.ok("secret.list", json!({}));
-            let uses = list["uses"].as_array().unwrap().iter();
-            let released = uses.filter(|u| u["status"] == "granted");
-            let target = |u: &Value| u["target"].as_str().unwrap().to_owned();
-            released.map(target).collect()
-        }
-
-        /// The set with one more line, as text.
-        fn set(&self, line: &str) -> String {
-            let set = fs::read_to_string(self.home.join("library").join(SET)).unwrap();
-            format!("{line}\n{set}")
-        }
-
-        /// Commit a file in `dir`, outside of the service.
-        fn commit(&self, dir: &str, path: &str, text: &str) -> String {
-            fs::write(self.home.join(dir).join(path), text).unwrap();
-            self.git(dir, &["add", "--", path]);
-            self.git(dir, &["commit", "-q", "-m", "edit: common"]);
-            self.git(dir, &["rev-parse", "HEAD"])
-        }
-
-        /// Another device changes something in the set that is not about the connection.
-        fn pushed(&self, text: &str) {
-            if !self.home.join("other").exists() {
-                self.git("", &["clone", "-q", "origin.git", "other"]);
-            }
-            self.commit("other", SET, text);
-            self.git("other", &["push", "-q", "origin", "HEAD:main"]);
-            self.ok("sync.run", json!({}));
-            let taken = fs::read_to_string(self.home.join("library").join(SET)).unwrap();
-            assert_eq!(taken, text);
-        }
-
-        fn record(&self) -> String {
-            fs::read_to_string(path(self.service.env())).unwrap()
-        }
-
-        /// Write the record again the way an earlier version did.
-        fn as_before(&self) {
-            let env = self.service.env();
-            let mut host = Host::new(env.adapters());
-            for (id, version) in LANDINGS {
-                host.versions.insert(id.into(), version.into());
-            }
-            let lock = env.lock().unwrap();
-            let batch = Batch::read(env, Rc::new(host)).unwrap();
-            let mut ledger = Ledger::load(env).unwrap();
-            assert_eq!(batch.routes.len(), ledger.grants.len());
-            for r in &batch.routes {
-                let record = ledger.grants.get_mut(&place(r).unwrap()).unwrap();
-                record.by_set = false;
-                for (id, bound) in &r.bound {
-                    let how = record.readers.get_mut(&sha256_hex(id.as_bytes())).unwrap();
-                    assert_eq!(*how, bound.now);
-                    how.clone_from(&bound.earlier);
-                }
-                let earlier = batch.earlier(r).unwrap();
-                for n in 0..r.asks.slots.len() {
-                    let entry = record.grants.remove(&r.key(n).unwrap()).unwrap();
-                    let key = digest_json(&(&earlier, n)).unwrap();
-                    record.grants.insert(key, entry);
-                }
-            }
-            let writes = private::Writes::default();
-            ledger.apply(env, &lock, writes).unwrap();
-            assert!(!self.record().contains("by_set"));
-        }
-    }
-
-    /// Those that count are recorded the new way before the next change arrives, from another
-    /// device or from this one.
-    #[test]
-    fn one_that_counts_goes_on() {
-        let lab = Lab::new();
-        let all = lab.has();
-        lab.pushed(&lab.set("title = \"Paper\""));
-        assert_eq!(lab.has(), all);
-        assert!(lab.record().contains("by_set"));
-
-        lab.as_before();
-        let note = json!({"kind": "note", "id": "scissors", "content": "Put them away.\n"});
-        lab.ok("library.write", note);
-        assert!(lab.record().contains("by_set"));
-        lab.ok("sync.run", json!({}));
-        assert_eq!(lab.has(), all);
-    }
-
-    /// One that had ended by its own rule stays ended, however often this version looks.
-    #[test]
-    fn one_that_had_ended_stays_ended() {
-        let lab = Lab::new();
-        // The set changed while the earlier version was there.
-        let head = lab.commit("library", SET, &lab.set("title = \"Paper\""));
-        let staging = lab.service.env().paths().staging();
-        let staging = staging.to_str().unwrap();
-        lab.git(staging, &["update-ref", "refs/heads/main", &head]);
-        assert!(lab.has().is_empty());
-        for _ in 0..2 {
-            lab.ok("sync.run", json!({}));
-            assert!(lab.has().is_empty());
-        }
-        lab.release("codex/work");
-        assert_eq!(lab.has(), ["codex", "codex/work"]);
-        // The one that had ended is still there, and still ended.
-        lab.pushed(&lab.set("# scissors"));
-        assert_eq!(lab.has(), ["codex", "codex/work"]);
-    }
 }

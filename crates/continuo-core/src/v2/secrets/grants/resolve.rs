@@ -616,7 +616,7 @@ impl Batch {
         {
             return Err(reason("native_changed"));
         }
-        let fingerprint = digest_json(&("by set", self.rests_on(&path, &pointer, &asks, None)?))?;
+        let fingerprint = digest_json(&("by set", self.rests_on(&path, &pointer, &asks)?))?;
         Ok(Route {
             server: asks.mcp.id.clone(),
             takers: bindings,
@@ -638,14 +638,7 @@ impl Batch {
 
     /// Digest of the connection as it goes into the file, with everything of the library and of
     /// this machine it rests on. How it comes to each landing is said in [`place::Bound`].
-    /// `more`: something else no commit may have changed.
-    fn rests_on(
-        &self,
-        path: &Path,
-        pointer: &str,
-        asks: &Asks,
-        more: Option<&str>,
-    ) -> Result<String> {
+    fn rests_on(&self, path: &Path, pointer: &str, asks: &Asks) -> Result<String> {
         let keys = asks
             .slots
             .iter()
@@ -660,18 +653,11 @@ impl Batch {
             .map(|s| format!("secrets/{}.age", s.id))
             .collect();
         let mut paths = vec![mcp_path.as_str(), LIST];
-        paths.extend(more);
         paths.extend(cipher_paths.iter().map(String::as_str));
         let program_paths = asks.program.history_paths();
         paths.extend(program_paths.iter().map(String::as_str));
         let touch = self.touched(&paths)?;
         digest_json(&(&self.local, path, pointer, asks, keys, touch))
-    }
-
-    /// [`Route::fingerprint`] as versions before this one made it: every change below `sets/`
-    /// ended a release, whatever it was about.
-    pub fn earlier(&self, r: &Route) -> Result<String> {
-        self.rests_on(&r.path, &r.pointer, &r.asks, Some("sets/"))
     }
 
     /// The commits that changed one of `paths`: all of them, independently of author dates and
@@ -716,7 +702,7 @@ impl Batch {
             version: digest_json(&asks.version)?,
             edits: digest_json(&self.touched(&paths)?)?,
             readers: ledger::readers(route)?,
-            layouts: each(|bound| &bound.earlier),
+            layouts: each(|bound| &bound.layout),
             sets: each(|bound| &bound.sets),
             secrets,
         })
