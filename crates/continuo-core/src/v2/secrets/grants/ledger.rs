@@ -369,6 +369,18 @@ pub fn rollback_plan(env: &ServiceEnv, id: &str) -> Result<Changeset> {
     rollback_plan_except(env, id, &|_| false)
 }
 
+/// The write touched what was released, so a connection goes back only as the library has it
+/// now. Releasing the secret again does not help: the content has to be there first.
+fn unlike(path: &Path, was: &Fragment, why: &str) -> crate::Error {
+    let at = was.locator.as_deref().unwrap_or_default();
+    let shown = path.display();
+    Code::Blocked
+        .err(format!(
+            "撤回要把 {shown} 里的 {at} 放回当时的样子。那次写入动过密钥的放行，所以要照知识库现在的内容核对，{why}，没有撤回，什么都没改。先把知识库里这一处改回当时的内容，再撤回；只想用知识库现在的内容，就重新应用这个落点"
+        ))
+        .details(json!({"reason": "source_changed", "path": path, "at": at}))
+}
+
 /// [`rollback_plan`] without the nodes `skip` names (see `Writer::rollback_plan_except`).
 pub fn rollback_plan_except(
     env: &ServiceEnv,
@@ -399,7 +411,7 @@ pub fn rollback_plan_except(
                 batch = Some(Batch::read(env, host).map_err(
                     |e| match Code::ProbeFailed.is(&e) {
                         true => e,
-                        false => pending(),
+                        false => unlike(&change.path, previous, "现在读不出知识库里的内容来核对"),
                     },
                 )?);
             }
@@ -415,7 +427,7 @@ pub fn rollback_plan_except(
                 let silent = batch.stopped.iter().find(|s| reads(&s.target));
                 return Err(match silent.map(|s| &s.error) {
                     Some(e) if Code::ProbeFailed.is(e) => e.clone(),
-                    _ => pending(),
+                    _ => unlike(&change.path, previous, "这一处现在和当时不一样"),
                 });
             };
             let op = &route.asks.op.op;

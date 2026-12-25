@@ -294,6 +294,10 @@ const CLOSED: Record<string, [title: string, next: string]> = {
     "撤回要用的备份丢了或者不完整，没有做任何改动",
     "别的写入照常能退。要让文件回到知识库里的内容，到「本机应用」重新应用这个落点。",
   ],
+  source_changed: [
+    "知识库里的内容和那次写入以前不一样了，没有撤回",
+    "那次写入动过密钥的放行，撤回要照知识库现在的内容核对。先把这条连接改回当时的内容再撤回；只想用现在的内容，到「本机应用」重新应用这个落点。",
+  ],
 };
 
 /** A later write that has to be taken back before the one asked for (`details.first`, the

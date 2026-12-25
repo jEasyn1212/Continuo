@@ -1773,7 +1773,7 @@ pub(super) fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
         Ok(Some(receipt)) if Code::OutOfScope.is(&e) || Code::ExternalChange.is(&e) => {
             changed_since(ctx, targets::veiled(ctx.env, &receipt, e))
         }
-        _ => e,
+        _ => super::at_home(ctx.env.home(), e),
     };
     let changes = match rebased_ledger(ctx, writer, id)? {
         None => grants::rollback_plan_except(ctx.env, id, &|p| p.starts_with(&copies))

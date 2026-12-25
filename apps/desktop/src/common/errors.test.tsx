@@ -249,6 +249,20 @@ test("A write whose backup is lost says that the others still go back", () => {
   expect(next).toContain("重新应用");
 });
 
+test("A write that cannot go back because the library moved on says what to do there", () => {
+  const ledger = read("crates/continuo-core/src/v2/secrets/grants/ledger.rs");
+  expect(ledger).toContain('"source_changed"');
+  const { title, next } = describeError(
+    new ServiceError("blocked", "raw words", {
+      reason: "source_changed",
+      path: "~/.codex/config.toml",
+    }),
+  );
+  expect(title).toContain("没有撤回");
+  expect(next).toContain("改回当时的内容");
+  expect(next).toContain("重新应用");
+});
+
 test("What has to be taken back first is named with its time, its entries and where", () => {
   const named = (landing: string) => ({ codex: "Codex" })[landing] ?? landing;
   const said = (first: object[]) =>
