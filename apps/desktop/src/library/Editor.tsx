@@ -26,7 +26,8 @@ export interface Draft {
   /** Back to the version in the library. */
   reset: () => void;
   keepMine: () => void;
-  saved: (version: string | null) => void;
+  /** `also`: what else of the entry is different now. */
+  saved: (version: string | null, also?: Partial<Entry>) => void;
 }
 /**
  * The text being edited, against the version it started from. Reading the entry again never
@@ -37,6 +38,8 @@ export function useText(read: Entry | undefined): Draft {
   const [text, setText] = useState("");
   const [theirs, setTheirs] = useState<Entry | null>(null);
   const dirty = !!base && text !== base.content;
+  const was = base?.content ?? "";
+  const windows = was.includes("\r\n") && !/(^|[^\r])\n/.test(was);
   // Before anything can be clicked or typed: later, this would answer for an older state.
   useLayoutEffect(() => {
     if (!read || typeof read.content !== "string") return;
@@ -54,7 +57,8 @@ export function useText(read: Entry | undefined): Draft {
     text,
     dirty,
     theirs,
-    edit: setText,
+    // A text area only knows line feeds; a file of Windows lines keeps them.
+    edit: (next) => setText(windows ? next.replace(/\r?\n/g, "\r\n") : next),
     reset() {
       const to = theirs ?? base;
       if (!to) return;
@@ -66,10 +70,15 @@ export function useText(read: Entry | undefined): Draft {
       setBase(theirs);
       setTheirs(null);
     },
-    saved: (version) =>
+    saved: (version, also) =>
       setBase(
         (old) =>
-          old && { ...old, content: text, version: version ?? old.version },
+          old && {
+            ...old,
+            ...also,
+            content: text,
+            version: version ?? old.version,
+          },
       ),
   };
 }
@@ -199,6 +208,7 @@ export function Editor({
       )}
       {theirs && !gone && (
         <Conflict
+          what="这一条"
           mine={text}
           theirs={theirs.content ?? ""}
           onMine={draft.keepMine}
@@ -269,12 +279,14 @@ export function Editor({
   );
 }
 
-function Conflict({
+export function Conflict({
+  what,
   mine,
   theirs,
   onMine,
   onTheirs,
 }: {
+  what: string;
   mine: string;
   theirs: string;
   onMine: () => void;
@@ -282,7 +294,7 @@ function Conflict({
 }) {
   return (
     <div className="notice error library-conflict" role="alert">
-      <strong>你编辑的时候，这一条在别处改过了</strong>
+      <strong>你编辑的时候，{what}在别处改过了</strong>
       <p>两份都在下面，没有互相覆盖。选一份继续。</p>
       <div className="library-sides">
         <section aria-label="库里现在的">

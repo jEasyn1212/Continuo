@@ -67,16 +67,19 @@
   padding: 0 0 6px;
   font-weight: 600;
 }
-.library-scope label {
+.library-scope label,
+.library-check {
   display: flex;
   align-items: flex-start;
   gap: 9px;
   overflow-wrap: anywhere;
 }
-.library-scope label small {
+.library-scope label small,
+.library-check small {
   display: block;
 }
-.library-scope input {
+.library-scope input,
+.library-check input {
   flex-shrink: 0;
   width: 14px;
   min-height: 14px;
@@ -127,6 +130,20 @@
   display: grid;
   gap: 10px;
   min-width: 0;
+}
+/* An editor inside a list or a box, which end above the panel's own edge. */
+.library-files .library-bar,
+.inset .library-bar {
+  bottom: -40px;
+  margin: 0;
+  padding: 11px 0;
+  border-radius: 0;
+}
+.inset .library-bar {
+  background: var(--subtle);
+}
+.library-files .library-wide {
+  padding: 4px 0 10px;
 }
 .library-stale {
   opacity: 0.6;
