@@ -100,7 +100,10 @@ fn file_node(content: Vec<u8>, executable: bool) -> NodeState {
 pub(crate) fn read_node(path: &Path) -> Result<Option<NodeState>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        // Below a file there is nothing either.
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None)
+        }
         Err(e) => return Err(e.into()),
     };
     let kind = meta.file_type();

@@ -347,6 +347,24 @@ fn an_edit_that_was_thrown_away_in_a_connection_does_not_come_back() {
     edited_since(make, "codex:mcp:press", FILE, FILE, edit);
 }
 
+/// An apply over a folder of the agent's where the library has a file goes back as well.
+#[test]
+fn an_apply_over_a_folder_where_a_file_is_goes_back() {
+    for place in ["more.md/inner.md", "SKILL.md/x.md"] {
+        let house = furnished();
+        house.take_over();
+        let at = house.home.join("paper/cc/skills/crane");
+        put(at.join(place), "Mine.\n");
+        let before = all_of(&at);
+        house.gets_crane("claude-code");
+        house.goes_on("Everything else goes on.");
+        let done = house.ok("local.apply", json!({"target": "claude-code"}));
+        assert!(at.is_symlink());
+        house.ok("local.rollback", json!({"receipt": done["receipt"]}));
+        assert_eq!(all_of(&at), before, "{place}");
+    }
+}
+
 fn connection(target: &str, file: &str, text: &str) {
     for text in [text.to_owned(), text.replace("theirs", "mine")] {
         let house = furnished();
