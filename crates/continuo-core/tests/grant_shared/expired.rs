@@ -10,8 +10,9 @@ use super::{
 };
 use crate::stored;
 use continuo_core::v2::{
-    contract::{Changeset, TxLock},
+    contract::{catalog, Changeset, Confirm, TxLock},
     effective::Ledger,
+    git::control::Git,
     secrets::grants::Traces,
     writer::Writer,
 };
@@ -674,4 +675,81 @@ fn a_release_older_than_the_record_is_settled_by_looking_once() {
     // From now on there is a record.
     desk.release(TARGET, "press");
     assert_eq!(traced(&desk), BTreeSet::from([desk.press.clone()]));
+}
+
+/// The person had the same value in a setting of their own before the release. Taken back, the
+/// secret is off the record and the setting stays; the value is no plain text for that. Nobody
+/// is shown it, the library has it encrypted or not at all, and the copies made while it was
+/// released go after a month.
+#[test]
+fn a_value_that_is_off_the_record_is_no_plain_text() {
+    let desk = solo();
+    desk.beside("--third");
+    desk.d.timed().unwrap();
+    let path = desk.d.home.join(CONFIG);
+    let own = format!(
+        "{}\n[mcp_servers.kept]\nurl = \"https://kept.paper.invalid\"\n\n[mcp_servers.kept.http_headers]\nX-Token = \"{PRIVATE}\"\n",
+        desk.text(CONFIG)
+    );
+    fs::write(&path, &own).unwrap();
+    assert_eq!(desk.with_value(), BTreeSet::new());
+    desk.release(TARGET, "press");
+    desk.beside("--odd");
+    desk.beside("--both");
+    desk.d.timed().unwrap();
+    // The library has another value for it by now.
+    renew(&desk, "press", NEW);
+    desk.ok(
+        "secret.revoke",
+        json!({"target": TARGET, "id": desk.press, "entry": "press"}),
+    );
+    assert_eq!(traced(&desk), BTreeSet::new());
+    let text = desk.text(CONFIG);
+    assert_eq!(text.matches(PRIVATE).count(), 1, "{text}");
+    // Only what was released has it like this. A copy with nothing but the setting is an ordinary
+    // one, as it was before the release.
+    let released = || {
+        let paths = desk.d.svc.env().paths();
+        &stored::with(paths, &format!("Bearer {PRIVATE}")) & &desk.with_value()
+    };
+    let during = released();
+    assert!(during.len() > 2, "{during:?}");
+
+    // `call` looks at every answer and every confirmation. The setting was edited as well.
+    fs::write(&path, text.replace("X-Token", "X-Other-Token")).unwrap();
+    let codex = json!([{"agent": "codex", "root": "~/.codex"}]);
+    for op in catalog().iter().filter(|op| op.confirm == Confirm::Never) {
+        let params = match op.method {
+            "library.read" => json!({"kind": "mcp", "id": "press"}),
+            "import.batch_preview" => json!({ "sources": codex }),
+            method if method.starts_with("local.") => json!({ "target": TARGET }),
+            _ => json!({}),
+        };
+        let _ = desk.call(op.method, params);
+    }
+    desk.beside("--odd");
+    desk.d.timed().unwrap();
+
+    // It comes into the library like any setting of theirs: as a secret.
+    let mut params = json!({ "sources": codex });
+    let found = desk.ok("import.batch_preview", params.clone());
+    let mut rows = found["items"].as_array().unwrap().iter();
+    let kept = rows.find(|r| r["id"] == "kept").unwrap();
+    let key = kept["secrets"][0]["key"].as_str().unwrap();
+    params["choices"] = json!({ kept["key"].as_str().unwrap(): {
+        "id": "kept", "set": "solo", "encrypt": false, "secrets": { key: "encrypted" }}});
+    let preview = desk.ok("import.batch_preview", params.clone());
+    params["preview"] = preview["digest"].clone();
+    let done = desk.ok("import.batch_commit", params);
+    assert_eq!(done["published"], true, "{done}");
+    let entry = fs::read_to_string(desk.d.root().join("mcp/kept.toml")).unwrap();
+    assert!(entry.contains("${secret:"), "{entry}");
+    // Every object, reachable or not.
+    let args = ["cat-file", "--batch-all-objects", "--batch"];
+    let all = Git::default().run(&desk.d.root(), &args, None).unwrap();
+    let has = |part: &str| all.windows(part.len()).any(|w| w == part.as_bytes());
+    assert!(has("kept.paper.invalid") && !has(PRIVATE));
+
+    desk.after(30);
+    assert_eq!(released(), BTreeSet::new());
 }
