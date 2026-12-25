@@ -9,6 +9,7 @@ use super::{b64, digest_json, effects::Effects, import::EntryKind, sha256_hex, t
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
