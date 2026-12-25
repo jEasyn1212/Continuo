@@ -23,7 +23,7 @@ use crate::{
     format_v1::nfc,
     v2::{
         adapter::host::Obstacle,
-        contract::{view, Code, Fragment, Ownership},
+        contract::{view, Changeset, Code, Fragment, NodeState, Ownership, PlanOp, ReceiptEntry},
         effective::{slot_key, Item, Ledger, Pin},
         effects::{EntryKey, Slot},
         git::publish::Staging,
@@ -239,6 +239,136 @@ impl Engine<'_> {
         Ok(out.into_values().collect())
     }
 
+    /// The files `moving` goes into that are not there now although the landing has more in them.
+    /// Anything that comes `back` also waits for one it has nothing in any more, unless that was
+    /// left empty. A file of its own would only be in the way of the one that is somewhere else.
+    /// `kept_out` is not in `changes`, with the landing it is of.
+    pub(super) fn gone<'a>(
+        &self,
+        owned: &Ownership,
+        changes: &Changeset,
+        kept_out: &[(String, PlanOp)],
+        moving: &BTreeSet<EntryKey>,
+        back: bool,
+        agent: impl Fn(&str) -> &'a str,
+    ) -> Result<Vec<Away>> {
+        let part = |f: &&Fragment| f.locator.is_some() && f.sha256.is_some();
+        let new = (changes.changes.iter()).filter(|c| c.before.is_none() && c.after.is_some());
+        let new = new.flat_map(|c| {
+            c.fragments
+                .iter()
+                .filter(part)
+                .map(|f| (c.path.as_path(), f))
+        });
+        let new = new.flat_map(|(path, f)| f.readers.iter().map(move |id| (id, path, &f.sources)));
+        let kept_out = kept_out.iter().filter(|(_, p)| p.op.locator().is_some());
+        let kept_out = kept_out.map(|(id, p)| (id, p.op.path(), &p.sources));
+        let mut out: BTreeMap<(&String, &Path), Away> = BTreeMap::new();
+        for (id, path, sources) in new.chain(kept_out) {
+            let its = |k: &&EntryKey| {
+                &k.target == id && (sources.iter()).any(|s| s.kind == k.slot.kind() && s.id == k.id)
+            };
+            let keys: BTreeSet<EntryKey> = moving.iter().filter(its).cloned().collect();
+            let more = |f: &Fragment| part(&f) && f.readers.contains(id);
+            let place = self.host.not_there(owned, path);
+            let Some(place) = place.filter(|_| !keys.is_empty()) else {
+                continue;
+            };
+            if !owned.get(path).is_some_and(|all| all.iter().any(more))
+                && !(back && self.had_something(path)?)
+            {
+                continue;
+            }
+            let known = out.entry((id, path)).or_insert_with(|| Away {
+                keys: BTreeSet::new(),
+                agent: self.host.name(agent(id)),
+                file: self.host.shown(path),
+                directory: place.at != path,
+                place,
+            });
+            known.keys.extend(keys);
+        }
+        Ok(out.into_values().collect())
+    }
+
+    /// Whether anything was in the file `path` when Continuo last had it.
+    fn had_something(&self, path: &Path) -> Result<bool> {
+        for receipt in self.writer.receipts()?.iter().rev() {
+            // One that finds no file there only takes it off the record.
+            let had = |e: &&ReceiptEntry| e.path == path && (&e.before, &e.after) != (&None, &None);
+            let Some(entry) = receipt.entries.iter().find(had) else {
+                continue;
+            };
+            let empty = |node: &NodeState| match node {
+                NodeState::File { content, .. } => content.trim_ascii().is_empty(),
+                _ => false,
+            };
+            let left = self.writer.baseline(&receipt.id, path).ok().flatten();
+            return Ok(entry.after.is_some() && !left.as_ref().is_some_and(empty));
+        }
+        Ok(false)
+    }
+
+    /// For who confirms that `leaving` go, entries of `l`: those with a place of their own, a
+    /// skill, that are not there now. They count as taken away by hand (§12.21), so whoever only
+    /// put one somewhere else for a while has to know that it is theirs from then on. Not where
+    /// one of `then` still has the same place.
+    pub(super) fn not_here<'k>(
+        &self,
+        l: &Ledger,
+        owned: &Ownership,
+        leaving: impl IntoIterator<Item = &'k EntryKey>,
+        then: &Entries,
+    ) -> Result<Vec<String>> {
+        let mut out: BTreeMap<&Path, String> = BTreeMap::new();
+        for key in leaving {
+            let Some(landing) = l.landings.get(&key.target) else {
+                continue;
+            };
+            let scope = self.host.scope(&landing.instance)?;
+            let its = |f: &Fragment| {
+                f.locator.is_none()
+                    && f.sha256.is_some()
+                    && f.readers.contains(&key.target)
+                    && (f.sources.iter()).any(|s| s.kind == key.slot.kind() && s.id == key.id)
+            };
+            let mut top: Option<&Path> = None;
+            for (path, all) in owned {
+                let Some(f) = all.iter().find(|f| its(f)) else {
+                    continue;
+                };
+                // A folder comes before what is in it.
+                if top.is_some_and(|top| path.starts_with(top))
+                    || !view::allowed(&scope.write, path)
+                {
+                    continue;
+                }
+                top = Some(path);
+                let stays = |id: &String| {
+                    let same = |k: &EntryKey| (&k.target, k.slot, &k.id) == (id, key.slot, &key.id);
+                    then.keys().any(same)
+                };
+                let place = self.host.not_there(owned, path);
+                let Some(place) = place.filter(|_| !f.readers.iter().any(stays)) else {
+                    continue;
+                };
+                let after = match &place.at == path {
+                    true => "Continuo 不再管，要你自己删",
+                    false => "「本机应用」页会列出来，在那里拿掉",
+                };
+                out.entry(path).or_insert_with(|| {
+                    format!(
+                        "{} 的{}现在不在（{}）。哪天放回来，它还在那里，{after}",
+                        self.host.name(&landing.instance.agent),
+                        key.name(),
+                        self.host.shown(path)
+                    )
+                });
+            }
+        }
+        Ok(out.into_values().collect())
+    }
+
     /// What becomes of a hand edit where an entry waits to be decided: only what is approved can go
     /// back there ([`crate::v2::drift::Action::Restore`]).
     pub(super) fn edited(&self) -> String {
@@ -260,7 +390,7 @@ impl Engine<'_> {
             .details(serde_json::json!({
                 "item": away.iter().find_map(|a| a.keys.first()).map(EntryKey::to_string),
                 "holding": holding,
-                "next": "放回来再试一次；真的不用这个 agent 了，就把它的落点移出布局，同步一次，再接受移除（sync.held、sync.decide）；原来的文件已经没有了，用 local.reclaim 的 restore 新建一个，里面只有知识库的内容",
+                "next": "放回来再试一次；真的不用这个 agent 了，就把它的落点移出布局，同步一次，再接受移除（sync.held、sync.decide）；原来的文件已经没有了，用 local.reclaim 的 restore 新建一个，里面只有知识库的内容；里面本来就没有知识库的内容，就自己建一个空文件",
             }))
     }
 
