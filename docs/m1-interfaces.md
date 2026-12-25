@@ -1839,6 +1839,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 人自己可以写：`local.apply`、`local.reclaim`（把旧工具改坏的那一处还原或收回）、再接管一次、整批退回。`local.apply` 的影响里多一条 `layout_change`，写明是哪个旧工具、怎么停，所以一律要在本机确认，MCP 和后台只能得到 `needs_local_confirmation`。旧工具写的内容还在时，应用完仍然算停着。
 - 怎么恢复：停掉旧工具，删掉它写的内容。每次要写之前都现查，所以下一次同步或保存就接着写，不用另外点。停着期间攒下的改动照常分档，该问的还是要问。
 - 只看当前这批接管动过的位置。退回以后，或者从来没有接管过的，不看。
+- Continuo 自己写进去、之后没人动过的不算：说明文件里它那一段，复制安装的技能文件，配置里它写的那条连接。知识库的笔记或技能里本来就可以有旧标记。那一段以外的照样认；那一段被改过，也当作可能是旧工具改的，一起看。人自己改了那一段、里面又正好有旧标记时也会停，把那一处还原或收回就恢复。
 
 **冻结时的布局**
 
@@ -3270,7 +3271,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 - `local.status.takeover.edited_copies`：`[{link, copy, files}]`，没有就是空的。`.DS_Store` 不算改动，缺了文件会补齐。
 - 再次整批退回时，预览的 `edited_copies` 列出同样的内容，没选之前 `ready: false`。选择用参数 `copies: {"<链接路径>": "edited" | "original"}`：留着现在的，或换回原来的（另建一份，改过的那份留在原处）。选择进绑定和确认摘要，只影响这一个链接，其他文件照常退。`local.takeover_revert` 没有选就返回 `blocked`，同样带 `edited_copies`。
 
-**用例**：`v2_import_layout` 的 `standing`（目录里每个会写的操作，由每种调用者对没开始和已退回的落点各试一遍，新加的操作没写进 `tries` 就失败；写入器自己拒绝；记录不见；回滚回到已退回；清掉旧决定）、`beside`（每种 `why` 照提示走到底；已经卡住的库）、`walk`（固定种子的随机操作序列，三个落点、其中两个共用文件；每一步之后，在当时的样子上再试跑一轮没人看着的同步，必须能走完，然后复原；失败时打印走过的每一步，`CONTINUO_WALK=种子` 可以换别的种子）、`given_back::an_edited_copy…`、`repeats`、`written_back`（旧工具写回：停着、清掉以后自己恢复；人自己应用时写明工具；改坏的一处还原；共用文件的一起停），`v2_sync_wiring::a_secret_is_released_after_the_landing_is_applied`。
+**用例**：`v2_import_layout` 的 `standing`（目录里每个会写的操作，由每种调用者对没开始和已退回的落点各试一遍，新加的操作没写进 `tries` 就失败；写入器自己拒绝；记录不见；回滚回到已退回；清掉旧决定）、`beside`（每种 `why` 照提示走到底；已经卡住的库）、`walk`（固定种子的随机操作序列，三个落点、其中两个共用文件；每一步之后，在当时的样子上再试跑一轮没人看着的同步，必须能走完，然后复原；失败时打印走过的每一步，`CONTINUO_WALK=种子` 可以换别的种子）、`given_back::an_edited_copy…`、`repeats`、`written_back`（旧工具写回：停着、清掉以后自己恢复；人自己应用时写明工具；改坏的一处还原；共用文件的一起停；笔记、技能、连接里本来就有旧标记的不停），`v2_sync_wiring::a_secret_is_released_after_the_landing_is_applied`。
 
 ### 12.39 写到一半被打断以后（`m1-not-started`）
 

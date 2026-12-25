@@ -1316,6 +1316,7 @@ impl Takeover<'_> {
         };
         let mut checked_skill_parents = BTreeSet::new();
         let managed = verify::managed(&backup.nodes);
+        let owned = self.writer.ownership()?;
         for node in &backup.nodes {
             // Defense in depth: never read auto-memory paths.
             if node.path.components().any(|c| {
@@ -1335,9 +1336,14 @@ impl Takeover<'_> {
             };
             let observed_digest = node_sha256(&current);
             match &current {
-                Some(NodeState::File { content, .. }) => {
+                Some(current @ NodeState::File { content, .. }) => {
                     if let Ok(text) = std::str::from_utf8(content) {
-                        for marker in legacy::scan_legacy_markers(text) {
+                        let mut markers = legacy::scan_legacy_markers(text);
+                        if !markers.is_empty() {
+                            let theirs = legacy::beside_ours(&owned, &node.path, current, text);
+                            markers = legacy::scan_legacy_markers(&theirs);
+                        }
+                        for marker in markers {
                             alert(&node.path, &node.targets, &marker, observed_digest.clone());
                         }
                     }
@@ -1368,7 +1374,6 @@ impl Takeover<'_> {
             return Ok(alerts);
         }
         // Whoever has something in the same place by now stops with it.
-        let owned = self.writer.ownership()?;
         for a in &mut alerts {
             let folder = MY_HUB_SKILL_MARKERS.contains(&a.marker.as_str());
             let folder = a.path.parent().filter(|_| folder);

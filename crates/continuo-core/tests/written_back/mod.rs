@@ -179,3 +179,123 @@ fn whoever_shares_the_place_waits_with_it() {
         1
     );
 }
+
+/// A text that shows the marks of an earlier tool, each on a line of its own.
+fn shown(words: &str) -> String {
+    format!("{words}\n\nThe old tool wrote:\n\n```{BLOCK}```\n")
+}
+
+/// Each agent with its file and the note there.
+const THREE: [(&str, &str, &str); 3] = [
+    (
+        "claude-code",
+        "paper/cc/CLAUDE.md",
+        "notes/claude-code-instructions.md",
+    ),
+    ("codex", "paper/cx/AGENTS.md", "notes/codex-instructions.md"),
+    ("hermes", SOUL, "notes/hermes-soul.md"),
+];
+
+/// Nobody wrote there but Continuo. A tool that writes around it, over it or into it is still
+/// noticed.
+#[test]
+fn a_note_that_shows_the_marks_stops_nobody() {
+    let house = taken_over();
+    for (_, path, note) in THREE {
+        house.pushed_by_another(note, &shown("Second."));
+        house.follows();
+        assert_eq!(house.paused(), json!([]), "{path}");
+        assert_eq!(house.times(path, "Second."), 1);
+    }
+    for (target, path, note) in THREE {
+        let was = house.read(path);
+        let inside = was.replace("Second.", &format!("Second.{BLOCK}"));
+        for written in [was.clone() + BLOCK, BLOCK.to_owned(), inside] {
+            house.put(path, &written);
+            assert_eq!(house.paused(), json!([target]), "{written}");
+        }
+        house.put(path, &was);
+        assert_eq!(house.paused(), json!([]), "{path}");
+        house.pushed_by_another(note, &shown("Third."));
+        house.follows();
+        assert_eq!(house.times(path, "Third."), 1);
+    }
+}
+
+/// The same for a skill that is a copy.
+#[test]
+fn a_skill_that_shows_the_marks_stops_nobody() {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put(SOUL, "Soul.\n");
+    let files = [
+        "paper/hm/skills/fold/SKILL.md",
+        "paper/hm/skills/fold/old.md",
+    ];
+    house.put(files[0], &folding(&shown("Once.")));
+    house.put(files[1], &shown("Before."));
+    house.import_all();
+    house.take_over();
+    house.follows();
+    assert_eq!(house.paused(), json!([]));
+    for at in files {
+        assert!(!house.home.join(at).is_symlink());
+        let was = house.read(at);
+        house.put(at, BLOCK);
+        assert_eq!(house.paused(), json!(["hermes"]), "{at}");
+        house.put(at, &was);
+        assert_eq!(house.paused(), json!([]), "{at}");
+    }
+    house.pushed_by_another("notes/hermes-soul.md", "Pushed soul.\n");
+    house.follows();
+    assert_eq!(house.times(SOUL, "Pushed soul."), 1);
+}
+
+/// And for a connection, in settings where a text keeps its lines.
+#[test]
+fn a_connection_that_shows_the_marks_stops_nobody() {
+    let house = House::new();
+    let toml = "paper/cx/config.toml";
+    let yaml = "paper/hm/config.yaml";
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put(SOUL, "Soul.\n");
+    house.put(
+        toml,
+        &format!("model = \"paper\"\n\n[mcp_servers.crane]\ncommand = \"npx\"\nargs = [\"paper-clip\", \"\"\"{BLOCK}\"\"\"]\n"),
+    );
+    let lines = BLOCK.trim().replace('\n', "\n        ");
+    house.put(
+        yaml,
+        &format!(
+            "mcp_servers:\n  kite:\n    command: npx\n    args:\n      - |\n        {lines}\n"
+        ),
+    );
+    house.import_all();
+    house.take_over();
+    house.follows();
+    assert_eq!(house.paused(), json!([]));
+    let tool = [
+        (toml, "codex", format!("note = \"\"\"{BLOCK}\"\"\"\n")),
+        (
+            yaml,
+            "hermes",
+            format!("note: |\n  {}\n", lines.replace("        ", "  ")),
+        ),
+    ];
+    for (path, target, more) in tool {
+        let was = house.read(path);
+        assert!(was.contains("my-hub:identity"), "{was}");
+        house.put(path, &(more + &was));
+        assert_eq!(house.paused(), json!([target]), "{path}");
+        house.put(
+            path,
+            &was.replace("paper-clip", "paper-cut")
+                .replace("npx", "bunx"),
+        );
+        assert_eq!(house.paused(), json!([target]), "{path}");
+        house.put(path, &was);
+        assert_eq!(house.paused(), json!([]), "{path}");
+    }
+}
