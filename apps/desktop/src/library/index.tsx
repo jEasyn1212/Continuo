@@ -15,6 +15,7 @@ import {
 } from "../common";
 import { Receipt, type Done } from "./acting";
 import { EntryView, useEditable } from "./EntryView";
+import { FromLink } from "./FromLink";
 import "./library.css";
 import { NewEntry } from "./New";
 import { useKept } from "./reading";
@@ -75,7 +76,7 @@ export function LibraryPage() {
   const [tab, setTab] = useState<"entries" | "reads">("entries");
   const [selected, setSelected] = useState(remembered);
   const [target, setTarget] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState<"new" | "link" | null>(null);
   const [done, setDone] = useState<Done | null>(null);
   /** Deleted or renamed here; the list may still name it until it is read again. */
   const [removed, setRemoved] = useState<string | null>(null);
@@ -137,7 +138,7 @@ export function LibraryPage() {
   function show(next: Kind, id: string) {
     const key = keyOf(next, id);
     setSelected(key);
-    setCreating(false);
+    setCreating(null);
     try {
       localStorage.setItem(LAST, key);
     } catch {
@@ -171,16 +172,32 @@ export function LibraryPage() {
           {editable && (
             <button
               type="button"
-              disabled={creating}
+              disabled={creating === "new"}
               onClick={() =>
                 void go(() => {
                   setTab("entries");
-                  setCreating(true);
+                  setCreating("new");
                 })
               }
             >
               <Icon name="plus" size={14} />
               新建
+            </button>
+          )}
+          {editable && (
+            <button
+              type="button"
+              title="贴一个 GitHub 地址，把别人写的技能加进来"
+              disabled={creating === "link"}
+              onClick={() =>
+                void go(() => {
+                  setTab("entries");
+                  setCreating("link");
+                })
+              }
+            >
+              <Icon name="skill" size={14} />
+              从链接添加
             </button>
           )}
           <Reload
@@ -331,12 +348,25 @@ export function LibraryPage() {
           </div>
           <div className="split-detail" ref={detail}>
             {done && <Receipt done={done} onClose={() => setDone(null)} />}
-            {creating ? (
+            {creating === "link" ? (
+              <FromLink
+                entries={entries}
+                sets={sets}
+                when={when}
+                reread={reread}
+                onOpen={(id) => void go(() => show("skill", id))}
+                onCancel={() => void go(() => setCreating(null))}
+                onDone={(receipt, id) => {
+                  setDone(receipt);
+                  show("skill", id);
+                }}
+              />
+            ) : creating ? (
               <NewEntry
                 entries={entries}
                 when={when}
                 reread={reread}
-                onCancel={() => void go(() => setCreating(false))}
+                onCancel={() => void go(() => setCreating(null))}
                 onDone={(receipt, next, id) => {
                   setDone(receipt);
                   show(next, id);

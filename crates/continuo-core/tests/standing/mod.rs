@@ -177,7 +177,7 @@ impl House {
                 vec![json!({}), json!({ "items": items })]
             }
             // These never have an agent's file in their plan; the writer would refuse it.
-            "repo.init" | "repo.join" | "repo.remote" | "vendor.update" | "sync.repair"
+            "repo.init" | "repo.join" | "repo.remote" | "vendor.add" | "vendor.update" | "sync.repair"
             | "sync.rebuild" | "sync.remove_path_backup" | "sync.acknowledge" | "sync.resolve"
             | "secret.set" | "secret.forget" | "secret.publish" | "device.setup"
             | "device.request" | "device.approve" | "device.confirm_recipient"

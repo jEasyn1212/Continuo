@@ -434,6 +434,13 @@ export function describeError(
       title: "现在连不上私有仓，还不能决定",
       next: "这次操作推上去过，看不出它还在不在，所以没有做任何改动。联网后到「同步」页点「立即同步」：还在就会收尾，不在了再来决定。",
     };
+  // Core says in the person's words what is wrong with an address or a skill behind it.
+  if (details.reason === "link")
+    return {
+      title: message,
+      next: `${String(details.next)}。`,
+      detail: details.stderr ? detailOf(code, message, details) : undefined,
+    };
   if (details.reason === "publication_arrived")
     return {
       title: "这次操作已经推上去了，放弃不了",

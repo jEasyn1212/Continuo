@@ -50,6 +50,9 @@ test-owner-auth = []
 # Lets the tests of the pages stop a write of a real process halfway (`writer/halfway.rs`).
 # Refused by a release build too.
 test-halfway = []
+# Lets tests fetch a third-party skill from a path (`vendor/fetch.rs`). Only `[dev-dependencies]`
+# may enable it, and a release build refuses it (`tests/v2_owner_guard.rs`).
+test-mirror = []
 
 [dev-dependencies]
-continuo-core = { path = ".", features = ["test-owner-auth"] }
+continuo-core = { path = ".", features = ["test-owner-auth", "test-mirror"] }

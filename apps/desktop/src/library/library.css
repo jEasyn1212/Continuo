@@ -95,6 +95,42 @@
   gap: 8px 18px;
   padding-left: 23px;
 }
+/* What a pasted address leads to. */
+.library-offers label {
+  display: flex;
+  flex: 1 1 260px;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.library-offers input {
+  flex-shrink: 0;
+  width: 14px;
+  min-height: 14px;
+  height: 14px;
+  margin: 3px 0 0;
+  padding: 0;
+  box-shadow: none;
+  accent-color: var(--accent);
+}
+.library-offers .library-row-end {
+  justify-content: flex-start;
+}
+.library-offered {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.library-offered dd {
+  flex: 0 1 auto;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .library-proposal {
   gap: 12px;
   min-width: 0;

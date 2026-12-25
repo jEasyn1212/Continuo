@@ -164,6 +164,41 @@ fn the_double_is_gated_and_release_builds_refuse_it() {
     }
 }
 
+/// A path is a source for tests alone (`test-mirror`): only `[dev-dependencies]` ask for it, a
+/// release build with it does not compile, and nothing else names the protocol of paths.
+#[test]
+fn only_tests_fetch_a_skill_from_a_path() {
+    let fetch =
+        fs::read_to_string(root().join("crates/continuo-core/src/v2/vendor/fetch.rs")).unwrap();
+    let product = fetch.split("#[cfg(test)]\nmod tests {").next().unwrap();
+    assert!(product.contains(
+        "#[cfg(not(any(test, feature = \"test-mirror\")))]\nconst PROTOCOLS: &str = \"https:ssh\";"
+    ));
+    assert!(product.contains(
+        "#[cfg(any(test, feature = \"test-mirror\"))]\nconst PROTOCOLS: &str = \"file:https:ssh\";"
+    ));
+    assert_eq!(product.matches("\"file:").count(), 1);
+    assert!(product.contains(
+        "#[cfg(all(feature = \"test-mirror\", not(debug_assertions)))]\ncompile_error!("
+    ));
+    for path in [
+        "Cargo.toml",
+        "crates/continuo-core/Cargo.toml",
+        "crates/continuo-cli/Cargo.toml",
+        "apps/desktop/src-tauri/Cargo.toml",
+    ] {
+        let mut manifest = manifest(path);
+        let tests = manifest.remove("dev-dependencies");
+        if let Some(features) = manifest.get_mut("features").and_then(|f| f.as_table_mut()) {
+            let own = features.remove("test-mirror");
+            assert_eq!(own.is_some(), path == "crates/continuo-core/Cargo.toml");
+        }
+        assert!(!format!("{manifest:?}").contains("test-mirror"), "{path}");
+        let asked = tests.is_some_and(|t| format!("{t:?}").contains("test-mirror"));
+        assert_eq!(asked, path == "crates/continuo-core/Cargo.toml", "{path}");
+    }
+}
+
 /// Operations that always ask on this machine but have no handler yet. Each needs a grade row
 /// when it lands (review B M3 recheck 2, N3).
 const NOT_YET: &[&str] = &["adapter.install", "adapter.trust", "merge_driver.register"];

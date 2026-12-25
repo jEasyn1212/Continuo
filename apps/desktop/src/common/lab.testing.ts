@@ -309,6 +309,34 @@ export class Lab {
     const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
     execFileSync("git", [...bare, this.remote], { env: this.env() });
   }
+  /**
+   * Somebody publishes files at `page`, an address that does not exist: the Git of this HOME
+   * goes there by SSH, and a script stands in for `ssh` and answers from a repository next to
+   * this HOME, since a path is no source. Once more is another version.
+   */
+  author(page: string, files: Record<string, string>) {
+    const { host, pathname } = new URL(page);
+    const [there, server] = ["../author", path.join(this.dir, "server")];
+    const source = path.join(server, `${pathname}.git`);
+    if (!existsSync(source)) {
+      const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
+      execFileSync("git", [...bare, source], { env: this.env() });
+      const ssh = path.join(this.dir, "ssh");
+      const answer = `for last; do :; done\ncd '${server}' && exec sh -c "$last"\n`;
+      writeFileSync(ssh, `#!/bin/sh\n${answer}`, { mode: 0o755 });
+      this.put(
+        ".gitconfig",
+        `[core]\n\tsshCommand = ${ssh}\n` +
+          `[url "git@${host}:"]\n\tinsteadOf = https://${host}/\n`,
+      );
+      this.git(".", "init", "--quiet", "--initial-branch=main", there);
+    }
+    for (const [file, text] of Object.entries(files))
+      this.put(`${there}/${file}`, text);
+    this.git(there, "add", "--", ".");
+    this.git(there, "commit", "--quiet", "-m", "publish");
+    this.git(there, "push", "--quiet", source, "HEAD:main");
+  }
   /** Files another machine changed and pushed to the private repository. */
   elsewhere(files: Record<string, (old: string) => string>) {
     const there = "../elsewhere";

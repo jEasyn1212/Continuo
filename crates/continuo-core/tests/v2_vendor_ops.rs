@@ -355,8 +355,36 @@ fn what_is_missing_or_wrong_stays_with_that_skill() {
     assert_eq!(found["vendors"][0]["missing"], json!(["checkout"]));
 }
 
+/// The address in a lock comes with the library, from another machine: the same rule as for a
+/// pasted one.
 #[test]
-fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source() {
+fn an_update_never_asks_an_address_on_this_machine() {
+    let studio = Studio::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let checkout = studio.home.join(VENDOR);
+    let here = format!("https://127.0.0.1:{port}/art/paper-kit.git");
+    git(&checkout, &["remote", "set-url", "origin", &here]);
+    let mut grant = studio.grant(&studio.preview(json!([]), json!({})));
+    grant.as_object_mut().unwrap().remove("manifest");
+    studio.import(&grant);
+    let commit = git(&checkout, &["rev-parse", "HEAD"]);
+    for (method, params) in [
+        ("vendor.preview_update", json!({"id": "fold"})),
+        ("vendor.update", json!({"id": "fold", "commit": commit})),
+    ] {
+        let (e, asked) = studio.asked(method, params);
+        let e = e.unwrap_err();
+        assert_eq!(e.code, "blocked", "{method}: {e}");
+        assert!(e.message.contains("IP"), "{method}: {e}");
+        assert!(asked.is_empty());
+    }
+    assert!(listener.accept().is_err(), "nobody came");
+}
+
+#[test]
+fn an_update_is_previewed_and_confirmed_and_the_snapshot_outlives_its_source() {
     let studio = Studio::new();
     let grant = studio.grant(&studio.preview(json!([]), json!({})));
     studio.import(&grant);
@@ -415,10 +443,15 @@ fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source
             .unwrap_err();
         assert_eq!(e.code, "needs_local_confirmation");
     }
-    // The source goes away between the preview and the confirmation.
+    // The source goes away between the preview and the confirmation: nothing of the preview is
+    // kept to go on with.
     let source = studio.home.join("source.git");
     let away = studio.home.join("away.git");
     fs::rename(&source, &away).unwrap();
+    let (e, _) = studio.asked("vendor.update", edit.clone());
+    assert_eq!(e.unwrap_err().code, "git_failed");
+    assert_eq!(reads(), skill("Fold twice."));
+    fs::rename(&away, &source).unwrap();
     let done = grades::check("vendor.update text", || studio.ok("vendor.update", edit));
     assert_eq!(done["written"], true);
     assert_eq!(reads(), skill("Fold three times."));
@@ -427,7 +460,8 @@ fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source
         .unwrap()
         .contains(&second));
 
-    // Still gone: said so, and what is stored keeps working.
+    // Gone again: said so, and what is stored keeps working.
+    fs::rename(&source, &away).unwrap();
     let (e, _) = studio.asked("vendor.preview_update", json!({"id": "fold"}));
     assert_eq!(e.unwrap_err().code, "git_failed");
     assert_eq!(reads(), skill("Fold three times."));

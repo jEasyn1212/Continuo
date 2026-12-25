@@ -365,7 +365,7 @@ sequenceDiagram
 | `invalid_format_v1` | 数据仓不合格式 v1（沿用 `format_v1` 的码） |
 | `repo_mismatch` | `repo_id` 和受信任的库不同 |
 | `out_of_scope` | 路径越出声明的范围、经未批准的软链、不是绝对路径或不是 UTF-8 |
-| `too_large` | 超读取或存储上限。Continuo 自己的记录太大时见 §12.46 |
+| `too_large` | 超读取或存储上限。Continuo 自己的记录太大时见 §12.47 |
 | `legacy_path_refused` | 路径是、包含或位于 0.7 数据目录（字面或按身份） |
 | `scan_rejected` | 提交前或推送前检查拦下，`details.findings` 只列路径和规则 |
 | `push_rejected` | 远端已前进或竞推，什么都没强推 |
@@ -720,7 +720,7 @@ sequenceDiagram
 - **GitHub 仓库的身份每次都重新核实**：按仓库 ID 批准的远端，每次取回和推送前都用 `gh` 查一遍，查不成就不取回、不应用、不推送，也不沿用上一次的结论。`details.reason` 说明原因：`remote_unreachable`（连不上、超时、限流或 GitHub 出错，`git_failed`，稍后重试）、`remote_unverified`（回答无法识别，`git_failed`；没有 HTTP 状态、也看不出是连接失败的都算这一类）、`github_cli_missing`（没有找到能用的 `gh`，`blocked`，去安装）、`github_login`（没登录或登录失效，`blocked`，去登录）、`repository_not_visible`（仓库不存在，或当前账号看不到，`blocked`）。变成公开或换了 ID 仍是 `blocked`。批准时查不到、由人声明是私有仓的远端没有 ID 可比，只在 `gh` 明确说它是公开仓或给出了 ID 时停下，其余情况由后面的 Git 访问决定成败。请人声明时，确认文本写出查不到的原因。
 - **到哪里找 `git` 和 `gh`**：都由 `V/programs.rs` 找，不要直接写程序名去起。先按 PATH，再看 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`，因为从 Finder 打开的 App 和 launchd 任务的 PATH 里只有系统目录。不启动登录 shell，不读 shell 配置。找到后用绝对路径起，子进程的 PATH 带上同样的目录，写成 `!gh …` 的 Git 凭据助手也就找得到。程序、它所在的目录、链接指向的目录，必须属于本人或 root，别人不能写；不合格的跳过，接着找下一处。macOS 的 `admin` 组可写不算别人，Homebrew 的目录就是这样。
 - **读操作会排队**（等 agent 说版本不算，那时不占锁）：`library.list / read / preview`、`adapter.list`、`sync.held`、`compose.preview`、`layout.list / vars / preview_switch / preview_vars`、`local.plan / status / rollback_preview / reclaim_preview / takeover_preview / takeover_revert_preview` 要拿全机唯一的独占锁，同时发起时一个接一个跑，负载高时后面的要等几秒。下一条列出的操作联网时也拿着这把锁，这期间打开布局页、知识库页和本机应用页一样要等，最多 10 秒后报 `busy`；平常的同步不会这样。读之间共享锁暂不做：很多写入函数靠 `&TxLock` 证明自己是唯一的写入者，要逐个核对。
-- **联网时持数据锁的操作**：`sync.run` 联网时不持 `TxLock`（见下一条）。冻结项的 `sync.decide` 不联网，只拿数据锁，和一轮同步的联网部分可以同时进行。源冲突的 `sync.resolve` 不同，它拿两把锁，并且持着数据锁核对远端、推送；这一轮不拆。仍然全程持锁的有 `repo.remote`、`repo.join`、`sync.resolve`、`sync.rebuild`、`sync.repair`、`import.batch_commit`，以及发布或删除密钥、申请或批准或撤销设备、建恢复口令、`library.encrypt`。它们先写待发布记录或改写基线和 `main`，再提交、推送、收尾，中间不能插进别的提交。单条 git 命令最长 60 秒（问远端头 20 秒），网络慢时读操作会等满 10 秒后报 `busy`。上次的发布（加密、密钥、设备、恢复口令、批量导入）推送时断了，`sync.run` 会先持锁核对并了结它（§12.41），这是它唯一持锁联网的情况。`recovery.create` 请人输入口令之前那次取回（§12.23）也拿两把锁，问口令时两把都放开。`vendor.update` 不联系知识库的私有仓，只拿数据锁，不等同步；没有预览过就直接更新时，会持着数据锁下载。
+- **联网时持数据锁的操作**：`sync.run` 联网时不持 `TxLock`（见下一条）。冻结项的 `sync.decide` 不联网，只拿数据锁，和一轮同步的联网部分可以同时进行。源冲突的 `sync.resolve` 不同，它拿两把锁，并且持着数据锁核对远端、推送；这一轮不拆。仍然全程持锁的有 `repo.remote`、`repo.join`、`sync.resolve`、`sync.rebuild`、`sync.repair`、`import.batch_commit`，以及发布或删除密钥、申请或批准或撤销设备、建恢复口令、`library.encrypt`。它们先写待发布记录或改写基线和 `main`，再提交、推送、收尾，中间不能插进别的提交。单条 git 命令最长 60 秒（问远端头 20 秒），网络慢时读操作会等满 10 秒后报 `busy`。上次的发布（加密、密钥、设备、恢复口令、批量导入）推送时断了，`sync.run` 会先持锁核对并了结它（§12.41），这是它唯一持锁联网的情况。`recovery.create` 请人输入口令之前那次取回（§12.23）也拿两把锁，问口令时两把都放开。`vendor.update` 不联系知识库的私有仓，只拿数据锁，不等同步；没有预览过就直接更新时，会持着数据锁下载。`vendor.add` 同样。
 - **`sync.run` 的五步**（`service/round_ops.rs`，全程持轮次锁）：①持数据锁，恢复、前置检查，记下已批准的远端和可信基线；②不持锁，核实仓库身份、问远端头、把新提交取到 `refs/continuo/fetched`，有新提交时再核实一次身份和远端头，变了就丢弃；③持数据锁（等锁超过 3 秒就放开锁，回到②末尾再核实一次，连续三次都等太久则报 `busy`）、不联网，按这时的本机头和基线重新判断，合并、应用，定下要推的提交；④不持锁，再问远端头、核实身份，核对本机 Git 设置，紧接着推送 `<提交号>^{commit}`，并用 `--force-with-lease=refs/heads/main:<基线>`（首推为空）让推送自己核对旧值；⑤持数据锁，把基线推进到推送的那个提交。②期间基线或批准变了 → `plan_changed`；③④之间远端被推进、倒退、删除或抢先新建 → `push_rejected`，远端保持原样，下一轮再判断。Git 的回报要正好是这一个来源、目标的一条更新才算数，否则去查远端头，不直接写基线。推送已经开始、又没得到明确回答的（取消、超时、断线），查到已推才算推了，其余一律报 `details.publication = "unknown"`，因为远端可能收完了还没移动 `main`，下一轮从远端头认出来，不重推；只有推送没开始或远端明确拒绝才报 `not_published`。`sync.resolve` 同样。
 - **传输进程和轮次锁**：和远端通信的 Git 由一段很短的 `/bin/sh` 看护启动。看护进程拿着 `sync-round.lock` 的描述符等 Git 结束，Git 和它启动的程序（HTTP、ssh、凭据程序）都拿不到；数据锁从不外传。服务活着时照旧在回收子进程后显式解锁；服务被杀后，锁随 Git 结束而放开，比原时限多 5 秒还没结束，看护就清理整个传输进程组并放开锁。Git 自己也带同样的时限（`/usr/bin/perl` 在启动它之前设好闹钟；HTTP 的下级程序另有同样长的无数据时限），服务和看护都被强杀时它到点自己结束，这段时间锁已经放开。传输途中新启动的凭据缓存进程不占锁，正常结束时留着，只有到时限或 Git 被信号终止时随进程组一起清掉；用户原本就在跑的不在这个组里，不受影响。`gh` 不继承，它和 Git 共用同一套有上限的执行：边跑边读输出，读到结尾也算在 10 秒里，超时清理整个进程组；没有剩余时间或已取消时不启动。
 - **Git 设置**：每次问远端头之前和推送之前，读全部作用域的 `url.*`、`remote.<批准的地址>.*`、`http.*` 和 `core.sshCommand`。推送地址只能有一个并且等于批准的地址；指向别处的 `url`、`pushurl`、`vcs`、`insteadOf`、`pushInsteadOf`，写在 staging 里的代理或 ssh 命令，以及给网络地址指定的 `uploadpack`、`receivepack`，都报 `blocked`，`details.reason = "git_settings"`，`details.setting` 是设置名。用户自己全局配置里的代理和 ssh 命令照用。
@@ -2731,9 +2731,8 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 - 分支变了一定进确认摘要，例如「以后看新版本，从跟来源的默认分支改成跟「next」分支」。提交没变、只改分支也要确认，只改锁这一个文件。
 - 分支名先按格式校验，不合格返回 `invalid_params`，不会交给 git。各变体记的分支不一样又没传 `branch` 时，返回 `invalid_params`，请人填一个。
 - 旧版 Continuo 读到带 `branch` 的锁会判整库无效，要先升级所有设备。界面在填分支和确认换分支的地方写了这句。
-- 隔离目录是 `~/.config/continuo/cache/vendor/<来源摘要>`，不是知识库的一部分，可以随时删。确认时用预览拉好的那份，不再联网；更新完就清掉。
-- 用你自己的 SSH 密钥和 git 凭据，不弹提示；不跟随 HTTP 跳转，不拉子模块和标签，不跑钩子和过滤器。
-- 拉不到上游返回 `git_failed`；那个提交或目录没了返回 `not_found`。这两种情况快照都没动，照常可用。
+- 怎么拉、放在哪、先查什么，和「从链接添加」是同一套（§12.50「拉取」「先查再落盘」）：每次用新的隔离目录，用完就删；确认时按预览看过的那个提交再拉一次，要联网。更新可以比新加的大，最多 1 GB。
+- 记下的来源地址是 IP、`localhost` 或 `.local` 的，返回 `blocked`，不去拉。拉不到上游返回 `git_failed`；来源给不出那个提交，或者目录没了，返回 `not_found`；新版本不能存（文件太多、链接指到外面等）返回 `blocked`，写明是哪里。这几种情况快照都没动，照常可用。
 - 提交后和 `library.write` 一样跑一轮 C4：纯文字按规则自动生效，其余冻结等 `sync.decide`。
 - 命令行：`continuo vendor update ID` 看差异，`continuo vendor update ID --commit OID` 更新；两种都可以加 `--branch NAME`，`--branch ""` 改回默认分支。
 
@@ -3317,7 +3316,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 |---|---|---|---|
 | `secret.grant`、`local.rollback` | 密钥映射、可信程序、agent 版本 | 进入时读一次 | 每次拿锁后重读 |
 | `sync.run / resolve / decide / undo_apply` | 同上，用来判断已有的放行还算不算数 | 进入时读一次 | 每次拿锁后、每轮开始前重读 |
-| `library.write / delete / rename_id`、`vendor.update` 提交后的那一轮 | 同上 | 进入时读一次 | 同上 |
+| `library.write / delete / rename_id`、`vendor.add`、`vendor.update` 提交后的那一轮 | 同上 | 进入时读一次 | 同上 |
 | `layout.select`、`layout.set_vars` 提交后的那一轮 | 同上 | 提交时才读 | 不变 |
 | `local.apply`、`local.reclaim`、`local.takeover`、`local.takeover_revert` | `local.toml` 的变量、布局和 `[[targets]]`、agent 版本、现有文件 | 每次 `prepare` 都重读，进绑定 | 不变（agent 版本按 §12.27），补了用例 |
 | `import.commit`、`import.batch_commit` | 源文件、`local.toml` | 每次 `prepare` 都重读，进绑定 | 不变 |
@@ -3903,7 +3902,7 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 
 **用例**：`v2_sync_wiring` 的 `history_slip`（每一种确认后跳过，两台电脑各一次；最新一版还坏；十几类安全检查放在写坏的同一次提交里逐条仍拦、退回去能接着用；连接和布局写坏，十种藏密钥和路径的写法都不能跳过，新电脑也加入不了；确认期间和确认以后历史变了；记录丢失；新电脑加入；没有可退回的），界面 `sync/page.test.tsx`。
 
-### 12.46 本机记录写之前先查大小（`m1-state-limits`）
+### 12.47 本机记录写之前先查大小（`m1-state-limits`）
 
 有几份本机记录只读到一个上限。以前写的时候不查：超过上限也写得进去，下一次就读不回来，之后什么都做不了。生效账本最容易碰到，它留着最近 30 天每次应用前后的全文。
 
@@ -3930,3 +3929,69 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 **改接口的地方**　上限和要说的话都在 `contract/limits.rs`。写入器对它写的每个文件查一次，`Ledger::change` 在算计划时先查一次；其余各份在自己的保存函数里查。新加一份有读取上限的记录，要在这里加一条。
 
 **用例**：`v2_c4` 的 `c4_limits`（超过上限的一个字节都不写、同步被拒后满 30 天自动写进去、已经太大的照常读、能变小、变小以后还能退回去、不是本机写的仍然拒绝），`v2_sync_wiring::a_large_import_that_stopped_is_given_up`，`contract::limits` 和 `service::state` 的单测（其余各份）。
+
+### 12.50 贴链接添加第三方技能（`m1-skill-links`）
+
+还没装在任何 agent 里的技能，贴一个地址就能进知识库。拉取、核对、快照、锁和确认都是 §12.25 那一套，存下来的东西也一样，以后用 `vendor.update` 更新。
+
+| 操作 | 权限 | 确认 | 做什么 |
+|---|---|---|---|
+| `vendor.preview_add` `{link, branch?, commit?, skills?, set?, only?}` | read + network + admin | 不需要 | 不带 `skills`：拉到隔离目录，列出里面的技能。带 `skills`：给出添加它们的差异和影响。都不写知识库 |
+| `vendor.add` `{link, commit, skills, branch?, set?, only?, plan?}` | write + network | **每次都要**，有脚本、二进制等高风险内容时验证机主 | 一次提交存下每个技能的快照和锁，选了组合就同时放进去 |
+
+**地址**　`https://主机/作者/仓库`、带 `.git` 的、`/tree/<分支、标签或完整提交>/<文件夹>`、`/blob/<…>/SKILL.md`、GitLab 的 `/-/tree/`、`git@主机:作者/仓库.git`，还有浏览器不显示 `https://` 时的 `github.com/…`。问号和井号后面的不要。分支名里可以有 `/`：先问来源有哪些分支和标签，取最长的那个。别的写法一律 `invalid_params`：本机路径、`file://`、`ext::`、`http://`、`ssh://`、带用户名或令牌的。主机要是一个名字：IP 不管怎么写（IPv6、十进制、八进制、十六进制）、`localhost`、`*.localhost`、`*.local` 都拒绝，一次也不去问。名字解析到哪里不查：公司自己的 GitLab 就在内网。
+
+**先看**（不带 `skills`）
+
+```json
+{"source": {"repo": "https://github.com/art/paper-kit.git", "host": "github.com", "name": "art/paper-kit",
+            "branch": null, "tag": null, "commit": "09fd…", "date": "2026-12-20", "folder": "."},
+ "skills": [{"path": "skills/fold", "id": "fold", "name": "fold", "description": "…",
+             "files": [{"path": "SKILL.md", "size": 120, "kind": "text"}], "size": 120,
+             "programs": 1, "binaries": 0, "license": "MIT",
+             "needs": [{"what": "environment", "text": "Needs macOS"}],
+             "left_out": [".gitignore"], "pointers": [],
+             "problem": null, "stored_as": null, "taken": null}],
+ "more": 0}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `files` | 存进知识库以后会有的文件。技能里的链接已经换成它指的东西，`size` 也按换过以后算；不能添加的技能列的是来源里原来的样子 |
+| `files[].kind` | `text`、`program`（有执行位，或者扩展名是脚本，链接看两头的名字）、`binary`（不是文字）；`link` 只在不能添加的技能里出现 |
+| `needs[].what` | `software`（头部的 `dependencies`、`requires`）、`environment`（`compatibility`）、`tools`（`allowed-tools`）、`file`（技能里的 `requirements.txt` 这类清单） |
+| `license` | 头部写的，其次技能文件夹里的、仓库根的许可文件；认不出是 `SEE LICENSE IN <文件>`，没有是 `UNKNOWN` |
+| `left_out` | `.gitignore`、`.gitattributes`：git 自己的设置，不存，不影响以后更新 |
+| `pointers` | 只有 Git LFS 指针、没有真内容的文件。照指针原样存 |
+| `problem` | 中文，这个技能为什么不能添加，点名是哪个文件。别的技能照常能加 |
+| `stored_as` | 同一个来源、同一个文件夹已经在知识库里，叫这个名字。换新版本用 `vendor.update` |
+| `taken` | 建议的编号 `id` 用不了：`used` 有同名技能，`deleted` 删除过同名技能。请人换一个 |
+| `more` | 一个仓库最多列 200 个，还有几个没列 |
+
+一个文件夹里有 `SKILL.md`，就不再找它下面的（例子、测试用的）。仓库根上的除外：整个仓库是一个技能时，下面的也列出来让人选。`node_modules` 不看。
+
+**再看影响、添加**　`link` 传回 `source.repo`（只认仓库，不能再带 `/tree/`），`branch` 传回 `source.branch`（`null` 时传空串或不传），`commit` 传回 `source.commit`。`skills` 是 `[{path, id?}]`，不传 `id` 用建议的编号。`set` 是放进哪个组合，不传就只存进知识库；`only` 是给哪些 agent，写进组合的 `only`，不传就是用这个组合的所有 agent。预览返回和 `library.preview` 一样的字段（§12.14），多 `source` 和 `skills`。把同样的参数加上 `plan` 传给 `vendor.add`；返回和 `library.write` 一样，多一个 `ids`。
+
+- 看过的不留在这台电脑上：确认时按 `commit` 再拉一次，提交号一样，内容就一样。这时来源拉不到是 `git_failed`，来源给不出这一版（作者强推后网站不再给单个提交）是 `not_found`，都什么也没存。拉的时候不占写锁，别的操作照常做。
+- 锁里记不记 `branch` 看地址：`/tree/<分支>` 记，以后更新跟它；仓库地址、标签、提交不记，以后跟默认分支。
+- 提交后和 `library.write` 一样跑一轮 C4。技能第一次放进 agent 的目录要新建链接，所以不管有没有程序都冻结，等人到同步页确认；以后更新时，纯文字的按规则自动生效，有程序的照样冻结。
+- 只有这台电脑前的人能给地址：MCP 和后台调用这两个操作只得到 `needs_local_confirmation`，什么都不拉。网页能看，添加时同样是 `needs_local_confirmation`。
+
+**拉取**　只许 `https` 和 `ssh` 两种协议；`file` 只在用例里有（特性 `test-mirror`，发布构建带上它就编不过）。
+
+- 带出去的只有登录：git 的凭据程序、ssh 密钥。这个人给所有网站、给这个网站设的请求头和 cookie 都不带，也不跟随跳转。设置是按这一个完整地址给的，压得过这台电脑上任何一条 `http.*`。
+- `git@` 用这个人自己的 ssh 命令（`GIT_SSH_COMMAND`、`core.sshCommand`、`GIT_SSH`），前面加上 `ForwardAgent=no`、`ForwardX11=no`、`ClearAllForwardings=yes`、`PermitLocalCommand=no`、`BatchMode=yes`。ssh 取先写的那个，所以他自己写的开不回来。命令不是以一个普通程序名开头的（带引号、先设变量），改用 `ssh`。
+- 不弹登录窗（`GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`、`GH_PROMPT_DISABLED=1`）。有密码的 ssh 密钥要先放进 ssh-agent。
+- 只取那一个提交，不拉别的历史、子模块和标签。来源不给单个提交就说给不出来，不退回去拉全部历史。
+- 问分支最多 1 分钟，拉取最多 5 分钟，下载最多 1 GB，随时能取消。
+
+**隔离目录**　每次看、每次确认都新建 `~/.config/continuo/cache/vendor/look-*`，成功、失败、取消、超时、磁盘满都随这次调用删掉。用着的目录里有一个加了锁的 `mark`；没有锁的是被杀掉的程序留下的，下次看的时候一起删。所以留下的锁文件挡不住同一个仓库，两个人同时看同一个仓库也互不相干。
+
+**先查再落盘**　文件名、大小、链接指到哪，都从 git 的清单里查，不先写出来。能存的技能才把自己的文件夹写到磁盘上，别的文件夹不写。同一份内容被几个路径或链接用到，每个都算一次大小。一次看的技能加起来也不能超过 200 MB、10000 个文件，超出的写明单独贴它的地址。写出来时不读这台电脑的 git 配置，`.git/info/attributes` 关掉换行转换、编码、关键字和过滤器，所以拿到的就是来源存的字节。
+
+**拒绝**　`problem` 里会说清楚的：链接指到技能外面、绕圈、指空；子模块；`.git`、`.gitmodules` 这类 git 自己的文件；文件名里有控制字符、看不见的字符、只差大小写；像密钥的内容或某台电脑上的位置；提示里藏着零宽、改变方向、标签类字符；超过 200 MB 或 10000 个文件；`SKILL.md` 自己是链接，或者超过 8 MB、看不全。链接先换成它指的东西再查，两头的名字哪个像提示、像程序都算。仓库里的文件多到列不完的，返回 `too_large`，请人贴里面某个文件夹的地址。
+
+人能自己处理的错误，`details` 是 `{"reason": "link", "next": "…"}`：`message` 是出了什么事，`next` 是怎么办，都是中文，页面照原样显示。错误码：`invalid_params` 地址不对，`not_found` 没有这个分支、文件夹或技能，`already_exists` 编号或来源已有，`blocked` 技能有问题，`too_large` 加起来太大、来源太大或列不完，`git_failed` 拉不到，`io` 磁盘满了。
+
+- 命令行：`continuo vendor add 地址` 看有哪些技能，加 `--skill 文件夹[=编号]` 看影响；`continuo vendor add 仓库 --commit OID --skill 文件夹[=编号]… [--set 组合] [--only agent]…` 添加。
+- **用例**：`v2_links`（用本机裸仓当来源），`vendor::{fetch,look}`、`service::link_ops` 的单测；命令行的 `v2_source` 用一个假的 `ssh` 看带出去了什么。

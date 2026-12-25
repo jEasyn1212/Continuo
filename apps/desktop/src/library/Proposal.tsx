@@ -1,11 +1,13 @@
 import type { ReactNode } from "react";
 import { Unfinished, type Acting } from "./acting";
 import { LiveImpact } from "./Impact";
-import { useImpact, type Edit } from "./reading";
+import { useImpact, type Edit, type Params } from "./reading";
+import type { Method } from "../common";
 import type { Preview } from "./types";
 
 /** A change that is not typed text: its impact first, then the button that does it. */
 export function Proposal({
+  method,
   edit,
   when,
   delay,
@@ -16,7 +18,6 @@ export function Proposal({
   onCancel,
   children,
 }: {
-  edit: Edit | null;
   when: string;
   delay?: number;
   acting: Acting;
@@ -26,8 +27,12 @@ export function Proposal({
   onCancel: () => void;
   /** What is typed; a form marks what the service refused. */
   children?: ReactNode | ((error: unknown) => ReactNode);
-}) {
-  const impact = useImpact(edit, when, delay);
+} & (
+  | { method?: undefined; edit: Edit | null }
+  /** An operation that answers like `library.preview`. */
+  | { method: Method; edit: Params | null }
+)) {
+  const impact = useImpact(edit, when, delay, method);
   const ready = impact.fresh && !acting.busy && !impact.data?.unchanged;
   return (
     <div className="inset library-proposal">
