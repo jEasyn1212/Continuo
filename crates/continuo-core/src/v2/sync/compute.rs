@@ -23,6 +23,7 @@ use crate::{
             },
             transforms,
         },
+        compose::lacking,
         contract::{
             api::KeptPackage,
             digest_json,
@@ -746,7 +747,7 @@ pub(crate) fn between(
 
 /// A note that cannot be read stays where this machine has it, also when the library uses it in
 /// another way by now: that is not a removal.
-fn placed(unreadable: Unreadable, approved: &Entries) -> Unreadable {
+fn placed(unread: &Unreadable, approved: &Entries) -> Unreadable {
     let moved = |mut key: EntryKey| {
         let other = match key.slot {
             Slot::Always => Slot::OnDemand,
@@ -759,8 +760,30 @@ fn placed(unreadable: Unreadable, approved: &Entries) -> Unreadable {
         }
         key
     };
-    let unreadable = unreadable.into_iter();
-    unreadable.map(|(key, why)| (moved(key), why)).collect()
+    let unread = unread.clone().into_iter();
+    unread.map(|(key, why)| (moved(key), why)).collect()
+}
+
+/// `pairs` with the version this machine has of what cannot be read: what a round leaves behind.
+fn with_kept(
+    pairs: &[(Instance, ResolvedTarget)],
+    approved: &[(Instance, ResolvedTarget)],
+    unreadable: &Unreadable,
+) -> Vec<(Instance, ResolvedTarget)> {
+    let mut out = pairs.to_vec();
+    for (_, t) in &mut out {
+        let Some((_, live)) = approved.iter().find(|(_, live)| live.id == t.id) else {
+            continue;
+        };
+        let mut chosen = effective::items(t);
+        let mut kept = effective::items(live);
+        kept.retain(|(slot, id), _| unreadable.contains_key(&key_of(&t.id, *slot, id)));
+        if !kept.is_empty() {
+            chosen.append(&mut kept);
+            *t = effective::with_items(t, &[t.clone(), live.clone()], &chosen);
+        }
+    }
+    out
 }
 
 impl Engine<'_> {
@@ -1738,10 +1761,11 @@ impl Engine<'_> {
             Some(c) => self.hooks.unopened(c)?,
             None => BTreeMap::new(),
         };
-        let unreadable = match &commit {
-            Some(c) => placed(self.hooks.unreadable(c)?, &approved),
-            None => Default::default(),
+        let unread = match &commit {
+            Some(c) => self.hooks.unreadable(c)?,
+            None => Unreadable::new(),
         };
+        let unreadable = placed(&unread, &approved);
         let mut absent = match &commit {
             Some(c) => self.hooks.absent(c)?,
             None => Absent::new(),
@@ -1824,7 +1848,8 @@ impl Engine<'_> {
             detail: "这个落点换了目录：写到新的目录，这里的移除".into(),
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
-        let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &known)?;
+        let then = with_kept(&pairs, &approved_rendered, &unreadable);
+        let hand = self.hand_edits(&approved_rendered, &then, &behind, &known)?;
 
         // Classify.
         let mut tiers = Tiers::default();
@@ -2005,6 +2030,18 @@ impl Engine<'_> {
                 asked.declined.retain(|k| !keys.contains(k));
                 let (all, whole) = Together::new(self.host, &l, &pairs, &owned)?.of(keys);
                 self.ready(&whole, &l, &pairs, &absent)?;
+                // Where this machine has no version of the text, accepting writes all of it.
+                let anew = |id: &str| {
+                    let named = whole.contains(id) || all.iter().any(|k| k.target == id);
+                    let first = moved(id) || !l.landings.contains_key(id);
+                    named && first && !by_hand.contains(id)
+                };
+                let mut texts = unread.iter().filter(|(u, _)| u.slot == Slot::Always);
+                if let Some((u, (why, _))) = texts.find(|(u, _)| anew(&u.target)) {
+                    return Err(Code::Blocked.err(lacking(why)).details(
+                        serde_json::json!({ "target": u.target, "item": u.to_string() }),
+                    ));
+                }
                 for k in &all {
                     let h = l
                         .held(k)
@@ -2290,7 +2327,9 @@ impl Engine<'_> {
                 let moving_keys: BTreeSet<EntryKey> = moving.keys().cloned().collect();
                 let waits = |k: &EntryKey| -> Result<bool> {
                     let version = |e: &Entries| e.get(k).map(Versioned::version).transpose();
-                    Ok(!moving.contains_key(k) && version(&approved)? != version(&desired)?)
+                    // What cannot be read stays as it is, and converged as it is.
+                    let stays = moving.contains_key(k) || unreadable.contains_key(k);
+                    Ok(!stays && version(&approved)? != version(&desired)?)
                 };
                 let mut regions = hand.regions.clone();
                 for (region, keys) in &hand.converged {

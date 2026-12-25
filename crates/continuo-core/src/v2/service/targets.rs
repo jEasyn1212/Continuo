@@ -306,10 +306,7 @@ impl Resolved {
     pub fn incomplete(&self) -> Option<String> {
         let mut texts = self.unreadable.iter().filter(|(k, _)| k.0 == Slot::Always);
         let ((_, id), one) = texts.next().filter(|_| self.first)?;
-        Some(format!(
-            "{}。少了这一篇就把说明文件写进去，agent 里原来的文字会少一段，所以先不写。改好这一篇再试",
-            one.words(id)
-        ))
+        Some(compose::lacking(&one.words(id)))
     }
 }
 

@@ -362,7 +362,17 @@ pub(crate) fn read_note<'a>(
     let mut lines = text.split_inclusive('\n');
     let delimiter = |line: &str| matches!(line, "---\n" | "---\r\n" | "---");
     let Some(open) = lines.next().filter(|line| delimiter(line)) else {
-        return Ok((Note::default(), text));
+        // A head to whoever wrote it, and nobody sees why it is none: not text for the agents.
+        let shown = text.trim_start_matches('\u{feff}');
+        let why = match shown.split(['\n', '\r']).next() {
+            Some("---") if shown.len() < text.len() => {
+                "前面有一个看不见的标记（BOM），所以认不出 ---：把文件另存成不带 BOM 的 UTF-8 就行"
+            }
+            Some("---") => "用单独的回车（CR）换行，所以认不出 ---：把整个文件的换行改成 LF 就行",
+            _ => return Ok((Note::default(), text)),
+        };
+        let line = Some(1);
+        return Err(BadNote { line, why });
     };
     let mut offset = open.len();
     for line in lines {
