@@ -823,6 +823,25 @@ fn a_takeover_given_back_keeps_what_was_released_before_it() {
     }
 }
 
+/// The first takeover is given back. What it goes back to knows of no release, and the person's
+/// own file has the same value: what was released since stays on record until the next takeover
+/// writes it away.
+#[test]
+fn a_first_takeover_given_back_keeps_what_was_released_since() {
+    let desk = Desk::new();
+    assert_eq!(traced(&desk), BTreeSet::new());
+    desk.release(TARGET, "press");
+    let known = BTreeSet::from([desk.press.clone()]);
+    assert_eq!(traced(&desk), known);
+    desk.ok("local.takeover_revert", json!({"batch": desk.batch}));
+    assert!(desk.text(CONFIG).contains(PRIVATE));
+    assert_eq!(traced(&desk), known);
+    let again = desk.ok("local.takeover_preview", json!({}));
+    desk.ok("local.takeover", json!({"plan": again["plan"]}));
+    assert!(!desk.text(CONFIG).contains(PRIVATE));
+    assert_eq!(traced(&desk), BTreeSet::new());
+}
+
 /// The file is away for a round, or another one without the value is in its place, and it comes
 /// back as it was.
 #[test]
@@ -930,11 +949,12 @@ fn a_directory_made_anew_does_not_stand_for_the_one_it_was_written_into() {
         revoke().unwrap();
         let asked = desk.asked().pop().unwrap().summary.join("\n");
         println!("{asked}");
-        let named = match gone {
-            true => "没找到",
-            false => ".codex-new/config.toml",
-        };
-        says(&asked, &[named, "原来的", &desk.press, SECOND]);
+        says(&asked, &["原来的", &desk.press, SECOND]);
+        match gone {
+            // It is there, only not where anybody looked: that is what is said.
+            true => says(&asked, &["别的地方没有找", "先去那里把旧密钥删掉"]),
+            false => says(&asked, &[".codex-new/config.toml"]),
+        }
         assert_eq!(traced(&desk), BTreeSet::new());
         if !gone {
             comes().unwrap();
