@@ -60,6 +60,7 @@ mod publication;
 mod resolve;
 pub(crate) mod revoke;
 mod spots;
+mod traces;
 pub use ahead::{due, waits, Due};
 pub(crate) use found::Found;
 pub(crate) use keep::{connection, server, Keep, Kept, Left, Readers, Released};
@@ -69,6 +70,8 @@ use place::Route;
 pub use publication::{Publication, PublicationState};
 use resolve::Batch;
 pub(crate) use resolve::When;
+pub(crate) use traces::{carry, follow, settle};
+pub use traces::{Trace, Traces};
 
 const WAIT: &str = "待配置";
 /// The folder of the library is not as it was published.
@@ -679,11 +682,13 @@ fn release(
         let installed = batch.materialize(lock, route, &mut change)?;
         next.installed(route, installed.clone(), batch.basis(route)?)?;
         let evidence = digest_json(&(&route.asks.op, installed))?;
-        let secrets = route.asks.slots.iter().map(|s| s.id.clone()).collect();
         for target in route.readers() {
-            let key = keep::released_as(target, &route.server);
-            live.ledger.release(key, evidence.clone(), &secrets);
+            live.ledger
+                .released
+                .insert(keep::released_as(target, &route.server), evidence.clone());
         }
+        let secrets = route.asks.slots.iter().map(|s| s.id.clone());
+        traces::note(&mut live.ledger, env.paths(), &route.path, secrets)?;
         let known = live.ledger.change(env.paths(), &live.node)?;
         live.node.clone_from(&known.after);
         change.0.changes.push(known);

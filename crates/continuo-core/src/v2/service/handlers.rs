@@ -357,7 +357,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let published = out["published"]
         .as_array()
         .is_some_and(|ids| !ids.is_empty());
-    if uses.is_empty() && ledger.released.is_empty() && !published {
+    if uses.is_empty() && ledger.nothing_released() && !published {
         out["uses"] = json!([]);
         return Ok(out);
     }

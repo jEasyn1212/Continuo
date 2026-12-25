@@ -254,7 +254,8 @@ pub fn verify_full_restore(
         }
         match Ledger::load(paths, writer) {
             Ok(loaded) => {
-                if node_sha256(&loaded.node) != backup.ledger_before {
+                let same = node_sha256(&loaded.node) == backup.ledger_before;
+                if !same && !as_before(writer, paths, backup, &loaded.ledger)? {
                     reasons.push("effective ledger did not return to pre-takeover state".into());
                     mismatches.push(Ledger::path(paths));
                 }
@@ -277,4 +278,31 @@ pub fn verify_full_restore(
         mismatches,
         reasons,
     })
+}
+
+/// Whether `now` is the ledger from before the takeover but for what is on record of released
+/// secrets: that stays for every file that was not put back.
+fn as_before(
+    writer: &Writer,
+    paths: &LocalPaths,
+    backup: &TakeoverBackup,
+    now: &Ledger,
+) -> Result<bool> {
+    let path = Ledger::path(paths);
+    let mut then = match &backup.ledger_before {
+        None => Ledger::parse(&None)?,
+        before => {
+            let receipts = writer.receipts()?;
+            let wrote = receipts.iter().rev().find(|r| {
+                let mut all = r.entries.iter();
+                all.any(|e| e.written && e.path == path && &e.before == before)
+            });
+            match wrote {
+                Some(receipt) => Ledger::parse(&writer.backed_up(&receipt.id, &path)?)?,
+                None => return Ok(false),
+            }
+        }
+    };
+    then.released_secrets.clone_from(&now.released_secrets);
+    Ok(&then == now)
 }

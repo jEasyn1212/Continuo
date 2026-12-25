@@ -1973,6 +1973,7 @@ impl Takeover<'_> {
             moved.extend(old.map(|old| old.place()));
         }
         let recorded = left::after(&real_owned, &native_changeset);
+        grants::follow(&mut next_ledger, &loaded_ledger.ledger, self.host);
         left::keep(&mut next_ledger, moved, &recorded, self.host);
         next_ledger.records.push(Record {
             // The batch by name: an apply in the same second looks the same otherwise.

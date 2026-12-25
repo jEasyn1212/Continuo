@@ -648,7 +648,7 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
         let mut all = owned.get(path).into_iter().flatten();
         let f = all.find(|f| &f.locator == of && f.sha256.is_some());
         summary.push(what_was(path, f));
-        let holds = f.filter(|f| released.has(f));
+        let holds = f.filter(|f| released.has(path, f));
         let entry = holds.and_then(grants::connection);
         if let (Some(f), Some(entry)) = (holds, entry) {
             let ids: Vec<String> = released.secrets(path, f).into_iter().collect();

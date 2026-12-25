@@ -3543,7 +3543,7 @@ impl Engine<'_> {
         let readers = grants::Readers::live(self.host, &next);
         let read = |path: &Path| verify::read_node(self.lock.guard(), path);
         let moving_away: BTreeSet<String> = moving.keys().map(EntryKey::to_string).collect();
-        next.keep_released(|key| {
+        next.released.retain(|key, _| {
             let here = |(target, id): (&str, &str)| {
                 let mut all = recorded
                     .iter()
@@ -3557,6 +3557,18 @@ impl Engine<'_> {
             !moving_away.contains(key) && key.split_once(":mcp:").is_some_and(here)
                 || released.lingers(key, &owned, &rendered.native, &read)
         });
+        grants::follow(&mut next, &l, self.host);
+        let written = |path: &Path| match rendered.native.changes.iter().find(|c| c.path == path) {
+            Some(c) => Ok(c.after.clone()),
+            None => read(path),
+        };
+        grants::settle(
+            &mut next,
+            self.host,
+            self.lock.paths(),
+            self.staging.env(),
+            &written,
+        );
         let mut moved = Vec::new();
         for (k, target) in &moving {
             let from = approved.get(k);

@@ -33,6 +33,7 @@ use crate::{
         },
         drift::left,
         effects::{Class, EntryKey, Reason, Slot},
+        secrets::grants::Traces,
         writer::Writer,
     },
     Error, Result,
@@ -495,11 +496,10 @@ pub struct Ledger {
     /// to release a value. C3 still requires a fresh destination grant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub released: BTreeMap<String, String>,
-    /// The secrets behind each of [`Self::released`], by name alone: everything released there
-    /// since it was last taken back, also what the library gave the connection something else
-    /// for. Missing for a key only where the release is older than this record.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub released_secrets: BTreeMap<String, BTreeSet<String>>,
+    /// The secrets that were released into each file and not seen gone since, by name alone
+    /// (`secrets::grants::traces`). Missing only from a ledger older than this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_secrets: Option<Traces>,
     #[serde(default)]
     pub held: Vec<Held>,
     #[serde(default)]
@@ -715,6 +715,7 @@ impl Ledger {
             None => Ledger {
                 format: FORMAT,
                 started: Some(BTreeMap::new()),
+                released_secrets: Some(Traces::new()),
                 ..Ledger::default()
             },
         })
@@ -750,22 +751,9 @@ impl Ledger {
         }
     }
 
-    /// `secrets` are released for `key`, with `evidence` of what was written. Those released
-    /// there before may still be in the file.
-    pub fn release(&mut self, key: String, evidence: String, secrets: &BTreeSet<String>) {
-        if self.released.insert(key.clone(), evidence).is_none() {
-            self.released_secrets.insert(key, secrets.clone());
-        } else if let Some(all) = self.released_secrets.get_mut(&key) {
-            all.extend(secrets.iter().cloned());
-        }
-    }
-
-    /// Every release but those `stays` is true for is over.
-    pub fn keep_released(&mut self, mut stays: impl FnMut(&str) -> bool) {
-        self.released.retain(|key, _| stays(key));
-        let released = &self.released;
-        self.released_secrets
-            .retain(|key, _| released.contains_key(key));
+    /// Nothing was released, or all of it is gone again.
+    pub fn nothing_released(&self) -> bool {
+        self.released.is_empty() && self.released_secrets.iter().flatten().next().is_none()
     }
 
     pub fn node(&self) -> Result<NodeState> {

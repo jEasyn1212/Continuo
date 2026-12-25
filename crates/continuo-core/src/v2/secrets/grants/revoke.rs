@@ -1,7 +1,7 @@
 //! `secret.revoke`: put the name of the secret back into the agent's file now, and forget the
 //! release. Rests on what this machine wrote only, so it also works when nothing can be
 //! released: the library is moving, a program was replaced, the device is not set up.
-use super::found::{holds, numbers};
+use super::found::{holds, numbers, quoted};
 use super::keep::{released_as, remains, CLOSED};
 use super::*;
 use crate::v2::takeover::verify;
@@ -79,6 +79,8 @@ struct Revoke {
     pointer: String,
     /// The releases that are over.
     over: BTreeSet<String>,
+    /// The secrets that are not in the file any more.
+    gone: BTreeSet<String>,
     /// The landings that have the connection.
     users: BTreeSet<String>,
     notice: Option<String>,
@@ -115,15 +117,16 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         all.any(|m| m.id == server && secret_ids(&m.fields).contains(id))
     };
     // One that left, or gave the connection up, may have left the value behind.
-    let had = |server: &str| {
-        entry == Some(server) && !takes(server) && released.evidence(target, server).is_some()
+    let had = |path: &Path, f: &Fragment, server: &str| {
+        let has = || released.evidence(target, server).is_some() || released.bears(path, f);
+        entry == Some(server) && !takes(server) && has()
     };
-    let mine = |f: &Fragment| {
+    let mine = |path: &Path, f: &Fragment| {
         let name = connection(f).filter(|_| f.readers.iter().any(|r| r == target))?;
-        let named = entry.is_none_or(|e| e == name) && (takes(&name) || had(&name));
+        let named = entry.is_none_or(|e| e == name) && (takes(&name) || had(path, f, &name));
         named.then_some(name)
     };
-    if landing.is_none() && !places.iter().any(|(_, f)| mine(f).is_some()) {
+    if landing.is_none() && !places.iter().any(|(path, f)| mine(path, f).is_some()) {
         return Err(Code::NotFound.err("这台电脑上没有这个落点"));
     }
     let on_record = |path: &Path, f: &Fragment| {
@@ -135,7 +138,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         .filter(|(path, f)| f.sha256.is_some() && !on_record(path, f));
     let all = places.iter().map(|(path, f)| (path, f)).chain(ours);
     let mut all: Vec<_> = all
-        .filter_map(|(path, f)| Some((path, f, mine(f)?)))
+        .filter_map(|(path, f)| Some((path, f, mine(path, f)?)))
         .collect();
     // A value goes even when no record can be kept: releasing it again says what is wrong.
     let ledger = Ledger::or_afresh(ctx.env).ok();
@@ -146,7 +149,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         // Where nothing was released there is nothing to take back.
         all.retain(|(path, f, _)| {
             let at = f.locator.as_deref().unwrap_or_default();
-            released.has(f) || ledger.as_ref().is_some_and(|l| l.has(path, at))
+            released.has(path, f) || ledger.as_ref().is_some_and(|l| l.has(path, at))
         });
     }
     let servers: BTreeSet<&str> = all.iter().map(|(.., name)| name.as_str()).collect();
@@ -176,7 +179,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let fragments = owned.get(path).cloned().unwrap_or_default();
     let written = path.display();
     let (before, found) = look(path, f);
-    let evidence = released.has(f);
+    let evidence = released.has(path, f);
     let node = before.as_ref().ok().and_then(Option::as_ref);
     let was = released.op(path, f).and_then(|op| {
         let raw = transforms::fragment_sha256(&op.op, node).ok()?;
@@ -198,6 +201,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut written_once = evidence;
     let mut apart = Vec::new();
     let mut closed = false;
+    let asked = matches!(&found, Found::Unsure(unsure) if unsure.asks().is_some());
     let behind = matches!(&found, Found::Unsure(unsure) if unsure.left());
     let (after, named, said) = match (swap, found) {
         (Some((op, after, named)), _) => {
@@ -313,6 +317,27 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if closed {
         summary.push(format!("{CLOSED}。请自己打开这个文件看一遍"));
     }
+    // The file has none of them now, or the person is asked to look: that settles it.
+    let strays = released.strays(path);
+    if closed || asked {
+        let names = quoted(&strays);
+        if !names.is_empty() {
+            summary.push(format!(
+                "以前放行进这个文件的密钥{names}也说不准还在不在里面。确认以后就当作已经没有，以后不再提醒"
+            ));
+        }
+    }
+    let gone: BTreeSet<String> = match evidence {
+        true => {
+            let others = places
+                .iter()
+                .filter(|(p, g)| p == path && g.locator != f.locator);
+            let used: BTreeSet<String> = others.flat_map(|(_, g)| released.uses(g)).collect();
+            let mine = released.uses(f).into_iter().chain(strays);
+            mine.filter(|id| !used.contains(id)).collect()
+        }
+        false => BTreeSet::new(),
+    };
     if takes(&name) && !behind {
         summary.push(format!(
             "重新放行以前，这几个落点用不了这个连接：{}",
@@ -345,7 +370,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             &fragments,
         ))?,
         "",
-        digest_json(&(path, &pointer, &named, &readers, &over, &said))?,
+        digest_json(&(path, &pointer, &named, &readers, &over, &gone, &said))?,
     );
     let details = vec![format!("在配置里的位置 {pointer}")];
     let (path, change) = (path.clone(), change);
@@ -361,6 +386,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             path,
             pointer,
             over,
+            gone,
             users,
             notice,
         }),
@@ -401,13 +427,17 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         path,
         pointer,
         over,
+        gone,
         users,
         notice,
     } = *state.downcast::<Revoke>().map_err(|_| pending())?;
     let mut writes = private::Writes::default();
     writes.0.changes.extend(change);
     let mut next = effective.ledger.clone();
-    next.keep_released(|key| !over.contains(key));
+    next.released.retain(|key, _| !over.contains(key));
+    if !gone.is_empty() {
+        traces::looked(&mut next, ctx.env.paths(), &path, |id| !gone.contains(id))?;
+    }
     if next != effective.ledger {
         let change = next.change(ctx.env.paths(), &effective.node)?;
         writes.0.changes.push(change);

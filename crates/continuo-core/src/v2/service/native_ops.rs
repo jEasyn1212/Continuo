@@ -328,11 +328,17 @@ fn recorded(
             if id != &resolved.target.id || !stays.contains_key(&(slot, entry.clone())) {
                 let key = fx::EntryKey::new(id, slot, &entry).to_string();
                 if !released.lingers(&key, &m.owned, &m.changes, &read) {
-                    next.keep_released(|k| k != key);
+                    next.released.remove(&key);
                 }
             }
         }
     }
+    grants::follow(&mut next, &loaded.ledger, &host);
+    let then = |path: &Path| match m.changes.changes.iter().find(|c| c.path == path) {
+        Some(c) => Ok(c.after.clone()),
+        None => read(path),
+    };
+    grants::settle(&mut next, &host, paths, Some(ctx.env), &then);
     // Something of a landing that leaves or moves with this may stay where it was.
     let moves = |id: &String, l: &effective::Landing| {
         replaced.contains(id) || id == &resolved.target.id && l.moved_to(&resolved.instance)
@@ -1268,7 +1274,7 @@ pub(super) fn plan(ctx: &Ctx, params: &Value) -> Result<Value> {
     let planned = native_plan(ctx, params)?;
     let mut preview = planned.preview;
     let ledger = effective_ops::ledger(ctx.env)?;
-    if !ledger.released.is_empty() {
+    if !ledger.nothing_released() {
         let releases = Releases::load(ctx.env, &ledger)?;
         let target = &planned.resolved.target.id;
         let steps = releases.steps(&ledger, target);
@@ -1955,6 +1961,12 @@ pub(super) fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
         .collect();
     let mut next = after.clone();
     code_as_it_is(&mut next, &now.ledger);
+    grants::carry(&mut next, &now.ledger, |_| false);
+    let then = |path: &Path| match settled.changes.changes.iter().find(|c| c.path == path) {
+        Some(c) => Ok(c.after.clone()),
+        None => read(path),
+    };
+    grants::settle(&mut next, &host, ctx.env.paths(), Some(ctx.env), &then);
     let recorded = left::after(&owned, &settled.changes);
     left::keep(&mut next, gone, &recorded, &ctx.env.adapters());
     let left = (settled.changes.changes.iter())

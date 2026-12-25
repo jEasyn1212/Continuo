@@ -6,7 +6,7 @@
 //! Kept in memory for one operation; none of it leaves this module but as a place in a file.
 use super::{
     found::variable,
-    keep::{connection, released_as, values, Released},
+    keep::{connection, values, Released},
     spots::{spots, Key, Spot},
     *,
 };
@@ -263,15 +263,12 @@ impl Released<'_> {
         let mut ids = symbolic.map(secret_ids).unwrap_or_default();
         ids.extend(self.uses(f));
         ids.extend(out.tokens.iter().map(|t| t.name.clone()));
-        // The connection may have been given another secret since. One nobody can look for any
-        // more may still be there, however the connection itself stands.
-        let released = self.released_for(f);
-        let named = released.is_some();
-        out.closed = lost && !named;
-        let earlier: BTreeSet<String> = (released.unwrap_or_default().into_iter())
-            .filter(|id| !ids.contains(id))
-            .collect();
+        // What else was released into this file. One nobody can look for any more may still be
+        // there, however the connection itself stands.
+        let mut earlier = self.strays(path);
+        earlier.retain(|id| !ids.contains(id));
         ids.extend(earlier.iter().cloned());
+        let mut looked = true;
         let open = || self.env.and_then(Library::open);
         let library = self.library.get_or_init(open);
         let mut whole = !ids.is_empty();
@@ -287,12 +284,15 @@ impl Released<'_> {
                 continue;
             }
             let values = (all.as_ref()).and_then(|all| library.as_ref()?.values(all));
+            let stray = earlier.contains(id);
             if values.is_none() {
                 whole = false;
-                out.closed |= changed || earlier.contains(id);
+                looked &= !stray;
+                out.closed |= changed || stray;
             }
             if draft.is_err() {
                 whole = false;
+                looked &= !stray;
                 out.closed = true;
             }
             let places = |value: &Value| value.to_string().matches(&handle(id)).count();
@@ -301,7 +301,7 @@ impl Released<'_> {
             // Without the copies nobody knows which was released: the newest is called new only
             // where there is another value.
             let differ = values.iter().any(|value| *value != values[0]);
-            let ahead = |n: usize| match lost {
+            let ahead = |n: usize| match lost || stray {
                 true => differ && n == 0,
                 false => changed,
             };
@@ -309,10 +309,15 @@ impl Released<'_> {
             let values = values.map(|(n, value)| (value, ahead(n), false));
             let draft = draft.unwrap_or_default().map(|value| (value, false, true));
             for (value, ahead, draft) in values.chain(draft) {
-                if out.tokens.iter().any(|t| t.text == value) {
+                if let Some(known) = out.tokens.iter_mut().find(|t| t.text == value) {
+                    // The copies of another release do not say whose it was before that one.
+                    if stray {
+                        known.own.clear();
+                        known.guessed = true;
+                    }
                     continue;
                 }
-                let (own, guessed) = match lost {
+                let (own, guessed) = match lost || stray {
                     true => (BTreeSet::new(), true),
                     false => self.own(path, format, &kept, &value),
                 };
@@ -330,8 +335,9 @@ impl Released<'_> {
             }
         }
         if lost {
-            out.sure = whole && named;
+            out.sure = whole;
         }
+        out.sure &= looked;
         out
     }
 
@@ -409,18 +415,6 @@ impl Released<'_> {
         mine.filter(|m| Some(&m.id) == server.as_ref())
             .flat_map(|m| secret_ids(&m.fields))
             .collect()
-    }
-
-    /// The secrets released for the connection `f` and not taken back since, as the releases
-    /// recorded them. `None` when one of them is older than that record.
-    fn released_for(&self, f: &Fragment) -> Option<BTreeSet<String>> {
-        let server = connection(f)?;
-        let keys = f.readers.iter().map(|r| released_as(r, &server));
-        let mut all = BTreeSet::new();
-        for key in keys.filter(|key| self.live.released.contains_key(key)) {
-            all.extend(self.live.released_secrets.get(&key)?.iter().cloned());
-        }
-        Some(all)
     }
 
     /// The times a value was written at `pointer`, oldest first. Only a release writes there and
