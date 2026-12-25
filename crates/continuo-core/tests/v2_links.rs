@@ -17,8 +17,10 @@ use continuo_core::{
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::Write,
     os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{Arc, Mutex},
 };
 use tempfile::TempDir;
@@ -46,11 +48,31 @@ fn git(repo: &Path, args: &[&str]) -> String {
     fed(repo, args, None)
 }
 
+/// Git without the settings of this machine: where Git LFS is installed, the author would
+/// publish its pointers in place of the files.
 fn fed(repo: &Path, args: &[&str], input: Option<&[u8]>) -> String {
-    String::from_utf8(Git::default().run(repo, args, input).unwrap())
-        .unwrap()
-        .trim()
-        .to_owned()
+    let mut git = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_ASKPASS", "/usr/bin/true")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(["-c", "core.autocrlf=false"])
+        .args(["-c", "user.name=Paper"])
+        .args(["-c", "user.email=paper@example.invalid"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = git.stdin.take().unwrap();
+    stdin.write_all(input.unwrap_or_default()).unwrap();
+    drop(stdin);
+    let out = git.wait_with_output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
 /// A home with a library and a Claude Code that reads it, and an author who works elsewhere.
