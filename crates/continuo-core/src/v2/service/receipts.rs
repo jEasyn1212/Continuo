@@ -26,7 +26,7 @@ use crate::{
         secrets::grants,
         sync::Back,
         takeover::{store, verify},
-        writer::Writer,
+        writer::{is_lost, Writer},
     },
     Result,
 };
@@ -193,8 +193,12 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                 if !intact {
                     continue;
                 }
-                // Whose apply it was, or who reads what it wrote when the record does not say.
-                let wrote = applied(ctx, writer, &all, i, &node)?;
+                // Whose apply it was, or who reads what it wrote when the record does not say. One
+                // whose backup is lost says so when it is opened; the others are none the worse.
+                let wrote = match applied(ctx, writer, &all, i, &node) {
+                    Err(e) if is_lost(&e) => None,
+                    of => of?,
+                };
                 let closed = match &wrote {
                     Some(of) => of.iter().any(|t| open(t) != Some(true)),
                     None => {
@@ -204,7 +208,8 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                 };
                 // Where only secrets went in or out the record names the same sources after it.
                 // A release that was taken back does not come back, so these few are worked out.
-                if closed || (records.silent.contains(&i) && inverse(ctx, writer, &r.id).is_err()) {
+                let stays = || inverse(ctx, writer, &r.id).is_err_and(|e| !is_lost(&e));
+                if closed || (records.silent.contains(&i) && stays()) {
                     continue;
                 }
                 targets = wrote.unwrap_or_else(|| readers.clone());

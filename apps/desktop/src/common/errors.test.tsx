@@ -121,6 +121,17 @@ test("Why a landing is not written has its own words, and what to do", () => {
   }
 });
 
+test("A write whose backup is lost says that the others still go back", () => {
+  const state = read("crates/continuo-core/src/v2/writer/state.rs");
+  expect(state).toContain('"backup_lost"');
+  const { title, next } = describeError(
+    new ServiceError("io", "raw words", { reason: "backup_lost" }),
+  );
+  expect(title).toContain("备份丢了或者不完整");
+  expect(next).toContain("别的写入照常能退");
+  expect(next).toContain("重新应用");
+});
+
 test("A shared connection that cannot be released says what differs or what is missing", () => {
   const said = (details: object) =>
     describeError(new ServiceError("blocked", "raw", { ...details }));

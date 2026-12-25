@@ -524,7 +524,6 @@ fn settle_apart(
     Ok(())
 }
 
-/// What the landings of `l` hold, entry by entry.
 /// What undoing `ch` leaves of its entry, which is `current` (version `now`) by now.
 fn reverted(
     current: Option<&Versioned>,
@@ -586,6 +585,7 @@ impl Back {
     }
 }
 
+/// What the landings of `l` hold, entry by entry.
 fn approved(l: &Ledger) -> Entries {
     let mut out = Entries::new();
     for (tid, landing) in &l.landings {

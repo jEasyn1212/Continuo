@@ -7,6 +7,7 @@ use crate::v2::contract::{
     Changeset, FileChange, ReceiptEntry,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::json;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -18,6 +19,21 @@ struct Checked<T> {
 
 fn corrupt() -> crate::Error {
     Code::Io.err("writer state is incomplete or damaged; keep the journal and backups")
+}
+
+/// What was there before a write is not stored any more, or not all of it.
+fn lost() -> crate::Error {
+    Code::Io
+        .err(
+            "撤回要用的备份丢了或者不完整，算不出撤回以后的样子，什么都没改。\
+             要让文件回到知识库里的内容，重新应用这个落点（命令行是 local.apply）",
+        )
+        .details(json!({"reason": LOST}))
+}
+const LOST: &str = "backup_lost";
+/// Whether `e` says that a backup is gone, whatever else could be wrong.
+pub fn is_lost(e: &crate::Error) -> bool {
+    (e.details.as_ref()).is_some_and(|d| d["reason"] == LOST)
 }
 
 /// Writer state files are private: 0600.
@@ -222,12 +238,12 @@ impl Writer {
             return Err(corrupt());
         }
         let node = match expected {
-            Some(name) => self.load(&name)?,
+            Some(name) => self.load(&name).map_err(|_| lost())?,
             None => None,
         };
         if node_sha256(&node) != entry.before || dir_mode_changed(node.as_ref(), entry.before_mode)
         {
-            return Err(corrupt());
+            return Err(lost());
         }
         Ok(node)
     }

@@ -259,6 +259,10 @@ const CLOSED: Record<string, [title: string, next: string]> = {
     "这台电脑的接管记录不见了，先不写任何落点",
     "分不清哪些落点你已经退回。从备份放回状态目录里的 takeover/state.json，或者到本机应用页重新接管。",
   ],
+  backup_lost: [
+    "撤回要用的备份丢了或者不完整，没有做任何改动",
+    "别的写入照常能退。要让文件回到知识库里的内容，到「本机应用」重新应用这个落点。",
+  ],
 };
 
 interface Version {

@@ -33,6 +33,7 @@ mod state;
 mod switch;
 
 pub use recovery::{Found, Unfinished};
+pub use state::is_lost;
 pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
