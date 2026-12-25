@@ -364,6 +364,10 @@ fn the_library_says_which_directory_it_waits_for() {
             assert_eq!(places[0]["target"], target);
             assert_eq!(places[0]["path"], at);
         }
+        let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+        let steps = &plan["manual_steps"];
+        names(steps, [at, "再同步一次就继续，不用你决定什么"]);
+        assert!(!steps.to_string().contains("等你决定"), "{steps:#}");
         let switch = json!({"layout": "default"});
         let e = lab.batch("layout.preview_switch", switch).unwrap_err();
         assert_eq!(e.code, "blocked", "{e}");
@@ -838,5 +842,154 @@ fn a_write_that_is_asked_for_is_refused_whole() {
     );
     for (target, file, _) in &LANDINGS[..3] {
         assert!(!says(&lab, file, text), "{target}");
+    }
+}
+
+/// A skill directory that became a link has a link into the library behind it, and Continuo does
+/// not follow it to change that one: the library waits for it like for one that is away. Every
+/// place it waits for is named, once, and no other; the library goes on when those are mended.
+#[test]
+fn the_library_waits_for_a_directory_that_became_a_link() {
+    let [claude, codex, hermes] = ["~/.claude/skills", "~/.agents/skills", "~/.hermes/skills"];
+    let lab = furnished();
+    let here = |at: &str| lab.home.join(at.trim_start_matches("~/"));
+    let away = |at: &str| lab.home.join(at.replace(['~', '/'], "-"));
+    let library = || git(&lab.library(), &["rev-parse", "HEAD"]);
+    // What became of each, and whether the library waits for it.
+    for bent in [
+        [(codex, "link", true), (hermes, "gone", false)],
+        [(codex, "link", true), (claude, "gone", true)],
+        [(codex, "link", true), (claude, "link", true)],
+        [(codex, "gone", true), (claude, "link", true)],
+    ] {
+        println!("{bent:?}");
+        for (at, how, _) in bent {
+            fs::rename(here(at), away(at)).unwrap();
+            if how == "link" {
+                symlink(away(at), here(at)).unwrap();
+            }
+        }
+        let text = format!("News with {bent:?}").replace('"', "");
+        news(&lab, &text);
+        let stays = library();
+        round(&lab);
+        accept_the_rest(&lab);
+        round(&lab);
+        assert_eq!(library(), stays, "the library waits");
+        for (at, ..) in bent {
+            names(&last_error(&lab)["message"], [at, at]);
+        }
+
+        let only = |said: &str| {
+            for (at, _, waits) in bent {
+                assert_eq!(said.contains(at), waits, "{at}: {said}");
+            }
+            assert!(!said.contains("等你决定"), "{said}");
+        };
+        for method in ["local.status", "layout.list"] {
+            let back = lab.ok(method, json!({}))["held_back"].clone();
+            let rows = |of: &str| back[of].as_array().cloned().unwrap_or_default();
+            let mut all = Vec::new();
+            for place in rows("unreachable") {
+                assert_eq!(place["library"], true, "{method}: {place:#}");
+                all.push(place["path"].as_str().unwrap().to_owned());
+            }
+            all.extend(rows("links").iter().map(|l| {
+                let dir = Path::new(l["path"].as_str().unwrap()).parent().unwrap();
+                let home = lab.home.canonicalize().unwrap();
+                format!("~/{}", dir.strip_prefix(home).unwrap().display())
+            }));
+            all.sort();
+            let mut want: Vec<_> = bent.iter().filter(|b| b.2).map(|b| b.0).collect();
+            want.sort();
+            assert_eq!(all, want, "{method}: {back:#}");
+        }
+        let switch = json!({"layout": "default"});
+        let e = lab.batch("layout.preview_switch", switch).unwrap_err();
+        only(&e.message);
+        for (at, how, _) in bent.into_iter().filter(|b| b.2) {
+            let ways = match how {
+                "link" => ["换回原来的目录", "原来的目录放回来"],
+                _ => ["把它放回来", "放回来就一起继续"],
+            };
+            let said = ways.iter().any(|way| e.message.contains(way));
+            assert!(said, "{at}: {e}");
+        }
+
+        // Only what is named is mended.
+        let back = |at: &str| {
+            let _ = fs::remove_file(here(at));
+            fs::rename(away(at), here(at)).unwrap();
+        };
+        for (at, ..) in bent.into_iter().filter(|b| b.2) {
+            back(at);
+        }
+        round(&lab);
+        accept_the_rest(&lab);
+        round(&lab);
+        assert_ne!(library(), stays, "it goes on");
+        let held_back = lab.ok("local.status", json!({}))["held_back"].clone();
+        assert!(held_back.is_null(), "{held_back:#}");
+        for (at, ..) in bent.into_iter().filter(|b| !b.2) {
+            back(at);
+        }
+        round(&lab);
+        all_told(&lab, &text);
+    }
+}
+
+/// Decides everything a person can decide on now.
+fn accept_the_rest(lab: &Lab) {
+    loop {
+        let all = lab.ok("sync.held", json!({}));
+        let all = all["held"].as_array().unwrap();
+        let next = all.iter().find(|h| h["unreachable"].is_null());
+        let Some(item) = next else { break };
+        accept(lab, item["item"].as_str().unwrap());
+    }
+}
+
+/// A link nobody can look at because of what is in the place of its directory: the message is
+/// about the directory, and does not ask to delete something that is not there.
+#[test]
+fn what_is_to_mend_is_where_the_directory_was() {
+    let lab = furnished();
+    let [at, link] = ["~/.claude/skills", ".claude/skills/fold"];
+    let here = lab.home.join(".claude/skills");
+    let away = lab.home.join("away");
+    for why in [FILE, CLOSED] {
+        let was = fs::metadata(&here).unwrap().permissions().mode() & 0o777;
+        if why == FILE {
+            fs::rename(&here, &away).unwrap();
+            fs::write(&here, "mine\n").unwrap();
+        } else {
+            mode(&lab, ".claude/skills", 0);
+        }
+        let text = format!("News, {}", if why == FILE { "a file" } else { "closed" });
+        news(&lab, &text);
+        round(&lab);
+        accept_the_rest(&lab);
+        round(&lab);
+        let back = lab.ok("local.status", json!({}))["held_back"].clone();
+        let links = back["links"].as_array().unwrap();
+        assert_eq!(links.len(), 1, "{back:#}");
+        assert!(links[0]["path"].as_str().unwrap().ends_with(link));
+        let next = links[0]["next"].as_str().unwrap();
+        names(&links[0]["next"], [at, why]);
+        assert!(!next.contains("fold") && !next.contains("删掉"), "{next}");
+        // Once: the place is told by its link.
+        assert!(back["unreachable"].is_null(), "{back:#}");
+        let switch = json!({"layout": "default"});
+        let e = lab.batch("layout.preview_switch", switch).unwrap_err();
+        names(&json!(e.message), [at, why]);
+
+        if why == FILE {
+            fs::remove_file(&here).unwrap();
+            fs::rename(&away, &here).unwrap();
+        } else {
+            mode(&lab, ".claude/skills", was);
+        }
+        round(&lab);
+        all_told(&lab, &text);
     }
 }

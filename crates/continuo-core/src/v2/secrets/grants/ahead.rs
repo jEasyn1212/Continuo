@@ -237,7 +237,7 @@ impl Due {
         };
         for (n, readers) in &self.found {
             let route = batch.ahead.get(*n).ok_or_else(pending)?;
-            batch.check_release(&self.env, route).map_err(changed)?;
+            batch.check_release(&self.env, [route]).map_err(changed)?;
             let mut files = changes.iter_mut();
             let c = files.find(|c| c.path == route.path).ok_or_else(pending)?;
             let mut members = c.fragments.iter_mut();
@@ -248,8 +248,10 @@ impl Due {
             f.sha256 = sha256;
             let installed = digest_json(&f.sha256)?;
             c.after = Some(after);
+            let basis = batch.basis(route)?;
+            let (opening, asleep) = (&self.opening, &batch.asleep);
             self.ledger
-                .written(route, readers, &self.opening, &batch.asleep, &installed)?;
+                .written(route, readers, opening, asleep, &installed, basis)?;
             let evidence = digest_json(&(&route.asks.op, &installed))?;
             for reader in readers {
                 let key = EntryKey::new(reader, EntrySlot::Mcp, &route.server);

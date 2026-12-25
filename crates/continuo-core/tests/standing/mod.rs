@@ -11,6 +11,8 @@ use continuo_core::v2::{
 const BY_HAND: [&str; 3] = ["local.apply", "local.takeover", "local.takeover_revert"];
 const STATE: &str = ".config/continuo/state/takeover/state.json";
 
+type Files = std::collections::BTreeMap<PathBuf, Vec<u8>>;
+
 fn alone() -> [Caller; 3] {
     [
         Caller::mcp(Policy::FULL),
@@ -179,6 +181,43 @@ impl House {
             _ => return None,
         })
     }
+
+    /// Every operation that writes but `by_hand`, by everybody who may call it: `closed` stays as
+    /// `before`. Returns those that got through.
+    fn by_everybody(
+        &self,
+        by_hand: &[&str],
+        records: &Value,
+        closed: &dyn Fn() -> Files,
+        before: &Files,
+    ) -> Vec<&'static str> {
+        let mut done = Vec::new();
+        let mut ops: Vec<_> = (catalog().iter())
+            .filter(|op| op.access.write && !by_hand.contains(&op.method))
+            .collect();
+        // What meets the pushed texts first; an encryption that cannot publish stops sync.
+        let first = ["sync.run", "import.batch_commit", "layout.select"];
+        ops.sort_by_key(|op| {
+            let at = first.iter().position(|m| *m == op.method);
+            (at.unwrap_or(first.len()), op.method == "library.encrypt")
+        });
+        for op in ops {
+            let tries = self.tries(op.method, records).unwrap_or_else(|| {
+                panic!("{} writes: say in `tries` how it is tried here", op.method)
+            });
+            for params in tries {
+                let person = Caller::cli_interactive(Policy::FULL, Box::<Approve>::default());
+                for caller in alone().iter().chain([&person]) {
+                    match self.service.call(caller, op.method, params.clone()) {
+                        Ok(_) => done.push(op.method),
+                        Err(e) => println!("{} {params}: {e}", op.method),
+                    }
+                    assert_eq!(&closed(), before, "{} {params}", op.method);
+                }
+            }
+        }
+        done
+    }
 }
 
 /// A removal the person accepted, undone after they rolled the landing back: it used to be
@@ -247,31 +286,7 @@ fn no_operation_but_an_apply_or_a_takeover_writes_a_closed_landing() {
         house.pushed_by_another(path, text);
     }
 
-    let mut done = Vec::new();
-    let mut ops: Vec<_> = (catalog().iter())
-        .filter(|op| op.access.write && !BY_HAND.contains(&op.method))
-        .collect();
-    // What meets the pushed texts first; an encryption that cannot publish stops sync.
-    let first = ["sync.run", "import.batch_commit", "layout.select"];
-    ops.sort_by_key(|op| {
-        let at = first.iter().position(|m| *m == op.method);
-        (at.unwrap_or(first.len()), op.method == "library.encrypt")
-    });
-    for op in ops {
-        let tries = house.tries(op.method, &records);
-        let tries = tries
-            .unwrap_or_else(|| panic!("{} writes: say in `tries` how it is tried here", op.method));
-        for params in tries {
-            let person = Caller::cli_interactive(Policy::FULL, Box::<Approve>::default());
-            for caller in alone().iter().chain([&person]) {
-                match house.service.call(caller, op.method, params.clone()) {
-                    Ok(_) => done.push(op.method),
-                    Err(e) => println!("{} {params}: {e}", op.method),
-                }
-                assert_eq!(closed(), before, "{} {params}", op.method);
-            }
-        }
-    }
+    let done = house.by_everybody(&BY_HAND, &records, &closed, &before);
     for method in [
         "sync.run",
         "library.write",
@@ -302,6 +317,56 @@ fn no_operation_but_an_apply_or_a_takeover_writes_a_closed_landing() {
     assert_eq!(closed(), before);
     let now = house.standings();
     assert_eq!((&now[0], &now[2]), (&standings[0], &standings[2]));
+}
+
+/// The same while an earlier tool writes in one of them again.
+#[test]
+fn nor_one_an_earlier_tool_writes_in() {
+    let house = House::texts();
+    house.put(
+        "paper/hm/skills/fold/SKILL.md",
+        "---\nname: fold\ndescription: Fold\n---\n\nOnce.\n",
+    );
+    house.take_over();
+    house.pushed_by_another("notes/hermes-soul.md", "Earlier soul.\n");
+    house.follows();
+    let records = house.ok("sync.held", json!({}))["records"].clone();
+    assert!(records.to_string().contains("hermes"), "{records:#}");
+    house.ok(
+        "library.write",
+        json!({"kind": "note", "id": "spare", "content": "Spare.\n"}),
+    );
+    let block = "\n<!-- my-hub:identity:start -->\nBe brief.\n<!-- my-hub:identity:end -->\n";
+    house.put(SOUL, &(house.read(SOUL) + block));
+    let closed = || {
+        let mut files = everything(&house);
+        files.retain(|p, _| p.starts_with(house.home.join("paper/hm")));
+        files
+    };
+    let before = closed();
+    house.pushed_by_another("notes/hermes-soul.md", "Pushed soul.\n");
+    house.pushed_by_another("notes/codex-instructions.md", "Pushed codex rules.\n");
+    house.ok("sync.run", json!({}));
+    assert_eq!(house.times("paper/cx/AGENTS.md", "Pushed codex rules."), 1);
+    assert_eq!(closed(), before);
+    // Putting right what the tool wrote is the person's too: `written_back` has it.
+    let by_hand = [&BY_HAND[..], &["local.reclaim"]].concat();
+    let done = house.by_everybody(&by_hand, &records, &closed, &before);
+    for method in [
+        "sync.run",
+        "library.write",
+        "library.delete",
+        "layout.select",
+    ] {
+        assert!(
+            done.contains(&method),
+            "{method} never got through: {done:?}"
+        );
+    }
+    // A write that ends in the library leaves the checkout to the next round.
+    house.ok("sync.run", json!({}));
+    assert_eq!(closed(), before);
+    assert_eq!(house.paused(), json!(["hermes"]));
 }
 
 /// What an operation that never asked would run into.

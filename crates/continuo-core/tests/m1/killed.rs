@@ -207,6 +207,73 @@ fn what_failed_twice_is_only_tried_again_for_the_person() {
     );
 }
 
+/// Other changes that work meanwhile, asked for by an agent or come from another machine, give
+/// what failed twice no further try. New content for the file itself does.
+#[test]
+fn what_works_meanwhile_does_not_start_the_count_again() {
+    let mut case = Case::new("G12-meanwhile");
+    let pair = Pair::sharing(&SHARED, &TWO);
+    let b = &pair.b;
+    let skill = |times: &str| {
+        let text =
+            format!("---\nname: fold\ndescription: Fold a paper crane\n---\nFold {times}.\n");
+        pair.by_hand(&[("skills/fold/SKILL.md", &text)]);
+    };
+    pair.by_hand(&[("notes/rules.md", "Label every folder twice.\n")]);
+    b.alone();
+    let held = b.ok("sync.held", json!({}));
+    let mut records = held["records"].as_array().unwrap().iter();
+    let record = records.find(|r| r["kind"] == "auto").unwrap()["id"].clone();
+
+    skill("twice");
+    b.chmod("library/skills/fold", 0o500);
+    b.unattended().unwrap_err();
+    b.unattended().unwrap();
+    let mut stopped = |what: &str| {
+        for round in ["one round", "another"] {
+            let error = b.unattended().unwrap()["apply"]["error"].clone();
+            case.fact(
+                &format!("{what}: {round}"),
+                json!(["failed_before", 2, "~/library/skills/fold/SKILL.md"]),
+                json!([
+                    error["details"]["reason"],
+                    error["details"]["count"],
+                    error["details"]["path"]
+                ]),
+            );
+        }
+    };
+    stopped("failed twice");
+    let mcp = Caller::mcp(Policy::FULL);
+    b.by(mcp, "sync.undo_apply", json!({"record": record}))
+        .unwrap();
+    stopped("an agent undid something else");
+    pair.by_hand(&[("notes/drawers.md", "Label every drawer.\n")]);
+    stopped("something else arrived");
+
+    skill("three times");
+    let error = b.unattended().unwrap_err();
+    let failure = b.ok("sync.status", json!({}))["failure"].clone();
+    case.fact(
+        "new content for the file is tried",
+        json!(["git_failed", 1]),
+        json!([error.code, failure["count"]]),
+    );
+    b.chmod("library/skills/fold", 0o755);
+    b.alone();
+    case.fact(
+        "it was written",
+        json!([null, "Fold three times."]),
+        json!([
+            b.ok("sync.status", json!({}))["failure"],
+            fs::read_to_string(b.home.join(".claude/skills/fold/SKILL.md"))
+                .unwrap()
+                .lines()
+                .last()
+        ]),
+    );
+}
+
 /// Forty scripts change on the other machine. Here every link moves to a copy of what was
 /// approved, the library goes on, and then it is written down that it did.
 #[test]

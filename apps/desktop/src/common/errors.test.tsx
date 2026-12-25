@@ -52,6 +52,22 @@ test("The service's own words are folded away, and an unknown code still reads w
   expect(screen.queryByRole("button")).toBeNull();
 });
 
+test("New content that is not on this machine yet names what stops it", () => {
+  const behind = (message: string, more: object) =>
+    describeError(
+      new ServiceError("blocked", message, {
+        ...{ commit: "c1", reason: "behind" },
+        ...more,
+      }),
+    );
+  const said = behind("x", {});
+  expect(said.title).toContain("还没有做完");
+  expect(said.next).toContain("立即同步");
+  const cause = { code: "blocked", message: "~/.claude 是一个链接" };
+  const why = `知识库的新内容还没写完，卡在这一处：${cause.message}。先处理它，再同步一次`;
+  expect(behind(why, { cause }).next).toContain(cause.message);
+});
+
 test("A directory that was moved during a write is named", () => {
   const pending = (moved: string[]) =>
     describeError(

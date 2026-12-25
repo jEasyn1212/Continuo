@@ -64,6 +64,9 @@ pub(super) struct Rest {
     /// Those of the lines that have a longer value the value is a part of, by the connection
     /// that was released with it: that one goes first.
     pub longer: BTreeMap<String, BTreeSet<usize>>,
+    /// Those of the lines that only have what a new value nobody published says as well
+    /// ([`Token::vague`]).
+    pub vague: BTreeSet<usize>,
     /// There is yet another value and nobody here can open it ([`Known::closed`]): it may be there.
     pub closed: bool,
     pub apart: Apart,
@@ -94,11 +97,15 @@ pub(crate) struct Unsure {
     gone: bool,
     /// As [`Rest::longer`].
     longer: BTreeMap<String, BTreeSet<usize>>,
+    /// As [`Rest::vague`], when nobody can tell which of them is the value.
+    vague: BTreeSet<usize>,
     /// Nothing on this machine says what the value was.
     unknown: bool,
     /// As [`Rest::closed`].
     closed: bool,
-    /// The connection is as it was written but for its value: it can be released as it stands.
+    /// The connection is as it was written but for its value.
+    kept: bool,
+    /// That, and it can be released as it stands.
     again: bool,
     /// It stands outside the connection, and nothing on this machine says whether it was there
     /// before the release.
@@ -152,7 +159,7 @@ impl Unsure {
 
     /// What a person is told of the rest of the connection when only the value goes.
     pub fn others(&self) -> &'static str {
-        match (self.gone, self.changed) {
+        match (self.gone, self.changed && !self.kept) {
             (true, _) => "文件的其他内容都留着",
             (false, true) => "这一条的其他内容不是 Continuo 写的，都留着",
             // What the person let go of has no record to compare it with.
@@ -204,7 +211,8 @@ impl Unsure {
         };
         let place = format!("连接「{}」{was}写在 {}", self.server, self.path.display());
         let theirs: BTreeSet<usize> = self.longer.values().flatten().copied().collect();
-        let mine = self.lines.iter().filter(|line| !theirs.contains(line));
+        let mine = self.lines.iter();
+        let mine = mine.filter(|line| !theirs.contains(line) && !self.vague.contains(line));
         let (draft, mine): (BTreeSet<usize>, BTreeSet<usize>) =
             mine.partition(|line| self.draft.contains(line));
         let (ahead, old): (BTreeSet<usize>, BTreeSet<usize>) =
@@ -222,6 +230,7 @@ impl Unsure {
             there.push(format!("第 {at} 行有这个密钥存好、还没发布的新值"));
         }
         there.extend(longer(&self.longer));
+        there.extend(vague(&self.vague));
         if there.is_empty() {
             there.push(match self.closed {
                 true => "可能还有这个密钥".to_owned(),
@@ -259,7 +268,7 @@ impl Unsure {
         };
         let place = format!("{place}，{how}，{there}{perhaps}");
         let new = !ahead.is_empty() || !draft.is_empty();
-        if old.is_empty() && !new && !theirs.is_empty() {
+        if old.is_empty() && !new && !(theirs.is_empty() && self.vague.is_empty()) {
             return format!("{place}，再处理这一条");
         }
         // A release writes what the library has.
@@ -343,6 +352,16 @@ pub(super) fn longer(all: &BTreeMap<String, BTreeSet<usize>>) -> Vec<String> {
     each.collect()
 }
 
+/// The same about lines that have what a new value says that is like other text ([`Token::vague`]).
+pub(super) fn vague(lines: &BTreeSet<usize>) -> Option<String> {
+    (!lines.is_empty()).then(|| {
+        format!(
+            "第 {} 行和这个密钥还没发布的新值有同样的内容，新值太短或太常见，分不清是不是它：换一个长一点的新值就行（命令行是 secret.set）；真是你手写进去的，就把那一份删掉",
+            numbers(lines)
+        )
+    })
+}
+
 pub(super) fn numbers(lines: &BTreeSet<usize>) -> String {
     let all: Vec<String> = lines.iter().map(usize::to_string).collect();
     all.join("、")
@@ -390,6 +409,8 @@ struct Seen {
     /// Which value, and where: what a release answers for.
     rest: Vec<(usize, Spot)>,
     longer: BTreeMap<String, BTreeSet<usize>>,
+    /// The lines with nothing else than a [`Token::vague`] one.
+    vague: BTreeSet<usize>,
     apart: Apart,
 }
 
@@ -433,8 +454,10 @@ impl Released<'_> {
             beside: BTreeSet::new(),
             gone: false,
             longer: BTreeMap::new(),
+            vague: BTreeSet::new(),
             unknown: false,
             closed: false,
+            kept: false,
             again: false,
             guessed: false,
             error: None,
@@ -553,7 +576,9 @@ impl Released<'_> {
         let same = now.map(|(_, sha256)| sha256) == f.sha256;
         unsure.whole = f.sha256.is_some() && same;
         unsure.changed = f.sha256.is_some() && !same;
-        let known_ones = known.sure && !unsure.guessed && unsure.longer.is_empty();
+        // Elsewhere in the file such a value is hardly the one the person wrote.
+        let clear = seen.vague.is_disjoint(&unsure.beside);
+        let known_ones = known.sure && !unsure.guessed && unsure.longer.is_empty() && clear;
         if unsure.error.is_none() && known_ones {
             let after = names(format, node, &text, &known, seen.rest);
             unsure.named = after.map(|after| {
@@ -570,11 +595,14 @@ impl Released<'_> {
                 (after, sha256)
             });
         }
-        unsure.again = unsure.how == How::Edited
-            && (unsure.named.as_ref()).is_some_and(|(named, _)| {
-                let member = member(format, &at, Some(named));
-                member.is_some_and(|(member, _)| written_as(&member.0, &known, f.sha256.as_ref()))
-            });
+        if unsure.named.is_none() {
+            unsure.vague = seen.vague;
+        }
+        unsure.kept = unsure.named.as_ref().is_some_and(|(named, _)| {
+            let member = member(format, &at, Some(named));
+            member.is_some_and(|(member, _)| written_as(&member.0, &known, f.sha256.as_ref()))
+        });
+        unsure.again = unsure.how == How::Edited && unsure.kept;
         unsure.apart = seen.apart;
         Found::Unsure(unsure)
     }
@@ -605,6 +633,9 @@ impl Released<'_> {
             let look = |text: &str| {
                 let mut seen = self.seen((path, &at), format, text, &known.tokens);
                 let more = self.seen((path, &at), format, text, &all);
+                for (_, spot) in &more.rest {
+                    seen.vague.remove(&spot.line);
+                }
                 seen.rest.extend(more.rest);
                 seen.longer.extend(more.longer);
                 seen.apart.own.extend(more.apart.own);
@@ -623,6 +654,12 @@ impl Released<'_> {
                     there.retain(|line| lines.contains(line));
                 }
                 out.longer.retain(|_, there| !there.is_empty());
+                // What goes with this change is still there now, and is not what is in the way.
+                let vague = |(_, spot): &(usize, Spot)| left.vague.contains(&spot.line);
+                out.vague = match left.rest.iter().all(vague) {
+                    true => lines.clone(),
+                    false => &seen.vague & &lines,
+                };
                 out.lines = lines.into_iter().collect();
             }
             out.apart = left.apart;
@@ -701,6 +738,11 @@ impl Released<'_> {
         if out.rest.is_empty() {
             return out;
         }
+        let of = |vague: bool| {
+            let those = out.rest.iter().filter(|(n, _)| tokens[*n].vague == vague);
+            those.map(|(_, spot)| spot.line).collect::<BTreeSet<_>>()
+        };
+        out.vague = &of(true) - &of(false);
         let others = self.here().iter();
         for (_, g) in others.filter(|(p, g)| p == here.0 && g.locator.as_deref() != Some(here.1)) {
             let known = self.known(here.0, g);

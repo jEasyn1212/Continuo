@@ -331,6 +331,10 @@ fn a_link(shown: &impl std::fmt::Display, to: Option<&Path>) -> String {
     )
 }
 
+pub(crate) fn not_a_file(shown: &impl std::fmt::Display) -> String {
+    format!("{shown} 不是一个文件。把它移走，再试一次")
+}
+
 /// For a place where a file has to be and `node` is something else.
 pub(crate) fn no_file(path: &Path, node: &NodeState) -> crate::Error {
     let shown = path.display();
@@ -339,7 +343,7 @@ pub(crate) fn no_file(path: &Path, node: &NodeState) -> crate::Error {
             .err(a_link(&shown, Some(target)))
             .details(json!({ "path": path, "why": InTheWay::Link.code() })),
         _ => Code::Blocked
-            .err(format!("{shown} 不是一个文件。把它移走，再试一次"))
+            .err(not_a_file(&shown))
             .details(json!({ "path": path })),
     }
 }

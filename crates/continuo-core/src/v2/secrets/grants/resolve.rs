@@ -5,13 +5,14 @@ use super::{
 };
 use crate::v2::{
     adapter::host::{filter::filter_structured_file, SecretLedger},
-    contract::paths::InTheWay,
+    contract::paths::{not_a_file, InTheWay},
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
     service::onlookers,
     takeover::agent_name,
 };
-use place::{bound, differences, recorded, Asks, At, Layouts, Stopped, Taker};
+use ledger::Basis;
+use place::{bound, differences, recorded, Asks, At, History, Stopped, Taker};
 use program::Program;
 use sealed::Opener;
 use std::sync::Arc;
@@ -66,12 +67,43 @@ struct Item {
     sha256: String,
 }
 
+/// Of which moment the releases are judged. The later ones are for whoever confirms the step.
+#[derive(Clone, Copy)]
+pub enum When<'a> {
+    Now,
+    /// By the devices this one trusts, also while another list waits for the person.
+    Trusted,
+    /// Once these secrets were published with a new value.
+    Renewed(&'a BTreeSet<String>),
+    /// Once another list of devices is the trusted one.
+    Relisted,
+    /// Once this machine follows another layout.
+    Following(&'a str),
+}
+
+/// Why nothing is planned for `instance`: what is in the way of the file with its connections,
+/// where it is that.
+fn unplanned(env: &ServiceEnv, host: &Host, instance: &Instance, codec: &McpCodec) -> crate::Error {
+    let scope = host.adapters.scope(instance).unwrap_or_default();
+    let table = format!("/{}/", codec.table);
+    let mut files = scope
+        .fields
+        .iter()
+        .filter(|f| f.format == codec.format && f.portable.iter().any(|at| at.starts_with(&table)));
+    let found = files.find_map(|f| native(env, &f.path).err());
+    found
+        .filter(|e| why(e) == "native_mode")
+        .unwrap_or_else(|| reason("plan_blocked"))
+}
+
 pub(super) struct Batch {
     pub routes: Vec<Route>,
     pub stopped: Vec<Stopped>,
     /// Landings that are not to be written: nobody applied them, or they were given back. They
     /// have no say in what is released to the others.
     pub asleep: BTreeSet<String>,
+    /// Landings an earlier tool writes to again: nothing is released to them meanwhile.
+    pub written_back: BTreeSet<String>,
     /// The landings of the layout that work on this machine.
     pub here: BTreeSet<String>,
     /// Where a secret goes once such a landing is applied ([`super::ahead`]), for everybody who
@@ -80,6 +112,9 @@ pub(super) struct Batch {
     pub effective: effective::Loaded,
     pub head: String,
     pub generation: u64,
+    /// See [`Basis`].
+    device: String,
+    list: String,
     staging: Staging,
     remote: String,
     inventory: BTreeMap<String, RepoEntry>,
@@ -88,6 +123,8 @@ pub(super) struct Batch {
     public: String,
     repo: PathBuf,
     pub inputs: String,
+    /// The library, the device list and this device.
+    local: String,
     ciphers: BTreeMap<String, String>,
 }
 fn read(env: &ServiceEnv, path: &Path) -> Result<Vec<u8>> {
@@ -135,6 +172,9 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
         };
         return Err(unfit(path, why.code(), words));
     }
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(unfit(path, "not_a_file", not_a_file(&path.display())));
+    }
     let Some(bytes) = identity::read(env.guard(), path, false)? else {
         return Ok(None);
     };
@@ -144,7 +184,7 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
         let meta = std::fs::symlink_metadata(path)?;
         let shown = path.display();
         if !meta.is_file() {
-            return Err(reason("native_mode"));
+            return Err(unfit(path, "not_a_file", not_a_file(&shown)));
         }
         if meta.uid() != unsafe { libc::geteuid() } {
             let words = format!("{shown} 是别的账户的文件。先把它换成你自己的，再放行");
@@ -181,6 +221,9 @@ fn uses(m: &ResolvedMcp) -> Vec<(String, String)> {
 }
 impl Batch {
     pub fn read(env: &ServiceEnv, host: Rc<Host>) -> Result<Self> {
+        Self::read_when(env, host, When::Now)
+    }
+    pub fn read_when(env: &ServiceEnv, host: Rc<Host>, when: When) -> Result<Self> {
         let device_error = || reason("device_or_library");
         if host.adapters.user_home() != env.home() {
             return Err(device_error());
@@ -188,7 +231,10 @@ impl Batch {
         Vault::open(env)?;
         let local = local_inputs(env).map_err(|_| device_error())?;
         let repo: Repo = super::super::parse(&local[0])?;
-        let cfg: crate::format_v1::Local = super::super::parse(&local[1])?;
+        let mut cfg: crate::format_v1::Local = super::super::parse(&local[1])?;
+        if let When::Following(layout) = when {
+            cfg.layout = layout.to_owned();
+        }
         let anchor: Anchor = serde_json::from_slice(&local[2])?;
         let device: Device = serde_json::from_slice(&local[3])?;
         let approval = &device.approved;
@@ -200,7 +246,7 @@ impl Batch {
         if root != repo.repo
             || cfg.device != repo.device
             || device.pending.is_some()
-            || device.hold.is_some()
+            || (device.hold.is_some() && !matches!(when, When::Trusted | When::Relisted))
             || approval.repo_id != repo.repo_id
             || (cfg.key != "keychain:continuo" && cfg.key != device.backend.reference())
         {
@@ -234,10 +280,12 @@ impl Batch {
                 );
             }
         }
-        let library = Library::open(&root)?;
-        let paths = crate::format_v1::inventory(&root)?;
+        let dirty = |_| reason(DIRTY);
+        let library = Library::open(&root).map_err(dirty)?;
+        let paths = crate::format_v1::inventory(&root).map_err(dirty)?;
         if paths.iter().any(|p| !entries.contains_key(p)) {
-            return Err(Code::PlanChanged.err(WAIT));
+            let e = Code::PlanChanged.err(WAIT);
+            return Err(e.details(json!({ "reason": DIRTY })));
         }
         let list: List =
             super::super::parse(&staging.show(&head, LIST)?.ok_or_else(device_error)?)?;
@@ -272,14 +320,32 @@ impl Batch {
                 }
             }
         }
+        // No release was given for a value nobody has yet, nor for a list nobody made yet.
+        if let When::Renewed(ids) = when {
+            let replaced = ciphers.iter_mut().filter(|(id, _)| ids.contains(*id));
+            replaced.for_each(|(_, sha256)| sha256.clear());
+        }
+        let trusted = match when {
+            When::Relisted => "",
+            _ => &approval.list,
+        };
         let mut result = Self {
             routes: vec![],
             stopped: vec![],
             asleep: BTreeSet::new(),
+            written_back: BTreeSet::new(),
             here: BTreeSet::new(),
             ahead: vec![],
             effective: effective::Ledger::load(env.paths(), &Writer::new(env.paths()))
                 .map_err(|_| reason("effective_ledger"))?,
+            device: digest_json(&(
+                &approval.remote,
+                &repo.repo_id,
+                &repo.device,
+                &approval.public,
+                device.backend,
+            ))?,
+            list: digest_json(&(trusted, approval.generation))?,
             staging,
             remote: anchor.remote,
             inventory: entries,
@@ -290,11 +356,20 @@ impl Batch {
             public: approval.public.clone(),
             repo: root,
             inputs: digest_json(&(&local, &host.mapping))?,
+            local: digest_json(&(
+                trusted,
+                approval.generation,
+                &approval.remote,
+                &repo.repo_id,
+                &repo.device,
+                &approval.public,
+                device.backend,
+            ))?,
             ciphers,
         };
         let view = library
             .reviewed(&result.inventory)
-            .map_err(|_| reason("worktree_dirty"))?
+            .map_err(dirty)?
             .opened(Arc::new(Opener::new(env)));
         let selection = single::Selection::from_local(&cfg)?;
         let rules = single::Rules {
@@ -306,24 +381,19 @@ impl Batch {
         })?;
         expansion.require_active()?;
         let owned = Writer::new(env.paths()).ownership()?;
-        let local_binding = digest_json(&(
-            &approval.list,
-            approval.generation,
-            &approval.remote,
-            &repo.repo_id,
-            &repo.device,
-            &approval.public,
-            device.backend,
-        ))?;
         let takeover = load_state(env.paths()).map_err(|_| reason("takeover_state"))?;
         let mut everywhere = BTreeMap::new();
         for target in expansion.ready().filter_map(|l| l.ready()) {
             let at = instance(&host, target);
             let live = &result.effective.ledger;
-            if let Standing::GivenBack | Standing::NotStarted =
-                Standing::of(live, &takeover, &target.id, &at)
-            {
-                result.asleep.insert(target.id.clone());
+            match Standing::of(live, &takeover, &target.id, &at) {
+                Standing::GivenBack | Standing::NotStarted => {
+                    result.asleep.insert(target.id.clone());
+                }
+                Standing::WrittenBack => {
+                    result.written_back.insert(target.id.clone());
+                }
+                Standing::Open | Standing::Lost => {}
             }
             result.here.insert(target.id.clone());
             everywhere.insert(target.id.clone(), at);
@@ -366,7 +436,7 @@ impl Batch {
         let mut routes = Vec::new();
         let dir = result.staging.dir().to_path_buf();
         let commit = result.head.clone();
-        let mut layouts = Layouts::new(&dir, &commit);
+        let mut history = History::new(&dir, &commit);
         // Whoever reads the files once every landing is applied.
         let live = result.effective.ledger.landings.iter();
         let live = live.map(|(id, l)| (id, &l.instance));
@@ -421,7 +491,7 @@ impl Batch {
                 let beside = beside(&path, &others)?;
                 let open: Vec<&Taker> = takers.iter().filter(|t| t.active).collect();
                 let others = (others, beside);
-                match result.ahead(&local_binding, &mut layouts, at, group, &open, others) {
+                match result.ahead(library.common(), &mut history, at, group, &open, others) {
                     Ok(route) => result.ahead.push(route),
                     Err(e) => stopped.extend(ids.into_iter().map(|(target, uses)| Stopped {
                         target,
@@ -460,8 +530,8 @@ impl Batch {
                 None => result.route(
                     env,
                     &released,
-                    &local_binding,
-                    &mut layouts,
+                    library.common(),
+                    &mut history,
                     (path, pointer),
                     takers,
                     (others, beside),
@@ -565,9 +635,9 @@ impl Batch {
         let rendered = host
             .adapters
             .render(instance, target)
-            .map_err(|_| reason("plan_blocked"))?;
+            .map_err(|_| unplanned(env, host, instance, codec))?;
         if rendered.plan.blocked() || !rendered.secrets.is_empty() || rendered.instance.read_only {
-            return Err(reason("plan_blocked"));
+            return Err(unplanned(env, host, instance, codec));
         }
         let member = codec.server_pointer(&m.id);
         let mut ops = rendered
@@ -680,17 +750,19 @@ impl Batch {
         &self,
         env: &ServiceEnv,
         released: &Released<'_>,
-        local_binding: &str,
-        layouts: &mut Layouts,
+        common: &str,
+        history: &mut History,
         (path, pointer): At,
         takers: Vec<Taker>,
         (mut others, beside): (BTreeSet<String>, BTreeMap<String, String>),
         owners: Vec<Fragment>,
     ) -> Result<Route> {
-        let mut bindings = BTreeMap::new();
+        let (mut bindings, mut all) = (BTreeMap::new(), BTreeMap::new());
         for t in &takers {
-            let how = t.active.then(|| bound(&t.target, layouts)).transpose()?;
-            bindings.insert(t.target.id.clone(), how);
+            let how = bound(&t.target, &t.asks.mcp, common, history)?;
+            let live = t.active.then(|| how.now.clone());
+            bindings.insert(t.target.id.clone(), live);
+            all.insert(t.target.id.clone(), how);
         }
         let live: Vec<&Taker> = takers.iter().filter(|t| t.active).collect();
         if let Some(differs) = differences(&live)? {
@@ -740,10 +812,11 @@ impl Batch {
             let e = about(reason("native_changed"), "path", json!(path));
             return Err(about(e, "why", json!(why)));
         }
-        let fingerprint = self.fingerprint(local_binding, &path, &pointer, &asks)?;
+        let fingerprint = self.fingerprint(&path, &pointer, &asks)?;
         Ok(Route {
             server: asks.mcp.id.clone(),
             takers: bindings,
+            bound: all,
             others,
             beside,
             path,
@@ -766,8 +839,8 @@ impl Batch {
     /// of that when they apply.
     fn ahead(
         &self,
-        local_binding: &str,
-        layouts: &mut Layouts,
+        common: &str,
+        history: &mut History,
         (path, pointer): At,
         group: Vec<Taker>,
         open: &[&Taker],
@@ -777,17 +850,20 @@ impl Batch {
         if let Some(differs) = differences(&all)? {
             return Err(about(reason("readers_differ"), "differs", json!(differs)));
         }
-        let mut takers = BTreeMap::new();
+        let (mut takers, mut bounds) = (BTreeMap::new(), BTreeMap::new());
         for t in &all {
-            takers.insert(t.target.id.clone(), Some(bound(&t.target, layouts)?));
+            let how = bound(&t.target, &t.asks.mcp, common, history)?;
+            takers.insert(t.target.id.clone(), Some(how.now.clone()));
+            bounds.insert(t.target.id.clone(), how);
         }
         others.retain(|id| !takers.contains_key(id));
         let first = group.into_iter().next().ok_or_else(pending)?;
         let Taker { display, asks, .. } = first;
         Ok(Route {
             server: asks.mcp.id.clone(),
-            fingerprint: self.fingerprint(local_binding, &path, &pointer, &asks)?,
+            fingerprint: self.fingerprint(&path, &pointer, &asks)?,
             takers,
+            bound: bounds,
             others,
             beside,
             path,
@@ -805,13 +881,13 @@ impl Batch {
     }
 
     /// Everything a release is about: another one of any of it needs a new release.
-    fn fingerprint(
-        &self,
-        local_binding: &str,
-        path: &Path,
-        pointer: &str,
-        asks: &Asks,
-    ) -> Result<String> {
+    fn fingerprint(&self, path: &Path, pointer: &str, asks: &Asks) -> Result<String> {
+        digest_json(&("by set", self.rests_on(path, pointer, asks)?))
+    }
+
+    /// Digest of the connection as it goes into the file, with everything of the library and of
+    /// this machine it rests on. How it comes to each landing is said in [`place::Bound`].
+    fn rests_on(&self, path: &Path, pointer: &str, asks: &Asks) -> Result<String> {
         let keys = asks
             .slots
             .iter()
@@ -825,26 +901,70 @@ impl Batch {
             .iter()
             .map(|s| format!("secrets/{}.age", s.id))
             .collect();
-        let mut args = vec![
-            "rev-list",
-            "--full-history",
-            &self.head,
-            "--",
-            &mcp_path,
-            "sets/",
-            LIST,
-        ];
-        args.extend(cipher_paths.iter().map(String::as_str));
+        let mut paths = vec![mcp_path.as_str(), LIST];
+        paths.extend(cipher_paths.iter().map(String::as_str));
         let program_paths = asks.program.history_paths();
-        args.extend(program_paths.iter().map(String::as_str));
-        // Hash the full set of relevant commits, independently of author
-        // dates and traversal order. A later revert adds to this set.
+        paths.extend(program_paths.iter().map(String::as_str));
+        let touch = self.touched(&paths)?;
+        digest_json(&(&self.local, path, pointer, asks, keys, touch))
+    }
+
+    /// The commits that changed one of `paths`: all of them, independently of author dates and
+    /// traversal order. A later revert adds to this set.
+    fn touched(&self, paths: &[&str]) -> Result<BTreeSet<String>> {
+        let mut args = vec!["rev-list", "--full-history", &self.head, "--"];
+        args.extend(paths);
         let history = Git::default().run(self.staging.dir(), &args, None)?;
-        let touch: BTreeSet<_> = std::str::from_utf8(&history)
-            .map_err(|_| pending())?
-            .lines()
-            .collect();
-        digest_json(&(local_binding, path, pointer, asks, keys, touch))
+        let history = std::str::from_utf8(&history).map_err(|_| pending())?;
+        Ok(history.lines().map(str::to_owned).collect())
+    }
+
+    /// What a release of `route` rests on now.
+    pub fn basis(&self, route: &Route) -> Result<Basis> {
+        let asks = &route.asks;
+        let mut secrets = BTreeMap::new();
+        let each = |of: fn(&place::Bound) -> &String| {
+            let all = route.bound.iter();
+            all.map(|(id, bound)| (sha256_hex(id.as_bytes()), of(bound).clone()))
+                .collect()
+        };
+        for slot in &asks.slots {
+            let cipher = self.ciphers.get(&slot.id).ok_or_else(pending)?;
+            secrets.insert(sha256_hex(slot.id.as_bytes()), cipher.clone());
+        }
+        let mcp_path = format!("mcp/{}.toml", asks.mcp.id);
+        let program_paths = asks.program.history_paths();
+        let mut paths = vec![mcp_path.as_str()];
+        paths.extend(program_paths.iter().map(String::as_str));
+        Ok(Basis {
+            device: self.device.clone(),
+            list: self.list.clone(),
+            connection: digest_json(&(
+                &asks.mcp,
+                &asks.op,
+                &asks.codec,
+                &asks.rule,
+                &asks.slots,
+                &asks.entry,
+            ))?,
+            program: digest_json(&asks.program)?,
+            version: digest_json(&asks.version)?,
+            edits: digest_json(&self.touched(&paths)?)?,
+            readers: ledger::readers(route)?,
+            layouts: each(|bound| &bound.layout),
+            sets: each(|bound| &bound.sets),
+            secrets,
+        })
+    }
+
+    /// The secret `id` as the library has it now, encrypted.
+    pub fn cipher(&self, id: &str) -> Result<Vec<u8>> {
+        let path = format!("secrets/{id}.age");
+        let bytes = (self.staging.show(&self.head, &path)?).ok_or_else(pending)?;
+        match self.ciphers.get(id) == Some(&sha256_hex(&bytes)) {
+            true => Ok(bytes),
+            false => Err(pending()),
+        }
     }
 
     /// Where the secrets of `target` go, now or once it is applied.
@@ -914,10 +1034,16 @@ impl Batch {
         }
         Ok(())
     }
-    pub fn check_release(&self, env: &ServiceEnv, route: &Route) -> Result<()> {
+    /// Everything `routes` rest on is still what it was when this was read.
+    pub fn check_release<'r>(
+        &self,
+        env: &ServiceEnv,
+        routes: impl IntoIterator<Item = &'r Route>,
+    ) -> Result<()> {
         self.recheck(env)?;
         Library::open(&self.repo)?.reviewed(&self.inventory)?;
-        route.asks.program.recheck(env)
+        let mut routes = routes.into_iter();
+        routes.try_for_each(|route| route.asks.program.recheck(env))
     }
     pub fn materialize(
         &self,
@@ -966,17 +1092,11 @@ impl Batch {
                 return Err(pending());
             }
             for slot in route.asks.slots.iter().filter(|s| s.variable.is_none()) {
-                let bytes = self
-                    .staging
-                    .show(&self.head, &format!("secrets/{}.age", slot.id))?
-                    .ok_or_else(pending)?;
-                if self.ciphers.get(&slot.id) != Some(&sha256_hex(&bytes)) {
-                    return Err(pending());
-                }
-                let secret = envelope::decrypt(&bytes, &key)?;
+                let secret = envelope::decrypt(&self.cipher(&slot.id)?, &key)?;
                 expected.push(sha256_hex(&secret));
                 let text = std::str::from_utf8(&secret).map_err(|_| pending())?;
-                lost |= common(route, text);
+                let around = route.asks.entry.to_string();
+                lost |= known::common([&around, &route.pointer], text);
                 slot.fill(&route.asks.codec, entry, text)?;
             }
         }
@@ -1019,17 +1139,6 @@ impl Batch {
         let digest = transforms::fragment_sha256(&op.0, after.0.as_ref())?;
         Ok((after.0.take().ok_or_else(pending)?, digest))
     }
-}
-
-/// A value shorter than this is easily a part of something else.
-const SHORT: usize = 8;
-
-/// Nobody finds this value again among other text: it is a word like any other, or one of those
-/// Continuo writes around it.
-fn common(route: &Route, value: &str) -> bool {
-    let around = route.asks.entry.to_string();
-    let texts = [around.as_str(), route.pointer.as_str()];
-    value.chars().count() < SHORT || texts.iter().any(|text| text.contains(value))
 }
 
 fn too_common(route: &Route) -> crate::Error {

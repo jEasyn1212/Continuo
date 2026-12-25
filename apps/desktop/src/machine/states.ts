@@ -144,7 +144,8 @@ const PAUSED: State = {
   rank: 0,
   mark: "⚠",
   text: "旧工具写回，已暂停",
-  about: "旧工具又改了这里的文件，Continuo 先停下，不和它来回覆盖。",
+  about:
+    "旧工具又写了这里的文件，Continuo 先不自动写，免得和它来回覆盖。停掉旧工具，删掉它写的内容，再同步一次就继续；是哪个工具、怎么停，写在最上面。",
 };
 const GIVEN_BACK: State = {
   rank: 8,
@@ -170,9 +171,9 @@ const ABSENT: State = {
 const SKIPPED: State = {
   rank: 12,
   mark: "⚠",
-  text: "有技能读不了",
+  text: "有内容读不了",
   about:
-    "知识库里有技能的 SKILL.md 开头读不了，所以只有它没更新，本机现有的那份不动。其他内容照常。到知识库里改好就行。",
+    "知识库里有内容的开头写坏了，读不了，所以只有它没更新，其他内容照常。到知识库里改好就行。",
 };
 /** Everything else of the landing goes on. */
 const OWN: State = {
@@ -354,8 +355,10 @@ export const notStarted = (
   return !!status && !status.interrupted && (!row || !!row.not_started);
 };
 
-const unreadableOf = (status: MachineStatus | undefined, target: string) =>
-  status?.targets.find((t) => t.target === target)?.unreadable ?? [];
+export const unreadableOf = (
+  status: MachineStatus | undefined,
+  target: string,
+) => status?.targets.find((t) => t.target === target)?.unreadable ?? [];
 
 /** Places left to the agent. Those that wait for an answer are among what waits. */
 export const ownOf = (status: MachineStatus | undefined, target: string) =>
@@ -365,7 +368,7 @@ export const ownOf = (status: MachineStatus | undefined, target: string) =>
 
 /**
  * Entries of a landing (`target:slot:id`) that stay as approved: those that wait, which is
- * `waiting` of `sync.status`, and those that were turned down or undone here. A skill that cannot
+ * `waiting` of `sync.status`, and those that were turned down or undone here. An entry that cannot
  * be read waits for a correction instead, and keeps nothing else waiting.
  */
 export const heldOf = (
@@ -376,8 +379,10 @@ export const heldOf = (
   [...new Set([...(status?.held_back?.items ?? []), ...waiting])].filter(
     (i) =>
       i.startsWith(`${target}:`) &&
-      !unreadableOf(status, target).some(
-        (s) => i === `${target}:skill:${s.id}`,
+      !unreadableOf(status, target).some(({ kind = "skill", id }) =>
+        (kind === "note" ? ["always", "on_demand"] : [kind]).some(
+          (slot) => i === `${target}:${slot}:${id}`,
+        ),
       ),
   );
 

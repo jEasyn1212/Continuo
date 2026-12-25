@@ -14,13 +14,16 @@
 //! * anything else (another ledger, a refused rollback) pauses with the journal kept, and
 //!   nothing is overwritten.
 //!
-//! A plan whose switch rolled back twice in a row is only attempted again when a person asks.
-use super::{compute::Planned, Engine, Path, Report};
+//! A change whose switch rolled back twice in a row is only attempted again when a person asks.
+use super::{
+    compute::{Planned, ROUND},
+    Engine, Path, Report,
+};
 use crate::{
     v2::{
         contract::{plan::node_sha256, Changeset, Code, NodeState, Receipt, Recovery, TxLock},
         effective::{
-            status::{Cause, Notice, Status, Stop},
+            status::{Cause, Failure, Notice, Status, Stop},
             RecordKind,
         },
         writer::{refused_node, Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
@@ -100,12 +103,64 @@ fn paused_by(detail: &str, library: Option<&Path>, cause: &crate::Error) -> crat
 }
 
 impl Engine<'_> {
+    /// The version a switch from `from` to `to` brings to `place`: `native` is what it writes
+    /// there itself, the rest comes with the checkout. `None` when it leaves the place alone, or
+    /// nobody can tell.
+    fn brings(
+        &self,
+        place: &Path,
+        (from, to): (Option<&str>, Option<&str>),
+        native: Option<Option<String>>,
+    ) -> Option<String> {
+        let version = |v: Option<String>| v.unwrap_or_else(|| "deleted".into());
+        if let Some(after) = native {
+            return Some(version(after));
+        }
+        let path = place.strip_prefix(self.worktree).ok()?.to_str()?;
+        let blob = |commit: &str| Some(self.staging.blob_ids(commit).ok()?.remove(path));
+        let before = from.map_or(Some(None), blob)?;
+        let after = blob(to?)?;
+        (before != after).then(|| version(after))
+    }
+
+    /// [`Self::brings`] for the place where `status` has it that a write stopped.
+    fn planned(&self, status: &Status, p: &Planned) -> Option<String> {
+        let place = status.failure.as_ref()?.place()?;
+        let mut native = p.native.effective().filter(|c| c.path == place);
+        let native = native.next().map(|c| node_sha256(&c.after));
+        self.brings(place, (p.from.as_deref(), p.to.as_deref()), native)
+    }
+
+    fn switched(&self, place: Option<&Path>, sw: &Switch) -> Option<String> {
+        let place = place?;
+        let mut native = sw.nodes.iter().filter(|n| n.path == place);
+        let native = native.next().map(|n| n.after.clone());
+        self.brings(place, (sw.from.as_deref(), sw.to.as_deref()), native)
+    }
+
+    /// `sw` is over. Only the change that failed before ends its record or adds to it, and a
+    /// round, which has everything that is still to be written; anything else that a person or a
+    /// program asked for says nothing about it.
+    fn ended(&self, status: &mut Status, sw: &Switch, outcome: SwitchOutcome) {
+        let about = status.failure.as_ref().is_none_or(|f| {
+            sw.kind == ROUND || sw.plan == f.plan || self.switched(f.place(), sw).is_some()
+        });
+        if !about {
+            status.stop = None;
+        } else if outcome == SwitchOutcome::Completed {
+            status.succeeded();
+        } else {
+            let at = status.stop.as_ref().and_then(|s| s.path.clone());
+            status.failed(&sw.plan, self.switched(at.as_deref(), sw));
+        }
+    }
+
     /// `asked`: a person asked for exactly this just now, so it is tried whatever came of it
     /// before.
     pub(super) fn execute(&self, mut p: Planned, asked: bool) -> Result<Report> {
         let paths = self.lock.paths();
         let mut status = Status::load(paths)?;
-        if !asked && status.stopped(&p.plan) {
+        if !asked && status.stopped(&p.plan, self.planned(&status, &p).as_deref()) {
             let refusal = status.refusal(self.lock.guard().home());
             return Err(refusal.unwrap_or_else(|| Code::Internal.err("missing failure record")));
         }
@@ -140,6 +195,7 @@ impl Engine<'_> {
             given_back: (p.given_back.iter().filter(|_| !p.lost).cloned()).collect(),
             takeover_lost: p.lost,
             not_started: p.not_started.iter().cloned().collect(),
+            written_back: p.written_back.iter().cloned().collect(),
             unreachable: p.unreachable.clone(),
             checkout: p.to.clone(),
             advanced: moves_worktree,
@@ -232,8 +288,16 @@ impl Engine<'_> {
 
     /// Bookkeeping after a completed (or empty) switch.
     fn settle(&self, status: &mut Status, p: &Planned) -> Result<()> {
-        status.succeeded();
-        status.paused = None;
+        // Only the change that failed before ends its record, or a round, which has everything
+        // that is still to be written.
+        let its = |f: &Failure| f.plan == p.plan || self.planned(status, p).is_some();
+        if p.whole || status.failure.as_ref().is_some_and(its) {
+            status.succeeded();
+        }
+        // That an earlier tool writes again stays said for as long as something waits for it.
+        if p.written_back.is_empty() {
+            status.paused = None;
+        }
         if let Some(at) = p.fetched_at {
             status.last_remote_check = Some(at);
             status.acknowledged = None;
@@ -311,7 +375,7 @@ impl Engine<'_> {
                 }
                 self.writer
                     .finish_switch(self.lock, &sw, SwitchOutcome::RolledBack, self.now)?;
-                status.failed(&sw.plan);
+                self.ended(&mut status, &sw, SwitchOutcome::RolledBack);
                 status.save(self.lock)?;
                 return Ok(Some(SwitchOutcome::RolledBack));
             }
@@ -330,7 +394,7 @@ impl Engine<'_> {
             }
             self.writer
                 .finish_switch(self.lock, &sw, SwitchOutcome::Completed, self.now)?;
-            status.succeeded();
+            self.ended(&mut status, &sw, SwitchOutcome::Completed);
             status.save(self.lock)?;
             return Ok(Some(SwitchOutcome::Completed));
         }
@@ -347,7 +411,7 @@ impl Engine<'_> {
         }
         self.writer
             .finish_switch(self.lock, &sw, SwitchOutcome::RolledBack, self.now)?;
-        status.failed(&sw.plan);
+        self.ended(&mut status, &sw, SwitchOutcome::RolledBack);
         status.save(self.lock)?;
         Ok(Some(SwitchOutcome::RolledBack))
     }

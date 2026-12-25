@@ -281,7 +281,7 @@ impl Walk {
             if details["beside"].is_array() {
                 self.follow(&details["beside"]);
             } else if details["items"].is_array() {
-                let kept = details["next"].as_str().unwrap().contains("sync.unpin");
+                let kept = details["next"].as_str().unwrap().contains("continuo unpin");
                 for item in strings(&details["items"]) {
                     if kept {
                         self.log(format!("  follow again {item}"));

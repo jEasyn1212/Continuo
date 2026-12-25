@@ -249,6 +249,7 @@ fn a_lapsed_release_says_so_until_it_is_taken_back() {
         "「fold」",
         CONFIG,
         "以前的放行已经不算数",
+        "组合里关于它的写法变过",
         "重新放行",
         "收回放行",
     ];

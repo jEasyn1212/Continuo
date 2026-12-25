@@ -2,6 +2,7 @@
 //! adapter execution, decryption or writes. This isn't the sync admission check.
 mod assets;
 mod lists;
+mod slips;
 
 use crate::{Error, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -14,6 +15,8 @@ use std::{
 pub use assets::UnchunkedSnapshots;
 pub(crate) use assets::{git_branch, git_remote};
 pub use lists::merge_list;
+use slips::Slips;
+pub(crate) use slips::{told, Fault, Slip};
 
 /// A verified, logical vendor file, after reassembling any chunks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,10 +354,28 @@ impl<'a> Tree<'a> {
 
 /// Keep the original body slice, including CRLFs and any final newline.
 pub(crate) fn split_note<'a>(name: &str, text: &'a str) -> Result<(Note, &'a str)> {
+    read_note(name, text).map_err(|bad| bad.error(name))
+}
+
+/// [`split_note`], for whoever goes on without a note whose head cannot be read.
+pub(crate) fn read_note<'a>(
+    name: &str,
+    text: &'a str,
+) -> std::result::Result<(Note, &'a str), BadNote> {
     let mut lines = text.split_inclusive('\n');
     let delimiter = |line: &str| matches!(line, "---\n" | "---\r\n" | "---");
     let Some(open) = lines.next().filter(|line| delimiter(line)) else {
-        return Ok((Note::default(), text));
+        // A head to whoever wrote it, and nobody sees why it is none: not text for the agents.
+        let shown = text.trim_start_matches('\u{feff}');
+        let why = match shown.split(['\n', '\r']).next() {
+            Some("---") if shown.len() < text.len() => {
+                "前面有一个看不见的标记（BOM），所以认不出 ---：把文件另存成不带 BOM 的 UTF-8 就行"
+            }
+            Some("---") => "用单独的回车（CR）换行，所以认不出 ---：把整个文件的换行改成 LF 就行",
+            _ => return Ok((Note::default(), text)),
+        };
+        let line = Some(1);
+        return Err(BadNote { line, why });
     };
     let mut offset = open.len();
     for line in lines {
@@ -371,7 +392,7 @@ pub(crate) fn split_note<'a>(name: &str, text: &'a str) -> Result<(Note, &'a str
                     true => "写法不对：这里只能有 name、title、description 和 paths",
                     false => "不合 YAML 的写法，有冒号的文字多半要加引号",
                 };
-                bad_head(name, line, why)
+                BadNote { line, why }
             })?;
             let blank = |text: &Option<String>| text.as_ref().is_some_and(|t| t.trim().is_empty());
             let why = if note.name.as_deref().is_some_and(|n| n != name) {
@@ -389,19 +410,43 @@ pub(crate) fn split_note<'a>(name: &str, text: &'a str) -> Result<(Note, &'a str
             } else {
                 return Ok((note, &text[offset + line.len()..]));
             };
-            return Err(bad_head(name, at(why.0), why.1));
+            return Err(BadNote {
+                line: at(why.0),
+                why: why.1,
+            });
         }
         offset += line.len();
     }
     let why = "开始的开头没有结束：要再有一行 --- 把它括起来";
-    Err(bad_head(name, Some(1), why))
+    let line = Some(1);
+    Err(BadNote { line, why })
 }
 
 /// The head of a note cannot be read. Never quotes it: an encrypted note has one too.
-fn bad_head(note: &str, line: Option<usize>, why: &str) -> Error {
-    let at = line.map_or("开头".to_owned(), |line| format!("第 {line} 行"));
-    Error::new("invalid_format_v1", format!("笔记「{note}」{at}{why}"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadNote {
+    /// 1-based line of the file, where there is one to name.
+    pub line: Option<usize>,
+    why: &'static str,
+}
+
+impl BadNote {
+    /// Where, and what is wrong there.
+    pub fn words(&self) -> String {
+        let at = self
+            .line
+            .map_or("开头".to_owned(), |line| format!("第 {line} 行"));
+        format!("{at}{}", self.why)
+    }
+
+    pub(crate) fn error(&self, note: &str) -> Error {
+        let line = self.line;
+        Error::new(
+            "invalid_format_v1",
+            format!("笔记「{note}」{}", self.words()),
+        )
         .details(serde_json::json!({ "reason": BAD_HEAD, "note": note, "line": line }))
+    }
 }
 /// `details.reason` where the head of a note is what is wrong; `note` and `line` say where.
 pub const BAD_HEAD: &str = "note_head";
@@ -410,7 +455,7 @@ impl Set {
     fn check(
         mut self,
         path: &str,
-        notes: &Map<Option<Note>>,
+        notes: &Map<Head>,
         skills: &Names,
         connections: &Names,
     ) -> Result<()> {
@@ -426,15 +471,16 @@ impl Set {
             }
         }
         for demand in &mut self.on_demand {
-            let meta = notes[&demand.note].as_ref();
-            if demand.when.is_none() {
-                demand.when = meta.and_then(|note| note.description.clone());
+            let head = &notes[&demand.note];
+            if let (None, Head::Read(note)) = (&demand.when, head) {
+                demand.when = note.description.clone();
             }
             if demand.when.is_none() {
-                let reason = if meta.is_none() {
-                    "encrypted note requires explicit when"
-                } else {
-                    "requires when or description"
+                let reason = match head {
+                    // What it says about that cannot be read either. Nothing uses the note.
+                    Head::Bad => continue,
+                    Head::Sealed => "encrypted note requires explicit when",
+                    Head::Read(_) => "requires when or description",
                 };
                 return Err(invalid(path, format!("{} {reason}", demand.note)));
             }
@@ -616,10 +662,25 @@ pub(crate) fn check_header(repo_id: &str, common: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a tree says about a note.
+enum Head {
+    Read(Note),
+    Sealed,
+    Bad,
+}
+
 /// Read a caller-supplied fixture and return expanded target IDs by layout.
 /// Local settings are supplied separately and their paths are never opened.
 pub fn validate(root: &Path, local: Option<&str>) -> Result<BTreeMap<String, BTreeSet<String>>> {
     validate_with(root, local, SNAPSHOTS)
+}
+
+/// [`validate_found`] for a commit that others built on since: what [`Fault`] lists is returned
+/// too instead of refused, and the rest of the tree is checked all the same.
+pub(crate) fn validate_past(root: &Path) -> Result<Vec<Slip>> {
+    let mut found = Vec::new();
+    inspect_with(root, None, SNAPSHOTS, &mut Slips(Some(&mut found)))?;
+    Ok(found)
 }
 
 pub fn validate_with(
@@ -627,7 +688,21 @@ pub fn validate_with(
     local: Option<&str>,
     verifier: &dyn SnapshotVerifier,
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    Ok(inspect(root, local, verifier)?.targets)
+    let verified = inspect(root, local, verifier)?;
+    match verified.bad_notes.first_key_value() {
+        Some((note, bad)) => Err(bad.error(note)),
+        None => Ok(verified.targets),
+    }
+}
+
+/// [`validate`] for a tree that is there already, whoever wrote it. A note whose head cannot be
+/// read stops only itself, so it is returned instead of refused; every other rule holds. Whoever
+/// adds to such a tree checks what they write with [`read_note`].
+pub(crate) fn validate_found(
+    root: &Path,
+    local: Option<&str>,
+) -> Result<BTreeMap<String, BadNote>> {
+    Ok(inspect(root, local, SNAPSHOTS)?.bad_notes)
 }
 
 pub(crate) fn inventory(root: &Path) -> Result<Names> {
@@ -638,6 +713,8 @@ pub(crate) struct Verified {
     pub paths: Names,
     pub vendor: Map<SnapshotFile>,
     targets: Map<Names>,
+    /// By ID, the plain notes whose head cannot be read.
+    bad_notes: Map<BadNote>,
 }
 
 pub(crate) fn inspect(
@@ -645,10 +722,20 @@ pub(crate) fn inspect(
     local: Option<&str>,
     verifier: &dyn SnapshotVerifier,
 ) -> Result<Verified> {
+    inspect_with(root, local, verifier, &mut Slips(None))
+}
+
+fn inspect_with(
+    root: &Path,
+    local: Option<&str>,
+    verifier: &dyn SnapshotVerifier,
+    slips: &mut Slips,
+) -> Result<Verified> {
     let tree = Tree::open(root)?;
     let mut deleted = Vec::new();
     let header = parse_header(&tree.text("continuo.toml")?)?;
     let mut notes = Map::new();
+    let mut bad_notes = Map::new();
     let mut sets = Names::new();
     let mut layouts = Names::new();
     let mut connections = Names::new();
@@ -659,12 +746,18 @@ pub(crate) fn inspect(
         match dir {
             "" if matches!(file, "continuo.toml" | ".gitattributes" | "README.md") => (),
             "notes" if id(name) && matches!(file.strip_prefix(name), Some(".md" | ".md.age")) => {
-                let meta = if file.ends_with(".age") {
-                    None
+                let head = if file.ends_with(".age") {
+                    Head::Sealed
                 } else {
-                    Some(split_note(name, &tree.text(path)?)?.0)
+                    match read_note(name, &tree.text(path)?) {
+                        Ok((note, _)) => Head::Read(note),
+                        Err(bad) => {
+                            bad_notes.insert(name.to_owned(), bad);
+                            Head::Bad
+                        }
+                    }
                 };
-                if notes.insert(name.to_owned(), meta).is_some() {
+                if notes.insert(name.to_owned(), head).is_some() {
                     return Err(invalid(path, "duplicate note"));
                 }
             }
@@ -719,18 +812,24 @@ pub(crate) fn inspect(
                     id: String,
                     previous: String,
                 }
-                let marker: Deletion = tree.toml(path)?;
-                if leaf != format!("{}.toml", marker.id) || !assets::hex_digest(&marker.previous) {
-                    return Err(invalid(path, "expected matching id and previous SHA-256"));
+                let marker = tree.toml::<Deletion>(path).and_then(|marker| {
+                    match leaf == format!("{}.toml", marker.id)
+                        && assets::hex_digest(&marker.previous)
+                    {
+                        true => Ok(marker.id),
+                        false => Err(invalid(path, "expected matching id and previous SHA-256")),
+                    }
+                });
+                if let Some(id) = slips.past(path, Fault::Marker, marker)? {
+                    deleted.push((path, kind, id));
                 }
-                deleted.push((path, kind, marker.id));
             }
             "skills.d" if file.strip_suffix(".toml").is_some_and(id) => (),
             "secrets" | "vendor" => (),
             _ => return Err(invalid(path, "unexpected repository path")),
         }
     }
-    let (vendor, secrets) = assets::check(&tree, &mut skills, &connections, verifier)?;
+    let (vendor, secrets) = assets::check(&tree, &mut skills, &connections, verifier, slips)?;
     for (path, kind, name) in deleted {
         let live = match kind {
             "skills" => skills.contains(&name),
@@ -739,19 +838,23 @@ pub(crate) fn inspect(
             _ => tree.paths.contains(&format!("{kind}/{name}.toml")),
         };
         if live {
-            return Err(invalid(path, "deletion marker conflicts with live entry"));
+            let e = invalid(path, "deletion marker conflicts with live entry");
+            slips.past::<()>(path, Fault::Marker, Err(e))?;
         }
     }
     for name in &sets {
         let path = format!("sets/{name}.toml");
-        tree.toml::<Set>(&path)?
-            .check(&path, &notes, &skills, &connections)?;
+        let read = tree.toml::<Set>(&path);
+        let read = read.and_then(|set| set.check(&path, &notes, &skills, &connections));
+        slips.past(&path, Fault::Set, read)?;
     }
     if !sets.remove(&header.common) {
-        return Err(invalid(
+        let e = invalid(
             "continuo.toml",
             format!("missing common set {}", header.common),
-        ));
+        );
+        let path = format!("sets/{}.toml", header.common);
+        slips.past::<()>(&path, Fault::Set, Err(e))?;
     }
     let mut targets = Map::new();
     for name in layouts {
@@ -765,5 +868,6 @@ pub(crate) fn inspect(
         paths: tree.paths,
         vendor,
         targets,
+        bad_notes,
     })
 }
