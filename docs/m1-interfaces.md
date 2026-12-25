@@ -2362,7 +2362,10 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 - 放行绑着这台电脑信任的设备名单，名单一换，所有放行都要重来。`device.approve`、`device.revoke`、`recovery.create`、`device.confirm_recipient` 的确认框同样多一行：「做完以后有 6 处密钥要重新放行：gate（…）、press（…）。在那之前，agent 用的还是文件里现在的值」。
 - 还有连接要用的密钥移除不了。`secret.forget` 在问人之前就返回 `blocked`，消息写明是哪些连接，`details.connections` 是它们的 ID；先从连接里去掉它，或者删掉连接，再移除。
 - 同一个编号换了目录（换布局，或改了本机的目录映射）：条目内容没变也会整个落点进 `sync.held`，原因是 `layout`，效果里有一条 `layout_change`。接受后新目录写入、旧目录撤除，是一次确认；撤销时回到旧目录。
-- 旧目录直接改名成新目录的（包括只改大小写、原处留一个指过去的软链）：新目录里有 Continuo 以前写的内容，但这台电脑没有在那里写过的记录，不自动当成同一个目录。`sync.decide`、`local.apply`、`local.takeover_preview` 照旧停下（只改大小写的，同步那一轮就停下，看 `sync.status` 的 `last_error`），报错写明旧目录是哪个（现在不在、和新的是同一处，或者里面已经没有 Continuo 写的内容）、新目录是哪个，`details` 是 `{reason: "no_record", path, locator, old_home, new_home}`。办法是把目录和布局都改回原来的名字：没有东西要重写；布局动过，放行过的密钥还在文件里，要重新放行一次。原来的名字上另有东西时，报错写明先做什么：是一个链接的，先删掉它；又建了一个目录的（例如 agent 自己重新生成的），先把它挪开。后一种 `sync.decide` 先遇到的是旧目录里的内容没了，返回 `external_change`，`message` 同样写明两个目录和改回去的办法，`details` 照旧，另有 `old_home`、`new_home`；内容真是人删掉的，照手改处理。
+- 旧目录直接改名成新目录的（包括只改大小写、原处留一个指过去的软链）：新目录里有 Continuo 以前写的内容，但这台电脑没有在那里写过的记录，不自动当成同一个目录，按 §12.40 当成 agent 自己的内容。这些条目在 `sync.held` 里等着，原因里有 `own`，文件不动。两条路：
+  - 用新名字：逐条接受（或 `local.apply`），先备份、再换成知识库那份。放行过的密钥这时会从文件里拿掉，要重新放行一次。旧名字的记录留在 `local.status.left`，用 `local.reclaim` 的 `unmanage` 去掉。
+  - 用回原来的名字：把目录和布局都改回去，没有东西要重写；放行过的密钥还在文件里，要重新放行一次。原处留着软链的先删掉它，只改大小写和留软链的回去时还会再问一次。
+  - 旧名字那里又有了一个目录（例如 agent 自己重新生成的），里面没有 Continuo 写的内容：接受时返回 `external_change`，`message` 写明原来的目录、新的目录和改回去的办法（先把现在的旧目录挪开），`details` 另有 `old_home`、`new_home`；内容真是人删掉的，照手改处理。
 - 新布局里占着同一个目录的落点还没准备好时，`sync.decide` 返回 `blocked`，`details` 有 `target`、`waits_for`、`next`，文件不动。
 - 整批退回时，如果文件里有现在已经加密的条目，确认框多一行，列出每个文件会恢复成接管前的明文和当时的权限，例如 `~/.claude/CLAUDE.md（0644）`。
 - 接管过的落点可以离开布局，接管的备份和批次不受影响。之后 `local.takeover_revert` 仍然恢复成接管前的字节，不用先撤销。
