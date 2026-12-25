@@ -292,6 +292,10 @@ export class Lab {
     this.import("claude-code", "~/.claude");
     this.confirm("device", "setup", "--backend", "file");
     this.cli("sync");
+    this.recovery();
+  }
+  /** A new recovery passphrase, on the paper of this machine. */
+  recovery() {
     const typed = ["-c", PAPER, this.paper, binary, "call", "recovery.create"];
     execFileSync("python3", typed, {
       env: this.env(),
