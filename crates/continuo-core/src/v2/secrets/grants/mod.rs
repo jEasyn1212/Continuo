@@ -66,6 +66,8 @@ pub use publication::{Publication, PublicationState};
 use resolve::Batch;
 
 const WAIT: &str = "待配置";
+/// The folder of the library is not as it was published.
+const DIRTY: &str = "worktree_dirty";
 fn pending() -> crate::Error {
     reason("unsafe_destination")
 }
@@ -104,7 +106,7 @@ fn diagnostic(e: crate::Error) -> crate::Error {
     {
         e
     } else if Code::PlanChanged.is(&e) || Code::ExternalChange.is(&e) {
-        reason("worktree_dirty")
+        reason(DIRTY)
     } else {
         reason("device_or_library")
     }
@@ -267,6 +269,8 @@ pub(crate) struct State {
     pub uses: Option<BTreeMap<(String, String, String), bool>>,
     /// What was released and does not count any more.
     pub lapsed: Vec<again::Lapsed>,
+    /// It is the folder of the library that keeps anything from being told.
+    pub dirty: bool,
     batch: Option<Batch>,
 }
 impl State {
@@ -286,14 +290,14 @@ impl State {
 pub(crate) fn released(env: &ServiceEnv) -> Result<State> {
     let batch = match Batch::read(env, host(env)?) {
         Ok(batch) => batch,
-        Err(e) if unsettled(&e) => {
+        Err(e) => {
             return Ok(State {
-                uses: Some(BTreeMap::new()),
+                // `inspect` drops every grant in any other state.
+                uses: unsettled(&e).then(BTreeMap::new),
+                dirty: e.details.is_some_and(|d| d["reason"] == DIRTY),
                 ..State::default()
-            })
+            });
         }
-        // `inspect` drops every grant in this state.
-        Err(_) => return Ok(State::default()),
     };
     let mut ledger = Ledger::or_afresh(env)?;
     // What the next write would drop does not count now either.
@@ -327,6 +331,7 @@ pub(crate) fn released(env: &ServiceEnv) -> Result<State> {
         uses: Some(out),
         lapsed,
         batch: Some(batch),
+        ..State::default()
     })
 }
 

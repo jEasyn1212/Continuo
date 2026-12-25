@@ -191,10 +191,12 @@ impl Batch {
                 );
             }
         }
-        let library = Library::open(&root)?;
-        let paths = crate::format_v1::inventory(&root)?;
+        let dirty = |_| reason(DIRTY);
+        let library = Library::open(&root).map_err(dirty)?;
+        let paths = crate::format_v1::inventory(&root).map_err(dirty)?;
         if paths.iter().any(|p| !entries.contains_key(p)) {
-            return Err(Code::PlanChanged.err(WAIT));
+            let e = Code::PlanChanged.err(WAIT);
+            return Err(e.details(json!({ "reason": DIRTY })));
         }
         let list: List =
             super::super::parse(&staging.show(&head, LIST)?.ok_or_else(device_error)?)?;
@@ -265,7 +267,7 @@ impl Batch {
         };
         let view = library
             .reviewed(&result.inventory)
-            .map_err(|_| reason("worktree_dirty"))?
+            .map_err(dirty)?
             .opened(Arc::new(Opener::new(env)));
         let selection = single::Selection::from_local(&cfg)?;
         let rules = single::Rules {

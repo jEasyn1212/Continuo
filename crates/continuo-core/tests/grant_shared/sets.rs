@@ -1,6 +1,6 @@
 //! Sets change all the time, here and on other devices. That ends no release of a connection it
 //! is not about, and brings no secret to a landing, a connection or an address nobody released.
-use super::*;
+use super::{taken_back::says, *};
 
 const COMMON: &str = "sets/common.toml";
 
@@ -135,4 +135,81 @@ fn a_set_from_another_device_takes_a_secret_nowhere_new() {
     }
     assert_eq!(desk.has("press"), all(&[]));
     assert_eq!(desk.carry(), BTreeMap::new());
+}
+
+/// Somebody changes the folder of the library without Continuo. That is what the person has to
+/// deal with, and not one release after the other: none of them ended.
+#[test]
+fn what_is_changed_by_hand_in_the_library_comes_first() {
+    let desk = Desk::new();
+    desk.release_all();
+    desk.asked();
+    let files = desk.files();
+    let rows = || {
+        let list = desk.ok("secret.list", json!({}));
+        assert_eq!((&list["again"], &list["alone"]), (&json!([]), &json!([])));
+        let rows = list["uses"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 14);
+        rows
+    };
+    let notes = desk.d.root().join("notes");
+    let mut there = fs::read_dir(&notes).unwrap().map(|e| e.unwrap().path());
+    let note = there.next().unwrap();
+    let text = fs::read(&note).unwrap();
+    let new = |name: &str| notes.join(name);
+    let put_back = || {
+        fs::write(&note, &text).unwrap();
+        for name in ["new.md", "link.md", "a.md", "b.md", "c.md", "d.md"] {
+            let _ = fs::remove_file(new(name));
+        }
+    };
+    let edited = note.file_name().unwrap().to_str().unwrap();
+    let changes: [(&str, &[&str], &dyn Fn()); 5] = [
+        ("edited", &[edited], &|| {
+            fs::write(&note, "By hand.\n").unwrap()
+        }),
+        ("removed", &[edited], &|| fs::remove_file(&note).unwrap()),
+        ("one more", &["new.md"], &|| {
+            fs::write(new("new.md"), "By hand.\n").unwrap()
+        }),
+        ("a link", &["link.md"], &|| {
+            std::os::unix::fs::symlink(&note, new("link.md")).unwrap()
+        }),
+        (
+            "more than are named",
+            &["a.md", "b.md", "c.md", "等 4 处"],
+            &|| {
+                for name in ["a.md", "b.md", "c.md", "d.md"] {
+                    fs::write(new(name), "By hand.\n").unwrap();
+                }
+            },
+        ),
+    ];
+    for (what, named, change) in changes {
+        // Finder leaves this everywhere. It is no change.
+        fs::write(new(".DS_Store"), "x").unwrap();
+        change();
+        // A round takes nothing of it in.
+        for _ in 0..2 {
+            for row in rows() {
+                assert_eq!(row["status"], "unknown", "{what}: {row}");
+                let steps = row["manual_steps"].as_array().unwrap();
+                assert_eq!(steps.len(), 1, "{what}: {row}");
+                let said = steps[0].as_str().unwrap();
+                says(said, &["知识库目录里有没经过确认的改动", "改回原来的样子"]);
+                says(said, named);
+                for not in ["不算数", ".DS_Store", "d.md"] {
+                    assert!(!said.contains(not), "{what}: {said}");
+                }
+            }
+            let _ = desk.d.timed();
+        }
+        put_back();
+        for row in rows() {
+            assert_eq!(row["status"], "granted", "{what}: {row}");
+            assert_eq!(row["manual_steps"], json!([]), "{what}");
+        }
+        assert_eq!(desk.files(), files, "{what}");
+        assert_eq!(desk.asked().len(), 0, "{what}");
+    }
 }
