@@ -3,6 +3,7 @@
 //! lock has to record and says what is missing. Nothing is read before the folder is named, and
 //! a grant from MCP or a background run is refused: an agent cannot open a folder to itself.
 use super::{
+    entry_ops::with_main,
     repo_ops::text,
     state::{checked, expand_path},
     Ctx, ServiceEnv,
@@ -400,6 +401,7 @@ pub(super) fn isolated<'a>(ctx: &Ctx<'a>, repo: &str, want: &Want<'_>) -> Result
 /// The stored variants of a skill checked out again at one commit, for an update.
 pub(super) fn upstream(
     ctx: &Ctx,
+    id: &str,
     pins: &[Pin],
     want: &Want<'_>,
     branch: Option<&str>,
@@ -416,13 +418,19 @@ pub(super) fn upstream(
     let guard = ctx.env.guard();
     let mut out = Vec::new();
     for pin in pins {
-        if !vendor::unpack(source, &pin.subdir)? {
+        let Some(files) = vendor::unpack(source, &pin.subdir)? else {
             return Err(Code::NotFound
                 .err(format!(
                     "the source has no skill at {} any more; the stored snapshot keeps working",
                     pin.subdir
                 ))
                 .details(json!({"commit": commit, "subdir": pin.subdir})));
+        };
+        if !files.is_empty() {
+            let root = format!("vendor/{id}/{}", pin.variant);
+            with_main(ctx, true, |main| {
+                vendor::no_news(main.view, &root, source, &pin.subdir, &files)
+            })?;
         }
         let mut next = Checkout {
             checkout: checkout.clone(),

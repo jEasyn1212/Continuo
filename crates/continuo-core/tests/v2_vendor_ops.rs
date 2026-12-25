@@ -499,6 +499,59 @@ fn an_update_is_previewed_and_confirmed_and_the_snapshot_outlives_its_source() {
     assert_eq!(e.unwrap_err().code, "not_found");
 }
 
+/// A new version is where somebody else gets to write into what an agent reads: what nobody sees
+/// is refused by the name of its file. A line that was stored with one before is no news.
+#[test]
+fn an_update_brings_nothing_hidden_that_was_not_there_before() {
+    let studio = Studio::new();
+    let at = |path: &str| studio.home.join(VENDOR).join("claude/fold").join(path);
+    let old = "Keep\u{200b} dry.\nFold flat.\n";
+    fs::write(at("notes.md"), old).unwrap();
+    studio.publish("an old mark");
+    let grant = studio.grant(&studio.preview(json!([]), json!({})));
+    studio.import(&grant);
+    let stored = || studio.at_main("vendor/fold/default/notes.md").unwrap();
+    assert_eq!(stored(), old);
+
+    let more = format!("{old}Press\u{200b} hard.\n");
+    let twice = format!("{old}Keep\u{200b} dry.\n");
+    for (path, text, named) in [
+        ("notes.md", more.as_str(), "「notes.md」第 3 行"),
+        ("notes.md", &twice, "「notes.md」第 3 行"),
+        ("more.dat", "Turn\u{200b} over.\n", "「more.md」第 1 行"),
+        ("turn.sh", "echo \u{202e}flat\n", "「turn.sh」第 1 行"),
+    ] {
+        fs::write(at(path), text).unwrap();
+        if path == "more.dat" {
+            std::os::unix::fs::symlink(path, at("more.md")).unwrap();
+        }
+        let commit = studio.publish(named);
+        let update = json!({"id": "fold", "commit": commit});
+        for (method, params) in [
+            ("vendor.preview_update", json!({"id": "fold"})),
+            ("vendor.update", update),
+        ] {
+            let (e, asked) = studio.asked(method, params);
+            let e = e.unwrap_err();
+            assert_eq!(e.code, "blocked", "{method} {path}: {e}");
+            assert!(e.message.contains(named), "{method} {path}: {e}");
+            assert!(e.message.contains("看不见的字符"), "{e}");
+            assert!(asked.is_empty());
+        }
+        fs::remove_file(at(path)).unwrap();
+        let _ = fs::remove_file(at("more.md"));
+        fs::write(at("notes.md"), old).unwrap();
+    }
+    assert_eq!(stored(), old);
+
+    // The old line stays where it is while others change.
+    let next = "Press.\nKeep\u{200b} dry.\nFold twice.\n";
+    fs::write(at("notes.md"), next).unwrap();
+    let commit = studio.publish("around it");
+    studio.ok("vendor.update", json!({"id": "fold", "commit": commit}));
+    assert_eq!(stored(), next);
+}
+
 /// The branch an update looks at is written down only when the person names or confirms it, and
 /// never decides which version is stored.
 #[test]

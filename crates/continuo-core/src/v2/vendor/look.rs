@@ -28,7 +28,7 @@ struct Entry {
 
 /// A file as the library would hold it, where a link is what it leads to: its name there, and
 /// the entry of the source it is.
-struct Stored {
+pub(crate) struct Stored {
     name: String,
     from: Entry,
 }
@@ -161,24 +161,73 @@ pub(crate) fn skills(
     Ok((skills, more))
 }
 
-/// Write out the folder of a stored skill for an update, once its names and sizes are known.
-/// `false`: the source has no skill there any more.
-pub(crate) fn unpack(source: &Isolated, dir: &str) -> Result<bool> {
+/// Write out the folder of a stored skill for an update, once its names and sizes are known, and
+/// name the files with something in them that nobody sees ([`no_news`] judges those). `None`:
+/// the source has no skill there any more.
+pub(crate) fn unpack(source: &Isolated, dir: &str) -> Result<Option<Vec<Stored>>> {
     let own = own(&tree(source, dir)?, dir);
     if !own.iter().any(|e| e.path == "SKILL.md") {
-        return Ok(false);
+        return Ok(None);
     }
     let mut skill = Skill::default();
     skill.path = dir.to_owned();
-    if let Err(why) = layout(&own, &targets(source, &own)?, MOST, &mut skill) {
-        return Err(told(
-            Code::Blocked,
-            format!("来源的新版本不能存：{why}"),
-            "已经存好的那一份照常能用。等作者改好再更新",
-        ));
-    }
+    let files = layout(&own, &targets(source, &own)?, MOST, &mut skill).map_err(refused)?;
     source.write(&[dir])?;
-    Ok(true)
+    let base = source.path().join(dir);
+    let mut veiled = Vec::new();
+    for file in files {
+        if hidden(&written(&base, &file)?, markdown(&file.name), "").is_some() {
+            veiled.push(file);
+        }
+    }
+    Ok(Some(veiled))
+}
+
+/// Refuse what nobody sees in `files` of the new version, except in lines that the stored
+/// variant at `root` has as well.
+pub(crate) fn no_news(
+    view: &Reviewed<'_>,
+    root: &str,
+    source: &Isolated,
+    dir: &str,
+    files: &[Stored],
+) -> Result<()> {
+    let base = source.path().join(dir);
+    for file in files {
+        let path = format!("{root}/{}", file.name);
+        let stored = match view.contains(&path) {
+            true => String::from_utf8(view.read(&path)?.content).unwrap_or_default(),
+            false => String::new(),
+        };
+        let text = written(&base, file)?;
+        if let Some(found) = hidden(&text, markdown(&file.name), &stored) {
+            return Err(refused(unseen(&file.name, found)));
+        }
+    }
+    Ok(())
+}
+
+fn refused(why: String) -> Error {
+    told(
+        Code::Blocked,
+        format!("来源的新版本不能存：{why}"),
+        "已经存好的那一份照常能用。等作者改好再更新",
+    )
+}
+
+/// The text of a file of the checkout; empty for one that is no text or too large to look
+/// through.
+fn written(base: &Path, file: &Stored) -> Result<String> {
+    let mut bytes = Vec::new();
+    if file.from.size <= ScopedView::DEFAULT_LIMIT {
+        let (source, _, len) = open(base, &file.from.path)?;
+        source.take(len).read_to_end(&mut bytes)?;
+    }
+    let text = String::from_utf8(bytes).unwrap_or_default();
+    Ok(match text.contains('\0') {
+        true => String::new(),
+        false => text,
+    })
 }
 
 /// The day the commit was made, as its author's clock said it.
@@ -534,42 +583,57 @@ fn contents(
             skill.pointers.push(path);
             continue;
         }
-        if let Some((line, c)) = hidden(text, markdown(&path)) {
-            return Err(format!(
-                "「{path}」第 {line} 行藏着看不见的字符 U+{:04X}：屏幕上看不到，agent 却读得到",
-                c as u32
-            ));
+        if let Some(found) = hidden(text, markdown(&path), "") {
+            return Err(unseen(&path, found));
         }
     }
     Ok(())
 }
 
+fn unseen(path: &str, (line, c): (usize, char)) -> String {
+    format!(
+        "「{path}」第 {line} 行藏着看不见的字符 U+{:04X}：屏幕上看不到，agent 却读得到",
+        c as u32
+    )
+}
+
 /// The first character nobody sees that an agent still reads: controls, marks that turn the
 /// direction of the text, invisible signs and tags. In a program only what makes it look like
 /// another one counts. Joiners and a single variation selector belong to emoji and scripts.
-fn hidden(text: &str, prompt: bool) -> Option<(usize, char)> {
-    let mut line = 1;
+/// A line that `stored` has as well is no news, as often as it is there.
+fn hidden(text: &str, prompt: bool, stored: &str) -> Option<(usize, char)> {
+    let mut known: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in stored.split('\n') {
+        *known.entry(line).or_default() += 1;
+    }
+    text.split('\n').enumerate().find_map(|(at, line)| {
+        let c = hidden_in(line, prompt, at == 0)?;
+        match known.get_mut(line) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                None
+            }
+            _ => Some((at + 1, c)),
+        }
+    })
+}
+
+fn hidden_in(line: &str, prompt: bool, first: bool) -> Option<char> {
     let mut before = '\0';
-    for (at, c) in text.char_indices() {
+    line.char_indices().find_map(|(at, c)| {
         let selector = |c: char| matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
         let turns = matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}');
-        let unseen = c.is_control() && !matches!(c, '\n' | '\r' | '\t' | '\u{c}')
+        let unseen = c.is_control() && !matches!(c, '\r' | '\t' | '\u{c}')
             || matches!(
                 c,
                 '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
             )
             || matches!(c, '\u{2060}'..='\u{2065}' | '\u{206a}'..='\u{206f}' | '\u{fff9}'..='\u{fffb}')
-            || (c == '\u{feff}' && at > 0)
+            || (c == '\u{feff}' && !(first && at == 0))
             || (selector(c) && (selector(before) || !matches!(c, '\u{fe00}'..='\u{fe0f}')));
-        if turns || (prompt && unseen) {
-            return Some((line, c));
-        }
-        if c == '\n' {
-            line += 1;
-        }
         before = c;
-    }
-    None
+        (turns || (prompt && unseen)).then_some(c)
+    })
 }
 
 fn markdown(path: &str) -> bool {
@@ -753,16 +817,16 @@ mod tests {
 
     #[test]
     fn hidden_characters_are_found_and_emoji_are_not() {
-        assert_eq!(hidden("折纸 ⚙️ 👩‍🚀\n\t好\r\n", true), None);
-        assert_eq!(hidden("a\nb\u{200b}", true), Some((2, '\u{200b}')));
+        assert_eq!(hidden("折纸 ⚙️ 👩‍🚀\n\t好\r\n", true, ""), None);
+        assert_eq!(hidden("a\nb\u{200b}", true, ""), Some((2, '\u{200b}')));
         for c in ['\u{1b}', '\u{202e}', '\u{2066}', '\u{e0041}', '\u{e0101}'] {
-            assert_eq!(hidden(&format!("fold {c}"), true), Some((1, c)));
+            assert_eq!(hidden(&format!("fold {c}"), true, ""), Some((1, c)));
         }
         // Bytes hidden in a run of variation selectors.
-        assert!(hidden("a\u{fe01}\u{fe02}", true).is_some());
+        assert!(hidden("a\u{fe01}\u{fe02}", true, "").is_some());
         // A program may hold an escape sequence, never a mark that turns its text around.
-        assert_eq!(hidden("printf '\u{1b}[1m'", false), None);
-        assert!(hidden("x = 1 \u{202e}", false).is_some());
+        assert_eq!(hidden("printf '\u{1b}[1m'", false, ""), None);
+        assert!(hidden("x = 1 \u{202e}", false, "").is_some());
     }
 
     #[test]
