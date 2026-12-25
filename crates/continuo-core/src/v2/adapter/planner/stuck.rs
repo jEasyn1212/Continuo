@@ -4,7 +4,7 @@
 use crate::{
     v2::{
         adapter::{host::MaterializeView, transforms},
-        contract::{Code, FileOp, NodeKind, NodeState},
+        contract::{Code, FileOp, NodeKind, NodeState, ScopedView},
     },
     Error, Result,
 };
@@ -26,12 +26,18 @@ pub enum Stuck {
     Folder(PathBuf),
     /// A file where a directory goes.
     File(PathBuf),
+    /// A link where a directory goes: a copy is not written through one.
+    LinkedFolder(PathBuf),
     /// Neither a file, a directory nor a link.
     Special(PathBuf),
     NotText,
     /// The structured file cannot be taken apart, or has one name twice.
     Broken,
     Unread(PathBuf, String),
+    /// More than is read in one piece: a file by its size, a directory by what is in it.
+    Large(PathBuf),
+    /// A file with another name, a hard link: that one would not come back with it.
+    Named(PathBuf),
     /// Permissions the writer does not write, so they could not come back.
     Mode(PathBuf),
     /// The same name written another way, on a file system that takes both for one.
@@ -45,8 +51,11 @@ impl Stuck {
             Self::Marks | Self::Link { .. } | Self::NotText | Self::Broken => place,
             Self::Folder(at)
             | Self::File(at)
+            | Self::LinkedFolder(at)
             | Self::Special(at)
             | Self::Unread(at, _)
+            | Self::Large(at)
+            | Self::Named(at)
             | Self::Mode(at)
             | Self::Spelled(at) => at,
         }
@@ -79,6 +88,10 @@ impl Stuck {
                 "是一个文件，技能要在这里放一个目录".to_owned(),
                 "先把这个文件移走",
             ),
+            Self::LinkedFolder(_) => (
+                "是一个链接，技能要在这里放一个目录，Continuo 不顺着链接写".to_owned(),
+                "先把链接移走，或者换成普通目录",
+            ),
             Self::Special(_) => (
                 "不是普通的文件或目录（可能是命名管道）".to_owned(),
                 "先把它移走",
@@ -95,6 +108,20 @@ impl Stuck {
             Self::Unread(_, said) => (
                 format!("读不了（{said}），没法判断，也没法先备份"),
                 "先让它能正常读取，或者把它移走",
+            ),
+            Self::Large(at) => (
+                match at.is_dir() {
+                    true => "里的文件太多，没法先备份".to_owned(),
+                    false => format!(
+                        "太大，超过 {} MB，没法先备份",
+                        ScopedView::DEFAULT_LIMIT / 1024 / 1024
+                    ),
+                },
+                "先把它移走",
+            ),
+            Self::Named(_) => (
+                "还有别的名字（硬链接），换掉以后没法照原样放回来".to_owned(),
+                "先把它换成一份单独的文件，或者移走",
             ),
             Self::Mode(_) => (
                 "带特殊权限位（setuid、setgid 或 sticky），或者不让属主读写，换掉以后没法原样放回来"
@@ -124,6 +151,7 @@ pub fn unread(path: &Path, error: &Error) -> Stuck {
     });
     match special {
         true => Stuck::Special(path.to_path_buf()),
+        false if Code::TooLarge.is(error) => Stuck::Large(path.to_path_buf()),
         false => Stuck::Unread(path.to_path_buf(), error.message.clone()),
     }
 }
@@ -217,6 +245,13 @@ fn whole(
     if odd {
         return Err(Stuck::Mode(path.to_path_buf()));
     }
+    #[cfg(unix)]
+    if matches!(node, NodeState::File { .. }) {
+        let meta = fs::symlink_metadata(path).map_err(|e| unread(path, &e.into()))?;
+        if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+            return Err(Stuck::Named(path.to_path_buf()));
+        }
+    }
     if !node.is_dir() {
         return Ok(());
     }
@@ -242,6 +277,7 @@ fn beneath(dir: &Path, file: &Path, view: &MaterializeView<'_>) -> Option<Stuck>
             NodeState::File { .. } if n + 1 < last => return Some(Stuck::File(at)),
             node if node.is_dir() && n + 1 == last => return Some(Stuck::Folder(at)),
             node if node.is_dir() => {}
+            NodeState::Symlink { .. } if n + 1 < last => return Some(Stuck::LinkedFolder(at)),
             _ => return None,
         }
     }

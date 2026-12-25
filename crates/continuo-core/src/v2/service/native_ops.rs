@@ -13,7 +13,7 @@ use super::{
     import_ops::check_scope,
     installs::{self, Shared},
     leaving::{self, Applying},
-    onlookers,
+    onlookers, own_places,
     repo_ops::{downcast, text},
     shared::{self, Kept, Settled},
     state::{active, trusted_staging},
@@ -232,6 +232,14 @@ fn refuse_waiting(ledger: &Ledger, target: &str) -> Result<()> {
             .all(|h| h.base.is_none());
     if waiting.is_empty() || nothing {
         return Ok(());
+    }
+    // One nobody can decide about before the person changed what is there says so itself.
+    for held in (ledger.held.iter()).filter(|h| waiting.contains(&h.key.to_string())) {
+        if let Some((path, why)) = own_places::stuck(held) {
+            return Err(Code::Blocked
+                .err(why)
+                .details(json!({"path": path, "items": waiting})));
+        }
     }
     let only_kept = ledger.held.iter().all(|h| h.key.target != target);
     Err(Code::Blocked

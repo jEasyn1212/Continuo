@@ -8,7 +8,7 @@ use crate::{
         },
         contract::{EffectKind, FragmentSource, Instance, ResolvedTarget},
         drift::{left, Drift},
-        effective::{self, Ledger},
+        effective::{self, Held, Ledger},
         effects::{EntryKey, Reason, Slot},
         sync,
     },
@@ -70,6 +70,24 @@ impl Row {
     }
 }
 
+/// What the round that found `held` waiting for the place at `path` said about it.
+fn said(held: &Held, path: &Path) -> String {
+    let mut said = held.effects.0.iter();
+    let at = path.to_str();
+    let said = said.find(|e| e.kind == EffectKind::Takeover && e.path.as_deref() == at);
+    said.map(|e| e.detail.clone()).unwrap_or_default()
+}
+
+/// The place `held` waits for that nothing can be written to as it is, and why.
+pub(super) fn stuck(held: &Held) -> Option<(&Path, String)> {
+    held.reasons.iter().find_map(|reason| match reason {
+        Reason::Own {
+            path, stuck: true, ..
+        } => Some((path.as_path(), said(held, path))),
+        _ => None,
+    })
+}
+
 /// The places of `target`, an open landing as it is approved. What cannot be judged now is said
 /// by the rest of `local.status`.
 pub(super) fn rows(
@@ -89,10 +107,7 @@ pub(super) fn rows(
             else {
                 continue;
             };
-            let at = path.to_str();
-            let mut said = h.effects.0.iter();
-            let said = said.find(|e| e.kind == EffectKind::Takeover && e.path.as_deref() == at);
-            let why = said.map(|e| e.detail.clone()).unwrap_or_default();
+            let why = said(h, path);
             let place = (path.clone(), locator.clone());
             let row = Row::new(place.clone(), *returned, *stuck, why, State::Waiting);
             let row = out.entry(place).or_insert(row);

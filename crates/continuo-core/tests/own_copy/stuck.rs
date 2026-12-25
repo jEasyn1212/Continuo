@@ -39,11 +39,6 @@ impl House {
         ];
         for (method, ask) in asks {
             let e = self.call(method, ask).unwrap_err();
-            // A new connection is asked about wherever it goes, and that is what an apply says.
-            if method == "local.apply" && item.contains(":mcp:") {
-                assert_eq!(e.code, "blocked");
-                continue;
-            }
             assert_eq!((e.code.as_str(), &e.message), ("blocked", &why), "{method}");
             assert_eq!(e.details.unwrap()["path"], json!(at), "{method}");
         }
@@ -350,4 +345,62 @@ fn a_folder_where_a_file_goes_and_the_reverse() {
     let make = |skills: &Path| fs::write(skills.join("crane"), "Mine.\n").unwrap();
     let mend = |skills: &Path| fs::remove_file(skills.join("crane")).unwrap();
     skill("hermes", make, "crane", "是一个文件", mend);
+}
+
+/// A copy is not written through a link of the agent's, in a skill that is new and in one that
+/// is there already.
+#[test]
+fn a_link_where_a_folder_of_a_copy_goes() {
+    let away = |skills: &Path| {
+        put(skills.join("../away/one.md"), "Mine.\n");
+        mine(&skills.join("crane"));
+        symlink("../../away", skills.join("crane/parts")).unwrap();
+    };
+    let broken = |skills: &Path| {
+        mine(&skills.join("crane"));
+        symlink("nowhere", skills.join("crane/parts")).unwrap();
+    };
+    let mend = |skills: &Path| fs::remove_file(skills.join("crane/parts")).unwrap();
+    skill("hermes", away, "crane/parts", "是一个链接", mend);
+    skill("hermes", broken, "crane/parts", "是一个链接", mend);
+
+    let house = furnished();
+    house.pushed_by_another("skills/crane/SKILL.md", MINE);
+    house.in_the_set(|set| {
+        set.skills.push("crane".into());
+        set.only
+            .skills
+            .insert("crane".into(), vec!["hermes".into()]);
+    });
+    house.follows();
+    house.take_over();
+    let parts = house.home.join("paper/hm/skills/crane/parts");
+    symlink("../../away", &parts).unwrap();
+    house.pushed_by_another("skills/crane/parts/one.md", "Theirs.\n");
+    let why = house.is_stuck("hermes:skill:crane", "paper/hm/skills/crane/parts");
+    assert!(why.contains("是一个链接"), "{why}");
+    fs::remove_file(&parts).unwrap();
+    house.goes_on("After the link went.");
+    assert_eq!(
+        fs::read_to_string(parts.join("one.md")).unwrap(),
+        "Theirs.\n"
+    );
+}
+
+#[test]
+fn a_file_with_another_name_or_too_large_in_a_skill() {
+    for target in ["claude-code", "hermes"] {
+        let named = |skills: &Path| {
+            mine(&skills.join("crane"));
+            fs::hard_link(skills.join("crane/SKILL.md"), skills.join("other")).unwrap();
+        };
+        let alone = |skills: &Path| fs::remove_file(skills.join("other")).unwrap();
+        skill(target, named, "crane/SKILL.md", "硬链接", alone);
+        let large = |skills: &Path| {
+            mine(&skills.join("crane"));
+            fs::write(skills.join("crane/big.bin"), vec![b'x'; 9 << 20]).unwrap();
+        };
+        let gone = |skills: &Path| fs::remove_file(skills.join("crane/big.bin")).unwrap();
+        skill(target, large, "crane/big.bin", "超过 8 MB", gone);
+    }
 }

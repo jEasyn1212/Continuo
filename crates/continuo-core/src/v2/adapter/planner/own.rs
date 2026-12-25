@@ -124,6 +124,9 @@ pub fn find(
                     Ok(Some(node)) => {
                         let stuck = match node.is_dir() {
                             true if !folder => Some(Stuck::Folder(place.0.clone())),
+                            false if folder && matches!(node, NodeState::Symlink { .. }) => {
+                                Some(Stuck::LinkedFolder(place.0.clone()))
+                            }
                             _ => stuck::returns(&place.0, folder.then_some(&NOTHING), view),
                         };
                         (Some(node.sha256()), stuck)
