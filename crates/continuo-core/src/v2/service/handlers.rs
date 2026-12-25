@@ -7,10 +7,10 @@
 use super::{
     adapter_ops, batch_ops, drift_ops, effective_ops, entry_ops,
     history_view::connection,
-    import_ops, interrupted, library_ops, native_ops, receipts,
+    import_ops, interrupted, leaving, library_ops, native_ops, receipts,
     releases::Releases,
     repo_ops, round_ops,
-    state::{active, trusted_staging},
+    state::{active, held_back, trusted_staging},
     sync_ops, takeover_ops, targets, vars_ops, Ctx, Prepared, Service, ServiceEnv, Tx,
 };
 use crate::{
@@ -359,7 +359,13 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
-    (out["again"], out["alone"]) = (json!([]), json!([]));
+    out["sync_first"] = json!(false);
+    let show = |out: &mut Value, rows: grants::again::Rows| {
+        out["again"] = json!(rows.again);
+        out["alone"] = json!(rows.alone);
+        out["first"] = json!(rows.first);
+    };
+    show(&mut out, grants::again::Rows::default());
     let published = out["published"]
         .as_array()
         .is_some_and(|ids| !ids.is_empty());
@@ -413,8 +419,19 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         })
     });
     out["uses"] = rows.collect();
-    let (again, alone) = releases.lapsed();
-    (out["again"], out["alone"]) = (json!(again), json!(alone));
+    show(&mut out, releases.lapsed());
+    out["sync_first"] = json!(releases.sync_first());
+    if releases.library_behind() {
+        // No sync moves a folder that is kept where it is: what does is said instead.
+        match held_back(ctx.env, &active(ctx.env)?.state)? {
+            Some(back) => {
+                let links = leaving::holding(ctx.env, &back).unwrap_or_default();
+                let meanwhile = "在那以前，这台电脑上的放行说不准，也不能放行";
+                out["held_back"] = back.told(ctx.env, &links, meanwhile);
+            }
+            None => out["sync_first"] = json!(true),
+        }
+    }
     Ok(out)
 }
 

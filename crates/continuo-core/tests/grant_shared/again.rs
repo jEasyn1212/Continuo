@@ -145,15 +145,14 @@ fn a_new_device_list_is_confirmed_once_for_all_of_them() {
         "{shown}"
     );
     assert_eq!(names(&lists(&desk).0), THREE[..2]);
-    for (target, entry) in [("hermes-work", "press"), ("codex", "press")] {
-        let items = json!({"items": [
-            {"target": "codex", "entry": "fold"}, {"target": target, "entry": entry}]});
-        let e = desk.call("secret.grant_again", items).unwrap_err();
-        says(&e.message, &[target, "从没放行过"]);
-        let details = e.details.unwrap();
-        assert_eq!(details["reason"], "not_lapsed");
-        assert_eq!(details["target"], target);
-    }
+    // One of them counts by now: nothing of what was asked for is written.
+    let items = json!({"items": [
+        {"target": "codex", "entry": "fold"}, {"target": "codex", "entry": "press"}]});
+    let e = desk.call("secret.grant_again", items).unwrap_err();
+    says(&e.message, &["codex", "「press」", "现在就算数"]);
+    let details = e.details.unwrap();
+    assert_eq!(details["reason"], "not_lapsed");
+    assert_eq!(details["target"], "codex");
     assert_eq!(names(&lists(&desk).0), THREE[..2]);
 }
 
@@ -188,8 +187,9 @@ fn new_values_are_named_and_written_place_by_place() {
     let new: Vec<&str> = shown.lines().filter(|l| l.contains("新值")).collect();
     assert_eq!(new.len(), 2, "{shown}");
     for line in new {
-        says(line, &["「press」", &desk.press]);
+        says(line, &["【新值】密钥", "「press」", &desk.press]);
     }
+    assert_eq!(shown.lines().count(), 1 + THREE.len(), "{shown}");
     assert!(!shown.contains(NEW), "{shown}");
     let files = [ACCOUNT, CONFIG].map(|p| desk.text(p));
     assert_eq!(files.each_ref().map(|t| t.matches(NEW).count()), [1, 1]);

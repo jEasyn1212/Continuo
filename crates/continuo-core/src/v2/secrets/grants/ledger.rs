@@ -145,7 +145,7 @@ impl Record {
     }
 
     /// It does not count any more. What it was is worth keeping while one of its landings is
-    /// known on this machine (`here`, as in `readers`).
+    /// known on this machine or in a layout of the library (`here`, as in `readers`).
     fn lapse(mut self, here: &BTreeSet<String>) -> Option<Self> {
         self.grants.clear();
         let was = self.was.as_ref()?;
@@ -417,7 +417,9 @@ impl Ledger {
         let mut live = Records::new();
         let known = &batch.effective.ledger;
         let known = known.landings.values().chain(&known.left);
-        let here = known.map(|l| hashed(&l.target.id)).collect();
+        let known = known.map(|l| &l.target.id);
+        // One that was given back, or that another layout has, may come back.
+        let here = known.chain(&batch.laid_out).map(|id| hashed(id)).collect();
         for r in batch.routes.iter().chain(&batch.ahead) {
             let at = place(r)?;
             let private = r.before.as_ref().and_then(NodeState::mode);
@@ -463,9 +465,10 @@ impl Ledger {
     }
     pub fn approve(&mut self, r: &Route, n: usize) -> Result<()> {
         let at = place(r)?;
-        // What was confirmed for other readers does not count for these.
+        // What was confirmed for other readers does not count for these. A release that ended
+        // only says what it was: who reads the place is what was confirmed this time.
         let mut record = match self.grants.remove(&at) {
-            Some(record) if record.counts(r) => record,
+            Some(record) if !record.grants.is_empty() && record.counts(r) => record,
             other => Record::new(r, other.and_then(|record| record.was))?,
         };
         record.grants.insert(r.key(n)?, r.current.clone());

@@ -7,6 +7,7 @@ import {
   cleanup,
   fireEvent,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
@@ -176,9 +177,9 @@ test.runIf(ownerDouble())(
     lab.recovery();
 
     await row();
-    const lapsed = await region("放行已失效的连接");
+    const lapsed = await region("要放行的连接");
     expect(lapsed.textContent).toContain("有 2 条连接的放行失效了");
-    const crane = within(lapsed).getByRole("checkbox", { name: /crane/ });
+    const crane = within(lapsed).getByRole("checkbox", { name: /^crane/ });
     await act(async () => fireEvent.click(crane));
     within(lapsed).getByRole("button", { name: "重新放行这 1 条" });
     await act(async () => fireEvent.click(crane));
@@ -188,9 +189,81 @@ test.runIf(ownerDouble())(
     expect(held()).toBe(2);
     for (const name of ["crane", "fold"])
       within(await row(name)).getByText("已放行");
-    expect(
-      screen.queryByRole("region", { name: "放行已失效的连接" }),
-    ).toBeNull();
+    expect(screen.queryByRole("region", { name: "要放行的连接" })).toBeNull();
+  },
+);
+
+test.runIf(ownerDouble())(
+  "What a reverted takeover took back is ticked, the others are not, and what is not pushed is synced from there",
+  async () => {
+    const held = await two();
+    // A takeover wants every agent of this machine in the layout.
+    lab.reviewed({
+      "layouts/default.toml": `${lab.read("library/layouts/default.toml")}\n[[targets]]\nid = "claude-code"\nagent = "claude-code"\nhome = "~/.claude"\nset = "personal"\n`,
+    });
+    lab.cli("sync");
+    const release = async (label: string) => {
+      const part = await region("要放行的连接");
+      await click(label, part);
+      await answer("去确认");
+    };
+    const gone = () =>
+      waitFor(() => {
+        const part = screen.queryByRole("region", { name: "要放行的连接" });
+        expect(part).toBeNull();
+      }, LONG);
+    const boxes = async () =>
+      within(await region("要放行的连接"))
+        .getAllByRole<HTMLInputElement>("checkbox")
+        .map((box) => box.checked);
+    const takeover = async () => {
+      const { plan, ...left } = lab.cli("call", "local.takeover_preview");
+      expect(left.blockers).toEqual([]);
+      const done = await lab.confirmed("local.takeover", { plan });
+      return (done as Json).batch_id;
+    };
+    const batch = await takeover();
+
+    // Nobody released any: each says where it goes, and none is ticked.
+    await row();
+    const first = await region("要放行的连接");
+    expect(first.textContent).toMatch(/有 2 条连接还没有放行/);
+    expect(first.textContent).toMatch(/交给：.*bin\/fold/);
+    expect(first.textContent).toMatch(/写到：.*\.codex\/config\.toml/);
+    expect(first.textContent).toMatch(/没有这条连接、但也读得到密钥/);
+    expect(await boxes()).toEqual([false, false, false]);
+    const crane = within(first).getByRole("checkbox", { name: /^crane/ });
+    await act(async () => fireEvent.click(crane));
+    await release("放行这 1 条");
+    await says(/放行了 1 条，已经写进配置文件/);
+    expect(held()).toBe(1);
+
+    await lab.confirmed("local.takeover_revert", { batch });
+    await takeover();
+    expect(held()).toBe(0);
+    await row();
+    const again = await region("要放行的连接");
+    expect(again.textContent).toMatch(/以前放行过，退回接管/);
+    expect(await boxes()).toEqual([false, true, false]);
+    await act(async () =>
+      fireEvent.click(within(again).getByRole("checkbox", { name: /^全选/ })),
+    );
+    await release("放行这 2 条");
+    await says(/放行了 2 条，已经写进配置文件/);
+    expect(held()).toBe(2);
+    await gone();
+
+    // An edit that is not in the private repository yet: one sync from here settles it.
+    lab.reviewed({ "notes/fresh.md": "---\ntitle: 新\n---\n新的一条。\n" });
+    await row();
+    await says(/这台电脑上有改动还没同步，放行现在说不准/);
+    await click("先同步");
+    await waitFor(
+      () => expect(screen.queryByRole("button", { name: "先同步" })).toBeNull(),
+      LONG,
+    );
+    within(await row("crane")).getByText("已放行");
+    expect(held()).toBe(2);
   },
 );
 
