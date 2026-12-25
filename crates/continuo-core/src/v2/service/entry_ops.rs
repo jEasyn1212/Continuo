@@ -1293,7 +1293,7 @@ fn upstream(
         (None, Some(branch)) => Want::Branch(branch),
         (None, None) => Want::Latest,
     };
-    let sources = vendor_ops::upstream(ctx, &pins, &want, branch.as_deref())?;
+    let sources = vendor_ops::upstream(ctx, id, &pins, &want, branch.as_deref())?;
     Ok((pins, sources))
 }
 

@@ -10,7 +10,7 @@ mod fetch;
 mod look;
 
 pub(crate) use fetch::{branches, fetch, named_host, Isolated, Named, Want, PATIENCE};
-pub(crate) use look::{committed, skills, unpack, FileKind, Skill, ADD_LIMIT};
+pub(crate) use look::{committed, no_news, skills, unpack, FileKind, Skill, ADD_LIMIT};
 
 use crate::{
     format_v1::{self, is_id, SnapshotFile, SnapshotVerifier},
