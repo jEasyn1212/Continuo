@@ -131,6 +131,19 @@ fn only_readable(e: crate::Error) -> crate::Error {
         .details(details)
 }
 
+/// The push was answered; what was not is the question right before anything here is finished.
+fn unfinished(title: &str, e: crate::Error) -> crate::Error {
+    let code = match Code::Cancelled.is(&e) {
+        true => Code::Cancelled,
+        false => Code::GitFailed,
+    };
+    let mut details = no_answer(e).details.unwrap_or_else(|| json!({}));
+    details["reason"] = json!("publication_unfinished");
+    details["next"] = json!("sync.run");
+    code.err(format!("「{title}」推上去了，但收尾前再核对私有仓时没有问到，所以本机还没有收尾，原来的内容都还在。联网后同步一次，会接着收尾"))
+        .details(details)
+}
+
 fn passed() -> crate::Error {
     Code::PushRejected.err("私有仓已经有别的改动，这次没有推上去。先同步一次，需要时再重做")
 }
@@ -560,7 +573,10 @@ impl Vault<'_> {
     /// what is finished here takes the only plain copy and the drafts away. An error leaves
     /// everything as it is, and the next round looks again.
     fn still_there(&mut self, lock: &TxLock, child: &str) -> Result<()> {
-        let tip = self.s.remote_tip(lock).map_err(no_answer)?;
+        let tip = self.s.remote_tip(lock).map_err(|e| {
+            let pending = self.state.pending.as_ref();
+            unfinished(pending.map_or("敏感操作", Attempt::title), e)
+        })?;
         match self.judge(child, tip.as_deref())? {
             Found::Arrived(_) => Ok(()),
             Found::Lost(stop) => Err(self.stopped(lock, stop)?),

@@ -8,6 +8,7 @@ use super::{
 use std::os::unix::fs::symlink;
 
 mod moved;
+mod open;
 
 const SHARED: &str = "paper/cc/CLAUDE.md";
 const SOUL: &str = "paper/hm/SOUL.md";
@@ -93,8 +94,11 @@ impl House {
         assert_eq!(round["apply"]["error"], Value::Null, "{round:#}");
     }
 
-    fn accept(&self, item: &str) {
-        self.ok("sync.decide", json!({"item": item, "decision": "accept"}));
+    fn accept(&self, item: &str) -> Vec<ConfirmationRequest> {
+        let params = json!({"item": item, "decision": "accept"});
+        let (done, asked) = self.asked("sync.decide", params);
+        done.unwrap();
+        asked
     }
 }
 
@@ -278,7 +282,70 @@ fn a_skill_asks_the_same() {
         house.follows();
         assert_eq!(house.waiting(), Vec::<Value>::new());
         assert!(house.read(at).contains(&more));
+        // Told of the text. Code that comes later is asked about, with who has it as well.
+        let run = format!("#!/bin/sh\n# {text}\n");
+        house.pushed_by_another("skills/fold/run.sh", &run);
+        house.round();
+        let asked = house.accept(item);
+        assert!(names_codex(&asked[0], link), "{:#?}", asked[0].effects);
     }
+}
+
+/// Giving the takeover back changes what is read through the link as well.
+#[test]
+fn giving_back_says_who_reads_along() {
+    let house = furnished();
+    // Codex is here twice, and reads the same file for both: that is said once.
+    house.put("paper/cx/work.config.toml", "model = \"paper-1\"\n");
+    let layout = house.at_main("layouts/default.toml").unwrap();
+    let more = layout.replacen(
+        "id = \"codex\"\n",
+        "id = \"codex\"\nnative_profiles = { work = \"work\" }\n",
+        1,
+    );
+    assert_ne!(more, layout);
+    house.pushed_by_another("sets/work.toml", "always = []\n");
+    house.pushed_by_another("layouts/default.toml", &more);
+    house.round();
+    house.remove_codex_program();
+    let plan = house.without("codex");
+    let with = json!({"plan": plan["plan"], "skip": ["codex"]});
+    let batch = json!({"batch": house.ok("local.takeover", with)["batch_id"]});
+    let landings = house.ok("local.status", json!({}))["targets"].clone();
+    assert_eq!(landings.as_array().unwrap().len(), 4, "{landings:#}");
+    let along = |preview: &Value| -> Vec<String> {
+        let lines = preview["summary"].as_array().unwrap().iter();
+        let lines = lines.map(|l| l.as_str().unwrap().to_owned());
+        lines.filter(|l| l.contains("读到的也跟着变")).collect()
+    };
+    let preview = house.ok("local.takeover_revert_preview", batch.clone());
+    assert_eq!(along(&preview), Vec::<String>::new());
+    assert!(preview.get("read_along").is_none(), "{preview:#}");
+
+    let rules = "paper/cx/AGENTS.md";
+    house.becomes(rules, SHARED);
+    // It came after the preview: what was confirmed is not what happens now.
+    let old = json!({"batch": batch["batch"], "plan": preview["plan"]});
+    let e = house.call("local.takeover_revert", old).unwrap_err();
+    assert_eq!(e.code, "plan_changed", "{e}");
+    let preview = house.ok("local.takeover_revert_preview", batch.clone());
+    let lines = along(&preview);
+    let [line] = &lines[..] else {
+        panic!("{preview:#}");
+    };
+    assert_eq!(preview["read_along"], json!(lines));
+    for word in [SHARED, "Codex", rules, "经链接"] {
+        assert!(line.contains(word), "{word}: {line}");
+    }
+    let (done, asked) = house.asked("local.takeover_revert", batch);
+    done.unwrap();
+    let shown = asked[0].summary.join("\n");
+    assert!(shown.contains("Codex 读到的也跟着变"), "{shown}");
+}
+
+fn names_codex(asked: &ConfirmationRequest, through: &str) -> bool {
+    let mut all = asked.effects.0.iter();
+    all.any(|e| e.detail.contains("Codex") && e.detail.contains(through))
 }
 
 /// A link that leads into the library's folder itself, like a copy of the one Continuo made for
@@ -344,6 +411,7 @@ fn applying_one_landing_says_who_reads_along() {
     fs::hard_link(house.home.join(SOUL), house.home.join("copy.md")).unwrap();
     let e = house.call("local.plan", hermes.clone()).unwrap_err();
     assert_eq!(e.code, "blocked");
+    assert!(e.message.contains(SOUL), "{e}");
     let details = e.details.unwrap();
     assert!(
         details["reason"].as_str().unwrap().contains("硬链接"),

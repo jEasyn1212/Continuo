@@ -188,7 +188,7 @@ fn one_answer_for_every_connection_and_landing() {
     assert_eq!(shown.len(), 1);
     let everywhere = format!("落点 7 个：{}", landings.join("、"));
     let entry = |id: &str, runs: &str| {
-        let first = format!("更新 MCP 连接「{id}」，{everywhere}");
+        let first = format!("重新写入 MCP 连接「{id}」，{everywhere}");
         [first, format!("「{id}」的命令（不变）：{runs}")]
     };
     let mut lines = vec![

@@ -727,7 +727,23 @@ fn what_is_there_again_as_it_was_is_recognized() {
     fs::write(root.join("SKILL.md"), &mine).unwrap();
     switch(&lab, "default");
     round(&lab);
-    lab.fail("local.apply", json!({"target": "hermes"}), "blocked");
+    let kept = natives(&lab);
+    let e = lab.fail(
+        "local.apply",
+        json!({"target": "hermes"}),
+        "needs_local_confirmation",
+    );
+    let details = e.details.unwrap();
+    let effects = details["effects"].as_array().unwrap();
+    let at = |kind: &str, end: &str| {
+        let mut said = effects.iter();
+        said.any(|e| e["kind"] == kind && e["path"].as_str().is_some_and(|p| p.ends_with(end)))
+    };
+    assert!(at("takeover", "skills/fold"), "{details:#}");
+    // Their own file in it goes too, and nobody says that Continuo wrote it.
+    assert!(at("deletion", "skills/fold/user.txt"), "{details:#}");
+    assert!(!details.to_string().contains("Continuo 写在这里的"));
+    assert_eq!(natives(&lab), kept);
     assert_eq!(fs::read_to_string(root.join("SKILL.md")).unwrap(), mine);
     fs::write(root.join("SKILL.md"), SKILL).unwrap();
     write_back(&lab);

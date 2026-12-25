@@ -155,7 +155,11 @@ pub fn resolve(
                     trigger
                         .or(meta.description)
                         .filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| Code::InvalidFormat.err("missing trigger"))?,
+                        .ok_or_else(|| {
+                            Code::InvalidFormat.err(format!(
+                                "笔记「{id}」按需读，但没说什么时候读：在它的开头写上说明（description），或者在组合「{set_id}」里给它写 when"
+                            ))
+                        })?,
                 )
             } else {
                 None

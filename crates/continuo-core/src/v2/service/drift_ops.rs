@@ -11,7 +11,7 @@
 use super::{
     effective_ops,
     leaving::{self, Release},
-    native_ops,
+    native_ops, own_places,
     releases::Releases,
     repo_ops::{downcast, text},
     state::{expand_path, trusted_staging, Active},
@@ -249,7 +249,8 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "kept_packages": kept,
             "manual_steps": steps,
         });
-        match Standing::of(&ledger, &takeover, &target.id, instance) {
+        let standing = Standing::of(&ledger, &takeover, &target.id, instance);
+        match standing {
             // The whole takeover says so (`takeover.lost`).
             Standing::Open | Standing::Lost => {}
             Standing::GivenBack => {
@@ -260,6 +261,13 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         }
         if let Some(stopped) = targets::stopped(ctx.env, instance) {
             row["stopped"] = json!(stopped);
+        }
+        if standing == Standing::Open {
+            let look = |d: &Drift<'_>| Ok(own_places::rows(d, &ledger, (instance, target)));
+            let own = inputs.with(ctx, lock, look)?;
+            if !own.is_empty() {
+                row["own"] = json!(own);
+            }
         }
         if let Some(skills) = inputs.unreadable.get(&target.id) {
             row["unreadable"] = json!(skills);

@@ -2,9 +2,12 @@
 //! `config.toml` (docs/m1-interfaces.md §12.32). The seven landings of a machine with three
 //! agents are imported and taken over through the service, with a connection over HTTP and one
 //! that runs a program, and both have a secret.
+mod ahead;
 mod alike;
+mod beside;
 mod by_hand;
 mod edited;
+mod in_the_way;
 mod known;
 mod left;
 mod new_value;
@@ -275,16 +278,16 @@ impl Desk {
 
     /// Refused for what one place says; nothing is written.
     fn stopped(&self, target: &str, entry: &str) -> Value {
-        let before = self.files();
+        let before = self.found();
         let e = self.grant(target, entry).unwrap_err();
         assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
-        assert_eq!(self.files(), before);
+        assert_eq!(self.found(), before);
         e.details.unwrap()
     }
 
     /// Applying and syncing again writes nothing and asks nothing.
     fn settled(&self, targets: &[&str]) {
-        let before = self.files();
+        let before = self.found();
         self.asked();
         for target in targets {
             let done = self.ok("local.apply", json!({ "target": target }));
@@ -292,7 +295,7 @@ impl Desk {
         }
         self.d.timed().unwrap();
         assert_eq!(self.asked().len(), 0);
-        assert_eq!(self.files(), before);
+        assert_eq!(self.found(), before);
         let status = self.ok("local.status", json!({}));
         let rows = status["targets"].as_array().unwrap().iter();
         for region in rows.flat_map(|r| r["regions"].as_array().unwrap()) {
@@ -523,7 +526,25 @@ fn one_place_that_cannot_be_decided_stops_alone() {
         let why = desk.stopped(target, "press");
         assert_eq!(why["reason"], "native_changed", "{why}");
         assert_eq!(why["targets"], json!(CODEX), "{why}");
+        // Which landing, which connection, where, and what to do.
+        let e = desk.grant(target, "press").unwrap_err().message;
+        for word in [target, "「press」", "/.codex/config.toml", "先选好留哪一份"] {
+            assert!(e.contains(word), "{word}: {e}");
+        }
+        assert_eq!(
+            why["next"],
+            "local.reclaim_preview for this target and path"
+        );
     }
+    // One that takes no such secret, and one that is not here.
+    let id = desk.secret("press").to_owned();
+    let none = json!({"target": "hermes-work", "id": id, "entry": "fold"});
+    let e = desk.call("secret.grant", none).unwrap_err();
+    assert!(e.message.contains("落点 hermes-work 没有用到"), "{e}");
+    assert_eq!(e.details.unwrap()["reason"], "no_route");
+    let gone = json!({"target": "hermes-old", "id": id});
+    let e = desk.call("secret.grant", gone).unwrap_err();
+    assert!(e.message.contains("落点 hermes-old 不在"), "{e}");
     // The other connection of the same file, and every other file.
     desk.release("codex/personal", "fold");
     desk.release("claude-code-work", "press");

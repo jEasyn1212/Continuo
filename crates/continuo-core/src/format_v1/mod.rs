@@ -357,7 +357,7 @@ impl<'a> Tree<'a> {
 }
 
 /// Keep the original body slice, including CRLFs and any final newline.
-pub(crate) fn split_note<'a>(path: &str, name: &str, text: &'a str) -> Result<(Note, &'a str)> {
+pub(crate) fn split_note<'a>(name: &str, text: &'a str) -> Result<(Note, &'a str)> {
     let mut lines = text.split_inclusive('\n');
     let delimiter = |line: &str| matches!(line, "---\n" | "---\r\n" | "---");
     let Some(open) = lines.next().filter(|line| delimiter(line)) else {
@@ -366,30 +366,52 @@ pub(crate) fn split_note<'a>(path: &str, name: &str, text: &'a str) -> Result<(N
     let mut offset = open.len();
     for line in lines {
         if delimiter(line) {
-            let note: Note = serde_yaml::from_str(&text[open.len()..offset])
-                .map_err(|_| invalid(path, "invalid note frontmatter"))?;
-            if note.name.as_deref().is_some_and(|n| n != name) {
-                return Err(invalid(path, "frontmatter name must match note ID"));
-            }
-            if note.title.as_deref().is_some_and(|t| t.trim().is_empty())
-                || note
-                    .description
-                    .as_deref()
-                    .is_some_and(|t| t.trim().is_empty())
-                || note.paths.iter().any(|p| {
-                    p.trim().is_empty()
-                        || p.contains([':', '\\'])
-                        || p.split('/').any(|s| matches!(s, "" | "." | ".."))
-                })
-            {
-                return Err(invalid(path, "empty title, description or paths entry"));
-            }
-            return Ok((note, &text[offset + line.len()..]));
+            let head = &text[open.len()..offset];
+            let at = |key: &str| {
+                let mut keys = head.lines().map(|l| l.split(':').next());
+                keys.position(|k| k == Some(key)).map(|n| n + 2)
+            };
+            let note: Note = serde_yaml::from_str(head).map_err(|e| {
+                let line = e.location().map(|at| at.line() + 1);
+                let yaml = serde_yaml::from_str::<serde_yaml::Value>(head).is_ok();
+                let why = match yaml {
+                    true => "写法不对：这里只能有 name、title、description 和 paths",
+                    false => "不合 YAML 的写法，有冒号的文字多半要加引号",
+                };
+                bad_head(name, line, why)
+            })?;
+            let blank = |text: &Option<String>| text.as_ref().is_some_and(|t| t.trim().is_empty());
+            let why = if note.name.as_deref().is_some_and(|n| n != name) {
+                ("name", "的 name 要和笔记的编号一样")
+            } else if blank(&note.title) {
+                ("title", "的标题（title）是空的")
+            } else if blank(&note.description) {
+                ("description", "的说明（description）是空的")
+            } else if note.paths.iter().any(|p| {
+                p.trim().is_empty()
+                    || p.contains([':', '\\'])
+                    || p.split('/').any(|s| matches!(s, "" | "." | ".."))
+            }) {
+                ("paths", "起的 paths 里有一项不对：要用相对的路径")
+            } else {
+                return Ok((note, &text[offset + line.len()..]));
+            };
+            return Err(bad_head(name, at(why.0), why.1));
         }
         offset += line.len();
     }
-    Err(invalid(path, "unclosed frontmatter"))
+    let why = "开始的开头没有结束：要再有一行 --- 把它括起来";
+    Err(bad_head(name, Some(1), why))
 }
+
+/// The head of a note cannot be read. Never quotes it: an encrypted note has one too.
+fn bad_head(note: &str, line: Option<usize>, why: &str) -> Error {
+    let at = line.map_or("开头".to_owned(), |line| format!("第 {line} 行"));
+    Error::new("invalid_format_v1", format!("笔记「{note}」{at}{why}"))
+        .details(serde_json::json!({ "reason": BAD_HEAD, "note": note, "line": line }))
+}
+/// `details.reason` where the head of a note is what is wrong; `note` and `line` say where.
+pub const BAD_HEAD: &str = "note_head";
 
 impl Set {
     fn check(
@@ -647,7 +669,7 @@ pub(crate) fn inspect(
                 let meta = if file.ends_with(".age") {
                     None
                 } else {
-                    Some(split_note(path, name, &tree.text(path)?)?.0)
+                    Some(split_note(name, &tree.text(path)?)?.0)
                 };
                 if notes.insert(name.to_owned(), meta).is_some() {
                     return Err(invalid(path, "duplicate note"));

@@ -17,9 +17,9 @@ pub mod swap;
 use crate::{
     v2::{
         contract::{
-            error::Code, not_implemented, sha256_hex, view, Changeset, EffectKind, Effects,
-            FileChange, FileOp, Fragment, NodeKind, NodeState, Ownership, PathScope, Plan, PlanOp,
-            ReadOnlyView, StructFormat,
+            error::Code, not_implemented, paths::no_file, sha256_hex, view, Changeset, EffectKind,
+            Effects, FileChange, FileOp, Fragment, NodeKind, NodeState, Ownership, PathScope, Plan,
+            PlanOp, ReadOnlyView, StructFormat,
         },
         secrets::sealed,
     },
@@ -107,7 +107,10 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
         }
         FileOp::Remove { .. } => None,
         FileOp::MarkedBlock {
-            start, end, body, ..
+            path,
+            start,
+            end,
+            body,
         } => {
             let (text, mode) =
                 match current {
@@ -118,9 +121,7 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
                         })?),
                         *mode,
                     ),
-                    Some(_) => {
-                        return Err(Code::Blocked.err("marked block target is not a regular file"))
-                    }
+                    Some(node) => return Err(no_file(path, node)),
                 };
             if text.is_none() && body.is_none() {
                 return Ok(None);
@@ -145,9 +146,7 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
                     })?),
                     *mode,
                 ),
-                Some(_) => {
-                    return Err(Code::Blocked.err("structured key target is not a regular file"))
-                }
+                Some(node) => return Err(no_file(path, node)),
             };
             let next = structured::apply(*format, text, pointer, value.as_ref());
             let Some(next) = next.map_err(|e| in_file(e, path))? else {
@@ -351,15 +350,21 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
             let Some(previous) = recorded.iter().find(|r| r.locator == fragment.locator) else {
                 continue;
             };
-            if fragment
-                .readers
-                .iter()
-                .any(|r| !previous.readers.contains(r))
-            {
+            // What the person had there themselves is on record for nobody yet: its only reader is
+            // no new one.
+            if previous.readers.is_empty() && fragment.readers.len() < 2 {
+                continue;
+            }
+            let readers = fragment.readers.iter();
+            let more: Vec<&str> = readers
+                .filter(|r| !previous.readers.contains(r))
+                .map(String::as_str)
+                .collect();
+            if !more.is_empty() {
                 effects.push(
                     EffectKind::VisibilityExpansion,
                     at.clone(),
-                    "会有更多落点读到这一处",
+                    format!("会有更多落点读到这一处：{}", more.join("、")),
                 );
             }
         }
@@ -461,7 +466,10 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
                 let mut details = at();
                 details["reason"] = serde_json::json!(NO_RECORD);
                 return Err(Code::Blocked
-                    .err("文件里已经有一段 Continuo 的内容，但这台电脑没有写过它的记录，所以没有写")
+                    .err(format!(
+                        "{} 里这个位置的内容不是这台电脑上的 Continuo 写的，没有做任何改动",
+                        path.display()
+                    ))
                     .details(details));
             }
             (None, None) => {}
@@ -524,6 +532,10 @@ pub fn fragment_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                 .iter()
                 .find(|f| f.locator == previous.locator && f.sha256.is_some());
             let Some(next) = next else {
+                // A file that goes whole is told by the diff, and may be the agent's own.
+                if previous.locator.is_none() && c.before.is_some() && c.after.is_none() {
+                    continue;
+                }
                 effects.push(
                     EffectKind::Deletion,
                     at.clone(),

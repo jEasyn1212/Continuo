@@ -240,6 +240,14 @@ pub(super) fn with_grant_host<T>(
     Ok(grants::with_host_from(move || grant_host(&env), call))
 }
 
+/// What applying the landings `opening` writes of the secrets that were released for them.
+pub(super) fn due(env: &ServiceEnv, opening: &BTreeSet<String>) -> Result<Option<grants::Due>> {
+    match grants::waits(env, opening) {
+        true => with_grant_host(env, "secret.grant", || grants::due(env, opening))?,
+        false => Ok(None),
+    }
+}
+
 fn grant_host(env: &ServiceEnv) -> Result<Rc<grants::Host>> {
     let mut host = grants::Host::new(env.adapters());
     (host.programs, host.variables, host.mapping) = local_programs(env)?;
@@ -308,7 +316,9 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 /// `secret.list` with `uses`: which connection of which target takes which secret, from what is
 /// live or frozen on this machine, `with` which other landings read the same place (one release
 /// is for all of them), and `manual_steps` what to do where a release does not count any more.
-/// IDs and paths only.
+/// `beside`: agents that read it too through a link of their own, in words, and `newcomers`
+/// those the release does not count for. `why`: what to do about the file before anything can be
+/// released into it. IDs, paths and line numbers only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
     // A write that was cut off may have left the ledger half done: every use says so then.
@@ -340,7 +350,10 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
-    if uses.is_empty() && ledger.released.is_empty() {
+    let published = out["published"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty());
+    if uses.is_empty() && ledger.released.is_empty() && !published {
         out["uses"] = json!([]);
         return Ok(out);
     }
@@ -362,15 +375,27 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         }
     }
     let releases = Releases::load(ctx.env, &ledger)?;
+    // What such a landing has on record is from before: the library says what it takes.
+    uses.retain(|(target, _, _), frozen| *frozen || !releases.asleep(target));
+    uses.extend(releases.ahead().map(|key| (key.clone(), false)));
     for key in releases.over() {
         uses.entry(key.clone()).or_insert(false);
     }
-    let rows = uses.iter().map(|(key, frozen)| {
+    let rows = uses.iter().filter(|(key, _)| !releases.gone(key));
+    let rows = rows.map(|(key, frozen)| {
         let (target, entry, id) = key;
         let (status, steps) = releases.status(key, *frozen);
+        let about = releases.about(key, *frozen);
+        let ahead = about.as_ref().and_then(|s| s.with.clone());
+        let beside = |of: fn(&grants::Use) -> &BTreeSet<String>| about.as_ref().map(of);
         json!({
             "id": id,
-            "with": with.get(&(target, entry.as_str())).cloned().unwrap_or_default(),
+            "with": ahead.unwrap_or_else(|| {
+                with.get(&(target, entry.as_str())).cloned().unwrap_or_default()
+            }),
+            "beside": beside(|s| &s.beside),
+            "newcomers": beside(|s| &s.newcomers),
+            "why": about.as_ref().and_then(|s| s.why.as_ref()),
             "target": target,
             "entry": entry,
             "status": status,

@@ -336,7 +336,7 @@ fn a_skill_that_reaches_another_profile_asks() {
             .effects
             .0
             .iter()
-            .any(|e| e.detail == "会有更多落点读到这一处"),
+            .any(|e| e.detail == "会有更多落点读到这一处：codex/personal"),
         "{shown:?}"
     );
 }
