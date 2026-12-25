@@ -39,8 +39,8 @@ pub(crate) const IMPORT: Limit = Limit {
 pub(crate) const LEDGER: Limit = Limit {
     most: 32 * MB,
     what: "生效账本",
-    next: "账本里留着每次应用前后的全文；不在最近 50 次里的记录满 30 天以后，下一轮同步会清掉，那时再试。\
-           现在就要写的话，一次少改几条，或者先回滚最近一次「应用到本机」",
+    next: "这台电脑先不再写入新内容，已经写好的照常用，没写进去的也不会丢。\
+           账本里留着每次应用前后的全文，不在最近 50 次里的记录满 30 天以后，下一轮同步会清掉它们，再把没写进去的写好",
     unread: KEEP,
 };
 pub(crate) const GRANTS: Limit = Limit {

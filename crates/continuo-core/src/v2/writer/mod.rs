@@ -188,7 +188,10 @@ impl Writer {
                 return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
             }
             check_permissions(c)?;
-            limits::check(lock.paths(), c)?;
+            // What goes back was there, and nothing may be left halfway.
+            if changes.reverts.is_none() {
+                limits::check(lock.paths(), c)?;
+            }
         }
         validate_tree(changes)?;
         crate::v2::effective::standing::guard(lock, self, changes)?;

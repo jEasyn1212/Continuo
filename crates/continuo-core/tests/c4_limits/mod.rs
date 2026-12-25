@@ -165,7 +165,14 @@ fn a_ledger_that_is_too_large_already_is_read_and_may_get_smaller() {
     fs::write(&path, &there).unwrap();
 
     ledger.records.clear();
-    let less = ledger.change(&d.paths, &loaded.node).unwrap();
-    ctx.write(less).unwrap();
+    let less = Changeset {
+        changes: vec![ledger.change(&d.paths, &loaded.node).unwrap()],
+        ..Default::default()
+    };
+    let done = ctx.writer.apply(&ctx.lock, &less).unwrap().unwrap();
     assert_eq!(ctx.ledger().ledger, ledger);
+    // The rest of that write did not work out: this goes back as well.
+    let back = ctx.writer.rollback_plan(&done.id).unwrap();
+    ctx.writer.apply(&ctx.lock, &back).unwrap();
+    assert_eq!(ctx.ledger().ledger, loaded.ledger);
 }
