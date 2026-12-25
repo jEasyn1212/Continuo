@@ -28,9 +28,10 @@ use crate::{
         adapter::{host::AdapterHost, onlookers::Told, transforms},
         contract::{
             digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
-            NodeState, Receipt, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill,
-            ResolvedTarget,
+            NodeState, Ownership, Receipt, ResolvedMcp, ResolvedNote, ResolvedOnDemand,
+            ResolvedSkill, ResolvedTarget,
         },
+        drift::left,
         effects::{Class, EntryKey, Reason, Slot},
         writer::Writer,
     },
@@ -509,50 +510,123 @@ fn untrusted() -> crate::Error {
     Code::ExternalChange.err("生效记录和这台电脑上次写的不一样，什么都没写")
 }
 
+/// The directory a landing goes to may be the one it comes from under another name: both, as the
+/// person is told them.
+struct Renamed {
+    old: String,
+    /// What there is under the old name now.
+    now: &'static str,
+    new: String,
+    /// What has to go there first.
+    first: String,
+}
+
+impl Renamed {
+    fn way(&self) -> String {
+        let Self { old, first, .. } = self;
+        format!("如果只是给目录改了名字，{first}把目录和布局都改回 {old} 就能继续")
+    }
+
+    fn details(&self, mut details: serde_json::Value) -> serde_json::Value {
+        details["old_home"] = json!(self.old);
+        details["new_home"] = json!(self.new);
+        details
+    }
+}
+
 impl Ledger {
+    /// `None` when what landing `id` had is still at its directory, or it does not go to another.
+    /// `within` is a path the new one has.
+    fn moves(
+        &self,
+        host: &AdapterHost,
+        owned: &Ownership,
+        (id, new): (&String, &Instance),
+        within: Option<&Path>,
+    ) -> Option<Renamed> {
+        let landing = self.landings.get(id)?;
+        let (old, new) = (&landing.instance.home, &new.home);
+        let found = |p: &Path| fs::canonicalize(p).ok();
+        // Where a disk does not tell upper case from lower, the old name still finds it.
+        let spelled = found(new).filter(|at| {
+            let [at, new] = [at.as_path(), new.as_path()].map(Path::as_os_str);
+            at.eq_ignore_ascii_case(new)
+        });
+        let mut all = [Some(new.clone()), spelled].into_iter().flatten();
+        let new = all.find(|at| at != old && within.is_none_or(|path| path.starts_with(at)))?;
+        let shown = host.shown(old);
+        let link = fs::symlink_metadata(old).is_ok_and(|m| m.is_symlink());
+        let mut first = match link {
+            true => format!("先删掉 {shown} 这个链接，再"),
+            false => String::new(),
+        };
+        let now = match host.root_away(old) {
+            Some(_) => "现在不在",
+            None if found(old) == found(&new) => "和新的是同一处",
+            None if left::emptied(landing, owned, host) => {
+                first = format!("先把现在的 {shown} 挪开，再");
+                "里已经没有 Continuo 写的内容"
+            }
+            None => return None,
+        };
+        Some(Renamed {
+            new: host.shown(&new),
+            old: shown,
+            now,
+            first,
+        })
+    }
+
+    /// `e` refuses what somebody changed at the directory landing `id` comes from. When nothing
+    /// of it is there at all, the person may have given the directory another name.
+    pub(in crate::v2) fn emptied(
+        &self,
+        host: &AdapterHost,
+        owned: &Ownership,
+        now: (&String, &Instance),
+        e: Error,
+    ) -> Error {
+        let Some(it) = self.moves(host, owned, now, None) else {
+            return e;
+        };
+        let details = it.details(e.details.clone().unwrap_or_default());
+        let (Renamed { old, now, new, .. }, way) = (&it, it.way());
+        Code::ExternalChange
+            .err(format!(
+                "原来的目录 {old} {now}，布局里这个落点换到了 {new}。{way}；里面的内容是你删掉的，就先处理那处手改，再接受"
+            ))
+            .details(details)
+    }
+
     /// `e` refuses what stands in the directory a landing goes to (`now`) and has no record here.
-    /// That may be the directory it comes from under another name: when that one is not there,
-    /// or is the same one, the person is told both, and the way back. Nothing is guessed from it.
+    /// That may be the directory it comes from under another name: when that one is not there, is
+    /// the same one or has nothing any more, the person is told both, and the way back. Nothing
+    /// is guessed from it.
     pub(in crate::v2) fn renamed<'a>(
         &self,
         host: &AdapterHost,
+        owned: &Ownership,
         now: impl IntoIterator<Item = (&'a String, &'a Instance)>,
         e: Error,
     ) -> Error {
-        let mut details = e.details.clone().unwrap_or_default();
+        let details = e.details.clone().unwrap_or_default();
         let Some(path) = details["path"]
             .as_str()
             .filter(|_| details["reason"] == transforms::NO_RECORD)
         else {
             return e;
         };
-        let moved = now.into_iter().find_map(|(id, new)| {
-            let (old, new) = (&self.landings.get(id)?.instance.home, &new.home);
-            let found = |p: &Path| fs::canonicalize(p).ok();
-            // Where a disk does not tell upper case from lower, the old name still finds it.
-            let spelled = found(new).filter(|at| {
-                let [at, new] = [at.as_path(), new.as_path()].map(Path::as_os_str);
-                at.eq_ignore_ascii_case(new)
-            });
-            let mut all = [Some(new.clone()), spelled].into_iter().flatten();
-            let new = all.find(|at| at != old && Path::new(path).starts_with(at))?;
-            let now = match host.root_away(old) {
-                Some(_) => "现在不在",
-                None if found(old) == found(&new) => "和新的是同一处",
-                None => return None,
-            };
-            Some((host.shown(old), now, host.shown(&new)))
-        });
-        let Some((old, now, new)) = moved else {
+        let path = Some(Path::new(path));
+        let mut now = now.into_iter();
+        let Some(it) = now.find_map(|now| self.moves(host, owned, now, path)) else {
             return e;
         };
-        details["old_home"] = json!(old);
-        details["new_home"] = json!(new);
+        let (Renamed { old, now, new, .. }, way) = (&it, it.way());
         Code::Blocked
             .err(format!(
-                "原来的目录 {old} {now}；新的目录 {new} 里有 Continuo 以前写的、这台电脑没有记录的内容，所以没有写。如果只是给目录改了名字，把目录和布局都改回 {old} 就能继续"
+                "原来的目录 {old} {now}；新的目录 {new} 里有 Continuo 以前写的、这台电脑没有记录的内容，所以没有写。{way}"
             ))
-            .details(details)
+            .details(it.details(details.clone()))
     }
 
     pub fn path(paths: &LocalPaths) -> PathBuf {

@@ -218,8 +218,14 @@ impl HeldBack {
             all.iter()
                 .any(|p| (&p.target, &p.path) == (&place.target, &place.path))
         };
+        // Its link says what to do there.
+        let told = |place: &Unreachable| {
+            let at = expand_path(env, &place.path);
+            at.is_ok_and(|at| links.iter().any(|link| link.path.starts_with(&at)))
+        };
         let mut others = Vec::new();
-        for place in last.into_iter().filter(|p| p.library).chain(waiting) {
+        let all = last.into_iter().filter(|p| p.library).chain(waiting);
+        for place in all.filter(|place| !told(place)) {
             let into = match place.library {
                 true => &mut out.places,
                 false => &mut others,
@@ -300,6 +306,43 @@ impl HeldBack {
         }
         if !links.is_empty() {
             out["links"] = json!(links);
+        }
+        out
+    }
+
+    /// `manual_steps` of a plan meanwhile: that it only writes what is approved, and what a
+    /// person does so that the library goes on.
+    pub fn steps(&self, env: &ServiceEnv) -> Vec<String> {
+        let links = super::leaving::holding(env, self).unwrap_or_default();
+        let why = self.waits(env, &links);
+        // Whatever waits keeps the approved version where nothing else explains it.
+        let (told, held) = (
+            why.known() || !links.is_empty(),
+            !self.ledger.held.is_empty(),
+        );
+        let mut out = Vec::new();
+        if !why.asks.is_empty() || !told && held {
+            out.push("这台电脑还有改动在等你决定，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们有了决定才应用（命令行是 sync.held 和 sync.decide）".to_owned());
+        }
+        if !why.refused.is_empty() || !told && !held {
+            out.push("有改动你在这台电脑上选了「不要」，还留着旧版本，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们恢复跟随才应用（命令行是 sync.held 和 sync.unpin）".to_owned());
+        }
+        for agent in &why.agents {
+            let (what, next) = (said(agent, "what"), said(agent, "next"));
+            let next = next.trim_end_matches('。');
+            out.push(format!(
+                "{what}，所以这次按已经批准的版本写。{next}，再同步一次就继续"
+            ));
+        }
+        if !why.places.is_empty() {
+            out.push(format!(
+                "知识库先停在这台电脑确认过的版本，所以这次按那个版本写；这些位置处理好，再同步一次就继续，不用你决定什么：{}",
+                shown(&why.places)
+            ));
+        }
+        if !links.is_empty() {
+            let held = super::leaving::held_by(env, &links);
+            out.push(format!("这次按已经批准的版本写。{held}"));
         }
         out
     }

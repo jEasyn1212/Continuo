@@ -1650,7 +1650,7 @@ impl Engine<'_> {
         )
         .map_err(|e| {
             let now = served.iter().map(|s| (&s.id, &s.instance));
-            ledger.renamed(self.host, now, e)
+            ledger.renamed(self.host, owned, now, e)
         })?;
         out.conflicts = outcome.conflicts;
         if let Some(merged) = outcome.merged {
@@ -1879,7 +1879,8 @@ impl Engine<'_> {
     }
 
     /// What keeps the checkout from going from `h` to `c`: files in its way, and readers of what
-    /// the switch changes that this plan does not serve something else.
+    /// the switch changes that this plan does not serve something else. `unserved` gets the links
+    /// among them.
     fn isolated(
         &self,
         h: &str,
@@ -1890,6 +1891,7 @@ impl Engine<'_> {
         by_hand: &BTreeSet<String>,
         dropped: &dyn Fn(&str, &Instance) -> bool,
         owned: &Ownership,
+        unserved: &mut BTreeSet<PathBuf>,
     ) -> Result<Vec<Holding>> {
         let changed = self.staging.changed(h, c)?;
         if changed.is_empty() {
@@ -1913,11 +1915,6 @@ impl Engine<'_> {
                 "知识库目录里的这个文件有没提交的改动",
             );
         }
-        let worktree_sources: BTreeSet<PathBuf> = served
-            .iter()
-            .flat_map(|s| s.rendered.skills.iter().map(|k| k.source.clone()))
-            .filter(|p| p.starts_with(self.worktree))
-            .collect();
         // Targets that could not be rendered keep reading whatever they read now.
         for (_, t) in approved.iter().filter(|(_, t)| r.blocked.contains(&t.id)) {
             let paths = t
@@ -1934,6 +1931,7 @@ impl Engine<'_> {
             }
         }
         // Every managed link into the worktree after the switch must be one this plan serves.
+        unserved.clear();
         let mut links = links_into(self.worktree, &changed, owned, self.lock.guard().home());
         for c in &r.native.changes {
             match leads_into(self.worktree, &changed, &c.after) {
@@ -1946,17 +1944,18 @@ impl Engine<'_> {
                 worktree_sources.contains(&self.worktree.join(rel))
                     && !r.out_of_reach.contains(path)
             };
-            match rel {
+            let why = match rel {
                 // It is on record under a name nothing is written at: no plan points it at a
                 // copy, whoever else is served what it leads to.
-                _ if behind_a_link(self.home(), path) => hold(
-                    path,
-                    "要经过别人建的链接才到得了，Continuo 不顺着链接改里面的东西",
-                ),
-                Some(rel) if served(rel) => {}
-                Some(_) => hold(path, "这个链接还指着知识库目录里现在的版本"),
-                None => hold(path, "读不了，它可能是链到知识库目录的链接"),
-            }
+                _ if behind_a_link(self.home(), path) => {
+                    "要经过别人建的链接才到得了，Continuo 不顺着链接改里面的东西"
+                }
+                Some(rel) if served(rel) => continue,
+                Some(_) => "这个链接还指着知识库目录里现在的版本",
+                None => "读不了，它可能是链到知识库目录的链接",
+            };
+            hold(path, why);
+            unserved.insert(path.clone());
         }
         for driver in self.hooks.drivers()? {
             for arg in &driver.command {
@@ -2459,13 +2458,17 @@ impl Engine<'_> {
                             .details(serde_json::json!({ "item": k.to_string(), "reason": UNREAD })))
                         }
                         Some(_) => {
-                            return Err(Code::ExternalChange.err(
-                                "agent 的文件被手工改过，先处理那处手改，再接受",
-                            )
-                            .details(serde_json::json!({
-                                "reason": self.edited(),
-                                "next": "先换回批准的那份（local.reclaim 的 restore），再来接受；手改会被换掉，想留着先自己另存一份",
-                            })))
+                            let e = Code::ExternalChange
+                                .err("agent 的文件被手工改过，先处理那处手改，再接受")
+                                .details(serde_json::json!({
+                                    "reason": self.edited(),
+                                    "next": "先换回批准的那份（local.reclaim 的 restore），再来接受；手改会被换掉，想留着先自己另存一份",
+                                }));
+                            let goes = pairs.iter().find(|(_, t)| t.id == k.target);
+                            return Err(match goes {
+                                Some((i, t)) => l.emptied(self.host, &owned, (&t.id, i), e),
+                                None => e,
+                            });
                         }
                         None => {}
                     }
@@ -2652,6 +2655,7 @@ impl Engine<'_> {
                 }
             }
         }
+        let mut unserved = BTreeSet::new();
         let held_by_tiers = |tiers: &Tiers, k: &EntryKey| -> bool {
             matches!(request, Request::Round { .. }) && tiers.held(k)
         };
@@ -3097,6 +3101,7 @@ impl Engine<'_> {
                         &by_hand,
                         &dropped,
                         &owned,
+                        &mut unserved,
                     )?;
                     if !kept.is_empty() {
                         holding.extend(kept);
@@ -3387,12 +3392,21 @@ impl Engine<'_> {
             });
         }
         if ahead(&w) == Ahead::Soon {
-            let links = self.links_away(&approved_rendered, &by_hand, &owned)?;
+            let away = self.links_away(&approved_rendered, &by_hand, &owned)?;
             for place in &mut places {
-                if links.contains(&(place.target.clone(), place.path.clone())) {
-                    place.library = true;
-                    place.reason += "。这里有指向知识库的技能链接，所以知识库也先停在这台电脑确认过的版本，放回来就一起继续";
-                }
+                // A link that is still there, behind what stands in the place of its directory.
+                let behind = |link: &PathBuf| {
+                    let mut all = owned.get(link).into_iter().flatten();
+                    all.any(|f| f.readers.contains(&place.target))
+                        && link.ancestors().any(|at| self.host.shown(at) == place.path)
+                };
+                let then = match away.contains(&(place.target.clone(), place.path.clone())) {
+                    true => "放回来",
+                    false if unserved.iter().any(behind) => "处理好",
+                    false => continue,
+                };
+                place.library = true;
+                place.reason += &format!("。这里有指向知识库的技能链接，所以知识库也先停在这台电脑确认过的版本，{then}就一起继续");
             }
         }
         // Frozen entries: the first approved version stays the base, the candidate follows.

@@ -34,6 +34,9 @@ pub(super) struct Token {
     pub ahead: bool,
     /// This device has it, and it is not published yet: only a person can have written it.
     pub draft: bool,
+    /// Such a one that other text has as well ([`common`]): where it stands nobody can say
+    /// whether it is meant.
+    pub vague: bool,
 }
 
 impl Token {
@@ -47,6 +50,7 @@ impl Token {
             guessed: true,
             ahead: false,
             draft: false,
+            vague: false,
         }
     }
 }
@@ -245,6 +249,7 @@ impl Released<'_> {
                     guessed: false,
                     ahead: false,
                     draft: false,
+                    vague: false,
                 });
             }
         }
@@ -257,6 +262,7 @@ impl Released<'_> {
         let open = || self.env.and_then(Library::open);
         let library = self.library.get_or_init(open);
         let mut whole = !ids.is_empty();
+        let around = symbolic.map_or(String::new(), Value::to_string);
         for id in &ids {
             let known = out.tokens.iter().any(|t| &t.name == id);
             let all = library.as_ref().and_then(|library| library.versions(id));
@@ -297,6 +303,7 @@ impl Released<'_> {
                     true => BTreeSet::new(),
                     false => self.own(path, format, &kept, &value),
                 };
+                let vague = draft && common([&around, &at], &value);
                 out.tokens.push(Token {
                     name: id.clone(),
                     text: value,
@@ -305,6 +312,7 @@ impl Released<'_> {
                     guessed: lost,
                     ahead,
                     draft,
+                    vague,
                 });
             }
         }

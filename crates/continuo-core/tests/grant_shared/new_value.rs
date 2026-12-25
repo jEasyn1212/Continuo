@@ -266,6 +266,8 @@ fn by_hand(kind: Kind, copies: bool, published: bool) {
             _ => {
                 done.unwrap_or_else(|e| panic!("{case}: {e}"));
                 says(&asked, &[&at, "换回它的名字"]);
+                // The person wrote the value and nothing else of it.
+                assert!(!asked.contains("不是 Continuo 写的"), "{case}: {asked}");
                 assert_eq!(desk.text(kind.file), edited.replace(NEW, &handle));
             }
         }
@@ -360,6 +362,157 @@ fn a_value_that_is_not_published_yet_is_found_in_yaml() {
 #[test]
 fn a_value_that_is_not_published_yet_is_found_without_the_copies() {
     by_hand(TOML, false, false);
+}
+
+/// A new value is kept here and nobody touched the file: with or without the copies of the
+/// release, and whether this device can open the new value now or not.
+fn untouched(kind: Kind) {
+    let desk = kind.desk();
+    desk.release(kind.old, "press");
+    draft(&desk, "press", NEW);
+    let start = Kept::of(&desk);
+    let whole = desk.text(kind.file);
+    let handle = format!("${{secret:{}}}", desk.press);
+    for (copies, opens) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("{} {copies} {opens}", kind.file);
+        println!("{case}");
+        start.back(&desk);
+        if !copies {
+            assert!(lose_copies(&desk.d.home) > 0);
+        }
+        if !opens {
+            fs::remove_file(desk.d.home.join(".config/continuo/keys/device.key")).unwrap();
+        }
+        let now = Kept::of(&desk);
+        let granted = ("granted".into(), String::new());
+        assert_eq!(row(&desk, kind.old, "press"), granted, "{case}");
+
+        kind.newcomer(&desk);
+        match opens {
+            true => {
+                desk.ok("local.apply", json!({ "target": kind.new }));
+                assert!(!desk.text(kind.file).contains(PRIVATE), "{case}");
+            }
+            // Somebody may have written the one nobody can open.
+            false => kind.waits(&desk, "说不准", &case),
+        }
+
+        now.back(&desk);
+        let (done, asked) = kind.revoke(&desk);
+        done.unwrap_or_else(|e| panic!("{case}: {e}"));
+        let gone = asked.contains("密钥不再留在这个文件里");
+        assert_eq!(gone, opens, "{case}: {asked}");
+        assert_eq!(asked.contains("请自己打开这个文件"), !opens, "{asked}");
+        assert_eq!(desk.text(kind.file), whole.replace(PRIVATE, &handle));
+    }
+}
+
+#[test]
+fn a_new_value_nobody_wrote_stops_nothing_in_toml() {
+    untouched(TOML);
+}
+
+#[test]
+fn a_new_value_nobody_wrote_stops_nothing_in_json() {
+    untouched(JSON);
+}
+
+#[test]
+fn a_new_value_nobody_wrote_stops_nothing_in_yaml() {
+    untouched(YAML);
+}
+
+/// The new value is a word like any other, and the file has it where it is none: the person is
+/// told that it is their new value, not to delete what is no secret, and another one helps.
+#[test]
+fn a_new_value_like_any_other_word_is_what_is_in_the_way() {
+    let desk = solo();
+    desk.release("codex/work", "press");
+    let whole = desk.text(CONFIG);
+    let start = Kept::of(&desk);
+    for word in ["paper", "a"] {
+        start.back(&desk);
+        draft(&desk, "press", word);
+        let way = ["「press」", "还没发布的新值", "太短或太常见", "secret.set"];
+        let (done, _) = TOML.revoke(&desk);
+        let e = done.unwrap_err().message;
+        says(&e, &way);
+        assert!(!e.contains("另有一份同样的内容"), "{e}");
+        let there = Kept::of(&desk);
+        desk.spare();
+        let e = desk.call("local.apply", json!({"target": "codex/spare"}));
+        let e = e.unwrap_err().message;
+        says(&e, &way);
+        assert!(!e.contains("另有一份同样的内容"), "{e}");
+        assert_eq!(desk.text(CONFIG), whole);
+        // The same once the connection was edited as well.
+        there.back(&desk);
+        let edited = whole.replace("press.paper.invalid/mcp", "press.paper.invalid/mine");
+        TOML.write(&desk, &edited);
+        let (_, said) = row(&desk, "codex/work", "press");
+        says(&said, &way);
+
+        // As it says.
+        there.back(&desk);
+        draft(&desk, "press", NEW);
+        let (done, asked) = TOML.revoke(&desk);
+        done.unwrap();
+        says(&asked, &["密钥不再留在这个文件里"]);
+        assert!(!desk.text(CONFIG).contains(PRIVATE));
+    }
+}
+
+/// The value was taken out of the connection by hand, and another setting says what the short new
+/// value says: that word is not replaced by the name of the secret.
+#[test]
+fn a_short_new_value_is_not_taken_out_of_another_setting() {
+    let desk = solo();
+    desk.release("codex/work", "press");
+    draft(&desk, "press", "plum");
+    let edited = desk.text(CONFIG).replace(PRIVATE, "nothing");
+    let edited = TOML.beside(&edited, "plum");
+    TOML.write(&desk, &edited);
+    let way = ["「press」", "还没发布的新值", "太短或太常见", "secret.set"];
+    says(&row(&desk, "codex/work", "press").1, &way);
+    let (done, _) = TOML.revoke(&desk);
+    says(&done.unwrap_err().message, &way);
+    assert_eq!(desk.text(CONFIG), edited);
+
+    draft(&desk, "press", NEW);
+    assert_eq!(row(&desk, "codex/work", "press").0, "pending");
+    assert_eq!(desk.text(CONFIG), edited);
+}
+
+/// A new record in place of a damaged one takes the new values with it that were not published:
+/// one that was written by hand is nobody's then. The person is told before, and what helps does.
+#[test]
+fn a_new_record_forgets_the_value_that_was_not_published() {
+    let desk = solo();
+    desk.release("codex/work", "press");
+    draft(&desk, "press", NEW);
+    let edited = desk.text(CONFIG).replace(PRIVATE, NEW);
+    TOML.write(&desk, &edited);
+    let mine = |desk: &Desk| row(desk, "codex/work", "press");
+    says(&mine(&desk).1, &[&line(&edited), "还没发布的新值"]);
+
+    let record = ".config/continuo/state/secrets/device.json";
+    fs::write(desk.d.home.join(record), "{broken").unwrap();
+    desk.asked();
+    desk.ok("sync.repair", json!({"action": "rebuild_record"}));
+    let asked = desk.asked().pop().unwrap().summary.join("\n");
+    let way = ["还没发布的密钥要重新填", "手写进", "认不出", "同一个值"];
+    says(&asked, &way);
+    let details = desk.d.timed().unwrap_err().details.unwrap();
+    assert_eq!(details["next"], "device.confirm_recipient", "{details}");
+    let generation = json!({"generation": details["generation"]});
+    desk.ok("device.confirm_recipient", generation);
+    assert!(!mine(&desk).1.contains("新值"), "{:?}", mine(&desk));
+
+    draft(&desk, "press", NEW);
+    says(&mine(&desk).1, &[&line(&edited), "还没发布的新值"]);
+    let (done, _) = TOML.revoke(&desk);
+    done.unwrap();
+    assert!(!desk.text(CONFIG).contains(NEW));
 }
 
 /// Kept here, and this device cannot open it now.

@@ -453,6 +453,29 @@ struct ReclaimPlan {
 struct LettingGo {
     target: String,
     changes: Changeset,
+    released: BTreeSet<String>,
+}
+
+impl LettingGo {
+    /// What a person does who wants it back. A place with a released secret is not taken back
+    /// as it was: the release has to go first. A takeover is not named: it stops at instructions
+    /// that nobody has on record.
+    fn next(&self) -> String {
+        let gone = "记录去掉了，文件没有动；这个落点回来以后也不会写那里";
+        let undo = "命令行是 local.rollback，只写 receipt，不写 target";
+        let Some(entry) = self.released.first() else {
+            return format!("{gone}，除非退回这一次（{undo}）");
+        };
+        let more = match self.released.len() {
+            1 => "",
+            _ => "，每条各收回一次",
+        };
+        format!(
+            "{gone}。那里有放行过的密钥（连接{}），所以不能直接退回这一次。想让它恢复：等文件又看得到，先收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {entry}{more}），再退回（{undo}），最后重新放行",
+            leaving::quoted(&self.released),
+            self.target
+        )
+    }
 }
 
 fn action(params: &Value) -> Result<Option<Action>> {
@@ -690,6 +713,7 @@ pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             state: Box::new(LettingGo {
                 target: release.target,
                 changes: release.changes,
+                released: release.released,
             }),
         });
     }
@@ -719,14 +743,14 @@ pub(super) fn reclaim_commit(
 ) -> Result<Value> {
     let confirmation = confirmation
         .ok_or_else(|| Code::NeedsLocalConfirmation.err("收回手改要在这台电脑上确认"))?;
-    if let Some(LettingGo { target, changes }) = prepared.state.downcast_ref() {
-        let receipt = Writer::new(ctx.env.paths()).apply(&tx.lock, changes)?;
+    if let Some(going) = prepared.state.downcast_ref::<LettingGo>() {
+        let receipt = Writer::new(ctx.env.paths()).apply(&tx.lock, &going.changes)?;
         return Ok(json!({
             "action": Action::Unmanage,
-            "target": target,
+            "target": going.target,
             "commit": null,
             "receipt": receipt.map(|r| r.id),
-            "next": "记录去掉了，文件没有动；这个落点回来以后也不会写那里，除非退回这一次（命令行是 local.rollback，只写 receipt，不写 target），或者重新接管那里",
+            "next": going.next(),
         }));
     }
     let plan: ReclaimPlan = downcast(prepared)?;
