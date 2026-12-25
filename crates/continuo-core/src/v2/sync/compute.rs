@@ -35,7 +35,7 @@ use crate::{
             sha256_hex, view, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
             EntryKind, FieldRule, FileChange, FileOp, Fragment, FragmentSource, Instance,
             LocalPaths, NodeState, Ownership, PathScope, PlanOp, ReadOnlyView, ResolvedSkill,
-            ResolvedTarget, ScopedView, SkillInstall,
+            ResolvedTarget, ScopedView, SkillInstall, UNDETERMINED,
         },
         drift::{left, Drift, Status as DriftStatus},
         effective::{
@@ -188,6 +188,8 @@ struct Rendered {
     adapter: BTreeMap<String, Vec<Effect>>,
     /// Sources of operations dropped because their region was edited by hand.
     dropped: BTreeSet<(String, EntryKind, String)>,
+    /// Those operations, with the landing each is of.
+    kept_out: Vec<(String, PlanOp)>,
     /// Link targets this plan serves (worktree sources and held copies).
     served: BTreeSet<PathBuf>,
     /// Files whose permissions are tightened because they hold encrypted content.
@@ -1482,6 +1484,7 @@ impl Engine<'_> {
             blocked: BTreeSet::new(),
             adapter: BTreeMap::new(),
             dropped: BTreeSet::new(),
+            kept_out: Vec::new(),
             served: BTreeSet::new(),
             tightened: Vec::new(),
             steps: Vec::new(),
@@ -1572,6 +1575,7 @@ impl Engine<'_> {
                     for src in &p.sources {
                         out.dropped.insert((s.id.clone(), src.kind, src.id.clone()));
                     }
+                    out.kept_out.push((s.id.clone(), p.clone()));
                 }
                 !hit
             });
@@ -2509,9 +2513,7 @@ impl Engine<'_> {
                         details["reason"] = serde_json::json!(
                             why.unwrap_or("现在判断不了这次改动会带来什么，先停着")
                         );
-                        return Err(Code::Blocked
-                            .err("判断不了这个改动会带来什么，先停在这里")
-                            .details(details));
+                        return Err(Code::Blocked.err(UNDETERMINED).details(details));
                     }
                     if let Some(why) = unopened.get(&k.target) {
                         return Err(Code::Blocked.err(why.clone()));
@@ -2880,6 +2882,14 @@ impl Engine<'_> {
                     &rendered.served,
                     &moving_keys,
                 );
+                if !matches!(request, Request::Round { .. }) {
+                    let undo = matches!(request, Request::Undo { .. });
+                    let (native, kept_out) = (&rendered.native, &rendered.kept_out);
+                    let gone = self.gone(owned, native, kept_out, &moving_keys, undo, agent)?;
+                    if !gone.is_empty() {
+                        return Err(self.without(&gone, undo));
+                    }
+                }
                 let beside = match moving_keys.is_empty() || rendered.native.changes.is_empty() {
                     true => BTreeMap::new(),
                     // Working out what they read takes a walk through their folders.
@@ -3083,15 +3093,6 @@ impl Engine<'_> {
                         !keys_for(t, *kind, id, |k| moving_keys.contains(k)).is_empty()
                     })
                 {
-                    let dropped = |k: &&EntryKey| {
-                        let mut all = rendered.dropped.iter();
-                        all.any(|(t, kind, id)| !keys_for(t, *kind, id, |of| of == *k).is_empty())
-                    };
-                    let away = self.away(&l, &owned, moving_keys.iter().filter(dropped))?;
-                    if !away.is_empty() {
-                        let undo = matches!(request, Request::Undo { .. });
-                        return Err(self.without(&away, undo));
-                    }
                     let details = serde_json::json!({ "next": transforms::BY_RECLAIM });
                     // A released value may still be in what the person edited.
                     let moves = |_: &Path, f: &Fragment| {
@@ -3657,6 +3658,7 @@ impl Engine<'_> {
             for a in self.away(&l, &owned, moving.keys().filter(gone))? {
                 summary.push(a.stays(loads));
             }
+            summary.extend(self.not_here(&l, &owned, moving.keys().filter(gone), &then)?);
         }
         for t in turned.keys() {
             let landing = next.landings.get(t);

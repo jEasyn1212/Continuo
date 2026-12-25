@@ -149,7 +149,8 @@ impl std::fmt::Display for EntryKey {
 }
 
 impl EntryKey {
-    fn name(&self) -> String {
+    /// The entry alone: `技能「tidy」`.
+    pub fn name(&self) -> String {
         let slot = match self.slot {
             Slot::Always => "常驻文字",
             Slot::OnDemand => "按需文字",
