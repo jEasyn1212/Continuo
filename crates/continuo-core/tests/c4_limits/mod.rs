@@ -19,6 +19,7 @@ fn bulky(id: &str, at: u64, bytes: usize) -> Record {
         undo: None,
         left: vec![],
         order: BTreeMap::new(),
+        replaced: Vec::new(),
     }
 }
 
