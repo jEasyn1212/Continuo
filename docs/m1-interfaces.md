@@ -1780,7 +1780,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 列的时候**不拿锁**，不挡别的操作。读之前和读完各看一眼写入目录和接管状态有没有变过，变了就整个重读；正在写就等它写完，最多等一次拿锁的时间，再不行报 `busy`。写到一半被杀留下的（没有人拿着锁），马上返回 `journal_pending`，和以前一样。
 - **备份不在了，只影响用到它的那几次**，别的照常列、照常退。用到它的是那次写入自己，还有它前面最近一次写过生效清单或放行记录的写入：前一次写完以后是什么样，要从后一次的备份里看。
   - 满 30 天清掉的（§12.40）：不列，不传 `receipt` 时也不选它；直接点名返回 `not_found`，`details.reason` 是 `backup_expired`。
-  - 没满 30 天就不在了，或者只剩半截、内容对不上：照样列着，点开返回 `io`，`details.reason` 是 `backup_lost`。`message` 可以直接显示：什么都没改，要回到知识库里的内容就重新应用这个落点。
+  - 没满 30 天就不在了，或者只剩半截、内容对不上：照样列着，点开返回 `io_error`，`details.reason` 是 `backup_lost`。`message` 可以直接显示：什么都没改，要回到知识库里的内容就重新应用这个落点。
 - `kind`：`apply` 是一次 `local.apply` 或处理手改时的写入；`round` 是一次同步应用，`record` 是它的应用记录，回滚它等于 `sync.undo_apply`；`takeover` 是接管批次，另有 `batch`，**不能**用 `local.rollback` 退，要用 `local.takeover_revert {batch}`。
 - `latest: true` 的那条就是不传 `receipt` 时 `local.rollback` 会选的。最多一条，接管批次永远不是。
 - `at` 是 1970 年起的秒数，只用来显示。`apply` 取回执文件的写入时间，拷贝过状态目录就不准。

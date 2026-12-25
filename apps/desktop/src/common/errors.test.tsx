@@ -242,7 +242,7 @@ test("A write whose backup is lost says that the others still go back", () => {
   const state = read("crates/continuo-core/src/v2/writer/state.rs");
   expect(state).toContain('"backup_lost"');
   const { title, next } = describeError(
-    new ServiceError("io", "raw words", { reason: "backup_lost" }),
+    new ServiceError("io_error", "raw words", { reason: "backup_lost" }),
   );
   expect(title).toContain("备份丢了或者不完整");
   expect(next).toContain("别的写入照常能退");

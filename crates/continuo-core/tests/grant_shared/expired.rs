@@ -49,15 +49,23 @@ impl Desk {
         }
     }
 
-    /// An apply that writes `press`'s file and not `press`; its receipt.
+    /// A write to `press`'s file and not to `press`, approved for all three landings that read
+    /// it; its receipt.
     fn beside(&self, args: &str) -> String {
         let text = fs::read_to_string(self.d.root().join("mcp/fold.toml")).unwrap();
         let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
         doc["args"] = toml_edit::value(toml_edit::Array::from_iter([args]));
         self.d.reviewed("mcp/fold.toml", &doc.to_string());
-        let done = self.ok("local.apply", json!({ "target": "codex" }));
+        self.d.timed().unwrap();
+        self.ok(
+            "sync.decide",
+            json!({"item": "codex:mcp:fold", "decision": "accept"}),
+        );
         assert!(self.text(CONFIG).contains(args));
-        done["receipt"].as_str().unwrap().to_owned()
+        let receipts = Writer::new(self.d.svc.env().paths()).receipts().unwrap();
+        let last = receipts.last().unwrap();
+        assert!(last.entries.iter().any(|e| e.path.ends_with(CONFIG)));
+        last.id.clone()
     }
 
     fn listed(&self) -> Vec<String> {

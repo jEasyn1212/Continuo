@@ -139,6 +139,10 @@ fn a_cleared_write_is_refused_and_said_so() {
         .discard(&h.lock, [(&receipts[1], 0, Side::Before)], usize::MAX)
         .unwrap();
     assert!(!h.writer.restorable(&receipts[1]));
+    // Before its time nothing clears it: it was lost some other way.
+    let lost = h.writer.rollback_plan(&receipts[1].id).unwrap_err();
+    assert_eq!(lost.details.unwrap()["reason"], "backup_lost");
+    h.dated("receipt-", 30);
     let e = h.writer.rollback_plan(&receipts[1].id).unwrap_err();
     assert_eq!(e.code, "not_found");
     assert!(e.message.contains("no longer stored"), "{e}");

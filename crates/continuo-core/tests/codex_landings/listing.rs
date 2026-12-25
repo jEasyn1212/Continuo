@@ -137,7 +137,7 @@ fn writes_whose_backup_was_cleared_after_its_time_leave_the_list() {
     age(&done[0], 29);
     age(&done[1], 29);
     assert_eq!(listed(), [row(1, true), row(0, false)]);
-    let e = lab.fail("local.rollback_preview", json!({}), "io");
+    let e = lab.fail("local.rollback_preview", json!({}), "io_error");
     assert_eq!(e.details.unwrap()["reason"], "backup_lost");
 }
 
@@ -174,12 +174,12 @@ fn a_lost_backup_stops_only_the_writes_that_need_it() {
         // The same rows: nothing about the others is in doubt.
         assert_eq!(listed(), all, "half {half}");
         let open = json!({ "receipt": done[2] });
-        let e = lab.fail("local.rollback_preview", open.clone(), "io");
+        let e = lab.fail("local.rollback_preview", open.clone(), "io_error");
         assert!(e.message.contains("备份丢了或者不完整"), "{e}");
         assert!(e.message.contains("local.apply"), "{e}");
         assert_eq!(e.details.unwrap()["reason"], "backup_lost");
         let (refused, asked) = lab.confirmed("local.rollback", open);
-        assert_eq!(refused.unwrap_err().code, "io");
+        assert_eq!(refused.unwrap_err().code, "io_error");
         assert!(asked.is_empty(), "nobody is asked about it");
         lab.ok("local.rollback_preview", json!({ "receipt": done[0] }));
     }

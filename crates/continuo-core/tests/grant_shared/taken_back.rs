@@ -452,3 +452,45 @@ fn yaml_names_are_found_however_they_are_spelled() {
     let now = desk.text(config);
     assert!(!now.contains(PRIVATE) && now.contains("moved.paper.invalid"));
 }
+
+/// A release goes back to a connection the library has, not to one it had: it stays on the
+/// list, and opening it says what to do in the library.
+#[test]
+fn a_release_the_library_moved_on_from_says_what_to_do() {
+    let desk = Desk::new();
+    let done = desk.release("hermes-work", "press");
+    let path = "mcp/press.toml";
+    let source = fs::read_to_string(desk.d.root().join(path)).unwrap();
+    let moved = source.replace("press.paper.invalid", "moved.paper.invalid");
+    desk.d.reviewed(path, &moved);
+    desk.d.timed().unwrap();
+
+    let listed = desk.ok("local.receipts", json!({"target": "hermes-work"}));
+    let mut rows = listed["receipts"].as_array().unwrap().iter();
+    assert!(rows.any(|r| r["id"] == done["receipt"]), "{listed}");
+    let params = json!({"receipt": done["receipt"]});
+    let before = desk.files();
+    for method in ["local.rollback_preview", "local.rollback"] {
+        let e = desk.call(method, params.clone()).unwrap_err();
+        assert_eq!(e.code, "blocked", "{method}: {e}");
+        says(
+            &e.message,
+            &[
+                "~/.hermes/config.yaml",
+                "press",
+                "改回当时的内容",
+                "什么都没改",
+            ],
+        );
+        let details = e.details.unwrap();
+        assert_eq!(details["reason"], "source_changed", "{details}");
+        assert_eq!(details["path"], "~/.hermes/config.yaml", "{details}");
+    }
+    assert_eq!(desk.files(), before);
+
+    // What it says helps.
+    desk.d.reviewed(path, &source);
+    desk.d.timed().unwrap();
+    desk.ok("local.rollback", params);
+    assert!(!desk.text(FILES[3]).contains(PRIVATE));
+}
