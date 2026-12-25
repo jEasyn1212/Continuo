@@ -39,7 +39,7 @@ const HERMES: Installed = Installed {
     native: 2,
 };
 
-fn run(path: &Path, script: &str) {
+pub(super) fn run(path: &Path, script: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();

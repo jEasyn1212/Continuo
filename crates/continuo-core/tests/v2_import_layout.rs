@@ -10,9 +10,11 @@ mod grades;
 mod looking_on;
 mod not_installed;
 mod not_started;
+mod own_copy;
 mod repeats;
 mod standing;
 mod walk;
+mod written_back;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
@@ -865,11 +867,22 @@ fn a_second_batch_adds_only_what_is_new() {
         "an import never writes to an agent"
     );
 
-    // The found skill is still a folder of its own, so nothing is written beside it…
-    let refused = house
-        .call("local.plan", json!({"target": "claude-code"}))
+    // The found skill is still a folder of its own, so an apply would ask before it goes…
+    let plan = house.ok("local.plan", json!({"target": "claude-code"}));
+    assert_eq!(plan["tier"], "confirm");
+    let own = house.home.join("paper/cc-desk/skills/crane");
+    let mut said = plan["effects"].as_array().unwrap().iter();
+    assert!(said.any(|e| e["kind"] == "takeover" && e["path"] == json!(own)));
+    let e = house
+        .service
+        .call(
+            &Caller::background(Policy::FULL),
+            "local.apply",
+            json!({"target": "claude-code"}),
+        )
         .unwrap_err();
-    assert_eq!(refused.code, "blocked");
+    assert_eq!(e.code, "needs_local_confirmation");
+    assert_eq!(everything(&house), found_natives);
     // …and the other `fold` stops the takeover by name, until the person puts it aside.
     let plan = house.ok("local.takeover_preview", json!({}));
     assert_eq!(plan["ready"], false);

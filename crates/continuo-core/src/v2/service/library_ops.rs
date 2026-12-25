@@ -7,7 +7,7 @@ use super::{
     repo_ops::{self, downcast, text},
     state::{local_toml, trusted_staging, write_private, RepoState},
     targets::{self, Approved},
-    Ctx, Prepared, Tx,
+    Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -15,13 +15,17 @@ use crate::{
             digest_json, error::Code, Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
         layout::single::{self, select_in_local, Selection},
-        secrets::{encrypt, grants, publish},
+        secrets::{
+            encrypt,
+            grants::{self, When},
+            publish,
+        },
         writer::Writer,
     },
     Result,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolution of each target of the selected layout (or the one named): notes, skills and
 /// servers it would receive, where each came from, and the resident and index budget.
@@ -69,7 +73,7 @@ pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
                     "mcp": t.mcp.iter().map(|m| &m.id).collect::<Vec<_>>(),
                     "budget": c.budget,
                     "sources": sources,
-                    "unreadable": c.unreadable.iter().map(|(id, skill)| json!({"id": id, "why": skill.words(id)})).collect::<Vec<_>>(),
+                    "unreadable": c.unreadable.iter().map(|((_, id), one)| json!({"kind": one.kind(), "id": id, "why": one.words(id)})).collect::<Vec<_>>(),
                 })
             }
             Err(e) => {
@@ -95,18 +99,9 @@ pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
     )?;
     let mut out = json!({"layouts": layouts});
     if let Some(back) = held_back {
-        let items = back.ledger.waiting(None);
         let links = leaving::holding(ctx.env, &back)?;
-        out["held_back"] = json!({
-            "items": items,
-            "next": format!("layouts are listed as this machine approved them; before switching, {}", back.ledger.settle(None)),
-        });
-        if !links.is_empty() {
-            out["held_back"]["links"] = json!(links);
-            if items.is_empty() {
-                out["held_back"]["next"] = json!(leaving::BY_LINKS);
-            }
-        }
+        let meanwhile = "在那以前，布局按这台电脑确认过的版本列出，暂时不能换";
+        out["held_back"] = back.told(ctx.env, &links, meanwhile);
     }
     Ok(out)
 }
@@ -146,14 +141,48 @@ pub(super) fn preview_switch(ctx: &Ctx, params: &Value) -> Result<Value> {
     Ok(serde_json::to_value(preview(ctx, &approved, to)?)?)
 }
 
-/// (landing, connection) of what counts as released now; nothing when that cannot be told.
-fn released(ctx: &Ctx) -> BTreeSet<(String, String)> {
-    let released = with_grant_host(ctx.env, "secret.grant", || grants::released(ctx.env));
-    let released = released.and_then(|released| released).unwrap_or(None);
-    let released = released.into_iter().flatten().filter(|(_, counts)| *counts);
-    released
+/// (landing, connection) of what is released and written; nothing when that cannot be told.
+fn released(env: &ServiceEnv, when: When) -> BTreeSet<(String, String)> {
+    let released = || grants::released_when(env, when);
+    let released = with_grant_host(env, "secret.grant", released);
+    let released = released.and_then(|released| released).unwrap_or_default();
+    let released = released.uses.into_iter().flat_map(|uses| uses.by);
+    let written = released.filter(|(_, it)| it.status == grants::Status::Granted);
+    written
         .map(|((target, entry, _), _)| (target, entry))
         .collect()
+}
+
+/// What the person has to release again after publishing a new value of the secrets `renewed`,
+/// or without them another list of devices, as one line of the confirmation. The releases are
+/// judged by the function that judges them afterwards. `None`: nothing was released.
+pub(in crate::v2) fn released_again(
+    env: &ServiceEnv,
+    renewed: Option<&BTreeSet<String>>,
+) -> Option<String> {
+    let (before, after, first) = match renewed {
+        Some(ids) => (When::Now, When::Renewed(ids), "发布以后"),
+        None => (When::Trusted, When::Relisted, "做完以后"),
+    };
+    let mut over = released(env, before);
+    if over.is_empty() {
+        return None;
+    }
+    let left = released(env, after);
+    over.retain(|one| !left.contains(one));
+    let mut places = BTreeMap::<&str, Vec<&str>>::new();
+    for (target, entry) in &over {
+        places.entry(entry).or_default().push(target);
+    }
+    let places = places.iter();
+    let places = places.map(|(entry, at)| format!("{entry}（{}）", at.join("、")));
+    let places = Vec::from_iter(places).join("、");
+    (!over.is_empty()).then(|| {
+        format!(
+            "{first}有 {} 处密钥要重新放行：{places}。在那之前，agent 用的还是文件里现在的值",
+            over.len()
+        )
+    })
 }
 
 struct SelectPlan {
@@ -224,18 +253,30 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     );
     let from = local.map(|l| l.layout.as_str());
     // A release counts for the layout it was given in.
-    let mut again = BTreeSet::new();
     if from.is_some_and(|from| from != to) {
-        again = released(ctx);
-        again.retain(|(target, _)| preview.kept.iter().any(|k| &k.target.id == target));
-    }
-    if !again.is_empty() {
-        let entries: BTreeSet<&str> = again.iter().map(|(_, entry)| entry.as_str()).collect();
-        summary.push(format!(
-            "切换以后有 {} 处密钥要重新放行：{}。在那之前，agent 文件里原来的密钥还在",
-            again.len(),
-            Vec::from_iter(entries).join("、"),
-        ));
+        let now = released(ctx.env, When::Now);
+        let then = released(ctx.env, When::Following(to));
+        let names = |uses: &[&(String, String)]| {
+            let entries: BTreeSet<&str> = uses.iter().map(|(_, entry)| entry.as_str()).collect();
+            Vec::from_iter(entries).join("、")
+        };
+        let kept = |id: &String| preview.kept.iter().any(|k| &k.target.id == id);
+        let over: Vec<_> = now.difference(&then).filter(|(id, _)| kept(id)).collect();
+        if !over.is_empty() {
+            summary.push(format!(
+                "切换以后有 {} 处密钥要重新放行：{}。在那之前，agent 文件里原来的密钥还在",
+                over.len(),
+                names(&over),
+            ));
+        }
+        let back: Vec<_> = then.difference(&now).collect();
+        if !back.is_empty() {
+            summary.push(format!(
+                "以前给布局「{to}」放行过的 {} 处密钥会重新算数，不用再放行：{}",
+                back.len(),
+                names(&back),
+            ));
+        }
     }
     summary.push("现在只改这个选择；agent 的文件要到下次应用时才会变".into());
     Ok(Prepared {
@@ -307,16 +348,13 @@ pub(super) fn encrypt_commit(
     let failed = |e: &crate::Error| json!({ "error": e });
     let round = round.and_then(|round| round);
     out["apply"] = round.map_or_else(|e| failed(&e), |mut round| round["apply"].take());
-    let why = match out["apply"]["error"]["message"].as_str() {
-        None => {
-            let ledger = effective_ops::ledger(ctx.env)?;
-            let moved = ledger.checkout.as_ref() == Some(&commit);
-            (!moved).then(|| "还有改动在等你决定".to_owned())
-        }
-        Some(why) => Some(why.to_owned()),
+    let error = out["apply"]["error"]["message"].as_str();
+    let moved = match error {
+        None => effective_ops::ledger(ctx.env)?.checkout.as_ref() == Some(&commit),
+        Some(_) => false,
     };
-    if let Some(why) = why.filter(|_| out["notice"] == encrypt::preview(false)) {
-        out["notice"] = json!(encrypt::left_behind(&why));
+    if !moved && out["notice"] == encrypt::preview(false) {
+        out["notice"] = json!(encrypt::left_behind(error));
     }
     Ok(out)
 }

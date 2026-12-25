@@ -42,7 +42,7 @@ pub fn root(paths: &LocalPaths) -> PathBuf {
     paths.takeover_state()
 }
 
-fn state_file(paths: &LocalPaths) -> PathBuf {
+pub(crate) fn state_file(paths: &LocalPaths) -> PathBuf {
     root(paths).join(STATE_FILE)
 }
 
@@ -254,6 +254,10 @@ pub struct TakeoverJournal {
     /// before anything is written, and leave the record again when the attempt is undone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub given_back: Vec<String>,
+    /// Files somebody else changed before the attempt came to them: they stay as they are when it
+    /// is undone. On record before the writer's own journal goes, which alone could tell it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<PathBuf>,
 }
 
 /// A landing the person gave back with a whole takeover batch: nothing is written there by

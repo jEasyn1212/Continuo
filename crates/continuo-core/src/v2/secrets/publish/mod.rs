@@ -11,12 +11,13 @@ use crate::{
             EffectKind, Effects, FileChange, NodeState, RepoBlob, RepoChangeset, RepoEntry,
             RepoFileChange, TxLock,
         },
+        effects::secret_ids,
         git::{
             control::Git,
             publish::{Drafts, RecipientReview, Staging},
             scan::Host,
         },
-        service::{Ctx, Handler, Prepared, ServiceEnv, Tx},
+        service::{released_again, Ctx, Handler, Prepared, ServiceEnv, Tx},
         writer::Writer,
     },
     Result,
@@ -264,17 +265,13 @@ impl<'a> Vault<'a> {
             &account,
             create && self.state.approved.is_none() && self.state.backend.is_none(),
         )?;
-        if let Some(before) = &self.config {
-            let mut config = std::str::from_utf8(before)
-                .map_err(|_| invalid())?
-                .parse::<toml_edit::DocumentMut>()
-                .map_err(|_| invalid())?;
-            if config.get("key").and_then(|k| k.as_str()) == Some("keychain:continuo") {
-                config["key"] = toml_edit::value(self.backend.reference());
+        let settings = self.settings()?;
+        if let (Some(before), Some(after)) = (&self.config, settings) {
+            if after != *before {
                 let change = FileChange {
                     path: self.env.paths().local_toml(),
                     before: Some(NodeState::file_mode(before.clone(), 0o600)),
-                    after: Some(NodeState::file_mode(config.to_string(), 0o600)),
+                    after: Some(NodeState::file_mode(after, 0o600)),
                     fragments: vec![],
                 };
                 Writer::new(lock.paths()).apply(
@@ -288,6 +285,23 @@ impl<'a> Vault<'a> {
             }
         }
         Ok(key)
+    }
+    /// `local.toml` with the place of the key in it. An import writes a placeholder there, and
+    /// the first use of the key what is meant. A plan is made for the latter, so that using the
+    /// key changes nothing the plan was made from.
+    fn settings(&self) -> Result<Option<Vec<u8>>> {
+        let Some(text) = &self.config else {
+            return Ok(None);
+        };
+        let mut config = std::str::from_utf8(text)
+            .map_err(|_| invalid())?
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| invalid())?;
+        if config.get("key").and_then(|k| k.as_str()) != Some("keychain:continuo") {
+            return Ok(Some(text.clone()));
+        }
+        config["key"] = toml_edit::value(self.backend.reference());
+        Ok(Some(config.to_string().into_bytes()))
     }
     fn head(&self) -> Result<String> {
         self.s.head()?.ok_or_else(blocked)
@@ -321,6 +335,22 @@ impl<'a> Vault<'a> {
             return Ok(Manifest::default());
         };
         parse(&data)
+    }
+    /// The connections of the library that ask for the secret `id`.
+    fn connections_with(&self, head: &str, id: &str) -> Result<Vec<String>> {
+        let files = self.s.files(head)?;
+        let all = files.keys().filter_map(|path| {
+            let name = path.strip_prefix("mcp/")?.strip_suffix(".toml")?;
+            Some((path, name))
+        });
+        let mut out = Vec::new();
+        for (path, name) in all {
+            let fields: Value = parse(&self.bytes(head, path)?)?;
+            if secret_ids(&fields).contains(id) {
+                out.push(name.to_owned());
+            }
+        }
+        Ok(out)
     }
     fn trust(&self, head: &str, public: &str) -> Result<Trust> {
         let list = self.list(head)?.ok_or_else(blocked)?;
@@ -457,7 +487,7 @@ impl<'a> Vault<'a> {
 /// The list can only be checked against a history that has it, so nothing starts anew here.
 fn nothing_there() -> crate::Error {
     Code::Blocked
-        .err("私有仓里什么都没有，而这台电脑记着以前那个私有仓的收件人名单，所以不往空仓里推。请重新设置私有仓：换回原来那个，或者换成它的一份完整副本，再同步一次")
+        .err("私有仓里什么都没有，而这台电脑记着以前那个私有仓的收件人名单，所以不往空仓里推，再批准一次这个空仓也不行。请重新设置私有仓：换回原来那个，或者换成它的一份完整副本，再同步一次。原来那个没了、也没有副本的，这一版还做不到在空仓里重新开始，本机的内容都还在")
         .details(json!({"reason": "remote_empty", "next": "repo.remote"}))
 }
 

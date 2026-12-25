@@ -5,6 +5,7 @@ import {
   LandingLabel,
   Page,
   PathText,
+  Said,
   ServiceError,
   useAgents,
   useConnection,
@@ -176,6 +177,7 @@ function Waiting() {
   const rows = data?.flatMap(({ id, agent, plan, error }) => {
     const files = plan?.files.filter((f) => f.change !== "unchanged") ?? [];
     const twice = plan?.manual_steps.some((s) => s.startsWith("原文仍在"));
+    const own = plan?.effects.filter((e) => e.kind === "takeover") ?? [];
     const path = pathOf(error);
     if (!error && !files.length) return [];
     return [
@@ -189,11 +191,25 @@ function Waiting() {
         ) : error ? (
           <ErrorNotice error={error} />
         ) : (
-          <p>
-            有 {files.length} 个文件等着写入。
-            {twice &&
-              "原来的文字也还在文件里，只写入、不接管的话，它会读到两遍。"}
-          </p>
+          <>
+            <p>
+              有 {files.length} 个文件等着写入。
+              {twice &&
+                "原来的文字也还在文件里，只写入、不接管的话，它会读到两遍。"}
+            </p>
+            {own.length > 0 && (
+              <>
+                <p>这些位置上有 agent 自己的内容，写入时会：</p>
+                <ul className="ob-list">
+                  {own.map((e, index) => (
+                    <li key={index}>
+                      <Said text={e.detail} />
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </>
         )}
       </li>,
     ];
@@ -217,7 +233,7 @@ function Waiting() {
                 接管：先备份，再把原来的那份换成知识库里的，可以整批退回。现在做，或者以后在「本机应用」的「接管」里做。
               </li>
               <li>
-                不接管：自己把上面还在的原文移走，再到「本机应用」里逐个写入。
+                不接管：到「本机应用」里逐个写入。上面说会读到两遍的，先自己把原文移走。
               </li>
             </ul>
           </section>

@@ -8,6 +8,7 @@ use super::{
     progress::BEGAN,
     same, Code, NodeState, Result, Step, Writer,
 };
+use crate::v2::contract::paths::InTheWay;
 use std::{
     collections::BTreeSet,
     ffi::{CStr, CString, OsStr, OsString},
@@ -22,9 +23,7 @@ use std::{
 };
 
 fn unsafe_path() -> crate::Error {
-    Code::OutOfScope.err(
-        "expected an absolute path without traversal, linked parents, hard links or special files",
-    )
+    Code::OutOfScope.err("这里不是普通的文件或目录，或者要经过一个链接才能到")
 }
 
 fn name(s: &OsStr) -> Result<CString> {
@@ -313,12 +312,33 @@ pub(super) fn unfinished(path: &Path, most: usize) -> Result<bool> {
     }
 }
 
+/// An error about a link says which one it is and what to do.
 pub(super) fn read(path: &Path) -> Result<Option<NodeState>> {
     validate(path)?;
+    // No home here: every link the person made is in the way.
+    read_node(path).map_err(|e| match Code::OutOfScope.is(&e) {
+        true => InTheWay::told(Path::new(""), path, e),
+        false => e,
+    })
+}
+
+fn read_node(path: &Path) -> Result<Option<NodeState>> {
     let Some(dir) = directory(path.parent().ok_or_else(unsafe_path)?, false)? else {
         return Ok(None);
     };
     read_at(&dir, &name(path.file_name().ok_or_else(unsafe_path)?)?)
+}
+
+/// [`read`] of several names in one directory, which is looked up once.
+pub(super) fn read_in(path: &Path, leaves: &[&str]) -> Result<Vec<Option<NodeState>>> {
+    validate(path)?;
+    let Some(dir) = directory(path, false)? else {
+        return Ok(vec![None; leaves.len()]);
+    };
+    leaves
+        .iter()
+        .map(|leaf| read_at(&dir, &name(OsStr::new(leaf))?))
+        .collect()
 }
 
 /// Whether a node of `managed` above `path` is on disk as something other than a directory.
@@ -393,7 +413,7 @@ fn rename_new(_: &File, _: &CStr, _: &CStr) -> io::Result<()> {
 /// was written into it went along.
 pub(super) fn displaced(dir: &Path) -> crate::Error {
     Code::ExternalChange
-        .err("a directory was moved or replaced while it was being written in; the journal is kept")
+        .err("写的时候目录被挪走或者换掉了，写入的记录留着")
         .details(serde_json::json!({ "paths": [dir], "moved": [dir] }))
 }
 
@@ -401,14 +421,27 @@ pub(super) fn displaced(dir: &Path) -> crate::Error {
 fn not_placed(path: &Path, error: io::Error) -> crate::Error {
     match error.raw_os_error() {
         Some(libc::EEXIST) => Code::ExternalChange
-            .err("something else appeared where a node was about to be written; it was kept")
+            .err("要写的位置刚刚多了别的内容，那份内容留着，没有覆盖")
             .details(serde_json::json!({ "paths": [path] })),
         // `ENOTSUP` on macOS; Linux reports an unknown flag or system call.
         Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS) => Code::Blocked
-            .err("this file system cannot add a node without replacing what may be there")
+            .err("这个磁盘的格式没法保证不覆盖已有的内容，所以没有写")
             .details(serde_json::json!({ "paths": [path] })),
         _ => error.into(),
     }
+}
+
+/// Remove a regular file that has no other name. A link, a hard link or anything else in its
+/// place stays.
+pub(super) fn remove(path: &Path) -> Result<()> {
+    validate(path)?;
+    let dir = directory(path.parent().ok_or_else(unsafe_path)?, false)?.ok_or_else(changed)?;
+    let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
+    let meta = stat(&dir, &leaf)?.ok_or_else(changed)?;
+    if meta.st_mode & libc::S_IFMT != libc::S_IFREG || meta.st_nlink != 1 {
+        return Err(unsafe_path());
+    }
+    Ok(unlink(&dir, &leaf, false)?)
 }
 
 struct Temp<'a> {
@@ -425,7 +458,7 @@ impl Drop for Temp<'_> {
 
 impl Writer {
     /// Take away the temporary file `path`, still as [`unfinished`] as recovery found it.
-    pub(super) fn discard(&self, path: &Path, most: usize, places: &Places) -> Result<()> {
+    pub(super) fn drop_unfinished(&self, path: &Path, most: usize, places: &Places) -> Result<()> {
         validate(path)?;
         let above = path.parent().ok_or_else(unsafe_path)?;
         let dir = directory(above, false)?.ok_or_else(changed)?;

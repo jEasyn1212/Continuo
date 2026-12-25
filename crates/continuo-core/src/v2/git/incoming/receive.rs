@@ -57,6 +57,8 @@ pub struct Incoming {
     note: Option<(String, RepoBlob)>,
     conflicts: BTreeSet<String>,
     overlapping_drafts: BTreeSet<String>,
+    /// Only for a machine that joins: its one review covers them.
+    slips: Slips,
 }
 
 /// The destination this device approved and the last commit it verified there.
@@ -97,6 +99,10 @@ impl Incoming {
     pub fn base(&self) -> Option<&str> {
         self.base.as_deref()
     }
+    /// What was wrong in the history once, in words. Joining passes over it.
+    pub(crate) fn slips(&self) -> &[Row] {
+        &self.slips.rows
+    }
     pub fn conflicts(&self) -> &BTreeSet<String> {
         &self.conflicts
     }
@@ -119,6 +125,15 @@ impl Incoming {
             digest_json(&(&self.destination, choices, &self.note))?,
         ))
     }
+}
+
+/// Whose commits a stretch of history is, to [`Staging::validate_history`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    /// Made here and not on the remote yet.
+    Own,
+    /// Fetched, or all there is.
+    Received,
 }
 
 impl Staging {
@@ -304,25 +319,34 @@ impl Staging {
         id: &str,
         base: Option<&str>,
         tip: &str,
+        whose: Whose,
     ) -> Result<()> {
+        if whose == Whose::Received {
+            let slips = self.received_history(lock, id, base, tip)?;
+            return match slips.rows.is_empty() {
+                true => Ok(()),
+                false => Err(Self::unasked(&slips)),
+            };
+        }
         if self.library_id(tip)? != id {
             return Err(Code::RepoMismatch.err("library ID changed"));
         }
-        scan::outgoing_with(&self.git, &self.dir, base, tip, &self.scan_host(lock, id)).map_err(
-            |e| {
-                // Path names and Git diagnostics from an untrusted tree can themselves
-                // contain credentials. Never forward them to a client.
-                if Code::ScanRejected.is(&e)
-                    && e.details.as_ref().is_some_and(|d| d["reason"] == "non_nfc")
-                {
-                    e
-                } else if Code::RepoMismatch.is(&e) {
-                    Code::RepoMismatch.err("library ID changed in history")
-                } else {
-                    Code::ScanRejected.err("isolated history failed the publication checks")
-                }
-            },
-        )?;
+        let host = self.scan_host(lock, id);
+        scan::outgoing_with(&self.git, &self.dir, base, tip, &host).map_err(|e| {
+            // Path names and Git diagnostics from an untrusted tree can themselves
+            // contain credentials. Never forward them to a client.
+            if Code::ScanRejected.is(&e)
+                && e.details.as_ref().is_some_and(|d| d["reason"] == "non_nfc")
+            {
+                e
+            } else if Code::RepoMismatch.is(&e) {
+                Code::RepoMismatch.err("library ID changed in history")
+            } else if scan::bad_note(&e) {
+                e
+            } else {
+                Code::ScanRejected.err("isolated history failed the publication checks")
+            }
+        })?;
         self.validate_deletions(base, tip)
     }
 
@@ -359,7 +383,9 @@ impl Staging {
         {
             return Err(Code::PlanChanged.err("history changed during incoming validation"));
         }
-        self.record_trusted(lock, &url, &remote)?;
+        if incoming.slips.rows.is_empty() {
+            self.record_trusted(lock, &url, &remote)?;
+        }
         Ok(incoming)
     }
 
@@ -404,8 +430,14 @@ impl Staging {
                 );
             }
         }
+        let mut slips = Slips::default();
         if !checked {
-            self.validate_history(lock, &destination.repo_id, trusted.as_deref(), remote)?;
+            let id = &destination.repo_id;
+            slips = self.received_history(lock, id, trusted.as_deref(), remote)?;
+            // Whoever has a library already is asked on its own.
+            if !slips.rows.is_empty() && (trusted.is_some() || local.is_some()) {
+                return Err(Self::unasked(&slips));
+            }
         }
         self.recipients(local, Some(remote), false, check)?;
         let base = local
@@ -414,7 +446,7 @@ impl Staging {
         let mut merge = Merge::default();
         if let (Some(head), Some(base)) = (local, &base) {
             if !checked {
-                self.validate_history(lock, &destination.repo_id, Some(base), head)
+                self.validate_history(lock, &destination.repo_id, Some(base), head, Whose::Own)
                     .or_else(|e| {
                         if Code::ScanRejected.is(&e) {
                             self.quarantine(head)?;
@@ -441,6 +473,7 @@ impl Staging {
             note: None,
             conflicts: merge.conflicts,
             overlapping_drafts: merge.drafts,
+            slips,
         })
     }
 
@@ -552,6 +585,7 @@ impl Staging {
             &plan.destination.repo_id,
             Some(&plan.remote),
             &candidate,
+            Whose::Own,
         )?;
         self.at("merge:validated");
         recheck()?;
@@ -878,6 +912,7 @@ impl Staging {
             note: None,
             conflicts: merge.conflicts,
             overlapping_drafts: merge.drafts,
+            slips: Slips::default(),
         };
         if plan.stamp()? != stamp {
             return Err(stale());

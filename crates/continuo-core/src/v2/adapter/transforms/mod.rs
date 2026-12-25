@@ -17,9 +17,9 @@ pub mod swap;
 use crate::{
     v2::{
         contract::{
-            error::Code, not_implemented, sha256_hex, view, Changeset, EffectKind, Effects,
-            FileChange, FileOp, Fragment, NodeKind, NodeState, Ownership, PathScope, Plan, PlanOp,
-            ReadOnlyView, StructFormat,
+            error::Code, not_implemented, paths::no_file, sha256_hex, view, Changeset, EffectKind,
+            Effects, FileChange, FileOp, Fragment, NodeKind, NodeState, Ownership, PathScope, Plan,
+            PlanOp, ReadOnlyView, StructFormat,
         },
         secrets::sealed,
     },
@@ -107,7 +107,10 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
         }
         FileOp::Remove { .. } => None,
         FileOp::MarkedBlock {
-            start, end, body, ..
+            path,
+            start,
+            end,
+            body,
         } => {
             let (text, mode) =
                 match current {
@@ -118,9 +121,7 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
                         })?),
                         *mode,
                     ),
-                    Some(_) => {
-                        return Err(Code::Blocked.err("marked block target is not a regular file"))
-                    }
+                    Some(node) => return Err(no_file(path, node)),
                 };
             if text.is_none() && body.is_none() {
                 return Ok(None);
@@ -145,9 +146,7 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
                     })?),
                     *mode,
                 ),
-                Some(_) => {
-                    return Err(Code::Blocked.err("structured key target is not a regular file"))
-                }
+                Some(node) => return Err(no_file(path, node)),
             };
             let next = structured::apply(*format, text, pointer, value.as_ref());
             let Some(next) = next.map_err(|e| in_file(e, path))? else {
@@ -231,7 +230,7 @@ pub fn changeset<'a>(
 ) -> Result<Changeset> {
     let view = view.into();
     if plan.blocked() {
-        return Err(Code::Blocked.err("the plan contains a blocked item; nothing will be written"));
+        return Err(Code::Blocked.err("有内容这个 agent 用不了，什么都没写"));
     }
     let mut order: Vec<&Path> = Vec::new();
     let mut groups: Vec<Vec<&PlanOp>> = Vec::new();
@@ -351,15 +350,21 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
             let Some(previous) = recorded.iter().find(|r| r.locator == fragment.locator) else {
                 continue;
             };
-            if fragment
-                .readers
-                .iter()
-                .any(|r| !previous.readers.contains(r))
-            {
+            // What the person had there themselves is on record for nobody yet: its only reader is
+            // no new one.
+            if previous.readers.is_empty() && fragment.readers.len() < 2 {
+                continue;
+            }
+            let readers = fragment.readers.iter();
+            let more: Vec<&str> = readers
+                .filter(|r| !previous.readers.contains(r))
+                .map(String::as_str)
+                .collect();
+            if !more.is_empty() {
                 effects.push(
                     EffectKind::VisibilityExpansion,
                     at.clone(),
-                    "会有更多落点读到这一处",
+                    format!("会有更多落点读到这一处：{}", more.join("、")),
                 );
             }
         }
@@ -393,7 +398,11 @@ fn widened(effects: &mut Effects, at: &Option<String>, before: u32, after: u32, 
 }
 
 /// How a hand edit that is in the way is settled.
-pub const BY_RECLAIM: &str = "local.status shows the edit and what can be done with it; settle it with local.reclaim, then try again";
+pub const BY_RECLAIM: &str =
+    "先看改了什么、能怎么处理（local.status），处理掉那处手改（local.reclaim），再试一次";
+
+/// Continuo wrote what is there at some time, and this machine has no record of it.
+pub const NO_RECORD: &str = "no_record";
 
 /// Every managed region the plan writes must still be what this machine last wrote there,
 /// judged per path and locator against the newest recorded fragment:
@@ -437,8 +446,8 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
                 let mut details = at();
                 details["next"] = serde_json::json!(BY_RECLAIM);
                 return Err(Code::ExternalChange
-                    .err("a managed region was edited by hand since Continuo wrote it; nothing was written")
-                    .details(details))
+                    .err("这里被手工改过，和 Continuo 写进去的不一样，所以没有写")
+                    .details(details));
             }
             (Some(_), None) => {
                 let mut details = at();
@@ -448,13 +457,20 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
                     None => format!("Continuo 写的 {}", path.display()),
                 };
                 return Err(Code::ExternalChange
-                    .err(format!("{gone}已经不在了，这次什么都没写；先决定放回去还是不要它"))
-                    .details(details))
+                    .err(format!(
+                        "{gone}已经不在了，这次什么都没写；先决定放回去还是不要它"
+                    ))
+                    .details(details));
             }
             (None, Some(_)) => {
+                let mut details = at();
+                details["reason"] = serde_json::json!(NO_RECORD);
                 return Err(Code::Blocked
-                    .err("the file already has a managed region this machine has no record of; taking it over is not supported yet")
-                    .details(at()))
+                    .err(format!(
+                        "{} 里这个位置的内容不是这台电脑上的 Continuo 写的，没有做任何改动",
+                        path.display()
+                    ))
+                    .details(details));
             }
             (None, None) => {}
         }
@@ -516,6 +532,10 @@ pub fn fragment_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                 .iter()
                 .find(|f| f.locator == previous.locator && f.sha256.is_some());
             let Some(next) = next else {
+                // A file that goes whole is told by the diff, and may be the agent's own.
+                if previous.locator.is_none() && c.before.is_some() && c.after.is_none() {
+                    continue;
+                }
                 effects.push(
                     EffectKind::Deletion,
                     at.clone(),

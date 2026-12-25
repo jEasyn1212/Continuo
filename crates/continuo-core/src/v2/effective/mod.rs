@@ -27,18 +27,20 @@ pub mod texts;
 
 use crate::{
     v2::{
-        adapter::onlookers::Told,
+        adapter::{host::AdapterHost, onlookers::Told, transforms},
         contract::{
-            digest_json, limits, paths::physical_path, plan::file_sha256, Code, Effects,
-            FileChange, Instance, LocalPaths, NodeState, ResolvedMcp, ResolvedNote,
-            ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
+            digest_json, limits, paths::physical_path, plan::file_sha256, Code, Effects, EntryKind,
+            FileChange, Instance, LocalPaths, NodeState, Ownership, Receipt, ResolvedMcp,
+            ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
         },
+        drift::left,
         effects::{Class, EntryKey, Reason, Slot},
         writer::Writer,
     },
-    Result,
+    Error, Result,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -141,8 +143,9 @@ pub fn items(target: &ResolvedTarget) -> Items {
     out
 }
 
-/// `shape` with its entries replaced by `chosen`, keeping `order`'s order for entries it
-/// has and appending the others in their previous order.
+/// `shape` with its entries replaced by `chosen`, in the order of the first of `order`. An entry
+/// only a later one has keeps its place: right after the one it followed there. So a file whose
+/// only change waits is not rewritten.
 pub fn with_items(
     shape: &ResolvedTarget,
     order: &[ResolvedTarget],
@@ -168,10 +171,21 @@ pub fn with_items(
             }
         }
     };
+    let mut keys: Vec<(Slot, String)> = Vec::new();
     for source in order {
+        let mut at = 0;
         for key in ordered_keys(source) {
-            push(&key, &mut t);
+            match keys.iter().position(|k| *k == key) {
+                Some(there) => at = there + 1,
+                None => {
+                    keys.insert(at, key);
+                    at += 1;
+                }
+            }
         }
+    }
+    for key in &keys {
+        push(key, &mut t);
     }
     for key in chosen.keys() {
         push(key, &mut t);
@@ -280,9 +294,10 @@ impl Landing {
         for m in &mut t.mcp {
             let bound = self.bound.get(&m.id).cloned().unwrap_or_default();
             exec::expand(&mut m.fields, &mut |id| {
-                let b = bound.iter().find(|b| b.skill.id == id).ok_or_else(|| {
-                    Code::Blocked.err("an approved connection lost its skill copy")
-                })?;
+                let b = bound
+                    .iter()
+                    .find(|b| b.skill.id == id)
+                    .ok_or_else(|| Code::Blocked.err("确认过的一个连接要用的技能副本不见了"))?;
                 held::verify_skill(paths, &b.skill)
             })?;
         }
@@ -358,7 +373,12 @@ pub struct Held {
 }
 
 impl Held {
-    /// The library's version of this skill cannot be read ([`Reason::Unreadable`]).
+    /// All it waits for is a place the agent has something of its own at ([`Reason::Own`]).
+    pub fn only_own(&self) -> bool {
+        self.reasons.iter().all(|r| r.place().is_some())
+    }
+
+    /// The library's version of this entry cannot be read ([`Reason::Unreadable`]).
     pub fn unreadable(&self) -> bool {
         self.reasons.contains(&Reason::Unreadable)
     }
@@ -427,6 +447,12 @@ pub struct Record {
     /// Landings that got their notes in another order: an undo puts the old one back.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub order: BTreeMap<String, Turned>,
+    /// Places that held something of the agent's own until the person had the library's version
+    /// go there: an undo puts back what was there ([`own`]).
+    ///
+    /// [`own`]: crate::v2::adapter::planner::own
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<(PathBuf, Option<String>)>,
 }
 
 /// A new order of the notes of a landing that was accepted.
@@ -493,11 +519,128 @@ pub struct Loaded {
 }
 
 fn untrusted() -> crate::Error {
-    Code::ExternalChange
-        .err("the effective ledger is not the one this machine last wrote; nothing is applied")
+    Code::ExternalChange.err("生效记录和这台电脑上次写的不一样，什么都没写")
+}
+
+/// The directory a landing goes to may be the one it comes from under another name: both, as the
+/// person is told them.
+struct Renamed {
+    old: String,
+    /// What there is under the old name now.
+    now: &'static str,
+    new: String,
+    /// What has to go there first.
+    first: String,
+}
+
+impl Renamed {
+    fn way(&self) -> String {
+        let Self { old, first, .. } = self;
+        format!("如果只是给目录改了名字，{first}把目录和布局都改回 {old} 就能继续")
+    }
+
+    fn details(&self, mut details: serde_json::Value) -> serde_json::Value {
+        details["old_home"] = json!(self.old);
+        details["new_home"] = json!(self.new);
+        details
+    }
 }
 
 impl Ledger {
+    /// `None` when what landing `id` had is still at its directory, or it does not go to another.
+    /// `within` is a path the new one has.
+    fn moves(
+        &self,
+        host: &AdapterHost,
+        owned: &Ownership,
+        (id, new): (&String, &Instance),
+        within: Option<&Path>,
+    ) -> Option<Renamed> {
+        let landing = self.landings.get(id)?;
+        let (old, new) = (&landing.instance.home, &new.home);
+        let found = |p: &Path| fs::canonicalize(p).ok();
+        // Where a disk does not tell upper case from lower, the old name still finds it.
+        let spelled = found(new).filter(|at| {
+            let [at, new] = [at.as_path(), new.as_path()].map(Path::as_os_str);
+            at.eq_ignore_ascii_case(new)
+        });
+        let mut all = [Some(new.clone()), spelled].into_iter().flatten();
+        let new = all.find(|at| at != old && within.is_none_or(|path| path.starts_with(at)))?;
+        let shown = host.shown(old);
+        let link = fs::symlink_metadata(old).is_ok_and(|m| m.is_symlink());
+        let mut first = match link {
+            true => format!("先删掉 {shown} 这个链接，再"),
+            false => String::new(),
+        };
+        let now = match host.root_away(old) {
+            Some(_) => "现在不在",
+            None if found(old) == found(&new) => "和新的是同一处",
+            None if left::emptied(landing, owned, host) => {
+                first = format!("先把现在的 {shown} 挪开，再");
+                "里已经没有 Continuo 写的内容"
+            }
+            None => return None,
+        };
+        Some(Renamed {
+            new: host.shown(&new),
+            old: shown,
+            now,
+            first,
+        })
+    }
+
+    /// `e` refuses what somebody changed at the directory landing `id` comes from. When nothing
+    /// of it is there at all, the person may have given the directory another name.
+    pub(in crate::v2) fn emptied(
+        &self,
+        host: &AdapterHost,
+        owned: &Ownership,
+        now: (&String, &Instance),
+        e: Error,
+    ) -> Error {
+        let Some(it) = self.moves(host, owned, now, None) else {
+            return e;
+        };
+        let details = it.details(e.details.clone().unwrap_or_default());
+        let (Renamed { old, now, new, .. }, way) = (&it, it.way());
+        Code::ExternalChange
+            .err(format!(
+                "原来的目录 {old} {now}，布局里这个落点换到了 {new}。{way}；里面的内容是你删掉的，就先处理那处手改，再接受"
+            ))
+            .details(details)
+    }
+
+    /// `e` refuses what stands in the directory a landing goes to (`now`) and has no record here.
+    /// That may be the directory it comes from under another name: when that one is not there, is
+    /// the same one or has nothing any more, the person is told both, and the way back. Nothing
+    /// is guessed from it.
+    pub(in crate::v2) fn renamed<'a>(
+        &self,
+        host: &AdapterHost,
+        owned: &Ownership,
+        now: impl IntoIterator<Item = (&'a String, &'a Instance)>,
+        e: Error,
+    ) -> Error {
+        let details = e.details.clone().unwrap_or_default();
+        let Some(path) = details["path"]
+            .as_str()
+            .filter(|_| details["reason"] == transforms::NO_RECORD)
+        else {
+            return e;
+        };
+        let path = Some(Path::new(path));
+        let mut now = now.into_iter();
+        let Some(it) = now.find_map(|now| self.moves(host, owned, now, path)) else {
+            return e;
+        };
+        let (Renamed { old, now, new, .. }, way) = (&it, it.way());
+        Code::Blocked
+            .err(format!(
+                "原来的目录 {old} {now}；新的目录 {new} 里有 Continuo 以前写的、这台电脑没有记录的内容，所以没有写。{way}"
+            ))
+            .details(it.details(details.clone()))
+    }
+
     pub fn path(paths: &LocalPaths) -> PathBuf {
         ledger_path(paths)
     }
@@ -505,17 +648,19 @@ impl Ledger {
     /// Read and verify against the newest writer receipt for the ledger path. One of ours is read
     /// whatever its size: earlier versions wrote ones that are too large ([`Self::change`]).
     pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
+        Self::load_among(paths, writer, &writer.receipts()?)
+    }
+
+    /// [`Self::load`] with all receipts (oldest first) read already.
+    pub fn load_among(paths: &LocalPaths, writer: &Writer, receipts: &[Receipt]) -> Result<Loaded> {
         let path = ledger_path(paths);
-        let latest = writer
-            .receipts()?
-            .into_iter()
+        let latest = receipts
+            .iter()
             .rev()
-            .find_map(|r| r.entries.into_iter().find(|e| e.path == path));
+            .find_map(|r| r.entries.iter().find(|e| e.path == path));
         let trusted = |node: &Option<NodeState>| {
             let actual = node.as_ref().map(NodeState::sha256);
-            latest
-                .as_ref()
-                .map_or(actual.is_none(), |e| e.after == actual)
+            latest.map_or(actual.is_none(), |e| e.after == actual)
         };
         let known = latest.as_ref().and_then(|e| e.after.as_deref());
         let mut node = read_private(&path, known)?;
@@ -531,6 +676,12 @@ impl Ledger {
         Ok(Loaded { ledger, node })
     }
 
+    /// What the file says while a write is unfinished, for a read that says so: nothing in it
+    /// counts.
+    pub fn unfinished(paths: &LocalPaths) -> Result<Ledger> {
+        Self::parse(&read_private(&ledger_path(paths), None)?)
+    }
+
     /// The ledger a node holds (an empty one when there is none). Callers verify the node
     /// first: [`Self::load`] against the newest receipt, a rollback against its own backup.
     pub fn parse(node: &Option<NodeState>) -> Result<Ledger> {
@@ -539,8 +690,7 @@ impl Ledger {
                 let mut ledger: Ledger =
                     serde_json::from_slice(content).map_err(|_| untrusted())?;
                 if ledger.format != FORMAT {
-                    return Err(Code::InvalidFormat
-                        .err("the effective ledger has an unknown format; upgrade Continuo"));
+                    return Err(Code::InvalidFormat.err("生效记录的格式不认识，请升级 Continuo"));
                 }
                 ledger.share_skills();
                 // Before the record existed only an apply, a takeover or a round put approved
@@ -614,6 +764,21 @@ impl Ledger {
         Ok(change)
     }
 
+    /// Entries whose words this ledger carries: notes it has the text of, approved or moved by
+    /// a record, and whatever the effects of a waiting entry may quote.
+    pub fn quotes(&self) -> BTreeSet<(EntryKind, &str)> {
+        let notes = self.landings.values().flat_map(|l| {
+            let always = l.target.always.iter().map(|n| n.id.as_str());
+            always.chain(l.target.on_demand.iter().map(|n| n.id.as_str()))
+        });
+        let moved = self.records.iter().flat_map(|r| &r.changes);
+        (notes.map(|id| (EntryKind::Note, id)))
+            .chain(moved.map(|c| (c.key.slot.kind(), c.key.id.as_str())))
+            .filter(|(kind, _)| *kind == EntryKind::Note)
+            .chain((self.held.iter()).map(|h| (h.key.slot.kind(), h.key.id.as_str())))
+            .collect()
+    }
+
     /// Whether the person has the landing `target` at `instance` written on this machine. The
     /// same place under another name in the layout counts.
     pub fn started(&self, target: &str, instance: &Instance) -> bool {
@@ -663,9 +828,9 @@ impl Ledger {
         let held = self.held.iter().any(|h| here(&h.key));
         let kept = self.pins.iter().any(|p| here(&p.key));
         match (held, kept) {
-            (true, true) => "accept or revoke each entry under `held` in sync.held with sync.decide; let each one under `pins`, which this machine keeps at an earlier version, follow the library again with sync.unpin",
-            (false, true) => "this machine keeps an earlier version of these (`pins` in sync.held); let each follow the library again with sync.unpin",
-            _ => "list them with sync.held and accept or revoke each with sync.decide",
+            (true, true) => "先看等着决定的改动（sync.held）：`held` 里的逐条接受或拒绝（sync.decide），`pins` 里你让它停在旧版本的，恢复跟随知识库（sync.unpin）",
+            (false, true) => "这些是你让它停在旧版本的（sync.held 的 `pins`），先恢复跟随知识库（sync.unpin）",
+            _ => "先看等着决定的改动（sync.held），逐条接受或拒绝（sync.decide）",
         }
     }
 

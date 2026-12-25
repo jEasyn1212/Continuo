@@ -72,11 +72,11 @@ export function Layouts({
   round: number;
   reread: () => void;
 }) {
-  const { layouts } = useAgents();
+  const { layouts, layout: current } = useAgents();
   const title = useTitle();
   const titleIn = useTitleIn();
   const { can } = useConnection();
-  const change = useChange(reread);
+  const change = useChange(reread, current?.id);
   const [wanted, setWanted] = useState<string | null>(null);
   const {
     data: preview,

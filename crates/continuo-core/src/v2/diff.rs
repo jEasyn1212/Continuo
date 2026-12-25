@@ -441,14 +441,18 @@ fn note_value(path: &str, text: &str, at: &str) -> Option<String> {
     }
 }
 
-/// A structured file by its extension; `None` when it does not parse.
-pub(crate) fn document(path: &str, text: &str) -> Option<Value> {
-    let format = match Path::new(path).extension()?.to_str()? {
+/// What a structured file is by its extension.
+pub(crate) fn format_of(path: &Path) -> Option<StructFormat> {
+    Some(match path.extension()?.to_str()? {
         "json" => StructFormat::Json,
         "toml" => StructFormat::Toml,
         _ => StructFormat::Yaml,
-    };
-    parse_document(format, Some(text)).ok()
+    })
+}
+
+/// A structured file by its extension; `None` when it does not parse.
+pub(crate) fn document(path: &str, text: &str) -> Option<Value> {
+    parse_document(format_of(Path::new(path))?, Some(text)).ok()
 }
 
 fn changed_keys(before: &Value, after: &Value, at: &str, out: &mut String) {

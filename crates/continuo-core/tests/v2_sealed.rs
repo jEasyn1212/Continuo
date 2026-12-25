@@ -29,6 +29,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod sealed_retention;
+mod stored;
+
 /// In every encrypted entry, and in nothing else. No operation may return it, and nothing but
 /// owner-only native files and local copies may hold it.
 const MARK: &str = "quokka lantern";
@@ -1529,6 +1532,46 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
         }
     }
 
+    /// The files of an agent cannot be written: that one waits, and nothing else does.
+    #[test]
+    fn and_an_agent_that_cannot_be_written_to_waits_alone() {
+        let a = explained();
+        codex(&a, "0.99.0");
+        with_news(&a);
+        codex(&a, "0.177.4");
+        a.chmod(".codex/AGENTS.md", 0o600);
+        a.chmod(".codex", 0o555);
+        encrypted(&a);
+        a.chmod(".codex", 0o755);
+        assert_eq!(news(&a), NATIVES.map(|file| !file.starts_with(".codex/")));
+        a.timed();
+        assert_eq!(news(&a), [true; 3]);
+    }
+
+    /// What this machine has to do cannot be worked out: the entry is encrypted all the same, and
+    /// it is said when the plain text in the library goes.
+    #[test]
+    fn and_a_round_that_fails_says_when_the_plain_text_goes() {
+        let a = explained();
+        codex(&a, "0.99.0");
+        with_news(&a);
+        codex(&a, "0.177.4");
+        a.write(".config/continuo/programs.toml", "[programs.codex\n", 0o600);
+        let done = a.call("library.encrypt", encrypt()).unwrap();
+        fs::remove_file(a.home.join(".config/continuo/programs.toml")).unwrap();
+        let why = done["apply"]["error"]["message"].as_str();
+        let why = why.unwrap_or_else(|| panic!("{done:#}"));
+        let end = format!(
+            "这次没清掉：更新这台电脑上的文件时出错，下一次同步成功后才没有。出错的原因：{why}"
+        );
+        let notice = done["notice"].as_str().unwrap();
+        assert!(notice.ends_with(&end), "{notice}");
+        assert!(a.root().join("notes/codex.md").exists());
+        a.timed();
+        assert!(!a.root().join("notes/codex.md").exists());
+        assert_eq!(news(&a), [true; 3]);
+    }
+
     #[test]
     fn and_what_asks_goes_on_waiting_for_an_answer() {
         let a = explained();
@@ -1964,9 +2007,15 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "sync.resolve" => ["local", "remote", "merged"]
             .map(|c| json!({"entry":"notes/claude-code.md.age","choice":c}))
             .to_vec(),
-        "sync.repair" => ["review_main", "resume_import", "abandon", "normalize_paths"]
-            .map(|action| json!({ "action": action }))
-            .to_vec(),
+        "sync.repair" => [
+            "review_main",
+            "resume_import",
+            "abandon",
+            "normalize_paths",
+            "skip_history",
+        ]
+        .map(|action| json!({ "action": action }))
+        .to_vec(),
         "sync.rebuild" => vec![none, json!({"paths":["notes/claude-code.md.age"]})],
         "sync.remove_path_backup" => vec![json!({"commit":d.head()})],
         "repo.init" => vec![json!({"repo":"~/library","device":"alpha"})],
@@ -1976,6 +2025,7 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "repo.remote" => vec![json!({"remote":d.home.join("other.git")})],
         "secret.set" | "secret.forget" => vec![json!({"id":"lamp"})],
         "secret.grant" | "secret.revoke" => vec![json!({"id":"lamp","target":"claude-code"})],
+        "secret.grant_again" => vec![none],
         "device.setup" => vec![json!({"backend":"file"})],
         "device.approve" | "device.revoke" => vec![json!({"device":"bravo"})],
         "device.confirm_recipient" => vec![json!({"generation":1})],
@@ -2347,4 +2397,52 @@ fn a_package_several_landings_link_becomes_a_private_copy_for_all_at_once() {
     assert_eq!(waits(), all);
     a.ok("sync.decide", accept("codex"));
     private();
+}
+
+/// Somebody replaces an encrypted note by plain text. The list of the ciphertexts has to name
+/// every one there is, so an edit on the web stops the whole round, with a good head as with one
+/// nobody can read. Where the list was edited along with it, such a head does not make it a note
+/// that merely waits.
+#[test]
+fn an_encrypted_note_does_not_come_back_as_plain_text_nobody_can_read() {
+    let a = origin(SHARED);
+    AGENTS.iter().for_each(|target| drop(a.apply(target)));
+    a.timed();
+    let (remote, had) = (a.remote(), a.head());
+    let main = git(&remote, &["rev-parse", "main"], None);
+    let sealed = "notes/claude-code.md.age";
+    let list = git(&remote, &["show", &format!("main:{MANIFEST}")], None);
+    let mut list: toml::Table = list.parse().unwrap();
+    let files = list["files"].as_array_mut().unwrap();
+    files.retain(|row| row["path"].as_str() != Some(sealed));
+    let list = toml_edit::ser::to_string(&list).unwrap().into_bytes();
+    let bad = "---\ntitle: a: b\n---\nPlain.\n";
+    let (marked, old_mac) = (format!("\u{feff}{bad}"), bad.replace('\n', "\r"));
+    for (text, listed) in [
+        ("Plain.\n", false),
+        (bad, false),
+        (bad, true),
+        (&marked, true),
+        (&old_mac, true),
+    ] {
+        let plain = ("notes/claude-code.md", Some(text.as_bytes().to_vec()));
+        let mut edits = vec![(sealed, None), plain];
+        if listed {
+            edits.push((MANIFEST, Some(list.clone())));
+        }
+        let tip = commit(&remote, &edits);
+        let e = a.call("sync.run", json!({})).unwrap_err();
+        assert_eq!(e.code, "scan_rejected", "{e:?}");
+        if listed {
+            let details = e.details.as_ref().unwrap();
+            assert_eq!(details["reason"], "note_unsealed", "{e:?}");
+            assert!(e.message.contains("整份加密"), "{e}");
+        }
+        assert_eq!((a.head(), a.held("codex")), (had.clone(), vec![]));
+        landed(&a, 1);
+        let back = ["update-ref", "refs/heads/main", &main, &tip];
+        git(&remote, &back, None);
+    }
+    a.timed();
+    a.private();
 }

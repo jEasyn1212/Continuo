@@ -6,6 +6,7 @@ import {
   ServiceError,
   Unknown,
   useLocalAction,
+  useSettled,
   useShell,
   PathText,
   Said,
@@ -32,12 +33,14 @@ export interface Acting {
 /**
  * One change at a time, from a preview the person has just seen. `reread` runs whenever what
  * is on screen may be out of date afterwards: done, failed (a step may have been kept, or the
- * answer was lost) and stale.
+ * answer was lost) and stale. `about` is what the page shows of the thing that is changed
+ * (`useSettled`).
  */
-export function useActing(reread: () => void): Acting {
+export function useActing(reread: () => void, about?: unknown): Acting {
   const action = useLocalAction();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<Result | null>(null);
+  useSettled(result?.kind === "elsewhere", about, () => setResult(null));
   return {
     busy,
     result,
@@ -346,9 +349,11 @@ export function Receipt({
               <span>
                 {preview?.unresolved?.length
                   ? `有 ${preview.unresolved.length} 个落点暂时算不出影响，其他落点不用更新。`
-                  : written.apply?.not_started?.length
-                    ? "还没有写进过的 agent，应用或接管以后才会自动更新。"
-                    : "这台电脑上没有落点因为这次改动要更新。"}
+                  : written.apply?.written_back?.length
+                    ? "旧工具又写了 agent 的文件，先不自动写。怎么处理写在本机应用页最上面。"
+                    : written.apply?.not_started?.length
+                      ? "还没有写进过的 agent，应用或接管以后才会自动更新。"
+                      : "这台电脑上没有落点因为这次改动要更新。"}
               </span>
             </li>
           )}

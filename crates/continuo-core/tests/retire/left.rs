@@ -579,6 +579,10 @@ fn a_link_where_a_landing_left_something_can_be_given_up() {
         lab.fail("local.reclaim", params.clone(), "needs_local_confirmation");
         let (result, asked) = lab.confirmed("local.reclaim", params);
         let done = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+        assert!(told(
+            &json!([done["next"]]),
+            &["local.rollback", "不写 target"]
+        ));
         assert!(
             told(&json!(asked[0].summary), &["不再管", "hermes"]),
             "{asked:?}"
@@ -723,7 +727,23 @@ fn what_is_there_again_as_it_was_is_recognized() {
     fs::write(root.join("SKILL.md"), &mine).unwrap();
     switch(&lab, "default");
     round(&lab);
-    lab.fail("local.apply", json!({"target": "hermes"}), "blocked");
+    let kept = natives(&lab);
+    let e = lab.fail(
+        "local.apply",
+        json!({"target": "hermes"}),
+        "needs_local_confirmation",
+    );
+    let details = e.details.unwrap();
+    let effects = details["effects"].as_array().unwrap();
+    let at = |kind: &str, end: &str| {
+        let mut said = effects.iter();
+        said.any(|e| e["kind"] == kind && e["path"].as_str().is_some_and(|p| p.ends_with(end)))
+    };
+    assert!(at("takeover", "skills/fold"), "{details:#}");
+    // Their own file in it goes too, and nobody says that Continuo wrote it.
+    assert!(at("deletion", "skills/fold/user.txt"), "{details:#}");
+    assert!(!details.to_string().contains("Continuo 写在这里的"));
+    assert_eq!(natives(&lab), kept);
     assert_eq!(fs::read_to_string(root.join("SKILL.md")).unwrap(), mine);
     fs::write(root.join("SKILL.md"), SKILL).unwrap();
     write_back(&lab);

@@ -280,7 +280,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "✎本机改过",
     "●等你决定",
     "−会移除",
-    "⚠有技能读不了",
+    "⚠有内容读不了",
     "○还没写入",
     "○还没写入",
     "–停在你选的版本",
@@ -292,19 +292,123 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   );
   await click(/Frozen/);
   expect((await region_("Frozen")).textContent).toContain("rules");
-  expect(calls("local.plan")).toHaveLength(0);
+  // The first one can be written by the person; what waits is decided elsewhere.
+  expect(calls("local.plan").map((s) => s.params)).toEqual([
+    { target: "old-tool" },
+  ]);
   await click("去同步页决定");
   expect(openPage).toHaveBeenCalledWith("sync", "waiting", "frozen:note:rules");
 });
 
-test("A landing whose agent has its own copy already is led to the takeover", async () => {
+test("A preview of a landing nobody applied says why it cannot be written", async () => {
   status.targets = [
     { target: "claude-code", agent: "x", regions: [], not_started: true },
   ];
   answers["local.plan"] = () => no("blocked");
   await open();
-  await screen.findByText(/下面的「接管」会替换它，并且先备份/);
+  await screen.findByRole("button", { name: "重新预览" });
   expect(text()).toContain("应用或接管以后才会自动更新");
+});
+
+test("A note that cannot be read is named with its day, and the landing can still be written", async () => {
+  const why = "笔记「habits」这一版先不写进 agent：第 2 行不合 YAML 的写法";
+  const at = Date.UTC(2026, 10, 20, 4) / 1000;
+  const row = {
+    target: "claude-code",
+    agent: "x",
+    regions: [region(".claude/CLAUDE.md", "update")],
+    unreadable: [
+      {
+        ...{ kind: "note", id: "habits", why },
+        broken: { commit: "bad0001", at, outside: true },
+        kept: { commit: "0ld0001", at: at - 86_400 * 13 },
+      },
+    ],
+  };
+  status.targets = [row];
+  status.held_back = { items: ["claude-code:always:habits"] };
+  answers["local.plan"] = () => ok(plan([file(".claude/CLAUDE.md")]));
+  await open();
+  expect(text()).toContain(why);
+  expect(text()).toMatch(/这一版是 2026年11月20日/);
+  expect(text()).toMatch(/还在用 2026年11月7日.* 的旧版/);
+  expect(text()).not.toContain("处改动在等你决定");
+  await screen.findByRole("button", { name: "写入到这个 agent" });
+});
+
+test("What stays the agent's own is named where the library's can be put there", async () => {
+  const why = ".claude/skills/crane 由 agent 自己管，没有动它";
+  const place = {
+    path: ".claude/skills/crane",
+    items: ["claude-code:skill:crane"],
+    returned: false,
+    why,
+    next: "x",
+  };
+  const row = {
+    target: "claude-code",
+    agent: "x",
+    regions: [region(".claude/CLAUDE.md", "clean")],
+  };
+  status.targets = [{ ...row, own: [{ ...place, state: "found" }] }];
+  answers["local.plan"] = () =>
+    ok(
+      plan([file(".claude/skills/crane")], {
+        tier: "confirm",
+        effects: [{ kind: "takeover", detail: why }],
+      }),
+    );
+  await open();
+  expect(text()).toContain("有内容归 agent 自己管");
+  expect(text()).toContain("这 1 处归 agent 自己管");
+  expect(text()).toContain(why);
+  expect(text()).toContain("用下面的预览写入，原来的先备份");
+  await screen.findByRole("button", { name: "写入到这个 agent" });
+});
+
+test("What the person said no to is asked again on the sync page", async () => {
+  const why = ".claude/skills/crane 由 agent 自己管，没有动它";
+  const own = { path: ".claude/skills/crane", returned: false, why, next: "x" };
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "x",
+      regions: [region(".claude/CLAUDE.md", "clean")],
+      own: [{ ...own, items: ["claude-code:skill:crane"], state: "declined" }],
+    },
+  ];
+  await open();
+  expect(text()).toContain(why);
+  expect(text()).toContain("点「恢复跟随」，同步一次再接受");
+  expect(text()).not.toContain("用下面的预览写入");
+});
+
+test("What waits for an answer is not listed as left to the agent", async () => {
+  const why = ".claude/skills/crane 已经有内容，没有动它";
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "x",
+      regions: [region(".claude/CLAUDE.md", "clean")],
+      own: [
+        {
+          path: ".claude/skills/crane",
+          items: ["claude-code:skill:crane"],
+          returned: false,
+          state: "waiting",
+          why,
+          next: "x",
+        },
+      ],
+    },
+  ];
+  sync = { held: ["claude-code:skill:crane"] };
+  answers["sync.held"] = () =>
+    ok({ held: [{ item: sync.held![0], reasons: [{ reason: "own" }] }] });
+  status.held_back = { items: sync.held };
+  await open();
+  await screen.findByRole("button", { name: "去同步页决定" });
+  expect(text()).not.toContain("归 agent 自己管");
 });
 
 test("Cancelling writes nothing and keeps the preview; confirming shows the receipt", async () => {
@@ -1357,6 +1461,31 @@ test("A removal the person undid leads to the records, where it can be followed 
   expect(openPage).toHaveBeenCalledWith("sync", undefined);
 });
 
+test("A removal that waits for the version of its agent says so and asks for no decision", async () => {
+  sync = { held: ["hermes:always:rules"] };
+  status.left = [
+    behind({
+      state: "waiting",
+      waiting: ["hermes:always:rules"],
+      stopped: {
+        agent: "hermes",
+        reason: "version_unsupported",
+        what: "这台电脑上的 Hermes 是 9.9.9，Continuo 支持的是 >=0.22.5, <0.23.0",
+        next: "把 Hermes 或 Continuo 更新到对得上的版本。",
+      },
+    }),
+  ];
+  await open();
+  const row = await region_("hermes 留下的内容");
+  expect(row.textContent).toContain("9.9.9");
+  expect(row.textContent).toContain("现在还不能移除");
+  expect(row.textContent).toContain("一共 1 项要移除，现在不用你决定");
+  expect(row.textContent).not.toContain("等你决定");
+  expect(
+    within(row).queryByRole("button", { name: "去同步页决定" }),
+  ).toBeNull();
+});
+
 test("Nothing is removed while it waits, belongs to a landing, cannot be judged or a revert is open", async () => {
   sync = { held: ["hermes:always:rules", "hermes:skills:fold"] };
   status.left = [
@@ -1449,7 +1578,7 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
         },
       ],
       manual_steps: [],
-      reload_required: ["codex"],
+      reload_required: ["work（claude-code）"],
       unverified_native_capabilities: [],
       backup_root: `${HOME}/.config/continuo/backups`,
     });
@@ -1474,6 +1603,7 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
     "原来指向 /old/x，以后指向 /new/x",
     "先备份到 ~/.config/continuo/backups",
     "以后不要再运行它",
+    "重新打开 work，让它读到新内容",
   ])
     expect(shown).toContain(part);
   await click(/^接管这/);
@@ -1784,7 +1914,7 @@ test("What was given back says so, and is applied or taken over again from there
   await open();
   const detail = await region_("Claude Code");
   await within(detail).findByText(/你退回了这里的接管/);
-  await within(detail).findByText(/多半是 agent 里原有的那份还在/);
+  await within(detail).findByRole("button", { name: "重新预览" });
   expect((await region_("接管")).textContent).toContain("已退回");
   expect(calls("local.takeover_preview")).toEqual([]);
   await click("重新接管", detail);
@@ -1819,6 +1949,9 @@ test("Reverting asks about each changed file: it stays, or goes back, only when 
       restore_paths,
       restorable: [claude, soul],
       taken_back: [`${HOME}/.codex/config.toml`],
+      read_along: [
+        `${HOME}/.claude/settings.json 退回以后，Codex 读到的也跟着变：它读的 ${HOME}/.codex/AGENTS.md 经链接指到这里`,
+      ],
       fixed_links: [link],
     });
   };
@@ -1848,6 +1981,8 @@ test("Reverting asks about each changed file: it stays, or goes back, only when 
     name: "上次写到一半停了，要先恢复这些文件",
   });
   expect(preview.textContent).toContain("~/.codex/config.toml");
+  // Nothing is written for Codex, and it reads the file all the same.
+  expect(preview.textContent).toContain("Codex 读到的也跟着变");
   // A folder is never swapped for a file: it can only stay.
   expect(of(/skills/).getAllByRole("radio")).toHaveLength(1);
   // Only what Continuo stopped is started again; the rest was never stopped.
@@ -2070,7 +2205,8 @@ test("A sync cut short is settled here though the layouts cannot be read, and sa
       interrupted: { method: "sync.run", changed: 0 },
     });
   // The library folder is still at the commit before.
-  answers["layout.list"] = () => no("blocked", { commit: "c1" });
+  answers["layout.list"] = () =>
+    no("blocked", { commit: "c1", reason: "behind" });
   answers["local.recover_preview"] = () =>
     ok({
       ...{ method: "sync.run", complete: false, files: [file] },
@@ -2100,7 +2236,17 @@ test("An old tool writing again is said once per file", async () => {
     path: `${HOME}/.codex/AGENTS.md`,
     targets: ["codex"],
     marker: "<!-- my-hub:identity:start -->",
+    tool: "me sync",
+    stop: "不要再运行 me sync，也不要点 my-hub 里的「同步」",
   };
+  landings = [landing("codex")];
+  status.targets = [
+    {
+      target: "codex",
+      agent: "codex",
+      regions: [region("AGENTS.md", "update")],
+    },
+  ];
   status.takeover = {
     ...ACTIVE,
     alerts: [
@@ -2112,10 +2258,15 @@ test("An old tool writing again is said once per file", async () => {
   };
   await open();
   const notice = await screen.findByRole("alert", { name: "旧工具写回" });
-  expect(within(notice).getAllByRole("listitem")).toHaveLength(1);
-  expect(notice.textContent).toContain("又出现了 my-hub:identity先停掉");
-  expect(notice.textContent).toContain("已经暂停写入：codex");
+  const said = within(notice).getAllByRole("listitem");
+  expect(said.map((row) => row.textContent)).toEqual([
+    expect.stringMatching(/又出现了 my-hub:identity$/),
+    "写它的是 me sync：不要再运行 me sync，也不要点 my-hub 里的「同步」。",
+  ]);
+  expect(notice.textContent).toContain("先不自动写：Codex。别的落点照常");
   expect(notice.textContent).toContain("先停掉写它的旧工具");
+  // Nothing writes there by itself; the person still may.
+  expect(screen.getByRole("button", { name: "写入到这个 agent" })).toBeTruthy();
 });
 
 const variable = (name: string, more: object = {}) => ({

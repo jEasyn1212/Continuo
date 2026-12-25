@@ -26,10 +26,10 @@ export function NewEntry({
   const [id, setId] = useState("");
   const [body, setBody] = useState("");
   const [file, setFile] = useState({ text: "", problem: "" });
-  const acting = useActing(reread);
   useDraft(!!(title || id || body || file.text), "新条目");
 
   const taken = entries.some((e) => e.kind === kind && e.id === id);
+  const acting = useActing(reread, taken);
   const problem =
     id && !validId(id)
       ? "编号只能用小写字母、数字和短横线，字母开头，最多 64 个字。"

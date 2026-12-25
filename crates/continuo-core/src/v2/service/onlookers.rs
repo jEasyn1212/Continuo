@@ -1,7 +1,8 @@
-//! Which agents of this machine only look on while Continuo writes: a landing nobody applied or
-//! that was given back, one whose agent is stopped or paused, and an agent the layout does not
-//! have. What they read is worked out by `adapter::onlookers`.
-use super::{import_ops, ServiceEnv};
+//! Which agents of this machine look on while Continuo writes. Some only do that: a landing nobody
+//! applied or that was given back, one whose agent is stopped or paused, and an agent the layout
+//! does not have. Those it writes may read what is another one's as well, through a link of the
+//! person's. What they read is worked out by `adapter::onlookers`.
+use super::{import_ops, targets, ServiceEnv};
 use crate::{
     v2::{
         adapter::{
@@ -9,7 +10,10 @@ use crate::{
             onlookers::{Onlooker, Reads},
             transforms::swap,
         },
-        contract::{paths::physical_path, Instance, NodeState, Ownership},
+        contract::{
+            paths::{identity, physical_path},
+            Instance, NodeState, Ownership,
+        },
         effective::Ledger,
         layout::single::Expansion,
         writer::Writer,
@@ -18,10 +22,11 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
 };
 
-/// A landing of this machine; `written`: Continuo writes it now, so it is no onlooker.
+/// A landing of this machine; `written`: Continuo writes it now.
 #[derive(Clone)]
 pub(super) struct Place {
     pub instance: Instance,
@@ -60,6 +65,21 @@ pub(super) fn places(
     listed.iter().chain(recorded).map(place).collect()
 }
 
+/// Everybody, with the landings of `open` whose agent runs here as written.
+pub(crate) fn besides(
+    env: &ServiceEnv,
+    expansion: &Expansion,
+    ledger: &Ledger,
+    open: &BTreeMap<String, Instance>,
+    owned: &Ownership,
+) -> Result<Vec<Onlooker>> {
+    let writes = |id: &str| {
+        let at = open.get(id);
+        at.is_some_and(|at| targets::stopped(env, at).is_none())
+    };
+    onlookers(env, places(&listed(expansion), ledger, writes), owned)
+}
+
 pub(super) fn onlookers(
     env: &ServiceEnv,
     mut places: Vec<Place>,
@@ -67,7 +87,12 @@ pub(super) fn onlookers(
 ) -> Result<Vec<Onlooker>> {
     let host = env.adapters();
     for agent in adapter::builtin_ids() {
+        // One that is written elsewhere does not run in a usual folder nobody has made.
+        let elsewhere = places
+            .iter()
+            .any(|p| p.written && p.instance.agent == agent);
         let usual = import_ops::usual(env, agent)?.into_iter();
+        let usual = usual.filter(|i| !elsewhere || i.home.exists());
         places.extend(usual.map(|instance| Place {
             instance,
             written: false,
@@ -77,8 +102,9 @@ pub(super) fn onlookers(
         let home = physical_path(&i.home);
         (i.agent.clone(), home, i.native_profile.clone())
     };
-    let written = places.iter().filter(|p| p.written);
-    let mut done: BTreeSet<_> = written.map(|p| at(&p.instance)).collect();
+    // Listed twice, it is the one that is written, with the skills directory it really uses.
+    places.sort_by_key(|p| (!p.written, p.instance.skills_home.is_none()));
+    let mut done = BTreeSet::new();
     // A folder alone is not an agent, and nobody reads for one that is not here.
     let mut here: BTreeMap<&str, bool> = BTreeMap::new();
     for p in &places {
@@ -93,18 +119,32 @@ pub(super) fn onlookers(
     }
     let enter = env.guard().outside_legacy();
     let receipts = Writer::new(env.paths()).receipts()?;
+    // The links on record that are where the record says, by what they are on the disk.
+    let id = |path: &Path| fs::symlink_metadata(path).ok().map(|meta| identity(&meta));
+    let links = owned.keys().filter(|path| {
+        let dir = path.parent();
+        path.is_symlink() && dir.is_some_and(|dir| physical_path(dir) == dir)
+    });
+    let links: BTreeMap<_, &PathBuf> = links.filter_map(|p| Some((id(p)?, p))).collect();
     let ours = |path: &Path, to: &Path| {
         let target = to.to_path_buf();
-        swap::made(owned, path, &NodeState::Symlink { target }, &receipts)
+        let recorded = match owned.contains_key(path) {
+            true => path,
+            // Somebody may spell its path in another way.
+            false => id(path).and_then(|id| links.get(&id)).map_or(path, |p| p),
+        };
+        swap::made(owned, recorded, &NodeState::Symlink { target }, &receipts)
     };
     let mut out = Vec::new();
-    for Place { instance, .. } in &places {
+    for Place { instance, written } in &places {
         if !here[instance.agent.as_str()] || !done.insert(at(instance)) {
             continue;
         }
         let read = host.scope(instance)?.read;
         let reads = Reads::of(&read, &host.shadowed(instance)?, &enter, &ours);
-        out.push(Onlooker::new(&instance.agent, &instance.home, read, reads));
+        let mut onlooker = Onlooker::new(&instance.agent, &instance.home, read, reads);
+        onlooker.written = *written;
+        out.push(onlooker);
     }
     Ok(out)
 }

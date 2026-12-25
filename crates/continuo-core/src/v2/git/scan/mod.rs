@@ -12,10 +12,10 @@
 //! packages), `invalid_ciphertext` (`.age` without an age header) and `gitattributes` (anything
 //! but `format_v1::GITATTRIBUTES`). Commit messages are checked for secrets and local paths too.
 mod rules;
-pub(crate) use rules::mask_local_paths;
+pub(crate) use rules::{known, mask_local_paths};
 
 use crate::{
-    format_v1::{self, SkillMetadata},
+    format_v1::{self, SkillMetadata, Slip},
     v2::{
         contract::{digest_json, sha256_hex, Code, RepoChangeset},
         git::control::{export_entries, ls_tree, project_paths, read, read_blobs, Entry, Git},
@@ -52,6 +52,9 @@ pub struct Host {
     /// `repo_id` this machine trusts. Every outgoing commit must carry it in `continuo.toml`
     /// (`repo_mismatch` otherwise).
     pub repo_id: Option<String>,
+    /// The commits came from the remote. A note whose head cannot be read stops only itself
+    /// there; this machine never adds one.
+    pub received: bool,
 }
 
 impl Host {
@@ -72,6 +75,7 @@ impl Host {
         Self {
             roots: out,
             repo_id: repo_id.map(str::to_owned),
+            received: false,
         }
     }
 }
@@ -199,7 +203,8 @@ fn copy_base(base: &Path, into: &Path, findings: &mut Findings) -> Result<()> {
 /// Check the exact bytes about to be committed on top of `base` (a directory holding the base
 /// tree's files, a root `.git` is ignored; `None` for the first commit). Content rules run on
 /// the change set in memory first; only a clean change set is laid over a scratch copy of the
-/// base for `format_v1::validate`, whose error is returned as is (`invalid_format_v1`).
+/// base for the whole-tree rules, whose error is returned as is (`invalid_format_v1`). A note that
+/// was there with a head nobody can read stays as it is; none is written.
 /// Err `scan_rejected` with `details.findings`.
 pub fn precommit(changes: &RepoChangeset, base: Option<&Path>) -> Result<()> {
     precommit_with(changes, base, &Host::default(), None)
@@ -277,7 +282,12 @@ pub fn precommit_with(
             },
         }
     }
-    format_v1::validate(scratch.path(), local)?;
+    let bad = format_v1::validate_found(scratch.path(), local)?;
+    let written = |note: &str| by_path.contains_key(format!("notes/{note}.md").as_str());
+    let mut own = bad.iter().filter(|(note, _)| written(note));
+    if let (false, Some((note, bad))) = (host.received, own.next()) {
+        return Err(bad.error(note));
+    }
     if let Some(expected) = &host.repo_id {
         repo_id_of(scratch.path(), expected, None)?;
     }
@@ -339,23 +349,50 @@ pub(crate) const NORMALIZE: &str = "sync: normalize skill paths to NFC";
 
 /// Check every commit reachable from `head` and not from `remote` (all outgoing history): the
 /// content each commit introduced, its modes and its message, so a secret added and deleted
-/// again in unpushed history is still refused. Then the final tree of `head` must pass
-/// `format_v1::validate`. `remote` is the last commit known to be on the remote, `None` before
+/// again in unpushed history is still refused. Then the final tree of `head` must pass the
+/// whole-tree rules. `remote` is the last commit known to be on the remote, `None` before
 /// the first push (the whole history is outgoing).
 pub fn outgoing(git: &Git, repo: &Path, remote: Option<&str>, head: &str) -> Result<()> {
     outgoing_with(git, repo, remote, head, &Host::default())
 }
 
 /// `outgoing` with this machine's roots and trusted `repo_id`. Every outgoing commit's whole
-/// tree, not only the head's, must pass `format_v1::validate` (a path that needs a related
+/// tree, not only the head's, must pass `format_v1::validate_found` (a path that needs a related
 /// record, such as a vendor snapshot file, is judged against the same commit) and carry the
-/// trusted `repo_id`.
+/// trusted `repo_id`. A note whose head cannot be read passes every other rule like any file; it
+/// is refused only where one of these commits put it there and `host` did not receive them.
 pub fn outgoing_with(
     git: &Git,
     repo: &Path,
     remote: Option<&str>,
     head: &str,
     host: &Host,
+) -> Result<()> {
+    examine(git, repo, remote, head, host, None)
+}
+
+/// [`outgoing_with`] for commits that came from the remote. Whatever [`format_v1::Fault`] lists
+/// comes back with the commit it is in, `head` included, instead of being refused; anything else
+/// that is wrong in any of the commits is refused all the same, whatever it is next to.
+pub(crate) fn past(
+    git: &Git,
+    repo: &Path,
+    remote: Option<&str>,
+    head: &str,
+    host: &Host,
+) -> Result<Vec<(String, Slip)>> {
+    let mut found = Vec::new();
+    examine(git, repo, remote, head, host, Some(&mut found))?;
+    Ok(found)
+}
+
+fn examine(
+    git: &Git,
+    repo: &Path,
+    remote: Option<&str>,
+    head: &str,
+    host: &Host,
+    mut slips: Option<&mut Vec<(String, Slip)>>,
 ) -> Result<()> {
     let head = revision(head)?;
     let remote = remote.map(revision).transpose()?;
@@ -366,7 +403,7 @@ pub fn outgoing_with(
             r.known(head)?,
             remote.map(|name| r.known(name)).transpose()?,
         );
-        let question = digest_json(&("outgoing", &ids, &host.roots, &host.repo_id))?;
+        let question = digest_json(&("outgoing", &ids, &host.roots, &host.repo_id, host.received))?;
         if r.passed(&question) {
             return Ok((question, None));
         }
@@ -436,9 +473,29 @@ pub fn outgoing_with(
         );
     }
     findings.check("push")?;
+    for (commit, entry) in &queue {
+        let note = (entry.path.strip_prefix("notes/")).and_then(|f| f.strip_suffix(".md"));
+        let text = blobs.get(&entry.oid).map(|b| String::from_utf8_lossy(b));
+        let (Some(note), Some(text)) = (note, text) else {
+            continue;
+        };
+        if let Err(bad) = format_v1::read_note(note, &text) {
+            if !host.received {
+                return Err(refused_note(note, bad.error(note), commit));
+            }
+            // It was encrypted: that it is plain text now is no slip in its head.
+            let object = read(git, repo, |r| r.commit(commit))?;
+            let sealed = format!("notes/{note}.md.age");
+            for parent in &object.parents {
+                if ls_tree(git, repo, parent)?.iter().any(|e| e.path == sealed) {
+                    return Err(refused_note(note, unsealed(note, &bad), commit));
+                }
+            }
+        }
+    }
     // Whole-tree rules for every outgoing commit, the head last. Trees already seen are not
     // exported twice.
-    let mut trees = BTreeSet::new();
+    let mut trees: BTreeMap<_, Vec<Slip>> = BTreeMap::new();
     let mut order: Vec<&str> = commits.iter().map(String::as_str).collect();
     if !order.contains(&head) {
         order.push(head);
@@ -446,10 +503,23 @@ pub fn outgoing_with(
     for commit in order {
         let tree = read(git, repo, |r| r.tree_id(commit))?;
         let repair = commit != head && corrected.contains(commit);
-        if !trees.insert((tree, repair)) {
-            continue;
+        let wrong = match trees.entry((tree, repair)) {
+            std::collections::btree_map::Entry::Occupied(seen) => seen.into_mut(),
+            std::collections::btree_map::Entry::Vacant(new) => new.insert(whole_tree(
+                git,
+                repo,
+                commit,
+                host,
+                repair,
+                slips.is_some(),
+            )?),
+        };
+        if let Some(slips) = &mut slips {
+            slips.extend(wrong.iter().map(|slip| (commit.to_owned(), slip.clone())));
         }
-        whole_tree(git, repo, commit, host, repair)?;
+    }
+    if slips.is_some_and(|slips| !slips.is_empty()) {
+        return Ok(());
     }
     read(git, repo, |r| {
         r.pass(question);
@@ -464,8 +534,15 @@ thread_local! {
 }
 
 /// Export one commit's tree and run the whole-tree rules on it: no special entries,
-/// `format_v1::validate`, and the trusted `repo_id`.
-fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -> Result<()> {
+/// `format_v1::validate_found`, and the trusted `repo_id`. `past`: return what may be passed over.
+fn whole_tree(
+    git: &Git,
+    repo: &Path,
+    commit: &str,
+    host: &Host,
+    repair: bool,
+    past: bool,
+) -> Result<Vec<Slip>> {
     // Nothing but the tree and the expected library decides it (the commit only names it).
     let (question, passed) = read(git, repo, |r| {
         let question = digest_json(&("tree", r.tree_id(commit)?, repair, &host.repo_id))?;
@@ -473,7 +550,7 @@ fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -
         Ok((question, passed))
     })?;
     if passed {
-        return Ok(());
+        return Ok(Vec::new());
     }
     #[cfg(test)]
     TREES.set(TREES.get() + 1);
@@ -493,7 +570,11 @@ fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -
         findings.add(&entry.path, rule, Some(commit));
     }
     findings.check("push")?;
-    if let Err(e) = format_v1::validate(scratch.path(), None) {
+    let checked = match past {
+        true => format_v1::validate_past(scratch.path()),
+        false => format_v1::validate_found(scratch.path(), None).map(|_| Vec::new()),
+    };
+    let slips = checked.map_err(|e| {
         // Name the commit and the repository path only; the reason is a fixed string.
         let path = e
             .message
@@ -502,16 +583,56 @@ fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -
             .to_owned();
         let mut findings = Findings::default();
         findings.add(&path, FORMAT, Some(commit));
-        return findings.check("push");
-    }
+        findings.check("push").expect_err("there is one")
+    })?;
     if let Some(expected) = &host.repo_id {
         repo_id_of(scratch.path(), expected, Some(commit))?;
     }
-    read(git, repo, |r| {
-        r.pass(question);
-        Ok(())
-    })
+    if slips.is_empty() {
+        read(git, repo, |r| {
+            r.pass(question);
+            Ok(())
+        })?;
+    }
+    Ok(slips)
+}
+
+/// `commit` puts a note there whose head cannot be read. An ID that looks like a credential is
+/// not told.
+fn refused_note(note: &str, e: crate::Error, commit: &str) -> crate::Error {
+    let path = format!("notes/{note}.md");
+    if crate::v2::contract::redact::suspect(note.as_bytes()).is_some() {
+        let mut findings = Findings::default();
+        findings.add(&path, FORMAT, Some(commit));
+        return (findings.check("push").err()).unwrap_or_else(|| Code::ScanRejected.err(FORMAT));
+    }
+    let mut details = e.details.unwrap_or_default();
+    details["findings"] = json!([Finding {
+        path,
+        rule: FORMAT.into(),
+        commit: Some(commit.to_owned()),
+    }]);
+    Code::ScanRejected.err(e.message).details(details)
+}
+
+/// `details.reason` of a note that was encrypted and came back as plain text with a head nobody
+/// can read.
+pub(crate) const UNSEALED: &str = "note_unsealed";
+
+fn unsealed(note: &str, bad: &format_v1::BadNote) -> crate::Error {
+    Code::ScanRejected
+        .err(format!(
+            "笔记「{note}」原来是整份加密的，现在成了明文，{}",
+            bad.words()
+        ))
+        .details(json!({ "reason": UNSEALED, "note": note, "line": bad.line }))
+}
+
+/// Whether one of these two is what is wrong: the ID of the note and a line, in words of our own.
+pub(crate) fn bad_note(e: &crate::Error) -> bool {
+    let reason = e.details.as_ref().map(|d| &d["reason"]);
+    reason.is_some_and(|r| r == format_v1::BAD_HEAD || r == UNSEALED)
 }
 
 /// Rule name of a commit whose whole tree fails format-1 validation.
-const FORMAT: &str = "invalid_format_v1";
+pub(crate) const FORMAT: &str = "invalid_format_v1";

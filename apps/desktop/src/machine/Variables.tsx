@@ -28,13 +28,13 @@ export function Variables({
 }) {
   const { layout } = useAgents();
   const { can } = useConnection();
-  const change = useChange(reread);
   const list = useLoad(
     layout && can("layout.vars") === "ready" ? `${layout.id}#${round}` : null,
     () => patient(() => call<{ vars: Variable[] }>("layout.vars")),
   );
   // What was typed stays while the same layout is read again.
   const last = useRef<{ layout?: string; vars: Variable[] }>({ vars: [] });
+  const change = useChange(reread, list.data);
   if (list.data) last.current = { layout: layout?.id, vars: list.data.vars };
   const rows = last.current.layout === layout?.id ? last.current.vars : [];
   if (list.error)

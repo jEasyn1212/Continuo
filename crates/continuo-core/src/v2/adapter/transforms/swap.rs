@@ -47,14 +47,13 @@ pub fn made(owned: &Ownership, path: &Path, node: &NodeState, receipts: &[Receip
     if let Some(live) = live.find_map(|f| f.sha256.as_ref()) {
         return *live == sha256;
     }
-    // Nothing may be left of the record but that there was one. A write that gave the agent's own
-    // back did not record it as Continuo's.
+    // Nothing may be left of the record but that there was one. The last write says whose it is
+    // then: one that gave the agent's own back did not record it as Continuo's, and what is there
+    // since is the person's, whatever it leads to.
     let whole = |f: &Fragment| f.locator.is_none() && f.sha256.as_ref() == Some(&sha256);
-    let mut written = receipts.iter().flat_map(|r| &r.entries);
-    written.any(|e| {
-        let same = e.path == path && e.after.as_ref() == Some(&sha256);
-        e.written && same && e.fragments.iter().any(whole)
-    })
+    let mut entries = receipts.iter().rev().flat_map(|r| &r.entries);
+    let last = entries.find(|e| e.written && e.path == path);
+    last.is_some_and(|e| e.after.as_ref() == Some(&sha256) && e.fragments.iter().any(whole))
 }
 
 /// The whole node Continuo recorded at `path`, if it still has one there.

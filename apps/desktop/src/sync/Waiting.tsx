@@ -24,6 +24,7 @@ import {
   useNames,
   useShell,
   useTitle,
+  Versions,
   visible,
   waitsForAgent,
   type Sorted,
@@ -196,7 +197,7 @@ function SummaryPanel({
   status: Status;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, [summary]);
   if (!summary) return <Outcome of={change} />;
   return (
     <Panel
@@ -252,7 +253,7 @@ function Conflicts({
   contents?: Conflict[];
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, status.conflicts);
   const entryName = useEntryName();
   const [chosen, setChosen] = useState<
     Record<string, { side: Choice; seen: string }>
@@ -561,7 +562,7 @@ function Sets({
 const DECIDED = {
   defer: "先放着。本机继续用原来的版本，它还会留在这里。",
   revoke:
-    "不用这个候选了，本机继续用原来的版本。想反悔，到「记录」里点「恢复跟随」。",
+    "不要这次改动了，本机继续用原来的版本。想反悔，到「记录」里点「恢复跟随」。",
 };
 
 function HeldPanel({
@@ -574,7 +575,7 @@ function HeldPanel({
   waits: boolean;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list?.held);
   const title = useTitle();
   const itemName = useItemName();
   if (!list)
@@ -786,13 +787,20 @@ const isLayout = (h: Held) => h.reasons.some((r) => r.reason === "layout");
 /** Its text has to be corrected in the library; there is nothing to accept. */
 const isUnreadable = (h: Held) =>
   h.reasons.some((r) => r.reason === "unreadable");
+/** Something of the agent's own is where it goes. */
+const isOwn = (h: Held) => h.reasons.some((r) => r.reason === "own");
+/** It cannot be replaced as it is: the effects say what to do about it first. */
+const isStuck = (h: Held) =>
+  h.reasons.some((r) => r.reason === "own" && r.stuck);
 /** The landing left the layout; the library still has the entry. */
 const leaves = (h: Held) => h.candidate === null && isLayout(h);
 
 /** What accepting does to the files here, in one sentence or two. */
 function outcome(item: Held): string {
   if (isUnreadable(item))
-    return "只有它先停着。agent 里现有的那份不动，也不会删。";
+    return item.base === null
+      ? "只有它先停着，还没有写进 agent。其他内容照常。"
+      : "只有它先停着。agent 里现有的那份不动，也不会删。";
   const stays = !!item.kept_packages?.length;
   if (isMove(item))
     return [
@@ -809,6 +817,9 @@ function outcome(item: Held): string {
           : "接受后会从本机删掉这一项。",
       leaves(item) ? "知识库不受影响。" : "",
     ].join("");
+  if (isStuck(item))
+    return "先停着，别的照常更新。照「具体影响」里说的处理好，再同步一次。";
+  if (isOwn(item)) return "接受后先备份 agent 自己的那份，再换成知识库里的。";
   return item.base === null
     ? "接受后会在本机新增这一项。"
     : onlyOrder(item)
@@ -891,7 +902,7 @@ function HeldCard({
               : outcome(item)}
         </strong>
       </p>
-      {!waits && others.length > 0 && (
+      {!waits && !unreadable && others.length > 0 && (
         <div className="inset">
           <strong>接受这一项，会一起接受另外 {others.length} 项</strong>
           <ul className="sync-items">
@@ -903,7 +914,7 @@ function HeldCard({
             ))}
           </ul>
           <p className="muted">
-            它们写在同一处，或者属于同一次布局变化，只能一起换。「暂缓」和「不要这个候选」只管这一项。
+            它们写在同一处，或者属于同一次布局变化，只能一起换。「暂缓」和「不要这次改动」只管这一项。
           </p>
         </div>
       )}
@@ -929,9 +940,17 @@ function HeldCard({
           )}
         </ul>
         {barred && <p>{GOES_ON}</p>}
+        {unreadable && (
+          <Versions
+            kind={item.key.slot === "skill" ? "skill" : "note"}
+            id={item.key.id}
+            broken={item.broken}
+            kept={item.kept}
+          />
+        )}
       </div>
       {!barred && !unreadable && item.effects.length > 0 && (
-        <details>
+        <details open={isStuck(item)}>
           <summary>具体影响 {item.effects.length} 处</summary>
           <ul className="sync-lines">
             {item.effects.map((effect, index) => (
@@ -984,7 +1003,7 @@ function HeldCard({
               disabled={busy}
               onClick={() => decide?.("revoke")}
             >
-              不要这个候选
+              不要这次改动
             </button>
             <button
               type="button"
@@ -1002,7 +1021,7 @@ function HeldCard({
                 去知识库改
               </button>
             )}
-            {!edited && !paused && (
+            {!edited && !paused && !isStuck(item) && (
               <button
                 type="button"
                 className="primary"

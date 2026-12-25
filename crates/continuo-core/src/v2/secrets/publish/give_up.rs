@@ -67,17 +67,26 @@ impl Vault<'_> {
                 Err(_) => None,
             },
         };
-        // Without the remote, what was seen there last counts as still there.
-        let seen = match (&found, &child) {
-            (None, Some(child)) => self.seen(child)?,
-            _ => false,
-        };
-        if seen || matches!(found, Some(Found::Arrived(_))) {
+        // It was there, and nobody can say now whether it still is: that decides what is right.
+        if let (None, Some(child)) = (&found, &child) {
+            if self.seen(child)? {
+                return Err(Code::Blocked
+                    .err(format!(
+                        "「{title}」推上去过，现在连不上私有仓，看不出它还在不在，所以没有做任何改动。先联网同步一次：还在就会收尾，不在了再决定"
+                    ))
+                    .details(json!({
+                        "reason": "publication_unasked",
+                        "operation": pending.operation,
+                        "next": "sync.run",
+                    })));
+            }
+        }
+        if matches!(found, Some(Found::Arrived(_))) {
             return Err(Code::Blocked
                 .err(match again {
                     true => format!("「{title}」已经在私有仓里了，不用再推。先同步一次，把它收尾"),
                     false => format!(
-                        "「{title}」已经推上去过，放弃不了。先同步一次，把它收尾；{}",
+                        "「{title}」已经推上去了，放弃不了。先同步一次，把它收尾；{}",
                         opposite(operation)
                     ),
                 })

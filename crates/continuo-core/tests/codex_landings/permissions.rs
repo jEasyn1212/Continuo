@@ -15,7 +15,8 @@ fn a_file_with_a_special_bit_is_refused_before_anybody_is_asked() {
         assert_eq!(error.code, "blocked", "{error}");
         let details = error.details.clone().unwrap();
         assert_eq!(details["reason"], "special_permissions", "{details}");
-        assert_eq!(details["path"], format!("~/{FILE}"));
+        let path = details["path"].as_str().unwrap();
+        assert!(path.ends_with(FILE), "{details}");
     };
     let refused = |method: &str, params: Value| {
         let was = tree(&lab);
@@ -78,14 +79,21 @@ fn a_file_with_a_special_bit_is_refused_before_anybody_is_asked() {
     }
 }
 
-/// A folder of the person's own where a link would go is named as what is in the way, whatever its
-/// permissions: it is to be taken over, not to be given other ones.
+/// A folder of the person's own where a link would go is the agent's (§12.40): it is replaced
+/// once the person agrees, unless its permissions could not come back.
 #[test]
 fn a_folder_that_is_in_the_way_is_named() {
     let (lab, edge) = folded();
     fs::create_dir_all(&edge).unwrap();
     fs::write(edge.join("SKILL.md"), FOLD).unwrap();
-    for mode in [0o755, 0o500, 0o1755] {
+    let plan = lab.ok("local.plan", json!({"target": "codex"}));
+    let mut effects = plan["effects"].as_array().unwrap().iter();
+    let goes = |e: &Value| {
+        let path = e["path"].as_str().unwrap_or_default();
+        e["kind"] == "takeover" && path.ends_with(".agents/skills/fold")
+    };
+    assert!(effects.any(goes), "{plan:#}");
+    for mode in [0o500, 0o1755] {
         fs::set_permissions(&edge, fs::Permissions::from_mode(mode)).unwrap();
         let was = tree(&lab);
         let plan = lab.fail("local.plan", json!({"target": "codex"}), "blocked");
@@ -96,7 +104,7 @@ fn a_folder_that_is_in_the_way_is_named() {
             let details = error.details.unwrap();
             let path = details["path"].as_str().unwrap();
             assert!(path.ends_with(".agents/skills/fold"), "{details}");
-            assert!(details["reason"].is_null(), "{details}");
+            assert_eq!(details["reason"], "special_permissions", "{details}");
         }
         assert!(tree(&lab) == was);
     }

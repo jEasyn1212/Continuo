@@ -23,6 +23,7 @@ import {
   useConnection,
   useLinkChoice,
   useLoad,
+  useReopen,
   useTitle,
   type EditedCopy,
 } from "../common";
@@ -45,8 +46,11 @@ export function Alerts({ takeover }: { takeover: Partial<TakeoverStatus> }) {
   const title = useTitle();
   // One row per file, however often and by however many markers it was noticed.
   const files = new Map<string, Set<string>>();
-  for (const { path, marker } of takeover.alerts ?? [])
+  const tools = new Map<string, string>();
+  for (const { path, marker, tool, stop } of takeover.alerts ?? []) {
     files.set(path, (files.get(path) ?? new Set()).add(traceOf(marker)));
+    if (tool && stop) tools.set(tool, stop);
+  }
   if (!files.size) return null;
   const paused = takeover.paused_targets ?? [];
   return (
@@ -54,7 +58,8 @@ export function Alerts({ takeover }: { takeover: Partial<TakeoverStatus> }) {
       <strong>旧工具又写了 Continuo 接管的文件</strong>
       {paused.length > 0 && (
         <p>
-          为了不和它来回覆盖，已经暂停写入：{paused.map(title).join("、")}。
+          为了不和它来回覆盖，这些落点先不自动写：
+          {paused.map(title).join("、")}。别的落点照常。
         </p>
       )}
       <ul className="files">
@@ -65,8 +70,17 @@ export function Alerts({ takeover }: { takeover: Partial<TakeoverStatus> }) {
           </li>
         ))}
       </ul>
+      {tools.size > 0 && (
+        <ul className="bullets">
+          {[...tools].map(([tool, stop]) => (
+            <li key={tool}>
+              写它的是 {tool}：{stop}。
+            </li>
+          ))}
+        </ul>
+      )}
       <p>
-        先停掉写它的旧工具，再从文件里删掉它写的那一段，然后点「刷新」。
+        先停掉写它的旧工具，再从文件里删掉它写的那一段，然后同步一次，就会继续自动写。
         {can("local.takeover_revert_preview") === "ready" &&
           "也可以在下面整批退回接管前。"}
       </p>
@@ -89,8 +103,8 @@ export function Takeover({
 }) {
   const { can } = useConnection();
   const title = useTitle();
-  const change = useChange(reread);
   const takeover = status?.takeover;
+  const change = useChange(reread, status && [takeover]);
   const incomplete = takeover?.revert_incomplete;
   const active = takeover?.active;
   // The record stays after a batch was taken back: only a batch in force means taken over.
@@ -342,6 +356,7 @@ function Preview({
 }
 
 function TakenOverReceipt({ done }: { done: TakenOver }) {
+  const reopen = useReopen();
   return (
     <>
       <strong>接管完成，写了 {done.written_paths.length} 个文件</strong>
@@ -349,7 +364,7 @@ function TakenOverReceipt({ done }: { done: TakenOver }) {
         原来的文件备份在 <PathText path={done.backup_path} />
       </p>
       <Listed title="接下来要你自己做" items={done.manual_steps} />
-      <Listed title="要重新加载" items={done.reload_required} />
+      <Listed title="要重新加载" items={done.reload_required.map(reopen)} />
       <Fold title="接管编号">
         <code>{done.batch_id}</code>
       </Fold>
@@ -559,6 +574,11 @@ function Revert({
               先不自动写，知识库照常同步。重新应用或者重新接管以后才恢复。
             </p>
           )}
+          {data.read_along?.map((said) => (
+            <p key={said} className="warn-text">
+              <Said text={said} />
+            </p>
+          ))}
           {!!data.fixed_links?.length && (
             <>
               <h3>会改为指向一份固定副本的链接</h3>

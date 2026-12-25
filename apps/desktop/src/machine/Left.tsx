@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import {
+  AgentStops,
   call,
   Effects,
   ErrorNotice,
@@ -13,6 +14,7 @@ import {
   useConnection,
   useLoad,
   useShell,
+  visible,
 } from "../common";
 import { useChange } from "./change";
 import { Receipts } from "./History";
@@ -43,7 +45,7 @@ export function Left({
   reread: () => void;
 }) {
   // Kept here: what was removed is no longer listed, and its receipt must not go with it.
-  const change = useChange(reread);
+  const change = useChange(reread, status && [status.left]);
   const rows = status?.left ?? [];
   const targets = [...new Set(rows.map((row) => row.target))];
   const stuck = unfinished(status);
@@ -288,6 +290,8 @@ function Place({
     !!sync &&
     row.waiting.length > 0 &&
     !row.waiting.some((item) => sync.held?.includes(item));
+  // The version of its agent first; somebody is asked after that.
+  const stopped = undone ? undefined : row.stopped;
   const unseen = row.regions.filter((r) => r.status === "blocked");
   const edits = row.regions.filter(
     (r) => r.status !== "blocked" && r.actions.length > 0,
@@ -321,7 +325,18 @@ function Place({
         原来的目录：
         <PathText path={row.home} />
       </p>
-      {row.state === "waiting" && (
+      {stopped?.reason === "asking" && <AgentStops items={[stopped]} />}
+      {stopped && stopped.reason !== "asking" && (
+        <div className="notice warn">
+          <strong>{visible(stopped.what)}，所以现在还不能移除</strong>
+          <p>
+            布局里已经没有它了，一共 {row.waiting.length}{" "}
+            项要移除，现在不用你决定。{visible(stopped.next)}
+            改好以后再同步一次，会先问你。在那之前，内容都还在用。
+          </p>
+        </div>
+      )}
+      {row.state === "waiting" && !stopped && (
         <div className="notice">
           <p>
             {undone

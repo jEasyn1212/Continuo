@@ -11,7 +11,7 @@
 //! claims to disable an earlier tool. Confirmation goes through the service pipeline with the
 //! preview's own binding; C5 checks the proof again under the lock before anything moves.
 use super::{
-    import_ops, onlookers,
+    effective_ops, handlers, import_ops, onlookers,
     repo_ops::{downcast, text},
     state::{active, expand_path, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -19,14 +19,18 @@ use super::{
 use crate::{
     v2::{
         adapter::onlookers::Onlooker,
-        contract::{caller::Origin, error::Code, Confirmation, Instance, Ownership, TxLock},
+        contract::{
+            caller::Origin, error::Code, Changeset, Confirmation, Instance, Ownership, TxLock,
+        },
         effective::{exec, standing::Standing, Ledger},
         import::batch,
         layout::single::Selection,
+        secrets::grants,
         takeover::store::load_state,
         takeover::{
-            self, Blocker, BlockerKind, CopyChoice, LandingReadiness, LegacyController,
-            ManualOnlyLegacy, Takeover, TakeoverLanding, Without, NOT_YET,
+            self, store::RevertIncomplete, tool_of, Blocker, BlockerKind, CopyChoice,
+            LandingReadiness, LegacyController, ManualOnlyLegacy, Takeover, TakeoverLanding,
+            Without, WritebackAlert, WritebackReport, NOT_YET,
         },
         writer::Writer,
     },
@@ -107,6 +111,11 @@ fn stopped(landing: &targets::Failed, name: &str) -> String {
             );
         }
     }
+    if let Some(dir) = targets::missing_directory(&landing.error) {
+        return format!(
+            "这台电脑上有 {name}，但落点 `{id}` 的目录 {dir} 现在不在。移走了的，放回来；还没用过的，先运行一次 {name}；配置在别处的，到知识库改布局里的目录。再重新预览"
+        );
+    }
     if Code::NotFound.is(&landing.error) {
         return format!(
             "这台电脑上有 {name}，但落点 `{id}` 的目录里没有它的配置。先运行一次 {name}，再重新预览；配置在别处的，到知识库改布局里的目录"
@@ -144,10 +153,13 @@ impl takeover::Hooks for ServiceHooks<'_> {
             .map(|mut r| {
                 let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
                 r.keep(&ledger, standing == Standing::GivenBack);
+                let readiness = match r.incomplete() {
+                    Some(reason) => LandingReadiness::Blocked { reason },
+                    None => LandingReadiness::Ready,
+                };
                 TakeoverLanding {
-                    unreadable: (r.unreadable.iter())
-                        .map(|(id, skill)| format!("{}；agent 里现有的那份不动", skill.words(id)))
-                        .collect(),
+                    readiness,
+                    unreadable: r.left_out(),
                     kept: r.kept,
                     ..TakeoverLanding::ready(r.instance, r.target)
                 }
@@ -204,6 +216,10 @@ impl takeover::Hooks for ServiceHooks<'_> {
         if !self.installed(agent, own.iter().map(|f| f.home.as_ref())) {
             return Ok(Without::NotInstalled {
                 targets: own.iter().map(|f| f.id.clone()).collect(),
+                away: (own.iter())
+                    .filter_map(|f| targets::missing_directory(&f.error))
+                    .map(str::to_owned)
+                    .collect(),
             });
         }
         let name = takeover::agent_name(agent);
@@ -254,6 +270,16 @@ impl takeover::Hooks for ServiceHooks<'_> {
 
     fn copies(&self) -> BTreeMap<PathBuf, CopyChoice> {
         self.chosen.copies.clone()
+    }
+
+    fn due(&self, opening: &BTreeSet<String>) -> Result<Option<grants::Due>> {
+        handlers::due(self.env, opening)
+    }
+
+    fn undo(&self, writer: &Writer, receipt: &str) -> Result<Changeset> {
+        let mut plan = writer.rollback_plan(receipt)?;
+        grants::undone(self.env, receipt, &mut plan)?;
+        Ok(plan)
     }
 
     fn restore(&self) -> BTreeSet<PathBuf> {
@@ -361,6 +387,7 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             Ok(serde_json::to_value(t.preview()?)?)
         })
     })
+    .map_err(|e| effective_ops::named(ctx, e))
 }
 
 /// The plan the person previewed; `execute` checks it against the proof again under the lock.
@@ -373,7 +400,8 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let chosen = chosen(ctx, params)?;
     let preview = locked(ctx, |lock| {
         with_choices(ctx.env, lock, chosen.clone(), |t| t.preview())
-    })?;
+    })
+    .map_err(|e| effective_ops::named(ctx, e))?;
     if !preview.ready {
         let silent = |b: &Blocker| b.kind == BlockerKind::AgentSilent;
         if preview.blockers.iter().any(silent) {
@@ -503,17 +531,23 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         })
     })?;
     if !preview.ready {
-        return Err(Code::ExternalChange
-            .err("files changed since the takeover; nothing is overwritten, resolve them first")
+        let e = match preview.only_unwritable() {
+            Some(e) => e,
+            None => {
+                Code::ExternalChange.err("接管以后有文件被改过，怕丢改动，什么都没写，先处理它们")
+            }
+        };
+        return Err(e
             .details(json!({
                 "batch": batch,
+                "unwritable": preview.unwritable,
                 "paths": preview.external_conflicts.iter()
                     .filter(|p| !preview.kept.contains(p) && !preview.replaced.contains(p))
                     .collect::<Vec<_>>(),
                 "restorable": preview.restorable,
                 "edited_copies": preview.edited_copies,
                 "summary": preview.summary,
-                "next": "put each file back as it was before or right after the takeover, or name it in keep to leave it as it is, or, when it is listed in restorable, in restore to have it as it was before the takeover; for each of edited_copies, say in copies whether its link shows the edited copy or the original; local.takeover_revert_preview shows the result",
+                "next": "把这些文件换回接管前或者刚接管完的样子，写不了的先解开；也可以对它选「留现在的」（写进 keep），列在 restorable 里的还可以选换回接管前的（写进 restore）。edited_copies 里的每一份，在 copies 里写明它的链接用改过的还是原来的。再看一次退回预览（local.takeover_revert_preview）",
             })));
     }
     let binding = preview
@@ -522,7 +556,7 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         .ok_or_else(|| Code::Blocked.err("the revert preview has no binding to confirm"))?;
     if text(params, "plan").is_some_and(|p| p != preview.plan) {
         return Err(Code::PlanChanged
-            .err("the takeover revert changed since it was previewed; preview again")
+            .err("预览以后情况又变了，请重新预览")
             .details(json!({"plan": preview.plan})));
     }
     Ok(Prepared {
@@ -550,7 +584,7 @@ pub(super) fn revert_commit(
 ) -> Result<Value> {
     let Batch { id, keep, chosen } = downcast(prepared)?;
     let proof = confirmation
-        .ok_or_else(|| Code::NeedsLocalConfirmation.err("a revert is always confirmed locally"))?;
+        .ok_or_else(|| Code::NeedsLocalConfirmation.err("退回接管要在这台电脑上确认"))?;
     let mut out = with_choices(ctx.env, &tx.lock, chosen, |t| {
         Ok(serde_json::to_value(
             t.revert(&tx.lock, &id, &keep, &proof)?,
@@ -570,6 +604,14 @@ pub(super) fn catch_up(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>>
     if !takeover::store::load_state(env.paths())?.catch_up {
         return Ok(None);
     }
+    // An agent nobody asked yet is asked once the lock is free; whoever recovers comes back in
+    // the same call.
+    for agent in super::effective_ops::agents(env) {
+        env.probes().ask(&agent, env.guard());
+    }
+    if !env.probes().needed().is_empty() {
+        return Ok(None);
+    }
     let run = || -> Result<Value> {
         let active = active(env)?;
         let staging = trusted_staging(env, &active.state);
@@ -583,7 +625,6 @@ pub(super) fn catch_up(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>>
                 .err("review the unrecognized staging tip before syncing")
                 .details(json!({"commit": head, "next": "sync.repair"})));
         }
-        env.probes().settle(env.guard(), false, Code::PlanChanged)?;
         super::effective_ops::round(env, lock, &head, None)
     };
     let report = run().unwrap_or_else(|e| json!({"error": e}));
@@ -604,12 +645,16 @@ pub(super) fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> 
 
 /// The batch only `local.takeover_revert` goes on with ([`Takeover::stopped`]).
 pub(super) fn unsettled(env: &ServiceEnv, lock: &TxLock) -> Result<Option<String>> {
+    Ok(cut_off(env, lock)?.map(|r| r.batch_id))
+}
+
+/// The same with the files somebody changed since.
+pub(super) fn cut_off(env: &ServiceEnv, lock: &TxLock) -> Result<Option<RevertIncomplete>> {
     let state = takeover::store::load_state(env.paths())?;
     if state.pending.is_none() {
-        return Ok(state.revert_incomplete.map(|r| r.batch_id));
+        return Ok(state.revert_incomplete);
     }
-    let stopped = with_takeover(env, lock, |t| t.stopped())?;
-    Ok(stopped.map(|r| r.batch_id))
+    with_takeover(env, lock, |t| t.stopped())
 }
 
 /// Record legacy write-back after a takeover (sync path): alerts and paused landings.
@@ -620,7 +665,38 @@ pub(super) fn writeback(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>
         return Ok(None);
     }
     let report = with_takeover(env, lock, |t| t.detect_writeback(lock))?;
-    Ok(Some(serde_json::to_value(report)?))
+    Ok(Some(named(&report)?))
+}
+
+/// Where an earlier tool wrote again what the landing `target` has, as it stands now: the file,
+/// the tool and how a person stops it.
+pub(super) fn written_back(
+    ctx: &Ctx,
+    target: &str,
+) -> Result<BTreeSet<(PathBuf, &'static str, &'static str)>> {
+    let state = takeover::store::load_state(ctx.env.paths())?;
+    if state.active_batch.is_none() && state.writeback_alerts.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let report = locked(ctx, |lock| with_takeover(ctx.env, lock, |t| t.writeback()))?;
+    let its = |a: &&WritebackAlert| a.targets.iter().any(|t| t == target);
+    let named = report.alerts.iter().filter(its).map(|a| {
+        let (tool, stop) = tool_of(&a.marker);
+        (a.path.clone(), tool, stop)
+    });
+    Ok(named.collect())
+}
+
+/// The report with the tool that left each marker and how a person stops it.
+fn named(report: &WritebackReport) -> Result<Value> {
+    let mut out = serde_json::to_value(report)?;
+    let rows = out["alerts"].as_array_mut().into_iter().flatten();
+    for (row, alert) in rows.zip(&report.alerts) {
+        let (tool, stop) = tool_of(&alert.marker);
+        row["tool"] = json!(tool);
+        row["stop"] = json!(stop);
+    }
+    Ok(out)
 }
 
 /// The takeover part of `local.status`, read only: write-back as it stands now, the batch that
@@ -631,7 +707,7 @@ pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
     if state.batches.is_empty() && stopped.is_none() && !state.lost {
         return Ok(None);
     }
-    let mut out = serde_json::to_value(with_takeover(env, lock, |t| t.writeback())?)?;
+    let mut out = named(&with_takeover(env, lock, |t| t.writeback())?)?;
     out["active"] = json!(state
         .active_batch
         .as_deref()

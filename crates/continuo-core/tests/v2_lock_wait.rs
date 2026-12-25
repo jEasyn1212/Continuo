@@ -50,6 +50,8 @@ fn answered_reads() -> Vec<(&'static str, Value)> {
         ),
         ("adapter.list", json!({})),
         ("sync.held", json!({})),
+        ("layout.list", json!({})),
+        ("layout.vars", json!({})),
         // What leaves with the old layout comes from the receipts.
         ("layout.preview_switch", json!({"layout": "default"})),
         ("compose.preview", json!({})),
@@ -57,7 +59,6 @@ fn answered_reads() -> Vec<(&'static str, Value)> {
         ("local.plan", json!({})),
         ("local.status", json!({})),
         ("local.takeover_preview", json!({})),
-        ("local.receipts", json!({})),
     ]
 }
 
@@ -300,7 +301,12 @@ fn a_read_beside_a_write_sees_before_or_after_never_a_mix() {
     let done = AtomicBool::new(false);
     let all: Vec<String> = (0..=2).map(note).collect();
     thread::scope(|s| {
-        for method in ["library.read", "local.status", "local.plan"] {
+        for method in [
+            "library.read",
+            "local.status",
+            "local.plan",
+            "local.receipts",
+        ] {
             let (service, done, all) = (&service, &done, &all);
             s.spawn(move || {
                 let mut rounds = 0;
@@ -322,6 +328,12 @@ fn a_read_beside_a_write_sees_before_or_after_never_a_mix() {
                             for region in regions {
                                 assert_eq!(region["status"], "clean", "{v}");
                             }
+                        }
+                        // Read without the lock: a record without its receipt, or a file that is
+                        // written already with a record that is not, would leave the write out.
+                        "local.receipts" => {
+                            let v = ok(service, method, json!({}));
+                            assert_eq!(v["receipts"][0]["latest"], true, "{v}");
                         }
                         _ => {
                             let v = ok(service, method, json!({}));
@@ -426,8 +438,7 @@ fn only_locked_calls_run_out_and_only_after_their_limit() {
         ("system.version", json!({})),
         ("sync.status", json!({})),
         ("sync.check", json!({})),
-        ("layout.list", json!({})),
-        ("layout.vars", json!({})),
+        ("local.receipts", json!({})),
         ("local.scan", json!({})),
         ("device.list", json!({})),
         ("secret.list", json!({})),

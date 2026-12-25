@@ -10,11 +10,11 @@
 //! one that is still approved although the layout dropped it, at its approved entries.
 use super::{
     effective_ops,
-    leaving::{self, Holding, Release},
-    native_ops,
+    leaving::{self, Release},
+    native_ops, own_places,
     releases::Releases,
     repo_ops::{downcast, text},
-    state::{expand_path, trusted_staging, Active},
+    state::{active, expand_path, trusted_staging, Active},
     targets::{self, Approved, Live},
     Ctx, Prepared, Tx,
 };
@@ -30,6 +30,7 @@ use crate::{
             Action, Drift, Review, Status,
         },
         effective::{standing::Standing, Landing, Ledger},
+        effects::EntryKey,
         secrets::sealed::Confidential,
         takeover::store::load_state,
         writer::Writer,
@@ -49,24 +50,33 @@ struct Inputs {
     pairs: Pairs,
     /// Landings of the layout that cannot be judged now, with why.
     unavailable: Vec<(String, Error)>,
-    /// By landing, the skills left out because the library's version cannot be read.
+    /// By landing, the entries left out because the library's version cannot be read.
     unreadable: BTreeMap<String, Vec<Value>>,
-    /// While C4 holds the active worktree back, the entries and the links it waits on, and what
-    /// helps: the fragments are judged against what this machine has live, the effective ledger's
-    /// landings (review B N2).
-    held_back: Option<(Vec<String>, Vec<Holding>, String)>,
+    /// While C4 holds the active worktree back, what it waits on: the fragments are judged
+    /// against what this machine has live, the effective ledger's landings (review B N2).
+    held_back: Option<Value>,
 }
 
-/// The skills no version of the library can be read of, as the last round left them waiting:
+/// The entries whose version of the library cannot be read, as the last round left them waiting:
 /// by landing, like [`Inputs::unreadable`].
-fn waiting_unread(ledger: &Ledger) -> BTreeMap<String, Vec<Value>> {
+fn waiting_unread(ctx: &Ctx, ledger: &Ledger) -> Result<BTreeMap<String, Vec<Value>>> {
     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for h in ledger.held.iter().filter(|h| h.unreadable()) {
         let why = h.effects.0.iter().find(|e| e.kind == EffectKind::Unknown);
-        let skill = json!({"id": h.key.id, "why": why.map(|e| &e.detail)});
-        out.entry(h.key.target.clone()).or_default().push(skill);
+        let row = unread(ctx, ledger, &h.key, why.map(|e| e.detail.as_str()))?;
+        out.entry(h.key.target.clone()).or_default().push(row);
     }
-    out
+    Ok(out)
+}
+
+/// An entry that waits because it cannot be read: why, when the library got that version, and
+/// the version this machine goes on with.
+fn unread(ctx: &Ctx, ledger: &Ledger, key: &EntryKey, why: Option<&str>) -> Result<Value> {
+    let state = active(ctx.env)?.state;
+    let versions = effective_ops::versions(&trusted_staging(ctx.env, &state), ledger, key)?;
+    let mut row = json!({"kind": key.slot.kind(), "id": key.id, "why": why});
+    effective_ops::merge(&mut row, versions);
+    Ok(row)
 }
 
 impl Inputs {
@@ -82,10 +92,10 @@ impl Inputs {
                 }
             }
             let links = leaving::holding(ctx.env, &live.back)?;
-            let next = live.back.until(ctx.env, !links.is_empty());
+            let meanwhile = "在那以前，知识库停在这台电脑确认过的版本，别的内容按现在生效的显示";
             return Ok(Self {
-                held_back: Some((live.back.ledger.waiting(None), links, next)),
-                unreadable: waiting_unread(&live.back.ledger),
+                held_back: Some(live.back.told(ctx.env, &links, meanwhile)),
+                unreadable: waiting_unread(ctx, &live.back.ledger)?,
                 active: live.active,
                 host,
                 writer,
@@ -104,13 +114,14 @@ impl Inputs {
                 let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
                 r.keep(&ledger, standing == Standing::GivenBack);
             }
-            let unreadable = resolved.iter().filter(|r| !r.unreadable.is_empty());
-            let unreadable = unreadable.map(|r| {
-                let skills = r.unreadable.iter();
-                let skills = skills.map(|(id, s)| json!({"id": id, "why": s.words(id)}));
-                (r.target.id.clone(), skills.collect())
-            });
-            let unreadable = unreadable.collect();
+            let mut unreadable = BTreeMap::new();
+            for r in resolved.iter().filter(|r| !r.unreadable.is_empty()) {
+                let rows = r.unreadable.iter().map(|((slot, id), one)| {
+                    let key = EntryKey::new(&r.target.id, *slot, id);
+                    unread(ctx, &ledger, &key, Some(&one.words(id)))
+                });
+                unreadable.insert(r.target.id.clone(), rows.collect::<Result<Vec<_>>>()?);
+            }
             (
                 resolved
                     .into_iter()
@@ -205,9 +216,16 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         true => None,
         false => Some(Releases::load(ctx.env, &ledger)?),
     };
-    // What a person has to do about the secrets in the files of a landing.
+    // A write that was cut off: what is there may be its own doing, and not a hand edit.
+    let unfinished = releases.as_ref().and_then(Releases::unfinished);
+    // What a person has to do about the secrets in the files of a landing, and in those it had
+    // before.
     let secrets = |target: &str| -> Vec<String> {
         let steps = releases.iter().flat_map(|r| r.steps(&ledger, target));
+        steps.map(|(_, words)| words.to_owned()).collect()
+    };
+    let secrets_behind = |target: &str| -> Vec<String> {
+        let steps = releases.iter().flat_map(|r| r.behind(target));
         steps.map(|(_, words)| words.to_owned()).collect()
     };
     let mut rows = Vec::new();
@@ -233,6 +251,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             steps.retain(|said| !words.contains(said.as_str()));
             steps.insert(words);
         }
+        if behind.iter().all(|l| l.place.target.id != target.id) {
+            steps.extend(secrets_behind(&target.id));
+        }
         let mut row = json!({
             "target": target.id,
             "agent": target.agent,
@@ -240,9 +261,10 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "kept_packages": kept,
             "manual_steps": steps,
         });
-        match Standing::of(&ledger, &takeover, &target.id, instance) {
-            // The whole takeover says so (`takeover.lost`).
-            Standing::Open | Standing::Lost => {}
+        let standing = Standing::of(&ledger, &takeover, &target.id, instance);
+        match standing {
+            // The whole takeover says so (`takeover.lost`, `takeover.alerts`).
+            Standing::Open | Standing::Lost | Standing::WrittenBack => {}
             Standing::GivenBack => {
                 let g = takeover.given_back(&target.id, instance);
                 row["given_back"] = json!(g.map(|g| json!({"batch_id": g.batch_id, "at": g.at})));
@@ -252,8 +274,15 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         if let Some(stopped) = targets::stopped(ctx.env, instance) {
             row["stopped"] = json!(stopped);
         }
-        if let Some(skills) = inputs.unreadable.get(&target.id) {
-            row["unreadable"] = json!(skills);
+        if standing == Standing::Open {
+            let look = |d: &Drift<'_>| Ok(own_places::rows(d, &ledger, (instance, target)));
+            let own = inputs.with(ctx, lock, look)?;
+            if !own.is_empty() {
+                row["own"] = json!(own);
+            }
+        }
+        if let Some(entries) = inputs.unreadable.get(&target.id) {
+            row["unreadable"] = json!(entries);
         }
         rows.push(row);
     }
@@ -267,7 +296,15 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         let steps = row["manual_steps"].as_array_mut();
         // One landing may have left several places.
         if let Some(steps) = steps.filter(|_| told.insert(target.clone())) {
-            steps.extend(secrets(&target).into_iter().map(Value::from));
+            let here = inputs.pairs.iter().any(|(_, t)| t.id == target);
+            let mut words = secrets_behind(&target);
+            words.extend((!here).then(|| secrets(&target)).into_iter().flatten());
+            steps.extend(words.into_iter().map(Value::from));
+        }
+        if let (Some(words), Some(steps)) = (unfinished, row["manual_steps"].as_array_mut()) {
+            if !steps.is_empty() {
+                *steps = vec![json!(words)];
+            }
         }
     }
     let mut out = json!({"targets": rows, "unavailable": unavailable, "left": left});
@@ -278,17 +315,11 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     if !exposed.is_empty() {
         out["readable_by_others"] = json!({
             "paths": exposed,
-            "next": "these files hold encrypted content; the next local.apply makes them readable by their owner only again",
+            "next": "这些文件里有加密内容，现在别的账户也能读；下一次应用（local.apply）会改回只有自己能读",
         });
     }
-    if let Some((items, links, next)) = &inputs.held_back {
-        out["held_back"] = json!({
-            "items": items,
-            "next": next,
-        });
-        if !links.is_empty() {
-            out["held_back"]["links"] = json!(links);
-        }
+    if let Some(back) = &inputs.held_back {
+        out["held_back"] = back.clone();
     }
     // C5: the live takeover batch, an unfinished revert and legacy write-back. A sync records
     // write-back; this only looks.
@@ -327,7 +358,8 @@ fn left_rows(
             let mut reviews = inputs.among(ctx, lock, &approved, |d| d.inspect(id))?;
             let mut steps = Vec::new();
             for r in &mut reviews {
-                let edited = !r.actions.is_empty();
+                // What is gone already does not keep the rest here.
+                let edited = !r.actions.is_empty() && r.status != Status::Deleted;
                 r.actions.retain(|a| *a == Action::Restore);
                 if waiting(ledger, r).is_empty() {
                     r.actions.clear();
@@ -339,7 +371,7 @@ fn left_rows(
                     ));
                 }
             }
-            rows.push(json!({
+            let mut row = json!({
                 "target": id,
                 "agent": landing.instance.agent,
                 "home": landing.instance.home,
@@ -349,7 +381,11 @@ fn left_rows(
                 "regions": reviews,
                 "kept_packages": [],
                 "manual_steps": steps,
-            }));
+            });
+            if let Some(stopped) = targets::stopped(ctx.env, &landing.instance) {
+                row["stopped"] = json!(stopped);
+            }
+            rows.push(row);
         }
     }
     for place in leaving::places(ctx.env, ledger)? {
@@ -429,6 +465,29 @@ struct ReclaimPlan {
 struct LettingGo {
     target: String,
     changes: Changeset,
+    released: BTreeSet<String>,
+}
+
+impl LettingGo {
+    /// What a person does who wants it back. A place with a released secret is not taken back
+    /// as it was: the release has to go first. A takeover is not named: it stops at instructions
+    /// that nobody has on record.
+    fn next(&self) -> String {
+        let gone = "记录去掉了，文件没有动；这个落点回来以后也不会写那里";
+        let undo = "命令行是 local.rollback，只写 receipt，不写 target";
+        let Some(entry) = self.released.first() else {
+            return format!("{gone}，除非退回这一次（{undo}）");
+        };
+        let more = match self.released.len() {
+            1 => "",
+            _ => "，每条各收回一次",
+        };
+        format!(
+            "{gone}。那里有放行过的密钥（连接{}），所以不能直接退回这一次。想让它恢复：等文件又看得到，先收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {entry}{more}），再退回（{undo}），最后重新放行",
+            leaving::quoted(&self.released),
+            self.target
+        )
+    }
 }
 
 fn action(params: &Value) -> Result<Option<Action>> {
@@ -459,9 +518,9 @@ fn addressed(ctx: &Ctx, drift: &Drift<'_>, params: &Value) -> Result<Review> {
         .collect();
     match matches.len() {
         1 => Ok(matches.into_iter().next().expect("one")),
-        0 => Err(Code::NotFound.err("no managed fragment of that target at that path")),
+        0 => Err(Code::NotFound.err("这个落点在那个位置没有 Continuo 写的内容")),
         _ => Err(Code::InvalidParams
-            .err("that file holds several managed fragments; pass locator")
+            .err("那个文件里有好几处 Continuo 写的内容，请指明是哪一处（locator）")
             .details(
                 json!({"locators": matches.iter().map(|r| &r.region.locator).collect::<Vec<_>>()}),
             )),
@@ -559,11 +618,29 @@ fn requested<T>(
         basis.choose(ctx, &mut inputs, &ledger)?;
         review = inputs.with(ctx, lock, |drift| addressed(ctx, drift, params))?;
     } else if !items.is_empty() && action.is_some() {
+        // What was refused is not in the list of what waits.
+        let waits = ledger
+            .held
+            .iter()
+            .any(|h| items.contains(&h.key.to_string()));
+        let (why, then) = match waits {
+            true => (
+                "知识库的新版本还在等你决定",
+                "再接受或者不要（sync.held、sync.decide）",
+            ),
+            false => (
+                "知识库的新版本你选了不要",
+                "想要新版本，再让它重新问你一次（sync.held 的 declined、sync.unpin）",
+            ),
+        };
         return Err(Code::Blocked
-            .err("this fragment's entry waits for a decision on this machine; only its approved text can be restored before that")
+            .err(format!("这一处{why}，现在只能恢复成批准的那份，没有做任何改动"))
             .details(json!({
                 "items": items,
-                "next": format!("undo the hand edit with action restore; then {}", ledger.settle(Some(&review.region.target))),
+                "next": format!(
+                    "先恢复（local.reclaim 的 restore），{then}。恢复会换掉你手改的内容，想留着先自己另存一份；恢复以前的整个文件会备份在 {}",
+                    super::below_home(ctx.env.home(), &ctx.env.paths().writer_state())
+                ),
             })));
     }
     inputs
@@ -631,9 +708,7 @@ fn released(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
 
 fn check_shown(params: &Value, binding: &str) -> Result<()> {
     if text(params, "plan").is_some_and(|p| p != binding) {
-        return Err(
-            Code::PlanChanged.err("the hand edit changed since it was previewed; preview again")
-        );
+        return Err(Code::PlanChanged.err("预览以后这处手改又变了，请重新预览"));
     }
     Ok(())
 }
@@ -650,6 +725,7 @@ pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             state: Box::new(LettingGo {
                 target: release.target,
                 changes: release.changes,
+                released: release.released,
             }),
         });
     }
@@ -678,19 +754,26 @@ pub(super) fn reclaim_commit(
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
     let confirmation = confirmation
-        .ok_or_else(|| Code::NeedsLocalConfirmation.err("a reclaim is always confirmed locally"))?;
-    if let Some(LettingGo { target, changes }) = prepared.state.downcast_ref() {
-        let receipt = Writer::new(ctx.env.paths()).apply(&tx.lock, changes)?;
+        .ok_or_else(|| Code::NeedsLocalConfirmation.err("收回手改要在这台电脑上确认"))?;
+    if let Some(going) = prepared.state.downcast_ref::<LettingGo>() {
+        let receipt = Writer::new(ctx.env.paths()).apply(&tx.lock, &going.changes)?;
         return Ok(json!({
             "action": Action::Unmanage,
-            "target": target,
+            "target": going.target,
             "commit": null,
             "receipt": receipt.map(|r| r.id),
-            "next": "the records are gone and the files are as they were; the landing does not write there when it comes back, unless this receipt is rolled back or the place is taken over again",
+            "next": going.next(),
         }));
     }
     let plan: ReclaimPlan = downcast(prepared)?;
     let ledger = effective_ops::ledger(ctx.env)?;
+    // Putting right what an earlier tool wrote is how the landing goes on.
+    let takeover = load_state(ctx.env.paths())?;
+    let target = &plan.review.region.target;
+    let paused = ledger.landings.get(target).is_some_and(|l| {
+        Standing::of(&ledger, &takeover, target, &l.instance) == Standing::WrittenBack
+    });
+    let _by_hand = paused.then(|| tx.lock.by_hand());
     let mut inputs = Inputs::load(ctx)?;
     plan.basis.choose(ctx, &mut inputs, &ledger)?;
     let resolution = inputs.with(ctx, &tx.lock, |drift| {
@@ -701,12 +784,20 @@ pub(super) fn reclaim_commit(
             Some(&inputs.active.state.repo),
         )
     })?;
+    // The file as it was, with what was edited.
+    let region = &plan.review.region;
+    let mut written = resolution.receipt.iter().flat_map(|r| &r.entries);
+    let backup = written
+        .find(|e| e.path == region.path)
+        .and_then(|e| e.backup.as_ref())
+        .map(|name| super::below_home(ctx.env.home(), &ctx.env.paths().writer_state().join(name)));
     let mut out = json!({
         "action": plan.action,
-        "target": plan.review.region.target,
+        "target": region.target,
         "commit": resolution.commit,
         "receipt": resolution.receipt.as_ref().map(|r| &r.id),
-        "next": "the reclaimed source went through this machine's apply rules (C4); nothing was pushed until the next sync",
+        "backup": backup,
+        "next": "收回的内容已经按这台电脑的规则应用，下一次同步才会推送",
     });
     // Review B M2: the confirmed reclaim commit goes through C4 in the same transaction, so
     // the effective ledger, the ownership record and the active worktree move with it. The

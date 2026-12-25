@@ -274,6 +274,16 @@ impl Staging {
     }
 }
 
+/// What was encrypted, and what says who may read or run something, never goes without the
+/// marker it should have.
+fn plain(key: &str, files: &Tree) -> bool {
+    !key.starts_with("adapters/")
+        && !key.starts_with("secrets/")
+        && !files.keys().any(|path| path.ends_with(".age"))
+}
+
+const UNMARKED: &str = "a deletion marker stays";
+
 // Validate removals against the actual parent, including a whole skill's
 // manifest and all variants. A merge may inherit a tombstone from one parent
 // while resolving the other parent's edit in favour of deletion.
@@ -290,15 +300,45 @@ impl Staging {
     }
 
     fn validate_deletions(&self, base: Option<&str>, head: &str) -> Result<()> {
+        self.check_deletions(base, head, None)
+    }
+
+    /// With `slips`, what [`Fault`] lists is added there and the check goes on.
+    fn check_deletions(
+        &self,
+        base: Option<&str>,
+        head: &str,
+        mut slips: Option<&mut Found>,
+    ) -> Result<()> {
+        // Markers whose text is wrong: taking one away again is no removal of anything.
+        let faulty: BTreeSet<(String, String)> = (slips.iter().flat_map(|slips| slips.iter()))
+            .filter(|(_, slip)| slip.fault == Fault::Marker)
+            .map(|(commit, slip)| (commit.clone(), slip.path.clone()))
+            .collect();
+        let mut wrong = |commit: &str, path: String, fault: Option<Fault>, reason: &str| {
+            match (&mut slips, fault) {
+                (Some(slips), Some(fault)) => {
+                    let why = match (fault, reason) {
+                        (Fault::Removed, UNMARKED) => "的删除标记被拿掉了".into(),
+                        _ => format_v1::told(fault),
+                    };
+                    slips.push((commit.to_owned(), Slip { path, fault, why }));
+                    Ok(())
+                }
+                _ => Err(Code::InvalidFormat.err(reason).details(json!({ "findings": [
+                    scan::Finding { path, rule: scan::FORMAT.into(), commit: Some(commit.into()) }
+                ]}))),
+            }
+        };
         for oid in &read(&self.git, &self.dir, |r| r.range(base, head))? {
             let current = grouped(&self.checked_entries(oid, oid != head)?);
             let mut markers = BTreeMap::new();
             for (key, files) in &current {
                 if let Some(marker) = files.get(&format!("deleted/{key}.toml")) {
                     if files.len() != 1 {
-                        return Err(
-                            Code::InvalidFormat.err("deletion marker and live entry coexist")
-                        );
+                        let reason = "deletion marker and live entry coexist";
+                        let fault = plain(key, files).then_some(Fault::Marker);
+                        wrong(oid, marker.path.clone(), fault, reason)?;
                     }
                     markers.insert(key, marker);
                 }
@@ -324,8 +364,18 @@ impl Staging {
                         continue;
                     }
                     if !current.contains_key(&key) {
-                        return Err(Code::InvalidFormat
-                            .err("removing a library entry requires a deletion marker"));
+                        let marker = format!("deleted/{key}.toml");
+                        let only_marked = files.contains_key(&marker) && files.len() == 1;
+                        if only_marked && faulty.contains(&(parent.clone(), marker)) {
+                            continue;
+                        }
+                        let reason = match only_marked {
+                            true => UNMARKED,
+                            false => "removing a library entry requires a deletion marker",
+                        };
+                        let fault = plain(&key, &files).then_some(Fault::Removed);
+                        wrong(oid, key, fault, reason)?;
+                        continue;
                     }
                     if let Some(marker) = markers.get(&key) {
                         if files.get(&marker.path) == Some(*marker) {
@@ -344,11 +394,15 @@ impl Staging {
                 struct Tombstone {
                     previous: String,
                 }
-                let marker: Tombstone = parse_list(&self.blob(markers[&key])?.content)?;
-                if marker.previous != self.deletion_digest(&files)? {
-                    return Err(
-                        Code::InvalidFormat.err("deletion marker differs from the previous entry")
-                    );
+                let path = markers[&key].path.clone();
+                let plain = plain(&key, &files);
+                match parse_list::<Tombstone>(&self.blob(markers[&key])?.content) {
+                    Ok(marker) if marker.previous == self.deletion_digest(&files)? => {}
+                    Ok(_) => {
+                        let reason = "deletion marker differs from the previous entry";
+                        wrong(oid, path, plain.then_some(Fault::Digest), reason)?;
+                    }
+                    Err(e) => wrong(oid, path, plain.then_some(Fault::Marker), &e.message)?,
                 }
             }
         }

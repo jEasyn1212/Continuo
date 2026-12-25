@@ -21,6 +21,7 @@
 //!   services, and never claims to disable manual commands. If legacy markers reappear after
 //!   takeover, `detect_writeback` raises an alert and pauses the affected landings.
 //! * Hermes automatic memory (`memories/`) is strictly zero-read and zero-write.
+mod aside;
 pub mod legacy;
 pub mod plan;
 mod revert;
@@ -28,8 +29,9 @@ mod skills;
 pub mod store;
 pub mod verify;
 
+pub use aside::Unwritable;
 pub use legacy::{
-    default_manual_entries, LegacyBlock, LegacyController, LegacyEntry, LegacyEntryKind,
+    default_manual_entries, tool_of, LegacyBlock, LegacyController, LegacyEntry, LegacyEntryKind,
     LegacyEntryState, ManualOnlyLegacy, MY_HUB_END, MY_HUB_SKILL_MARKERS, MY_HUB_START,
     MY_SKILLS_END, MY_SKILLS_START,
 };
@@ -59,11 +61,12 @@ use crate::{
             authorize, digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Caller,
             Changeset, Code, Confirm, Confirmation, ConfirmationBinding, Effect, EffectKind,
             Effects, FileChange, LocalPaths, NodeState, Ownership, PathGuard, Receipt, Recovery,
-            TxLock,
+            RecoveryReport, TxLock,
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,
-        writer::{Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
+        secrets::grants::Due,
+        writer::{Found, Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
     },
     Result,
 };
@@ -72,6 +75,19 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+
+/// Why a write failed: the place and what helps there, when it was just one, which `details` get
+/// too (`AdapterHost::placed`).
+fn because(cause: &crate::Error, details: &mut serde_json::Value) -> String {
+    let of = |name: &str| cause.details.as_ref()?.get(name)?.as_str();
+    let (Some(path), Some(reason)) = (of("path"), of("reason")) else {
+        return cause.message.clone();
+    };
+    details["target"] = serde_json::json!(of("target"));
+    details["path"] = serde_json::json!(path);
+    details["reason"] = serde_json::json!(reason);
+    format!("{path}：{reason}")
+}
 
 const REVERT_INCOMPLETE_LABEL: &str = "退回未完成";
 pub(in crate::v2) const NOT_YET: &str = "还不能接管，解决这些以后再重新预览";
@@ -136,6 +152,14 @@ pub trait Hooks {
     /// ([`EditedCopy`]): what the person chose for each.
     fn copies(&self) -> BTreeMap<PathBuf, CopyChoice> {
         BTreeMap::new()
+    }
+    /// What was released for landings nobody may write yet, for the takeover that opens them.
+    fn due(&self, _opening: &BTreeSet<String>) -> Result<Option<Due>> {
+        Ok(None)
+    }
+    /// The way back for a takeover that failed after everything was written.
+    fn undo(&self, writer: &Writer, receipt: &str) -> Result<Changeset> {
+        writer.rollback_plan(receipt)
     }
     /// Files a revert finds changed since the takeover that the person wants back as they were
     /// before it ([`RevertPreview::restorable`]); what they hold now is kept as a backup.
@@ -228,6 +252,11 @@ pub struct RevertPreview {
     /// overwritten unless the person asks for exactly that one. The revert is ready once each
     /// is put back or named in `keep` or `restore`.
     pub external_conflicts: Vec<PathBuf>,
+    /// Those of `external_conflicts` that nobody edited, or not only: they cannot be written now, or
+    /// are a directory that is not there.
+    /// Mending one is enough; a directory named in `keep` keeps what is below it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unwritable: Vec<Unwritable>,
     /// Those of `external_conflicts` that `restore` may name: files whose earlier content can
     /// take the place of what is there now.
     #[serde(default)]
@@ -259,6 +288,9 @@ pub struct RevertPreview {
     /// them or takes them over again.
     #[serde(default)]
     pub gives_back: Vec<String>,
+    /// Agents nothing is written for whose own file is a link to one that goes back, in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_along: Vec<String>,
     /// Links that led into the active worktree: put back leading to a held copy with the same
     /// content, since the worktree follows the library again.
     #[serde(default)]
@@ -443,8 +475,7 @@ impl Takeover<'_> {
                 })));
         }
         if state.pending.is_some() || self.writer.switch_pending()?.is_some() {
-            return Err(Code::JournalPending
-                .err("an earlier takeover or switch transaction is still pending; recover first"));
+            return Err(Code::JournalPending.err(crate::v2::writer::UNFINISHED));
         }
 
         // Capture pre-pause legacy states so re-verification compares against the previewed states
@@ -478,6 +509,7 @@ impl Takeover<'_> {
             backup_ready: false,
             switch_id: None,
             keep: Vec::new(),
+            left: Vec::new(),
             given_back: Vec::new(),
         });
         store::save_state(lock, &state)?;
@@ -546,7 +578,8 @@ impl Takeover<'_> {
         }
 
         // Step 4: Under the shared TxLock, re-compute & re-verify the entire preview.
-        let computed = match self.compute(Some(lock), Some(&pre_pause_legacy), Some(&batch_id)) {
+        let mut computed = match self.compute(Some(lock), Some(&pre_pause_legacy), Some(&batch_id))
+        {
             Ok(c) => c,
             Err(err) => return abort_before_write(&mut state, &mut sync_status, err),
         };
@@ -575,12 +608,26 @@ impl Takeover<'_> {
             .next_ledger
             .as_ref()
             .ok_or_else(|| Code::Internal.err("ready takeover plan missing effective ledger"))?;
-        let ledger_change = next_ledger.change(self.paths, &computed.ledger_before_node)?;
+        let mut ledger_change = next_ledger.change(self.paths, &computed.ledger_before_node)?;
         let ledger_path = ledger_change.path.clone();
 
         let mut unified_changes = computed.held_copy_changes.clone();
         unified_changes.extend(computed.native_changeset.changes.clone());
         unified_changes.push(ledger_change.clone());
+        if let Some(due) = computed.due.take() {
+            if let Err(err) = due.fill(lock, &mut unified_changes) {
+                return abort_before_write(&mut state, &mut sync_status, err);
+            }
+            for c in &unified_changes {
+                if c.path == ledger_path {
+                    ledger_change = c.clone();
+                }
+                let mut nodes = computed.backed_nodes.iter_mut();
+                if let Some(node) = nodes.find(|n| n.path == c.path) {
+                    node.after_sha256 = node_sha256(&c.after);
+                }
+            }
+        }
         let unified = Changeset {
             changes: unified_changes,
             reverts: None,
@@ -810,6 +857,8 @@ impl Takeover<'_> {
         pre_background_paused: bool,
         cause: crate::Error,
     ) -> Result<TakeoverReport> {
+        // What an earlier attempt to undo this left as somebody made it.
+        let mut left: BTreeSet<PathBuf> = noted(state);
         let mut mark_incomplete = |reason: String, paths: Vec<PathBuf>| -> Result<TakeoverReport> {
             let mut paths = paths;
             paths.sort();
@@ -856,7 +905,7 @@ impl Takeover<'_> {
 
         // 1. A3 transactional writer recovery first. What somebody else changed before it was
         // written stays as it is, and is not expected back.
-        let left: BTreeSet<PathBuf> = match self.writer.recover(lock) {
+        match self.recover_write(lock) {
             Ok(report) => {
                 if let Recovery::Blocked { paths } = report.action {
                     return mark_incomplete(
@@ -864,7 +913,7 @@ impl Takeover<'_> {
                         paths,
                     );
                 }
-                report.kept.into_iter().collect()
+                left.extend(report.kept);
             }
             Err(err) => {
                 return mark_incomplete(
@@ -872,13 +921,13 @@ impl Takeover<'_> {
                     named(&err),
                 );
             }
-        };
+        }
 
         // 2. C4 switch recovery: if the A3 native transaction had completed (receipt exists),
         // roll it back through A3 `rollback_plan` + `apply` so native files & ledger return to `before`.
         if let Some(pending_sw) = self.writer.switch_pending()? {
             if let Some(receipt) = self.standing(&pending_sw)? {
-                match self.writer.rollback_plan(&receipt.id) {
+                match self.hooks.undo(self.writer, &receipt.id) {
                     Ok(rollback) => {
                         let _by_hand = lock.by_hand();
                         if let Err(err) = self.writer.apply(lock, &rollback) {
@@ -979,17 +1028,7 @@ impl Takeover<'_> {
         if !left.is_empty() {
             details["kept"] = serde_json::json!(left);
         }
-        // Which place it was, and what helps there, when it was just one.
-        let of = |name: &str| cause.details.as_ref()?.get(name)?.as_str();
-        let why = match (of("path"), of("reason")) {
-            (Some(path), Some(reason)) => {
-                details["target"] = serde_json::json!(of("target"));
-                details["path"] = serde_json::json!(path);
-                details["reason"] = serde_json::json!(reason);
-                format!("{path}：{reason}")
-            }
-            _ => cause.message.clone(),
-        };
+        let why = because(&cause, &mut details);
         Err(Code::Io
             .err(format!(
                 "接管写入失败，已整批恢复并复验字节、模式、所有权、链接与驱动，旧入口已恢复（未撤回导入提交）：{}",
@@ -1049,14 +1088,39 @@ impl Takeover<'_> {
         sync_status.save(lock)
     }
 
+    /// [`Writer::recover`], with the files it is to leave as somebody made them on record first:
+    /// it clears its journal, and after an interruption before the switch has its receipt nothing
+    /// else tells that they are not expected back.
+    fn recover_write(&self, lock: &TxLock) -> Result<RecoveryReport> {
+        let mut state = store::load_state(self.paths)?;
+        let halfway = match state.pending {
+            Some(_) => self.writer.unfinished(self.guard)?,
+            None => None,
+        };
+        // One that waits for the person is undone in the revert they confirm.
+        let halfway = halfway.filter(|h| h.unknown.is_empty());
+        if let (Some(journal), Some(halfway)) = (&mut state.pending, halfway) {
+            let left = halfway.nodes.into_iter();
+            let left = left
+                .filter(|(path, found)| *found == Found::Changed && !journal.left.contains(path));
+            let left: Vec<PathBuf> = left.map(|(path, _)| path).collect();
+            if !left.is_empty() {
+                journal.left.extend(left);
+                store::save_state(lock, &state)?;
+            }
+        }
+        self.writer.recover(lock)
+    }
+
     /// Recover an interrupted takeover or revert journal after a crash/restart, reusing A3
     /// `Writer::recover` and C4 `Switch` recovery.
     pub fn recover(&self, lock: &TxLock) -> Result<Option<RecoveryOutcome>> {
         check_lock(self.paths, self.guard, lock)?;
-        let report = self.writer.recover(lock)?;
-        // Changed by somebody else before it was written: it stays, and is not expected back.
-        let left: BTreeSet<PathBuf> = report.kept.into_iter().collect();
+        let report = self.recover_write(lock)?;
         let mut state = store::load_state(self.paths)?;
+        // Changed by somebody else before it was written: it stays, and is not expected back.
+        let mut left = noted(&state);
+        left.extend(report.kept);
         let mut sync_status = Status::load(self.paths)?;
 
         if let Recovery::Blocked { paths } = report.action {
@@ -1295,9 +1359,14 @@ impl Takeover<'_> {
             let mut sync_status = Status::load(self.paths)?;
             let shown = sync_status.paused.as_deref();
             let notice = (!alerts.is_empty()).then(|| {
+                let tools: BTreeSet<_> = alerts
+                    .iter()
+                    .map(|a| legacy::tool_of(&a.marker).0)
+                    .collect();
                 format!(
-                    "{NOTICE}，已报警并暂停相关落点：{}",
-                    paused_targets.join(", ")
+                    "{NOTICE}，先不写这些落点：{}。停掉旧工具（{}），删掉它写的内容，就会自己恢复",
+                    paused_targets.join("、"),
+                    Vec::from_iter(tools).join("、"),
                 )
             });
             // Another reason to pause is left alone when the last marker is gone.
@@ -1330,18 +1399,19 @@ impl Takeover<'_> {
             if alerts.iter().any(same) {
                 return;
             }
-            let known = state.writeback_alerts.iter().find(|a| same(a)).cloned();
-            alerts.push(known.unwrap_or_else(|| WritebackAlert {
+            let known = state.writeback_alerts.iter().find(|a| same(a));
+            alerts.push(WritebackAlert {
                 batch_id: batch_id.clone(),
                 path: path.to_path_buf(),
                 targets: targets.to_vec(),
                 marker,
-                observed_digest: digest,
-                detected_at: self.now,
-            }));
+                observed_digest: known.map_or(digest, |a| a.observed_digest.clone()),
+                detected_at: known.map_or(self.now, |a| a.detected_at),
+            });
         };
         let mut checked_skill_parents = BTreeSet::new();
         let managed = verify::managed(&backup.nodes);
+        let owned = self.writer.ownership()?;
         for node in &backup.nodes {
             // Defense in depth: never read auto-memory paths.
             if node.path.components().any(|c| {
@@ -1361,9 +1431,14 @@ impl Takeover<'_> {
             };
             let observed_digest = node_sha256(&current);
             match &current {
-                Some(NodeState::File { content, .. }) => {
+                Some(current @ NodeState::File { content, .. }) => {
                     if let Ok(text) = std::str::from_utf8(content) {
-                        for marker in legacy::scan_legacy_markers(text) {
+                        let mut markers = legacy::scan_legacy_markers(text);
+                        if !markers.is_empty() {
+                            let theirs = legacy::beside_ours(&owned, &node.path, current, text);
+                            markers = legacy::scan_legacy_markers(&theirs);
+                        }
+                        for marker in markers {
                             alert(&node.path, &node.targets, &marker, observed_digest.clone());
                         }
                     }
@@ -1371,7 +1446,7 @@ impl Takeover<'_> {
                 Some(NodeState::Symlink { target }) => {
                     if let Some(orig) = backup.original_links.get(&node.path) {
                         if target == orig && observed_digest != node.after_sha256 {
-                            let marker = format!("legacy-symlink-restored:{}", orig.display());
+                            let marker = format!("{}{}", legacy::RELINKED, orig.display());
                             alert(&node.path, &node.targets, &marker, observed_digest);
                         }
                     }
@@ -1390,8 +1465,29 @@ impl Takeover<'_> {
                 _ => {}
             }
         }
+        if alerts.is_empty() {
+            return Ok(alerts);
+        }
+        // Whoever has something in the same place by now stops with it.
+        for a in &mut alerts {
+            let folder = MY_HUB_SKILL_MARKERS.contains(&a.marker.as_str());
+            let folder = a.path.parent().filter(|_| folder);
+            let there = |path: &Path| path == a.path || folder.is_some() && path.parent() == folder;
+            let nodes = backup.nodes.iter().filter(|n| there(&n.path));
+            let mut all: BTreeSet<String> = nodes.flat_map(|n| n.targets.clone()).collect();
+            let now = owned.iter().filter(|(path, _)| there(path));
+            all.extend(now.flat_map(|(_, f)| f.iter().flat_map(|f| f.readers.clone())));
+            all.extend(a.targets.drain(..));
+            a.targets = all.into_iter().collect();
+        }
         Ok(alerts)
     }
+}
+
+/// What was left as somebody made it when the attempt on record was undone before.
+fn noted(state: &TakeoverState) -> BTreeSet<PathBuf> {
+    let journal = state.pending.iter();
+    journal.flat_map(|j| j.left.iter().cloned()).collect()
 }
 
 /// Where the landings `targets` of a takeover are.

@@ -58,6 +58,8 @@ export interface Round {
   code_changes?: CodeChange[] | null;
   /** Landings nobody applied or took over on this computer yet. */
   not_started?: string[];
+  /** Landings an earlier tool writes in again: left alone until that is gone. */
+  written_back?: string[];
   error?: { code: string; message: string };
   /** Folders a landing left with something still in them. */
   left?: { target: string; home: string; removable: boolean }[];
@@ -107,6 +109,9 @@ export function NextStep({
       )}
       {!!apply?.not_started?.length && (
         <p>还没写过的落点请在上面看过差异，再写入。</p>
+      )}
+      {!!apply?.written_back?.length && (
+        <p>旧工具又写过文件的落点先不自动写，怎么处理写在最上面。</p>
       )}
       {!!apply?.left?.length && (
         <p>

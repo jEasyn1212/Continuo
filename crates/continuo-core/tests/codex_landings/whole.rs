@@ -230,6 +230,13 @@ fn what_came_later_keeps_the_new_code() {
         details["holding"][0]["item"], "claude-trip:mcp:boat",
         "{details:#}"
     );
+    let row = &details["first"][0];
+    let boat = json!(["claude-trip:mcp:boat"]);
+    assert_eq!(
+        (&row["kind"], &row["record"], &row["items"]),
+        (&json!("round"), &later, &boat),
+        "{details:#}"
+    );
     assert!(details["next"]
         .as_str()
         .unwrap()
@@ -321,6 +328,58 @@ fn refused_code_stays_in_sight() {
     assert_eq!(asked(&lab).len(), 6);
     done(all_of(&lab, all(&lab), "accept"));
     assert_eq!(runs(&lab), "n = 2\n");
+    right(&lab);
+}
+
+/// What the pages say while the code there waits, or was refused, is what helps, and names only
+/// what keeps the library: another entry the person kept at its version has nothing to do with it.
+#[test]
+fn what_keeps_the_library_says_what_helps() {
+    let lab = trio();
+    let command = note("House rules", &format!("{HOUSE}!`paper-date`\n"));
+    lab.landed(&[("notes/house.md", command.as_bytes(), false)]);
+    round(&lab);
+    for item in waiting(&lab).into_keys() {
+        done(decide(&lab, &item, "revoke"));
+    }
+    assert!(lab.ok("local.status", json!({}))["held_back"].is_null());
+
+    let six = whole(&["crane", "kite"]);
+    let says = |yes: &[&str], no: &str| {
+        let status = lab.ok("local.status", json!({}))["held_back"].clone();
+        let layouts = lab.ok("layout.list", json!({}))["held_back"].clone();
+        let to = json!({"layout": "default"});
+        let refused = lab.fail("layout.preview_switch", to, "blocked");
+        for back in [status, layouts, refused.details.unwrap()] {
+            assert_eq!(named(&back["items"]), six, "{back:#}");
+            let next = back["next"].as_str().unwrap();
+            for part in yes {
+                assert!(next.contains(part), "{part}: {next}");
+            }
+            assert!(!next.contains(no), "{next}");
+        }
+    };
+    code(&lab, 1);
+    says(
+        &["6 个连接", "一起接受，或者一起不要", "`code_changes`"],
+        "sync.unpin",
+    );
+    done(all_of(&lab, all(&lab), "revoke"));
+    round(&lab);
+    says(
+        &["6 个连接", "「还在用旧代码」", "「重新决定」", "`declined`"],
+        "sync.decide",
+    );
+
+    // One of them alone is refused, as it says; all of them are asked about again.
+    let rows = declined(&lab)[0]["items"].clone();
+    let one = lab.confirmed("sync.unpin", rows[0].clone()).0.unwrap_err();
+    assert_eq!(one.details.unwrap()["together"], rows);
+    done(lab.confirmed("sync.unpin", json!({"items": rows})));
+    says(&["一起接受，或者一起不要"], "sync.unpin");
+    done(all_of(&lab, all(&lab), "accept"));
+    assert_eq!(runs(&lab), "n = 1\n");
+    assert!(lab.ok("local.status", json!({}))["held_back"].is_null());
     right(&lab);
 }
 

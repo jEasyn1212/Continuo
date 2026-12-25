@@ -30,11 +30,15 @@ mod nodes;
 mod places;
 mod progress;
 mod recovery;
+mod retain;
 mod state;
 mod switch;
 
+pub(in crate::v2) use recovery::begun;
 pub use recovery::{Found, Unfinished};
+pub use retain::Side;
 pub use state::Earlier;
+pub use state::{is_lost, past};
 pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
@@ -47,7 +51,7 @@ use crate::{
 use places::Places;
 use state::{make_receipt, receipt_name, temp_path, Journal};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -56,14 +60,17 @@ use uuid::Uuid;
 const INTERRUPTED: &str = "injected writer interruption";
 
 fn changed() -> crate::Error {
-    Code::ExternalChange
-        .err("a native node changed; preserve the current files and review the plan")
+    Code::ExternalChange.err("要写的文件刚刚被改过，现在的内容都留着，没有覆盖")
 }
 
 // `NodeState` equality compares file modes and raw link target bytes (`demo` != `demo/`).
 fn same(left: &Option<NodeState>, right: &Option<NodeState>) -> bool {
     left == right
 }
+
+/// Said by whatever cannot go on before an interrupted write is dealt with. Every operation that
+/// writes does that first.
+pub(crate) const UNFINISHED: &str = "上一次写入中途停了，还没有处理完；先运行一次同步";
 
 /// One node of the pending transaction, as [`Writer::replace`] has to know it.
 struct Step<'a> {
@@ -185,7 +192,7 @@ impl Writer {
             }
             // What plans a write names what is in the way there (see `transforms::check_owned`).
             if c.swaps_kind() && !c.checked_swap() {
-                return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
+                return Err(Code::Blocked.err("这里现在是一个目录，不能换成文件"));
             }
             check_permissions(c)?;
             // What goes back was there, and nothing may be left halfway.
@@ -319,7 +326,7 @@ impl Writer {
         self.check_pending()?;
         let receipt = self
             .receipt(id)?
-            .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
+            .ok_or_else(|| Code::NotFound.err("找不到那次写入的记录"))?;
         let earlier = self.ownership_until(Some(id))?;
         let mut changes = Changeset {
             changes: Vec::new(),
@@ -339,7 +346,7 @@ impl Writer {
             let current = nodes::read_among(&managed, &entry.path)?;
             let after = if entry.written {
                 if !entry.left(&current) && !self.only_tightened(id, entry, &current)? {
-                    return Err(changed());
+                    return Err(changed().details(serde_json::json!({ "path": entry.path })));
                 }
                 self.backup(id, index, entry)?
             } else {
@@ -396,7 +403,7 @@ impl Writer {
     pub fn backed_up(&self, id: &str, path: &Path) -> Result<Option<NodeState>> {
         let receipt = self
             .receipt(id)?
-            .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
+            .ok_or_else(|| Code::NotFound.err("找不到那次写入的记录"))?;
         let (index, entry) = receipt
             .entries
             .iter()
@@ -411,23 +418,33 @@ impl Writer {
     pub fn settled(&self) -> Result<()> {
         self.check_pending()?;
         if self.switch_pending()?.is_some() {
-            return Err(Code::JournalPending.err("an earlier apply round is still pending"));
+            return Err(Code::JournalPending.err(UNFINISHED));
         }
         Ok(())
     }
 
-    /// When receipt `id` was stored, in seconds since the epoch, for display only.
-    pub fn stored_at(&self, id: &str) -> Result<Option<u64>> {
+    /// When each receipt was stored, by its ID, in seconds since the epoch.
+    pub fn stored_at(&self) -> Result<BTreeMap<String, u64>> {
+        let mut out = BTreeMap::new();
         for (_, name) in self.receipt_files()? {
-            if name.ends_with(&format!("-{id}.json")) {
-                let written = std::fs::symlink_metadata(self.dir.join(&name))?.modified();
-                return Ok(written
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()));
+            // `receipt-<20 digits>-<id>.json`, checked by `receipt_files`.
+            let id = name
+                .splitn(3, '-')
+                .nth(2)
+                .and_then(|n| n.strip_suffix(".json"));
+            if let (Some(id), Some(at)) = (id, self.written_at(&name)?) {
+                out.insert(id.to_owned(), at);
             }
         }
-        Ok(None)
+        Ok(out)
+    }
+
+    fn written_at(&self, name: &str) -> Result<Option<u64>> {
+        let written = std::fs::symlink_metadata(self.dir.join(name))?.modified();
+        Ok(written
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()))
     }
 
     /// The node receipt `id` left at `path`, as stored when it was written: what a later hand
@@ -487,10 +504,7 @@ impl Writer {
 
     /// All stored receipts, oldest first.
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
-        self.receipt_files()?
-            .into_iter()
-            .map(|(_, name)| self.stored(&name))
-            .collect()
+        self.all_stored()
     }
 }
 
@@ -499,12 +513,15 @@ fn one_place(e: &crate::Error) -> bool {
     Code::Io.is(e) || Code::OutOfScope.is(e)
 }
 
-/// `e` with the node it is about.
-fn at_node(path: &Path, e: crate::Error) -> crate::Error {
-    if !one_place(&e) || e.details.is_some() {
-        return e;
+/// `e` with the node it is about, next to what it says about it already.
+fn at_node(path: &Path, mut e: crate::Error) -> crate::Error {
+    if one_place(&e) {
+        let details = e.details.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(said) = details.as_object_mut() {
+            said.entry("node").or_insert(serde_json::json!(path));
+        }
     }
-    e.details(serde_json::json!({ "node": path }))
+    e
 }
 
 /// The node [`Writer::apply`] could not read or write, when it was just that one.
@@ -542,16 +559,13 @@ pub fn check_permissions(c: &FileChange) -> Result<()> {
     if special(&c.before) || special(&c.after) || after_dir {
         return Err(special_permissions(
             c,
-            "setuid, setgid and sticky bits are neither written nor brought back",
+            "它带 setuid、setgid 或 sticky 权限，这些改了以后还原不回来，所以不动它",
         ));
     }
     match &c.before {
-        Some(NodeState::DirMode { mode }) if mode & 0o700 != 0o700 || mode & 0o7000 != 0 => {
-            Err(special_permissions(
-                c,
-                "the permissions of a directory this would change cannot be brought back",
-            ))
-        }
+        Some(NodeState::DirMode { mode }) if mode & 0o700 != 0o700 || mode & 0o7000 != 0 => Err(
+            special_permissions(c, "这个目录的权限不寻常，改了以后还原不回来，所以不动它"),
+        ),
         _ => Ok(()),
     }
 }
@@ -609,7 +623,7 @@ fn validate_tree(changes: &Changeset) -> Result<()> {
                 .skip(1)
                 .any(|p| non_directories.contains(p))
         {
-            return Err(Code::OutOfScope.err("planned parent is not a directory"));
+            return Err(Code::OutOfScope.err("要写的位置，上一级不是目录"));
         }
     }
     Ok(())

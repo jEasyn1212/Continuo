@@ -340,12 +340,19 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
     assert!(e["details"]["rolled_back"].is_null());
     let skill = fs::read_to_string(copy.join("SKILL.md")).unwrap();
     assert!(skill.contains("one"), "the others are back");
+    // Whoever only looks at the page reads the same, for as long as it is so.
+    let last_error = || lab.ok("sync.status", json!({}))["last_error"].clone();
+    let told = last_error();
+    for part in ["code", "message", "details"] {
+        assert_eq!(told[part], e[part], "{part}");
+    }
     let status = lab.fail("local.status", json!({}), "journal_pending");
     let (mut open, mut stuck) = (named(&status.details.unwrap()), stuck);
     open.sort();
     stuck.sort();
     assert_eq!(open, stuck);
     lab.fail("sync.run", json!({}), "journal_pending");
+    assert_eq!(last_error(), told);
     mode(0o700);
     // Meanwhile somebody changes one that is back already. What it was before is asked for, and
     // where that is; the new text would not do.
@@ -354,6 +361,7 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
     let details = e.details.unwrap();
     let name = "~/.claude-desk/skills/fold/SKILL.md";
     assert_eq!(details["paths"], json!([name]), "{details:#}");
+    assert_eq!(last_error()["details"], details);
     let before = &details["before"][0];
     assert_eq!(
         (&before["path"], &before["was"]),
@@ -361,7 +369,7 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
     );
     assert_eq!(before["mode"], "0644");
     let next = details["next"].as_str().unwrap();
-    assert!(next.contains("what it was before that write"), "{next}");
+    assert!(next.contains("那次写入以前的样子"), "{next}");
     assert!(!details.to_string().contains("mine"), "{details:#}");
     let backup = before["backup"]
         .as_str()
@@ -379,6 +387,7 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
     fs::write(copy.join("SKILL.md"), content).unwrap();
     // It is taken back before the round, for which the new version waits like any other.
     round(&lab);
+    assert_eq!(last_error(), Value::Null);
     let changed: Vec<_> = files()
         .into_iter()
         .filter(|(p, n)| was.get(p) != Some(n))

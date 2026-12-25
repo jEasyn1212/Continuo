@@ -71,6 +71,12 @@ impl House {
         assert_eq!(everything(self), before);
         let details = e.details.clone().unwrap();
         assert!(details["beside"].is_array(), "{e} {details:#}");
+        for row in details["beside"].as_array().unwrap() {
+            let item = row["items"][0].as_str().unwrap();
+            let command = format!("continuo unpin --item {item}；continuo sync");
+            let next = row["next"].as_str().unwrap();
+            assert_eq!(next.contains(&command), row["why"] == "kept", "{next}");
+        }
         apart(&details["beside"])
     }
 
@@ -78,7 +84,7 @@ impl House {
         apart(&self.ok("sync.status", json!({}))["disagreeing"])
     }
 
-    fn held(&self) -> Vec<String> {
+    pub(super) fn held(&self) -> Vec<String> {
         let held = self.ok("sync.held", json!({}));
         let rows = held["held"].as_array().unwrap().iter();
         rows.map(|h| h["item"].as_str().unwrap().to_owned())
@@ -293,4 +299,98 @@ fn a_note_new_to_both_is_accepted_for_both() {
     assert_eq!(house.times(FILE, "Extra line."), 1);
     assert_eq!(house.disagreeing(), []);
     house.follows();
+}
+
+impl House {
+    /// Both are written and have a skill, and there is no text of the library in their file.
+    fn wordless() -> Self {
+        let house = Self::new();
+        house.put("paper/cx/work.config.toml", "model = \"paper-1\"\n");
+        let fold = "---\nname: fold\ndescription: Fold\n---\n\nOnce.\n";
+        house.put("paper/cx/skills/fold/SKILL.md", fold);
+        let found = house.ok("import.batch_preview", json!({"sources": both()}));
+        house.import(both(), house.suggested(&found));
+        fs::remove_dir_all(house.home.join("paper/cx/skills")).unwrap();
+        house.follows();
+        for target in ["codex", WORK] {
+            house.put_in(target).unwrap();
+        }
+        house.pushed_by_another("notes/extra.md", CHANGED);
+        house.sets(|set| {
+            let mut set: toml::Table = set.parse().unwrap();
+            set.insert("always".into(), toml::Value::Array(vec!["extra".into()]));
+            toml_edit::ser::to_string(&set).unwrap()
+        });
+        assert_eq!(house.held(), [EXTRA, "codex/work:always:extra"]);
+        house
+    }
+}
+
+/// One landing said no to the note, so the other one cannot take it: the refusal says who that
+/// was, and what it says to do leads out.
+#[test]
+fn a_no_of_the_other_landing_is_named_with_the_way_back() {
+    for house in [House::wordless(), {
+        let house = House::profiles();
+        house.agree();
+        house.pushed_by_another("notes/extra.md", CHANGED);
+        house.ok("sync.run", json!({}));
+        house
+    }] {
+        let other = "codex/work:always:extra";
+        house.decide(other, "revoke");
+        let before = everything(&house);
+        let ask = json!({"item": EXTRA, "decision": "accept"});
+        let e = house.call("sync.decide", ask).unwrap_err();
+        assert_eq!(everything(&house), before);
+        let details = e.details.clone().unwrap();
+        assert_eq!(e.code, "blocked", "{e} {details:#}");
+        assert!(e.message.contains(other), "{e}");
+        assert!(e.message.contains("选过不要"), "{e}");
+        let next = details["next"].as_str().unwrap();
+        let commands = format!("continuo unpin --item {other}");
+        assert!(next.contains(&commands), "{next}");
+        assert!(!next.contains("sync."), "{next}");
+        assert_eq!(details["others"][0]["state"], "kept", "{details:#}");
+        house.ok("sync.unpin", json!({"item": other}));
+        house.follows();
+        assert_eq!(house.held(), [EXTRA, other]);
+        house.decide(EXTRA, "accept");
+        assert_eq!(house.held(), Vec::<String>::new());
+        assert_eq!(house.times(FILE, "Read @~/elsewhere.md first."), 1);
+        house.follows();
+    }
+}
+
+/// The same where the file has no text of the library yet: nothing is on record there.
+#[test]
+fn the_first_note_of_a_file_is_accepted_for_both() {
+    for first in [EXTRA, "codex/work:always:extra"] {
+        let house = House::wordless();
+        house.decide(first, "accept");
+        assert_eq!(house.held(), Vec::<String>::new());
+        assert_eq!(house.times(FILE, "Extra line."), 1);
+        assert_eq!(house.disagreeing(), []);
+        house.follows();
+    }
+}
+
+/// The other landing had written the whole file, so an apply changed none and its rollback
+/// changes none: the first line of the confirmation does not promise anything else.
+#[test]
+fn a_rollback_that_changes_no_file_says_so() {
+    let house = House::profiles();
+    let done = house.put_in(WORK).unwrap();
+    assert!(!done["receipt"].is_null(), "{done:#}");
+    let before = house.read(FILE);
+    let ask = json!({"receipt": done["receipt"]});
+    let (done, asked) = house.asked("local.rollback", ask);
+    done.unwrap();
+    assert_eq!(house.read(FILE), before);
+    let first = &asked[0].summary[0];
+    assert!(
+        first.contains("只退回这台电脑上的记录，不改任何文件"),
+        "{first}"
+    );
+    assert!(!first.contains("文件恢复成"), "{first}");
 }

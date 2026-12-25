@@ -1017,6 +1017,67 @@ fn a_revert_stopped_before_it_is_on_record_is_through() {
     stopped_at_the_end(false);
 }
 
+/// Dead halfway, a file it had not come to changed, and dead again while the rest goes back. What
+/// is to stay as somebody made it is known all the same: nobody is asked, nothing is marked.
+fn stopped_twice(taking: bool) {
+    let mut lab = Lab::new();
+    let batch = (!taking).then(|| lab.take_over());
+    let start = lab.machine();
+    let saved = Saved::of(&lab);
+    let files = [lab.claude_md(), lab.env.codex_home.join("AGENTS.md")];
+    let halfway = |lab: &mut Lab, edited: &Path| {
+        saved.put_back(lab);
+        dying(lab, 3);
+        let run = AssertUnwindSafe(|| match &batch {
+            Some(batch) => drop(lab.revert(batch, &[], |_| false).unwrap()),
+            None => drop(lab.take_over()),
+        });
+        assert!(catch_unwind(run).is_err());
+        fs::write(edited, EDIT).unwrap();
+        lab.writer = lab.env.writer();
+        let left = lab.with(|_| false, |t, _| t.writer.unfinished(t.guard).unwrap());
+        left.is_some_and(|u| u.unknown.is_empty())
+    };
+    let recover = |lab: &Lab| lab.with(|_| false, |t, lock| t.recover(lock));
+    let mut alone = files.iter().filter(|file| halfway(&mut lab, file));
+    let edited = alone.next().expect("a file it had not come to").clone();
+    assert!(halfway(&mut lab, &edited));
+    cut(&mut lab, None);
+    recover(&lab).unwrap();
+    let all = SEEN.get().0;
+    assert!(all > 3, "{all}");
+    for at in 1..=all {
+        let case = format!("taking over {taking}, {at} of {all}");
+        assert!(halfway(&mut lab, &edited));
+        cut(&mut lab, Some(at));
+        assert!(catch_unwind(AssertUnwindSafe(|| recover(&lab))).is_err());
+        lab.writer = lab.env.writer();
+        let done = recover(&lab);
+        assert!(
+            matches!(done, Ok(None | Some(RecoveryOutcome::RolledBack { .. }))),
+            "{case}: {done:?}"
+        );
+        let state = lab.state();
+        assert!(state.pending.is_none() && state.revert_incomplete.is_none());
+        assert!(lab.writer.switch_pending().unwrap().is_none(), "{case}");
+        assert_eq!(state.active_batch.is_some(), !taking, "{case}");
+        assert_eq!(fs::read_to_string(&edited).unwrap(), EDIT, "{case}");
+        let mut now = lab.machine();
+        now.0.insert(edited.clone(), start.0[&edited].clone());
+        assert_eq!(now, start, "{case}");
+    }
+}
+
+#[test]
+fn a_takeover_stopped_twice_leaves_what_was_changed() {
+    stopped_twice(true);
+}
+
+#[test]
+fn a_revert_stopped_twice_leaves_what_was_changed() {
+    stopped_twice(false);
+}
+
 /// A takeover or a revert that fails with everything written, and so puts it all back.
 fn failing(lab: &Lab, batch: Option<&String>) {
     let failed = match batch {
@@ -1290,4 +1351,256 @@ fn the_journal_of_another_switch_is_left_alone() {
     assert!(matches!(done, Some(RecoveryOutcome::RolledBack { .. })));
     assert_eq!(lab.writer.switch_pending().unwrap(), Some(other));
     assert_eq!(lab.machine(), before);
+}
+
+/// Something that keeps a place from being written, and how it is undone.
+struct Bent<'a> {
+    place: PathBuf,
+    why: &'a str,
+    bend: Box<dyn Fn() + 'a>,
+    mend: Box<dyn Fn() + 'a>,
+}
+
+fn run(program: &str, args: &[&str], at: &Path) {
+    let mut command = std::process::Command::new(program);
+    assert!(command.args(args).arg(at).status().unwrap().success());
+}
+
+impl Lab {
+    /// A hard link, a directory nobody may write in and, on macOS, a locked file.
+    fn bent(&self) -> Vec<Bent<'_>> {
+        let env = &self.env;
+        let (soul, other) = (env.hermes_home.join("SOUL.md"), env.home.join("other"));
+        let (codex, rules) = (env.codex_home.clone(), self.claude_md());
+        let bits = |at: &Path, mode| {
+            fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let was = fs::metadata(&codex).unwrap().permissions().mode() & 0o777;
+        let mut all = vec![
+            Bent {
+                place: soul.clone(),
+                why: "硬链接",
+                mend: Box::new({
+                    let other = other.clone();
+                    move || fs::remove_file(&other).unwrap()
+                }),
+                bend: Box::new(move || fs::hard_link(&soul, &other).unwrap()),
+            },
+            Bent {
+                place: codex.clone(),
+                why: "这个目录现在不能写",
+                mend: Box::new({
+                    let codex = codex.clone();
+                    move || bits(&codex, was)
+                }),
+                bend: Box::new(move || bits(&codex, 0o555)),
+            },
+        ];
+        if cfg!(target_os = "macos") {
+            all.push(Bent {
+                place: rules.clone(),
+                why: "它被锁定了",
+                mend: Box::new({
+                    let rules = rules.clone();
+                    move || run("/usr/bin/chflags", &["nouchg"], &rules)
+                }),
+                bend: Box::new(move || run("/usr/bin/chflags", &["uchg"], &rules)),
+            });
+        }
+        all
+    }
+}
+
+/// What cannot be written is listed before anybody confirms, with what helps. Mending it is one
+/// way on; leaving it as it is gives everything else back.
+#[test]
+fn a_revert_names_what_it_cannot_write_and_goes_on_without_it() {
+    let lab = Lab::new();
+    let before = lab.machine();
+    let batch = lab.take_over();
+    let (taken, state) = (lab.machine(), lab.state());
+    let bent = lab.bent();
+    let ready = lab.preview(&batch, &[]).unwrap();
+    assert!(ready.ready && ready.unwritable.is_empty());
+    let lists = |preview: &RevertPreview, bent: &[&Bent]| {
+        let mut places: Vec<_> = bent.iter().map(|b| (b.place.clone(), b.why)).collect();
+        places.sort();
+        let named = preview.unwritable.iter();
+        for (u, (place, why)) in named.zip(&places) {
+            assert_eq!(&u.path, place);
+            assert!(u.reason.contains(why), "{u:?}");
+        }
+        assert_eq!(preview.unwritable.len(), places.len());
+        let places: Vec<_> = places.into_iter().map(|(place, _)| place).collect();
+        assert_eq!(preview.external_conflicts, places);
+        places
+    };
+    for b in &bent {
+        (b.bend)();
+        let stopped = lab.preview(&batch, &[]).unwrap();
+        assert!(!stopped.ready && stopped.binding.is_none() && stopped.plan.is_empty());
+        lists(&stopped, &[b]);
+        let asked = lab.with(
+            |_| false,
+            |t, _| t.authorize_revert(&app_confirm(ready.binding.as_ref().unwrap()), &stopped),
+        );
+        let e = asked.unwrap_err();
+        assert_eq!(e.code, "blocked");
+        for text in [&e.message, &stopped.summary.join("\n")] {
+            assert!(text.contains(b.why), "{text}");
+            assert!(text.contains(b.place.to_str().unwrap()), "{text}");
+            assert!(!text.contains("改过"), "{text}");
+        }
+        (b.mend)();
+        assert_eq!(lab.preview(&batch, &[]).unwrap(), ready);
+    }
+    assert_eq!((lab.machine(), lab.state()), (taken.clone(), state));
+
+    bent.iter().for_each(|b| (b.bend)());
+    let all: Vec<&Bent> = bent.iter().collect();
+    let places = lists(&lab.preview(&batch, &[]).unwrap(), &all);
+    let one = lab.preview(&batch, &places[..1]).unwrap();
+    assert!(!one.ready, "the others are still open");
+    let kept = lab.preview(&batch, &places).unwrap();
+    assert!(kept.ready);
+    lists(&kept, &all);
+    let report = lab.revert(&batch, &places, |_| false).unwrap();
+    assert_eq!(report.kept_paths, kept.kept);
+    bent.iter().for_each(|b| (b.mend)());
+    let after = lab.machine();
+    let stays = |path: &Path| places.iter().any(|place| path.starts_with(place));
+    for (path, node) in before.0.iter().chain(&taken.0) {
+        let wanted = if stays(path) { &taken.0 } else { &before.0 };
+        assert_eq!(after.0.get(path), wanted.get(path), "{path:?} {node:?}");
+    }
+    assert_eq!((&after.2, &after.3), (&before.2, &before.3));
+    // What stays is still on record as Continuo's, so it can be taken over again.
+    for (path, fragments) in &after.1 {
+        let wanted = if stays(path) { &taken.1 } else { &before.1 };
+        assert_eq!(wanted.get(path), Some(fragments), "{path:?}");
+    }
+    lab.closed(&batch);
+    let again = lab.take_over();
+    lab.revert(&again, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), after);
+}
+
+/// A directory that is not there says nothing about what is in it: neither that somebody changed
+/// it nor that it is back as it was. It is one place to put back, or to leave as it is with what
+/// is on record there.
+#[test]
+fn a_revert_waits_for_a_directory_that_is_not_there() {
+    let lab = Lab::new();
+    let before = lab.machine();
+    let batch = lab.take_over();
+    let (taken, state) = (lab.machine(), lab.state());
+    let ready = lab.preview(&batch, &[]).unwrap();
+    let (here, away) = (lab.env.hermes_home.clone(), lab.env.home.join("away"));
+    fs::rename(&here, &away).unwrap();
+    let stopped = lab.preview(&batch, &[]).unwrap();
+    assert!(!stopped.ready);
+    assert_eq!(stopped.external_conflicts, [here.clone()]);
+    assert_eq!(stopped.unwritable[0].path, here);
+    let said = stopped.summary.join("\n");
+    assert!(said.contains("这个目录现在不在") && !said.contains("改过"));
+    let below = |all: &[PathBuf]| all.iter().any(|path| path.starts_with(&here));
+    assert!(!below(&stopped.already_restored), "{stopped:?}");
+    fs::rename(&away, &here).unwrap();
+    assert_eq!(lab.preview(&batch, &[]).unwrap(), ready);
+    assert_eq!((lab.machine(), lab.state()), (taken.clone(), state));
+
+    fs::rename(&here, &away).unwrap();
+    lab.revert(&batch, &[here.clone()], |_| false).unwrap();
+    assert!(!here.exists());
+    fs::rename(&away, &here).unwrap();
+    let after = lab.machine();
+    for path in before.0.keys().chain(taken.0.keys()) {
+        let wanted = if path.starts_with(&here) {
+            &taken
+        } else {
+            &before
+        };
+        assert_eq!(after.0.get(path), wanted.0.get(path), "{path:?}");
+    }
+    let its = |all: &continuo_core::v2::contract::Ownership| {
+        all.keys().filter(|path| path.starts_with(&here)).count()
+    };
+    assert_eq!(its(&after.1), its(&taken.1), "still on record");
+    lab.closed(&batch);
+    let again = lab.take_over();
+    lab.revert(&again, &[], |_| false).unwrap();
+}
+
+/// A name that comes after the preview: before anything is written, while it is written, and
+/// when what was written has to go back. It is called what it is, not an edit by somebody.
+#[test]
+fn another_name_that_comes_during_a_revert_is_named() {
+    let lab = Lab::new();
+    let before = lab.machine();
+    let batch = lab.take_over();
+    let (taken, state) = (lab.machine(), lab.state());
+    let path = lab.env.codex_home.join("AGENTS.md");
+    let other = lab.env.home.join("other");
+    let link = || fs::hard_link(&path, &other).unwrap();
+    let says = |text: &str| {
+        for word in ["AGENTS.md：", "硬链接", "另存一份，再放回原处"] {
+            assert!(text.contains(word), "{word} in {text}");
+        }
+        assert!(!text.contains("外部改动"), "{text}");
+    };
+
+    let late = lab.with(
+        |_| false,
+        |t, lock| {
+            let preview = t.preview_revert(&batch, &[])?;
+            let caller = app_confirm(preview.binding.as_ref().unwrap());
+            let proof = t.authorize_revert(&caller, &preview)?;
+            link();
+            t.revert(lock, &batch, &[], &proof)
+        },
+    );
+    let e = late.unwrap_err();
+    assert_eq!(e.code, "blocked", "{e}");
+    says(&e.message);
+    fs::remove_file(&other).unwrap();
+    assert_eq!((lab.machine(), lab.state()), (taken.clone(), state.clone()));
+
+    let e = lab
+        .revert(&batch, &[], |step| {
+            if step == "before_revert_apply" {
+                link();
+            }
+            false
+        })
+        .unwrap_err();
+    assert_eq!(e.code, "io_error", "{e}");
+    says(&e.message);
+    let details = e.details.unwrap();
+    assert_eq!(details["rolled_back"], true, "{details}");
+    assert_eq!(details["path"], "~/.codex/AGENTS.md");
+    fs::remove_file(&other).unwrap();
+    assert_eq!((lab.machine(), lab.state()), (taken, state));
+
+    let e = lab
+        .revert(&batch, &[], |step| {
+            let last = step == "after_revert_apply";
+            if last {
+                link();
+            }
+            last
+        })
+        .unwrap_err();
+    says(&e.message);
+    assert_eq!(e.details.unwrap()["status"], "退回未完成");
+    let mark = lab.state().revert_incomplete.unwrap();
+    assert_eq!(mark.paths, [path.clone()]);
+    says(&mark.reason);
+    // The same way on: named, mended, finished.
+    let stopped = lab.preview(&batch, &[]).unwrap();
+    assert!(!stopped.ready);
+    assert_eq!(stopped.unwritable[0].path, path);
+    fs::remove_file(&other).unwrap();
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
+    lab.closed(&batch);
 }

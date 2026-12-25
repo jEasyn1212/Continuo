@@ -14,13 +14,16 @@
 //! * anything else (another ledger, a refused rollback) pauses with the journal kept, and
 //!   nothing is overwritten.
 //!
-//! A plan whose switch rolled back twice in a row is only attempted again when a person asks.
-use super::{compute::Planned, Engine, Path, Report};
+//! A change whose switch rolled back twice in a row is only attempted again when a person asks.
+use super::{
+    compute::{Planned, ROUND},
+    Engine, Path, Report,
+};
 use crate::{
     v2::{
         contract::{plan::node_sha256, Changeset, Code, NodeState, Receipt, Recovery, TxLock},
         effective::{
-            status::{Cause, Notice, Status, Stop},
+            status::{Cause, Failure, Notice, Status, Stop},
             RecordKind,
         },
         writer::{refused_node, Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
@@ -30,7 +33,7 @@ use crate::{
 
 fn paused(detail: &str) -> crate::Error {
     Code::ExternalChange
-        .err("an interrupted apply could not be completed or rolled back; it is paused and nothing was overwritten")
+        .err("上一次写到一半停了，现在接不上也退不回去，所以先停着，没有覆盖任何内容")
         .details(serde_json::json!({ "detail": detail }))
 }
 
@@ -100,12 +103,64 @@ fn paused_by(detail: &str, library: Option<&Path>, cause: &crate::Error) -> crat
 }
 
 impl Engine<'_> {
+    /// The version a switch from `from` to `to` brings to `place`: `native` is what it writes
+    /// there itself, the rest comes with the checkout. `None` when it leaves the place alone, or
+    /// nobody can tell.
+    fn brings(
+        &self,
+        place: &Path,
+        (from, to): (Option<&str>, Option<&str>),
+        native: Option<Option<String>>,
+    ) -> Option<String> {
+        let version = |v: Option<String>| v.unwrap_or_else(|| "deleted".into());
+        if let Some(after) = native {
+            return Some(version(after));
+        }
+        let path = place.strip_prefix(self.worktree).ok()?.to_str()?;
+        let blob = |commit: &str| Some(self.staging.blob_ids(commit).ok()?.remove(path));
+        let before = from.map_or(Some(None), blob)?;
+        let after = blob(to?)?;
+        (before != after).then(|| version(after))
+    }
+
+    /// [`Self::brings`] for the place where `status` has it that a write stopped.
+    fn planned(&self, status: &Status, p: &Planned) -> Option<String> {
+        let place = status.failure.as_ref()?.place()?;
+        let mut native = p.native.effective().filter(|c| c.path == place);
+        let native = native.next().map(|c| node_sha256(&c.after));
+        self.brings(place, (p.from.as_deref(), p.to.as_deref()), native)
+    }
+
+    fn switched(&self, place: Option<&Path>, sw: &Switch) -> Option<String> {
+        let place = place?;
+        let mut native = sw.nodes.iter().filter(|n| n.path == place);
+        let native = native.next().map(|n| n.after.clone());
+        self.brings(place, (sw.from.as_deref(), sw.to.as_deref()), native)
+    }
+
+    /// `sw` is over. Only the change that failed before ends its record or adds to it, and a
+    /// round, which has everything that is still to be written; anything else that a person or a
+    /// program asked for says nothing about it.
+    fn ended(&self, status: &mut Status, sw: &Switch, outcome: SwitchOutcome) {
+        let about = status.failure.as_ref().is_none_or(|f| {
+            sw.kind == ROUND || sw.plan == f.plan || self.switched(f.place(), sw).is_some()
+        });
+        if !about {
+            status.stop = None;
+        } else if outcome == SwitchOutcome::Completed {
+            status.succeeded();
+        } else {
+            let at = status.stop.as_ref().and_then(|s| s.path.clone());
+            status.failed(&sw.plan, self.switched(at.as_deref(), sw));
+        }
+    }
+
     /// `asked`: a person asked for exactly this just now, so it is tried whatever came of it
     /// before.
     pub(super) fn execute(&self, mut p: Planned, asked: bool) -> Result<Report> {
         let paths = self.lock.paths();
         let mut status = Status::load(paths)?;
-        if !asked && status.stopped(&p.plan) {
+        if !asked && status.stopped(&p.plan, self.planned(&status, &p).as_deref()) {
             let refusal = status.refusal(self.lock.guard().home());
             return Err(refusal.unwrap_or_else(|| Code::Internal.err("missing failure record")));
         }
@@ -146,6 +201,7 @@ impl Engine<'_> {
             given_back: (p.given_back.iter().filter(|_| !p.lost).cloned()).collect(),
             takeover_lost: p.lost,
             not_started: p.not_started.iter().cloned().collect(),
+            written_back: p.written_back.iter().cloned().collect(),
             unreachable: p.unreachable.clone(),
             checkout: p.to.clone(),
             advanced: moves_worktree,
@@ -238,8 +294,16 @@ impl Engine<'_> {
 
     /// Bookkeeping after a completed (or empty) switch.
     fn settle(&self, status: &mut Status, p: &Planned) -> Result<()> {
-        status.succeeded();
-        status.paused = None;
+        // Only the change that failed before ends its record, or a round, which has everything
+        // that is still to be written.
+        let its = |f: &Failure| f.plan == p.plan || self.planned(status, p).is_some();
+        if p.whole || status.failure.as_ref().is_some_and(its) {
+            status.succeeded();
+        }
+        // That an earlier tool writes again stays said for as long as something waits for it.
+        if p.written_back.is_empty() {
+            status.paused = None;
+        }
         if let Some(at) = p.fetched_at {
             status.last_remote_check = Some(at);
             status.acknowledged = None;
@@ -278,7 +342,7 @@ impl Engine<'_> {
         let report = self.writer.recover(self.lock)?;
         if let Recovery::Blocked { paths } = &report.action {
             return Err(Code::ExternalChange
-                .err("an interrupted apply met files changed by someone else; they were kept and the apply is paused")
+                .err("上一次写到一半停了，之后有文件被改过；改过的内容都留着，写入先停在这里")
                 .details(serde_json::json!({ "paths": paths })));
         }
         let Some(sw) = self.writer.switch_pending()? else {
@@ -296,7 +360,7 @@ impl Engine<'_> {
         let ledger_now = self.writer.node_digest(&sw.ledger.path)?;
         if let Some(receipt) = done {
             if ledger_now != sw.ledger.after {
-                return Err(paused("the effective ledger changed after the apply"));
+                return Err(paused("写完以后，生效记录又变了"));
             }
             let from = sw.from.as_deref();
             let moved = |commit: &str, other: Option<&str>| {
@@ -306,18 +370,18 @@ impl Engine<'_> {
             if followed.is_some_and(|moved| moved.is_err()) {
                 // The worktree cannot follow: return the native half, but for what somebody
                 // changed since.
-                let edited = |e| paused_by("native files changed after the apply", None, &e);
+                let edited = |e| paused_by("写完以后，agent 的文件又变了", None, &e);
                 let rollback = self.writer.rollback_plan_keeping(&receipt.id);
                 let rollback = rollback.map_err(edited)?;
                 self.writer.apply(self.lock, &rollback).map_err(edited)?;
                 if let Some(from) = from {
                     moved(from, sw.to.as_deref()).map_err(|e| {
-                        paused_by("the worktree cannot return", Some(&sw.worktree), &e)
+                        paused_by("知识库目录换不回原来的版本", Some(&sw.worktree), &e)
                     })?;
                 }
                 self.writer
                     .finish_switch(self.lock, &sw, SwitchOutcome::RolledBack, self.now)?;
-                status.failed(&sw.plan);
+                self.ended(&mut status, &sw, SwitchOutcome::RolledBack);
                 status.save(self.lock)?;
                 return Ok(Some(SwitchOutcome::RolledBack));
             }
@@ -329,31 +393,31 @@ impl Engine<'_> {
                     .as_deref()
                     .and_then(|id| ledger.record(id))
                     .filter(|r| r.kind == RecordKind::Undo)
-                    .ok_or_else(|| paused("missing receipt-backed undo record"))?;
+                    .ok_or_else(|| paused("找不到这次撤销的记录"))?;
                 if let Some(commit) = &undo.commit {
                     self.staging.finish_inverse(self.lock, commit)?;
                 }
             }
             self.writer
                 .finish_switch(self.lock, &sw, SwitchOutcome::Completed, self.now)?;
-            status.succeeded();
+            self.ended(&mut status, &sw, SwitchOutcome::Completed);
             status.save(self.lock)?;
             return Ok(Some(SwitchOutcome::Completed));
         }
         if ledger_now != sw.ledger.before {
-            return Err(paused("the effective ledger is not at its old bytes"));
+            return Err(paused("生效记录不是写之前的样子"));
         }
         if let Some(from) = &sw.from {
             self.staging
                 .resume(self.lock, &sw.worktree, from, sw.to.as_deref())
                 .map_err(|e| {
-                    let detail = "the worktree cannot return to the approved commit";
+                    let detail = "知识库目录换不回确认过的版本";
                     paused_by(detail, Some(&sw.worktree), &e)
                 })?;
         }
         self.writer
             .finish_switch(self.lock, &sw, SwitchOutcome::RolledBack, self.now)?;
-        status.failed(&sw.plan);
+        self.ended(&mut status, &sw, SwitchOutcome::RolledBack);
         status.save(self.lock)?;
         Ok(Some(SwitchOutcome::RolledBack))
     }

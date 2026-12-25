@@ -24,7 +24,7 @@
 mod leftover;
 
 use crate::{
-    format_v1::Set,
+    format_v1::{self, Fault, Set, Slip},
     v2::{
         contract::{
             cancel, digest_json, sha256_hex, Code, Confirmation, ConfirmationBinding, EntryKind,
@@ -32,10 +32,14 @@ use crate::{
             TxLock,
         },
         git::{
-            control::{export_tree, failure, ls_tree, read, read_blobs, safe_relative, Entry, Git},
+            control::{
+                self, export_tree, failure, ls_tree, read, read_blobs, safe_relative, Entry, Git,
+            },
             scan,
         },
         secrets::sealed::{self, Opener},
+        service::ServiceEnv,
+        writer::begun,
     },
     Result,
 };
@@ -79,6 +83,16 @@ pub struct Staging {
     visibility: fn(&str) -> Result<Visibility>,
 }
 
+/// See [`Staging::last_change`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct LastChange {
+    pub commit: String,
+    /// Seconds since the epoch.
+    pub at: u64,
+    /// Made with something else than Continuo: on the web, or with Git.
+    pub outside: bool,
+}
+
 /// Result of a push attempt that did not fail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pushed {
@@ -118,6 +132,7 @@ include!("../history/normalize.rs");
 include!("../conflict/entries.rs");
 include!("../conflict/kept.rs");
 include!("../incoming/receive.rs");
+include!("../incoming/slips.rs");
 
 /// `paths` have contents from none of the commits.
 fn in_the_way(paths: &[String]) -> crate::Error {
@@ -275,6 +290,11 @@ impl Staging {
     pub(crate) fn with_opener(mut self, opener: std::sync::Arc<Opener>) -> Self {
         self.opener = Some(opener);
         self
+    }
+
+    /// The machine this repository is on, where encrypted entries may be opened.
+    pub(crate) fn env(&self) -> Option<&ServiceEnv> {
+        self.opener.as_deref().map(Opener::env)
     }
 
     /// Test synchronization point (`push:scanned`). No environment or request toggles.
@@ -554,12 +574,12 @@ impl Staging {
             })
             .collect();
         scan::rejected(leftovers, "commit")?;
-        scan::precommit_with(
-            changes,
-            head.as_ref().map(|_| base.path()),
-            &self.host_with_roots(lock),
-            local,
-        )?;
+        let mut host = self.host_with_roots(lock);
+        // What a merge brings in was received. The scan of the finished commit, which knows both
+        // its parents, still refuses what neither of them has.
+        host.received = second.is_some();
+        let files = head.as_ref().map(|_| base.path());
+        scan::precommit_with(changes, files, &host, local)?;
         // The candidate export has already been consumed. Put the index in the
         // same private scratch directory so its lock shares the pinned cleanup.
         let index = base.path().join("index");
@@ -842,6 +862,26 @@ impl Staging {
             .collect())
     }
 
+    /// The last commit up to `commit` that changed something at one of `paths`, `None` where none
+    /// did.
+    pub(crate) fn last_change(&self, commit: &str, paths: &[&str]) -> Result<Option<LastChange>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let format = "--format=%H%x09%ct%x09%ae";
+        let args = [&["log", "-1", format, &commit, "--"], paths].concat();
+        let out = self.run(&args, None)?;
+        let line = String::from_utf8_lossy(&out);
+        let mut fields = line.trim_end().splitn(3, '\t');
+        let (Some(commit), Some(at)) = (fields.next(), fields.next()) else {
+            return Ok(None);
+        };
+        Ok(Some(LastChange {
+            commit: commit.to_owned(),
+            at: at.parse().unwrap_or_default(),
+            outside: fields.next() != Some(control::AUTHOR_EMAIL),
+        }))
+    }
+
     /// Every (path, blob ID) the regular files under `dir` had in `commit` or before it.
     pub(crate) fn past_blobs(&self, commit: &str, dir: &str) -> Result<BTreeSet<(String, String)>> {
         self.require()?;
@@ -888,7 +928,7 @@ impl Staging {
             .into_values()
             .filter_map(|bytes| {
                 let text = String::from_utf8(bytes).ok()?;
-                let (_, body) = crate::format_v1::split_note(&path, id, &text).ok()?;
+                let (_, body) = crate::format_v1::split_note(id, &text).ok()?;
                 Some(body.to_owned())
             })
             .collect())
@@ -1056,7 +1096,7 @@ impl Staging {
         let commit = self.resolve(commit)?;
         let base = self.scratch(lock)?;
         export_tree(&self.git, &self.dir, &commit, base.path(), MAX_BLOB)?;
-        crate::format_v1::validate(base.path(), Some(local))?;
+        crate::format_v1::validate_found(base.path(), Some(local))?;
         Ok(())
     }
 
@@ -1134,7 +1174,7 @@ impl Staging {
     }
 
     /// Git stopped while it was writing `path` of `commit`: the old file is gone and nothing, or
-    /// only the beginning of the new one, is there.
+    /// the new one only [`begun`], is there. The whole of it with other permissions is an edit.
     fn cut_short(&self, worktree: &Path, commit: &str, path: &str) -> bool {
         let file = worktree.join(path);
         let meta = match fs::symlink_metadata(&file) {
@@ -1145,7 +1185,7 @@ impl Staging {
         meta.is_file()
             && fs::read(&file).is_ok_and(|now| {
                 let whole = self.git.run(&self.dir, &["cat-file", "blob", &blob], None);
-                whole.is_ok_and(|whole| now.len() < whole.len() && whole.starts_with(&now))
+                whole.is_ok_and(|whole| now != whole && begun(&now, &whole))
             })
     }
 

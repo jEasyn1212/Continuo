@@ -15,7 +15,10 @@ mod terminal;
 
 use continuo_core::{
     v2::{
-        contract::{Caller, LegacyDirs, Policy},
+        contract::{
+            display::{bounded, is_unsafe, DETAIL_LIMIT},
+            Caller, LegacyDirs, Policy,
+        },
         service::{envelope, Service, ServiceEnv},
     },
     Error, Result,
@@ -50,7 +53,7 @@ continuo sync [--background]
 continuo sync status | check
 continuo sync resolve --entry KIND/ID --choice local|remote [--version SHA256]
 continuo sync repair --action review_main|resume_import|abandon|normalize_paths|
-                          give_up|publish_again|rebuild_record
+                          skip_history|give_up|publish_again|rebuild_record
 continuo sync remove-path-backup --commit OID
 continuo sync rebuild [--path PATH]...
 continuo unpin --item TARGET:SLOT:ID [--item ITEM]...
@@ -587,7 +590,11 @@ fn diagnose(error: &Value) {
         let _ = writeln!(err, "  journal {journal}");
     }
     for path in details["paths"].as_array().into_iter().flatten() {
-        let _ = writeln!(err, "  unresolved {}", text(path));
+        let _ = writeln!(err, "  unresolved {}", bounded(&text(path), DETAIL_LIMIT));
+    }
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
+    for line in earlier(details, now) {
+        let _ = writeln!(err, "  first: {line}");
     }
     let commands = finish_batch(details);
     for command in &commands {
@@ -596,6 +603,21 @@ fn diagnose(error: &Value) {
     if let Some(next) = details["next"].as_str().filter(|_| commands.is_empty()) {
         let _ = writeln!(err, "  next: {next}");
     }
+}
+
+/// `value` as JSON in which every character that would act on the display, or not be seen, is
+/// written as a number: what is read is what runs.
+fn visible(value: &Value) -> String {
+    let mut out = String::new();
+    // Outside of strings JSON is plain ASCII, so this only meets characters of a string.
+    for c in value.to_string().chars() {
+        match is_unsafe(c) {
+            true => (c.encode_utf16(&mut [0; 2]).iter())
+                .for_each(|unit| out.push_str(&format!("\\u{unit:04x}"))),
+            false => out.push(c),
+        }
+    }
+    out
 }
 
 /// An interrupted takeover or revert is finished with `local.takeover_revert`, which has no
@@ -632,7 +654,7 @@ fn finish_batch(details: &Value) -> Vec<String> {
                 params["copies"][link] = json!(copies);
             }
         }
-        let quoted = params.to_string().replace('\'', r"'\''");
+        let quoted = visible(&params).replace('\'', r"'\''");
         format!("continuo call {method} --input <(printf %s '{quoted}')")
     };
     let revert = "local.takeover_revert";
@@ -658,6 +680,37 @@ fn finish_batch(details: &Value) -> Vec<String> {
         out.push(call(revert, stay, back, "original"));
     }
     out
+}
+
+/// What has to be taken back first (`details.first`), in that order: the command for each, how
+/// long ago it was and which entries it is about.
+fn earlier(details: &Value, now: u64) -> Vec<String> {
+    let rows = details["first"].as_array().into_iter().flatten();
+    rows.filter_map(|row| {
+        let id = |name: &str| row[name].as_str();
+        let command = match row["kind"].as_str()? {
+            "apply" => format!("continuo rollback --receipt {}", id("receipt")?),
+            "round" => format!("continuo undo --record {}", id("record")?),
+            "takeover" => format!(
+                "continuo call local.takeover_revert --input <(printf %s '{}')",
+                json!({ "batch": id("batch")? })
+            ),
+            _ => return None,
+        };
+        let when = row["at"]
+            .as_u64()
+            .map(|at| match now.saturating_sub(at) / 60 {
+                0 => "刚才，".to_owned(),
+                m @ 1..=59 => format!("{m} 分钟前，"),
+                m @ 60..=1439 => format!("{} 小时前，", m / 60),
+                m => format!("{} 天前，", m / 1440),
+            });
+        let items = row["items"].as_array().into_iter().flatten();
+        let items: Vec<&str> = items.filter_map(Value::as_str).collect();
+        let when = when.unwrap_or_default();
+        Some(format!("{command}  （{when}{}）", items.join("、")))
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -725,10 +778,51 @@ mod tests {
             assert_eq!(called, method);
             assert_eq!(serde_json::from_str::<Value>(given).unwrap(), params);
         }
+        // A name that turns the line around, or hides something, is seen as it is and still
+        // names the same file.
+        let name = "/lab/\u{202e}dm.edualc\u{200b}\u{e0041}\u{7f}/it's 中文";
+        let details = json!({"batch": "b1", "paths": [name], "restorable": []});
+        let commands = finish_batch(&details);
+        for line in &commands {
+            assert!(!line.chars().any(is_unsafe), "{line:?}");
+        }
+        assert!(commands[1].contains(r"/lab/\u202edm.edualc\u200b\udb40\udc41\u007f/"));
+        for shell in ["bash", "zsh"] {
+            let script = format!("continuo() {{ cat \"$4\"; }}; {}", commands[3]);
+            let ran = std::process::Command::new(shell)
+                .args(["-c", &script])
+                .output();
+            // The Linux of the CI has no zsh.
+            let Ok(ran) = ran else { continue };
+            let given: Value = serde_json::from_slice(&ran.stdout).unwrap();
+            assert_eq!(given["keep"], json!([name]), "{shell}");
+        }
         // Where only the batch is known, the command that lists the rest.
         let marked = json!({"batch_id": "b1", "paths": [], "next": "local.takeover_revert"});
         assert_eq!(finish_batch(&marked), ["continuo recover"]);
         assert!(finish_batch(&json!({"next": "sync.run"})).is_empty());
+    }
+
+    #[test]
+    fn what_has_to_go_back_first_is_a_command_each() {
+        let first = json!([
+            {"kind": "round", "record": "r", "at": 9_000, "items": ["codex:always:a", "b:mcp:c"]},
+            {"kind": "apply", "receipt": "x", "at": 1_000, "items": ["codex:skill:s"]},
+            {"kind": "takeover", "batch": "t", "items": ["codex:skill:s"]},
+            {"kind": "of a later version", "items": []},
+        ]);
+        assert_eq!(
+            earlier(&json!({ "first": first }), 9_010),
+            [
+                "continuo undo --record r  （刚才，codex:always:a、b:mcp:c）",
+                "continuo rollback --receipt x  （2 小时前，codex:skill:s）",
+                "continuo call local.takeover_revert --input <(printf %s '{\"batch\":\"t\"}')  （codex:skill:s）",
+            ]
+        );
+        assert!(earlier(&json!({"next": "x"}), 0).is_empty());
+        for line in ["undo --record r", "rollback --receipt x"] {
+            assert!(parse(&args(line)).is_ok());
+        }
     }
 
     #[test]

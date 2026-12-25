@@ -1,10 +1,10 @@
-//! What moves, held against the agents that only look on (`adapter::onlookers`): they read some
-//! of the places written here through a link of their own, so an entry that moves there reaches
-//! more than the landings it is for.
+//! What moves, held against the agents that look on (`adapter::onlookers`): they read some of the
+//! places written here through a link of their own, so an entry that moves there reaches more than
+//! the landings it is for.
 use super::compute::reached;
 use crate::v2::{
     adapter::onlookers::{alters, effect, effect_straight, Ahead, Onlooker, Told},
-    contract::{Changeset, Effect, NodeState, Ownership},
+    contract::{paths::physical_path, Changeset, Effect, NodeState, Ownership},
     effects::EntryKey,
     takeover::agent_name,
 };
@@ -17,17 +17,38 @@ use std::{
 pub(crate) struct Noticed {
     pub effect: Effect,
     pub told: Told,
+    /// [`Onlooker::written`].
+    written: bool,
+}
+
+impl Noticed {
+    /// The person is asked about it by itself.
+    pub fn asks(&self, known: &BTreeSet<Told>) -> bool {
+        !self.written && !known.contains(&self.told)
+    }
+
+    /// What the person is told of from now on, so as not to be asked again.
+    pub fn tells(&self) -> Option<Told> {
+        (!self.written).then(|| self.told.clone())
+    }
+}
+
+/// Whether `place` is in the library's folder, really at `root`, whatever it is called. One that
+/// is a link is where the link is, not where that leads.
+fn inside(place: &Path, root: &Path) -> bool {
+    let dir = place.parent().filter(|_| place.is_symlink());
+    physical_path(dir.unwrap_or(place)).starts_with(root)
 }
 
 /// Per entry that moves, who else reads it from now on. `agent_of` names the agent of a landing.
-/// Who reads the library's folder, at `folder.0`, by itself has it from there: `folder.1`.
+/// Who reads the library's folder, at `folder.0`, by itself has the entry from there: `folder.1`.
 pub(crate) fn noticed(
     native: &Changeset,
     owned: &Ownership,
     moving: &BTreeSet<EntryKey>,
     agent_of: &dyn Fn(&str) -> Option<String>,
     onlookers: &[Onlooker],
-    folder: (&Path, Ahead),
+    folder: (&Path, &dyn Fn(&EntryKey) -> Ahead),
 ) -> BTreeMap<EntryKey, Vec<Noticed>> {
     let mut out: BTreeMap<EntryKey, Vec<Noticed>> = BTreeMap::new();
     for c in &native.changes {
@@ -66,18 +87,20 @@ pub(crate) fn noticed(
                 continue;
             };
             let name = agent_name(&o.agent);
-            let found = Noticed {
-                effect: match seen.place.starts_with(folder.0) {
-                    true => effect_straight(&name, &seen, folder.1),
-                    false => effect(&c.path, &name, &seen, None),
-                },
-                told: o.told(seen),
-            };
             for k in &keys {
+                let told = o.told(seen.clone());
                 let list = out.entry(k.clone()).or_default();
-                if list.iter().all(|n| n.told != found.told) {
-                    list.push(found.clone());
+                if list.iter().any(|n| n.told == told) {
+                    continue;
                 }
+                list.push(Noticed {
+                    effect: match inside(&seen.place, folder.0) {
+                        true => effect_straight(&name, &seen, folder.1(k)),
+                        false => effect(&c.path, &name, &seen, None),
+                    },
+                    told,
+                    written: o.written,
+                });
             }
         }
     }
@@ -95,8 +118,7 @@ pub(crate) fn along(
     let writers = BTreeSet::from([agent]);
     let reads = |o: &Onlooker| {
         let seen = o.meets(path, &writers)?;
-        let straight = seen.place.starts_with(library);
-        (!straight).then(|| effect(path, &agent_name(&o.agent), &seen, None))
+        (!inside(&seen.place, library)).then(|| effect(path, &agent_name(&o.agent), &seen, None))
     };
     onlookers.iter().filter_map(reads).collect()
 }

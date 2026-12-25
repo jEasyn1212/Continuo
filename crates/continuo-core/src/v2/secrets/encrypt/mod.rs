@@ -135,17 +135,24 @@ pub(crate) use tighten::{Tighten, Tightened};
 /// Where the plain text of an entry the library already had still is once it is encrypted.
 macro_rules! still {
     () => {
-        "历史里的明文仍然看得到，这台电脑和私有仓的 Git 历史里都有。Continuo 的备份里也还有，不会自动删；本机清单里记着正在用的和能撤回的版本。这两处只有这个账户能读。agent 的文件里照旧是明文，它们要读。"
+        "历史里的明文仍然看得到，这台电脑和私有仓的 Git 历史里都有。Continuo 的备份里也还有，满 30 天清掉，接管时留的备份不会自动删；本机清单里记着正在用的和能撤回的版本。这两处只有这个账户能读。agent 的文件里照旧是明文，它们要读。"
     };
 }
 pub const HISTORY_WARNING: &str = concat!(
     still!(),
     "库工作目录里的原文和等你决定的那份，加密成功后马上清掉"
 );
-/// The same, when the library of this machine could not move on at once.
-pub(crate) fn left_behind(why: &str) -> String {
+/// The same, when the library of this machine could not move on at once: `error` is what went
+/// wrong, without one something waits for a decision.
+pub(crate) fn left_behind(error: Option<&str>) -> String {
     let rest = "库工作目录里的原文或者等你决定的那份，这次没清掉";
-    format!("{}{rest}（{why}），下一次同步成功后才没有", still!())
+    let why = match error {
+        Some(e) => {
+            format!("更新这台电脑上的文件时出错，下一次同步成功后才没有。出错的原因：{e}")
+        }
+        None => "还有别的改动在等你决定，决定以后才没有".to_owned(),
+    };
+    format!("{}{rest}：{why}", still!())
 }
 pub fn preview(first: bool) -> &'static str {
     if first {
@@ -153,6 +160,12 @@ pub fn preview(first: bool) -> &'static str {
     } else {
         HISTORY_WARNING
     }
+}
+
+#[test]
+fn what_waits_keeps_the_plain_text_until_it_is_decided() {
+    let end = "这次没清掉：还有别的改动在等你决定，决定以后才没有";
+    assert!(left_behind(None).ends_with(end));
 }
 
 #[test]

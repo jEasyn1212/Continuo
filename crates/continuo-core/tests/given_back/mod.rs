@@ -213,11 +213,13 @@ fn a_landing_given_back_is_written_again_once_the_person_applies_it() {
         .call(&mcp, "local.apply", soul.clone())
         .unwrap_err();
     assert_eq!(e.code, "needs_local_confirmation");
-    // Its own folder is in the way of the skill, as before a first apply.
-    let e = house
-        .call("local.apply", json!({"target": "claude-code"}))
-        .unwrap_err();
-    assert_eq!(e.code, "blocked");
+    // Its own folder is where the skill goes: the plan says that it would be replaced.
+    let plan = house.ok("local.plan", json!({"target": "claude-code"}));
+    let mut effects = plan["effects"].as_array().unwrap().iter();
+    assert!(effects.any(|e| {
+        let detail = e["detail"].as_str().unwrap();
+        e["kind"] == "takeover" && detail.contains("skills/fold")
+    }));
     assert_eq!(everything(&house), original);
     assert_eq!(house.left(), TARGETS);
 
@@ -385,9 +387,9 @@ fn a_link_into_the_checkout_keeps_its_content_after_a_revert() {
 }
 
 /// Codex waits for a new text while `dir` cannot be written, and hermes is given back: that works,
-/// and the round that belongs to it answers what `stopped` looks at, as one alone does. The next
-/// one writes what is left.
-fn given_back_while_nothing_can_be_written_in(dir: &str, stopped: impl Fn(&Value)) {
+/// and the round that belongs to it answers what `stopped` looks at, the second time after one
+/// alone. The next one writes what is left.
+fn given_back_while_nothing_can_be_written_in(dir: &str, stopped: impl Fn(u32, &Value)) {
     let house = House::new();
     house.uninstall("hermes");
     house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
@@ -405,9 +407,9 @@ fn given_back_while_nothing_can_be_written_in(dir: &str, stopped: impl Fn(&Value
     mode(0o500);
     // A sync says itself that the local Git repository failed it.
     let alone = house.call("sync.run", json!({}));
-    stopped(&alone.unwrap_or_else(|e| json!({"apply": {"error": e}})));
+    stopped(1, &alone.unwrap_or_else(|e| json!({"apply": {"error": e}})));
     let (_, done) = house.give_back(&batch);
-    stopped(&done);
+    stopped(2, &done);
     mode(0o755);
     assert_eq!(house.times("paper/cx/AGENTS.md", "New codex rules."), 0);
     let round = house.ok("sync.run", json!({}));
@@ -419,12 +421,18 @@ fn given_back_while_nothing_can_be_written_in(dir: &str, stopped: impl Fn(&Value
 }
 
 /// The round that belongs to a revert cannot follow the library: it is tried once, its files are
-/// back as they were, and the next one follows. More than that would have given up on it.
+/// back as they were, and the next one follows. After the round before it that is the second time,
+/// so nobody but the person tries it again; more than one try would have counted three.
 #[test]
 fn a_round_after_a_revert_that_fails_is_tried_once() {
-    given_back_while_nothing_can_be_written_in("library/notes", |round| {
+    given_back_while_nothing_can_be_written_in("library/notes", |time, round| {
         let error = &round["apply"]["error"];
-        assert_eq!(error["details"]["rolled_back"], true, "{error:#}");
+        if time == 1 {
+            assert_eq!(error["details"]["rolled_back"], true, "{error:#}");
+        } else {
+            assert_eq!(error["details"]["reason"], "failed_before", "{error:#}");
+            assert_eq!(error["details"]["count"], 2, "{error:#}");
+        }
     });
 }
 
@@ -432,7 +440,7 @@ fn a_round_after_a_revert_that_fails_is_tried_once() {
 /// that agent waits, and there is no error.
 #[test]
 fn a_round_after_a_revert_leaves_out_an_agent_it_cannot_write() {
-    given_back_while_nothing_can_be_written_in("paper/cx", |round| {
+    given_back_while_nothing_can_be_written_in("paper/cx", |_, round| {
         assert_eq!(round["apply"]["error"], Value::Null, "{round:#}");
         let text = round["apply"].to_string();
         assert!(text.contains("这个目录现在不能写"), "{round:#}");
@@ -584,4 +592,36 @@ fn a_revert_that_dies_is_finished_with_its_round() {
     assert_eq!(everything(&house), original);
     house.follows();
     assert_eq!(everything(&house), original);
+}
+
+/// A takeover wrote more into a file that an apply had made. Giving the takeover back makes the
+/// landing the person's, so that apply does not go back after it either, and nothing says so.
+#[test]
+fn a_takeover_is_not_named_before_an_earlier_apply_of_its_landing() {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.import_all();
+    fs::remove_dir_all(house.home.join("paper/cc")).unwrap();
+    fs::create_dir_all(house.home.join("paper/cc")).unwrap();
+    let first = house.ok("local.apply", json!({"target": "claude-code"}));
+    let text = "Run `date` first: !`date`\n";
+    house.pushed_by_another("notes/claude-code-instructions.md", text);
+    // It runs a command, so it waits; taking the landings over brings it.
+    house.ok("sync.run", json!({}));
+    assert_eq!(house.times("paper/cc/CLAUDE.md", "!`date`"), 0);
+    let batch = house.take_over();
+    assert_eq!(house.times("paper/cc/CLAUDE.md", "!`date`"), 1);
+    let e = house
+        .call("local.rollback", json!({"receipt": first["receipt"]}))
+        .unwrap_err();
+    let details = e.details.clone().unwrap_or_default();
+    assert_eq!(details["first"], Value::Null, "{details:#}");
+    // It would not help: the landing is the person's from then on.
+    house.give_back(&batch);
+    let e = house
+        .call("local.rollback", json!({"receipt": first["receipt"]}))
+        .unwrap_err();
+    assert_eq!(e.details.unwrap()["reason"], "given_back");
 }
