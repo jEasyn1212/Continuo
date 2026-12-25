@@ -171,6 +171,11 @@ impl House {
             "secret.grant" | "secret.revoke" => {
                 vec![json!({"id": "paper-key", "target": "hermes"})]
             }
+            // `grant_shared::again` has releases that ended.
+            "secret.grant_again" => {
+                let items = json!([{"target": "hermes", "entry": "paper"}]);
+                vec![json!({}), json!({ "items": items })]
+            }
             // These never have an agent's file in their plan; the writer would refuse it.
             "repo.init" | "repo.join" | "repo.remote" | "vendor.update" | "sync.repair"
             | "sync.rebuild" | "sync.remove_path_backup" | "sync.acknowledge" | "sync.resolve"
