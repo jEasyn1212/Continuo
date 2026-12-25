@@ -67,8 +67,8 @@ export function Records({
 }
 
 function Notices({ status, reread }: { status: Status; reread: () => void }) {
-  const change = useChange(reread);
   const { notices } = status;
+  const change = useChange(reread, notices);
   if (!notices.length) return <Outcome of={change} />;
   return (
     <Panel
@@ -163,7 +163,7 @@ function ItemList({ items }: { items: string[] }) {
 }
 
 function Pins({ pins, reread }: { pins: Pin[]; reread: () => void }) {
-  const change = useChange(reread);
+  const change = useChange(reread, pins);
   if (!pins.length) return <Outcome of={change} />;
   return (
     <Panel
@@ -180,7 +180,7 @@ function Pins({ pins, reread }: { pins: Pin[]; reread: () => void }) {
             <span>
               <ItemLabel item={pin.item} />
               <small>
-                {time(pin.at)} {pin.record ? "撤回" : "不要那个候选"}
+                {time(pin.at)} {pin.record ? "撤回" : "不要那次改动"}
               </small>
             </span>
             <Can method="sync.unpin" quiet>
@@ -219,7 +219,7 @@ function History({
   loading: boolean;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, records);
   const [asking, setAsking] = useState<string | null>(null);
   const undo = async (record: string, everywhere: boolean) => {
     const outcome = await change.change(

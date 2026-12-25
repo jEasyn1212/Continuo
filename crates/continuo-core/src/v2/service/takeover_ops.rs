@@ -11,7 +11,7 @@
 //! claims to disable an earlier tool. Confirmation goes through the service pipeline with the
 //! preview's own binding; C5 checks the proof again under the lock before anything moves.
 use super::{
-    effective_ops, import_ops, onlookers,
+    effective_ops, handlers, import_ops, onlookers,
     repo_ops::{downcast, text},
     state::{active, expand_path, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -19,10 +19,13 @@ use super::{
 use crate::{
     v2::{
         adapter::onlookers::Onlooker,
-        contract::{caller::Origin, error::Code, Confirmation, Instance, Ownership, TxLock},
+        contract::{
+            caller::Origin, error::Code, Changeset, Confirmation, Instance, Ownership, TxLock,
+        },
         effective::{exec, standing::Standing, Ledger},
         import::batch,
         layout::single::Selection,
+        secrets::grants,
         takeover::store::load_state,
         takeover::{
             self, store::RevertIncomplete, Blocker, BlockerKind, CopyChoice, LandingReadiness,
@@ -265,6 +268,15 @@ impl takeover::Hooks for ServiceHooks<'_> {
         self.chosen.copies.clone()
     }
 
+    fn due(&self, opening: &BTreeSet<String>) -> Result<Option<grants::Due>> {
+        handlers::due(self.env, opening)
+    }
+
+    fn undo(&self, writer: &Writer, receipt: &str) -> Result<Changeset> {
+        let mut plan = writer.rollback_plan(receipt)?;
+        grants::undone(self.env, receipt, &mut plan)?;
+        Ok(plan)
+    }
     fn restore(&self) -> BTreeSet<PathBuf> {
         self.chosen.restore.clone()
     }

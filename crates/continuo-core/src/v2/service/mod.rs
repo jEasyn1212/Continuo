@@ -34,7 +34,7 @@ mod interrupted;
 mod leaving;
 mod library_ops;
 mod native_ops;
-mod onlookers;
+pub(crate) mod onlookers;
 mod own_places;
 mod receipts;
 mod releases;

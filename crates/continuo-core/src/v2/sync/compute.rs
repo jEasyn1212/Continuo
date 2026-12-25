@@ -3011,11 +3011,14 @@ impl Engine<'_> {
                 {
                     return Err(Code::Blocked.err("这个落点的 agent 现在用不了，先停在这里"));
                 } else {
+                    let all = matches!(request, Request::Decide { .. });
                     for (k, list) in &beside {
                         let of = derived.entry(k.clone()).or_default();
-                        // Known readers ask nothing again, but where something asks they are named.
-                        let asks =
-                            !of.0.is_empty() || content.get(k).is_some_and(|e| !e.0.is_empty());
+                        // Known readers ask nothing again, but where something asks, or the
+                        // person decides anyway, they are named.
+                        let asks = all
+                            || !of.0.is_empty()
+                            || content.get(k).is_some_and(|e| !e.0.is_empty());
                         of.0.extend(match asks {
                             true => list.iter().map(|n| n.effect.clone()).collect(),
                             false => news(list),

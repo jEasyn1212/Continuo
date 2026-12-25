@@ -91,12 +91,13 @@ export function Editor({
   reread: () => void;
 }) {
   const leave = useLeave();
-  const acting = useActing(reread);
   const [attempt, setAttempt] = useState<string | null>(null);
   const [done, setDone] = useState<Done | null>(null);
   // Only a form knows what is missing; a text is always complete.
   const [problem, setProblem] = useState("");
   const { base, text, dirty, theirs } = draft;
+  // When it became what was written here, `settled` says so.
+  const acting = useActing(reread, [theirs?.version]);
   const { kind, id, title } = entry;
   useDraft(dirty, `「${title}」`);
   const impact = useImpact(

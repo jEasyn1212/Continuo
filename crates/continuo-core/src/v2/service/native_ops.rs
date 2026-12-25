@@ -10,6 +10,7 @@
 use super::{
     beside,
     effective_ops::{self, SwitchOwner},
+    handlers,
     import_ops::check_scope,
     installs::{self, Shared},
     leaving::{self, Applying},
@@ -95,6 +96,8 @@ struct NativePlan {
     stays: Vec<String>,
     /// Secrets this takes back, and what to do about them.
     withdrawn: Vec<String>,
+    /// Secrets released for this landing before it was to be written: this writes them.
+    due: Option<grants::Due>,
 }
 
 fn writer(ctx: &Ctx) -> Writer {
@@ -596,7 +599,9 @@ struct Materialized {
     /// What this installs anew or in another way at a place other landings read too.
     installs: Vec<Shared>,
     /// Secrets that have to be released again: a landing reads them now that did not before.
-    withdrawn: Vec<String>,
+    kept: grants::Kept,
+    /// Who reads what once this is written.
+    readers: grants::Readers,
     /// What of the agent's own goes for this.
     claimed: Vec<Own>,
     /// And what stays, so this does not write there.
@@ -778,6 +783,7 @@ fn materialize(
     check_nodes(ctx, &changes)?;
     let tightened = confidential.tighten(&mut changes, &owned, Reach::All);
     changes.links = host.links([&resolved.instance], &changes)?;
+    let readers = keep.readers;
     Ok(Materialized {
         plan,
         reported,
@@ -787,7 +793,8 @@ fn materialize(
         retired,
         replaced,
         installs,
-        withdrawn: kept.steps(),
+        kept,
+        readers,
         claimed,
         left_out,
         confidential,
@@ -929,15 +936,22 @@ fn arriving(
     graded(&m.changes, &m.owned, entries, rest, &m.confidential)
 }
 
-/// Agents nothing is written for now that read what `m` writes, where the person was not told.
+struct Looking {
+    effect: Effect,
+    told: Told,
+    /// The person was told before.
+    known: bool,
+}
+
+/// Agents nothing is written for now that read what `m` writes.
 fn looking(
     ctx: &Ctx,
     resolved: &targets::Resolved,
     ledger: &Ledger,
     expansion: Option<&Expansion>,
     m: &Materialized,
-) -> Result<Vec<(Effect, Told)>> {
-    let mut out: Vec<(Effect, Told)> = Vec::new();
+) -> Result<Vec<Looking>> {
+    let mut out: Vec<Looking> = Vec::new();
     let written: Vec<_> = m.changes.changes.iter().filter(|c| alters(c)).collect();
     if written.is_empty() {
         return Ok(out);
@@ -951,8 +965,13 @@ fn looking(
             };
             let effect = effect(&c.path, &agent_name(&o.agent), &seen, None);
             let told = o.told(seen);
-            if !ledger.told.contains(&told) && out.iter().all(|(_, known)| known != &told) {
-                out.push((effect, told));
+            if out.iter().all(|known| known.told != told) {
+                let known = ledger.told.contains(&told);
+                out.push(Looking {
+                    effect,
+                    told,
+                    known,
+                });
             }
         }
     }
@@ -1059,16 +1078,17 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let record = match held_back {
         true => None,
         false => {
-            let told = looking.iter().map(|(_, told)| told.clone());
+            let told = looking.iter().map(|l| l.told.clone());
             recorded(ctx, &resolved, &head, &bound, &m, told)?
         }
     };
     let next = record.as_ref().map(|c| Ledger::parse(&c.after));
     let next = next.transpose()?;
     let mut effects = arriving(ctx, &ledger, next.as_ref(), &resolved.target.id, &m)?;
-    effects
-        .0
-        .extend(looking.into_iter().map(|(effect, _)| effect));
+    // One the person knows of is no reason to ask, but is named when something else is.
+    let asked = !effects.is_empty() || looking.iter().any(|l| !l.known);
+    let named = looking.into_iter().filter(|l| asked || !l.known);
+    effects.0.extend(named.map(|l| l.effect));
     let Materialized {
         plan,
         changes,
@@ -1077,12 +1097,24 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         retired,
         replaced,
         installs,
-        withdrawn,
+        mut kept,
+        readers,
         claimed,
         left_out,
         confidential,
         ..
     } = m;
+    let mut due = match standing {
+        Standing::Open => None,
+        _ => handlers::due(env, &BTreeSet::from([resolved.target.id.clone()]))?,
+    };
+    if let Some(due) = &mut due {
+        due.settle(&[&plan], &readers)?;
+        kept.refilled(&due.places());
+        due.effects(&mut effects);
+    }
+    let mut withdrawn = kept.steps();
+    withdrawn.extend(due.iter().flat_map(grants::Due::steps));
     let target = resolved.target.clone();
     let host = env.adapters();
     let its = |(c, _): &(&FileChange, _)| !read_by(c, &owned).is_empty();
@@ -1166,7 +1198,10 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         before_digest(&changes, &owned)?,
         target.digest()?,
         // The files may stay the same while the code a connection loads does not.
-        digest_json(&(changes.digest()?, &effects))?,
+        match &due {
+            Some(due) => digest_json(&(changes.digest()?, &effects, due.digest()?))?,
+            None => digest_json(&(changes.digest()?, &effects))?,
+        },
     );
     let preview = PlanPreview {
         layout: target.layout.clone(),
@@ -1186,6 +1221,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         connections: retired.connections(),
         stays: retired.stays(),
         withdrawn,
+        due,
         preview,
         binding,
         changes,
@@ -1227,6 +1263,7 @@ struct WritePlan {
     /// What else stays, and what does not come back.
     manual_steps: Vec<String>,
     reverts: Option<String>,
+    due: Option<grants::Due>,
     /// Whose apply a rollback takes back.
     of: BTreeSet<String>,
 }
@@ -1284,6 +1321,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 packages: Vec::new(),
                 manual_steps: Vec::new(),
                 reverts: None,
+                due: None,
                 of: BTreeSet::new(),
             }),
         });
@@ -1308,6 +1346,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     summary.extend(planned.linked);
     summary.extend(planned.tightened);
     summary.extend(planned.withdrawn);
+    summary.extend(planned.due.iter().flat_map(grants::Due::summary));
     summary.extend(planned.stays);
     let live = effective_ops::ledger(ctx.env)?;
     let prior = live.landings.get(&planned.resolved.target.id);
@@ -1337,6 +1376,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             packages: Vec::new(),
             manual_steps: Vec::new(),
             reverts: None,
+            due: planned.due,
             of: BTreeSet::new(),
         }),
     })
@@ -1360,7 +1400,10 @@ pub(super) fn apply_commit(
     prepared: Prepared,
     _: Option<Confirmation>,
 ) -> Result<Value> {
-    let plan: WritePlan = downcast(prepared)?;
+    let mut plan: WritePlan = downcast(prepared)?;
+    if let Some(due) = plan.due.take() {
+        due.fill(&tx.lock, &mut plan.changes.changes)?;
+    }
     let receipt = {
         let _by_hand = tx.lock.by_hand();
         write(ctx, &tx.lock, &plan.changes)?
@@ -2023,6 +2066,7 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str, asked: Option<&str>) -
             packages: settled.packages,
             manual_steps: settled.stays,
             reverts: Some(id.to_owned()),
+            due: None,
             of,
         }),
     })

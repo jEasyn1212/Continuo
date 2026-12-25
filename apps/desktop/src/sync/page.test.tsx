@@ -24,6 +24,7 @@ class No {
   constructor(
     readonly code: string,
     readonly details: Params = {},
+    readonly message?: string,
   ) {}
 }
 /** The method asks for confirmation; `after` is the answer once the person confirmed. */
@@ -121,7 +122,7 @@ async function open() {
             ok: false,
             error: {
               code: answer.code,
-              message: "words of the service",
+              message: answer.message ?? "words of the service",
               details: answer.details,
             },
           }
@@ -623,6 +624,28 @@ test("A refusal without names is looked up, and told apart from fetched content"
   expect(made("sync.run")).toHaveLength(2);
 });
 
+test("A note whose head cannot be read is named, wherever it comes from", async () => {
+  const said = "笔记「desk」第 3 行：看不懂这一行";
+  const bad = (more: object) => () => {
+    const { code, details } = new No("scan_rejected", {
+      ...{ reason: "note_head", note: "desk", line: 3 },
+      findings: [{ path: "notes/desk.md", rule: "invalid_format_v1" }],
+      ...more,
+    });
+    return new No(code, details, said);
+  };
+  answers["sync.run"] = bad({});
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain(said);
+  expect(panel()).toContain("已经拦下，没有推送");
+  answers["sync.run"] = bad({ from: "remote" });
+  await click("立即同步");
+  expect(panel()).toContain(said);
+  expect(panel()).toContain("在那边改好再推，这里还是会停下");
+  expect(panel()).not.toContain("已经拦下，没有推送");
+});
+
 test("A held change shows the difference with hidden characters spelled out", async () => {
   answers["sync.held"] = lists({
     held: [
@@ -693,7 +716,7 @@ test("Texts that only change places are not told as a new version", async () => 
 
 test.each([
   ["暂缓", "defer", "先放着"],
-  ["不要这个候选", "revoke", "恢复跟随"],
+  ["不要这次改动", "revoke", "恢复跟随"],
 ])("%s keeps the old version", async (button, decision, text) => {
   answers["sync.held"] = lists({ held: [{ ...HELD, version: "v1" }] });
   answers["sync.decide"] = new Ask({});
@@ -809,10 +832,10 @@ test("Something of the agent's own is named, kept on no and backed up on yes", a
   await tab(/^等你处理/);
   expect(panel()).toContain(detail);
   expect(panel()).toContain("接受后先备份 agent 自己的那份");
-  expect(panel()).toContain("选「不要这个候选」，就一直留着它");
+  expect(panel()).toContain("选「不要这次改动」，就一直留着它");
   expect(panel()).not.toContain("新增这一项");
   expect(screen.getByRole("button", { name: "接受" })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "不要这个候选" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "不要这次改动" })).toBeTruthy();
 });
 
 test("A place that has to change first says so and offers no yes", async () => {
@@ -834,7 +857,7 @@ test("A place that has to change first says so and offers no yes", async () => {
   expect(panel()).toContain("处理好，再同步一次");
   expect(panel()).not.toContain("接受后");
   expect(screen.queryByRole("button", { name: "接受" })).toBeNull();
-  expect(screen.getByRole("button", { name: "不要这个候选" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "不要这次改动" })).toBeTruthy();
 });
 
 test("A skill that cannot be read says which line, and is no removal", async () => {
@@ -907,7 +930,7 @@ test("An entry that waits for its agent says which one and what to do, and offer
   expect(two.textContent).not.toContain("自动写入");
   expect(within(other).getByRole("button", { name: "接受" })).toBeTruthy();
   expect(
-    within(other).getByRole("button", { name: "不要这个候选" }),
+    within(other).getByRole("button", { name: "不要这次改动" }),
   ).toBeTruthy();
 });
 
@@ -1774,7 +1797,7 @@ test("A pinned entry follows again after confirming", async () => {
   answers["sync.unpin"] = new Ask({});
   await open();
   await tab(/^记录/);
-  expect(panel()).toContain("不要那个候选");
+  expect(panel()).toContain("不要那次改动");
   await click("恢复跟随");
   await click("去确认");
   expect(confirmed("sync.unpin")[0].params).toEqual({ item: HELD.item });
@@ -1935,6 +1958,14 @@ test("Typing a secret goes to the terminal until the App can take it", async () 
   expect(screen.getByRole("dialog").textContent).toContain("要在终端里做");
   await click("知道了");
   expect(panel()).toContain("这里还没有做任何改动");
+  // Read again, it stays until what it is about has changed.
+  await click("刷新");
+  expect(panel()).toContain("这里还没有做任何改动");
+  const list = answers["secret.list"] as { drafts: string[] };
+  answers["secret.list"] = { ...list, drafts: ["paper-token"] };
+  await click("刷新");
+  expect(panel()).toContain("填好了还没发布");
+  expect(panel()).not.toContain("这里还没有做任何改动");
 
   // Once the App has its input, the same button simply works.
   answers["secret.set"] = new Ask({ draft: "github-token" });
@@ -2055,6 +2086,8 @@ test("Landings that read one place are one row, and one release is for all of th
   );
 });
 
+const LINKED =
+  "Codex（Continuo 也在写它；它读的 /Users/ann/.codex/config.toml 经链接指到这里）";
 test("A release that no longer holds is told apart, and can be renewed or taken back", async () => {
   const use = (entry: string, status: string, more: object = {}) => ({
     ...{ id: "github-token", target: "codex", entry, status, with: [] },
@@ -2073,9 +2106,19 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
           "连接「press」写在 /tmp/config.toml，以前的放行已经不算数，但密钥还在里面",
         ],
       }),
-      use("mirror", "pending"),
+      use("mirror", "pending", {
+        why: "/Users/ann/.codex/config.toml 在别处还有一个硬链接，只改这里，那边会停在旧内容",
+      }),
       use("github", "granted"),
       use("mail", "unknown"),
+      use("desk", "recorded"),
+      use("fold", "lapsed", {
+        beside: [
+          "Hermes（Continuo 现在不写它；它读的 /Users/ann/a 经链接指到这里）",
+          LINKED,
+        ],
+        newcomers: [LINKED],
+      }),
       use("torn", "unknown", {
         manual_steps: [
           "连接「torn」写在 /tmp/config.toml，被手工改过，可能还有放行过的密钥。整条删掉",
@@ -2129,8 +2172,23 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
     expect(row(name).textContent).toContain("现在说不准");
   expect(row("post").textContent).not.toMatch(/在等决定|secret\.revoke/);
   expect(buttons("post")).toEqual(["收回"]);
+  // Nothing is in the file yet.
+  expect(row("desk").textContent).toContain("应用或接管这个落点时一起写");
+  expect(buttons("desk")).toEqual(["收回"]);
+  // Who reads the file through a link, and who of them came after the release.
+  expect(row("fold").textContent).toMatch(
+    /多了一个读得到密钥的：Codex（Continuo 也在写它；它读的 ~\/\.codex\/config\.toml 经链接/,
+  );
+  expect(row("fold").textContent).toMatch(
+    /还有 agent 也读得到这个文件：Hermes/,
+  );
+  expect(row("mirror").textContent).not.toContain("也读得到");
+  // What to do about the file before anything can be released into it.
+  expect(row("mirror").textContent).toMatch(
+    /现在不能放行：~\/\.codex\/config\.toml 在别处还有一个硬链接/,
+  );
 
-  await click("现在就收回");
+  await click("现在就收回", within(row("press")));
   await click("去确认");
   expect(confirmed("secret.revoke")[0].params).toEqual({
     ...{ id: "github-token", target: "codex", entry: "press" },
@@ -2140,13 +2198,27 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
   );
   expect(panel()).toContain("要再用就重新放行");
   expect(panel()).toContain("备份里还有旧的密钥。");
-  await click("重新放行");
+  await click("重新放行", within(row("press")));
   await click("去确认");
   // One connection at a time, also where several use one secret.
   expect(confirmed("secret.grant")[0].params).toEqual({
     ...{ id: "github-token", target: "codex", entry: "press" },
   });
   expect(panel()).toMatch(/给 [^、]*codex 的 press 用了/i);
+
+  await click("收回", within(row("desk")));
+  await click("去确认");
+  expect(panel()).toContain("不再记着这次放行了，没有改文件");
+  for (const [status, said] of [
+    ["已记下", "现在没有改文件。应用或接管"],
+    ["待配置", "还要用别的密钥"],
+  ]) {
+    answers["secret.grant"] = new Ask({ targets: ["codex"], status });
+    await click("放行", within(row("mirror")));
+    await click("去确认");
+    expect(panel()).toContain(said);
+    expect(panel()).not.toContain("已经写进配置文件");
+  }
 
   answers["secret.revoke"] = new No("not_found", {});
   await click("收回", within(row("mail")));

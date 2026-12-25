@@ -6,7 +6,7 @@ use crate::{
         contract::paths::link_on_the_way,
         effective::Ledger,
         effects::Slot,
-        secrets::grants::{self, Found},
+        secrets::grants::{self, Found, Status},
         takeover::verify,
         writer::Writer,
     },
@@ -18,9 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) type Use = (String, String, String);
 
 pub(super) struct Releases {
-    /// Whether each live use counts as released. A use that is missing cannot be told right
-    /// now; `None`: no use counts.
-    counts: Option<BTreeMap<Use, bool>>,
+    /// What is known about each use. One that is missing cannot be told right now; `None`: no
+    /// use counts.
+    uses: Option<grants::Uses>,
     /// (landing, connection) → what its file still has.
     found: BTreeMap<(String, String), There>,
     /// The same of a file the landing used before, while it has the connection somewhere else.
@@ -63,7 +63,7 @@ impl Releases {
         let writer = Writer::new(env.paths());
         let unfinished = unfinished(env, &writer);
         let owned = writer.ownership()?;
-        let counts = with_grant_host(env, "secret.grant", || grants::released(env))
+        let uses = with_grant_host(env, "secret.grant", || grants::released(env))
             .and_then(|released| released)
             .unwrap_or(None);
         let host = env.adapters();
@@ -101,10 +101,12 @@ impl Releases {
                 Found::Standing(targets) => {
                     // The person may have written the next value somewhere else meanwhile.
                     let lapsed = targets.iter().any(|t| {
-                        let mut uses = counts.iter().flatten();
-                        uses.any(|((id, e, _), counts)| id == t && e == &entry && !counts)
+                        let mut all = uses.iter().flat_map(|uses| &uses.by);
+                        all.any(|((id, e, _), it)| {
+                            id == t && e == &entry && it.status == Status::Pending
+                        })
                     });
-                    let beside = match (&node, lapsed || counts.is_none()) {
+                    let beside = match (&node, lapsed || uses.is_none()) {
                         (Ok(node), true) => released.beside(&path, &f, node.as_ref()),
                         _ => Vec::new(),
                     };
@@ -150,7 +152,7 @@ impl Releases {
             }
         }
         Ok(Self {
-            counts,
+            uses,
             found,
             behind,
             over,
@@ -163,31 +165,52 @@ impl Releases {
         self.unfinished.as_deref()
     }
 
-    /// Whether the use counts as released, as far as anybody can tell now.
-    fn counts(&self, key: &Use) -> Option<bool> {
-        match &self.counts {
-            Some(counts) => counts.get(key).copied(),
-            None => Some(false),
+    /// What is known about one use; `None`: it cannot be told now. A `frozen` connection takes
+    /// nothing before it is accepted.
+    pub fn about(&self, key: &Use, frozen: bool) -> Option<grants::Use> {
+        match &self.uses {
+            Some(uses) if !frozen => uses.by.get(key).cloned(),
+            _ => Some(grants::Use::pending()),
         }
     }
 
-    /// The status of one use in `secret.list`, and what to do about it. A `frozen` connection
-    /// takes nothing before it is accepted.
+    /// Whether `target` is not to be written yet.
+    pub fn asleep(&self, target: &str) -> bool {
+        self.uses
+            .as_ref()
+            .is_some_and(|u| u.asleep.contains(target))
+    }
+
+    /// What the landings that are not to be written yet take once they are applied.
+    pub fn ahead(&self) -> impl Iterator<Item = &Use> {
+        let all = self.uses.iter().flat_map(|uses| uses.by.keys());
+        all.filter(|(target, _, _)| self.asleep(target))
+    }
+
+    /// Its landing left the layout, and there is nothing to take back either.
+    pub fn gone(&self, (target, entry, _): &Use) -> bool {
+        let here = self.uses.as_ref().and_then(|uses| uses.here.as_ref());
+        let at = (target.clone(), entry.clone());
+        self.unfinished.is_none()
+            && here.is_some_and(|here| !here.contains(target))
+            && !self.found.contains_key(&at)
+            && !self.behind.contains_key(&at)
+    }
+
+    /// The status of one use in `secret.list`, and what to do about it.
     pub fn status(&self, key: &Use, frozen: bool) -> (&'static str, Vec<&str>) {
         if let Some(what) = &self.unfinished {
             return ("unknown", vec![what.as_str()]);
         }
         let at = (key.0.clone(), key.1.clone());
         let there = self.found.get(&at);
-        let counts = match frozen {
-            true => Some(false),
-            false => self.counts(key),
-        };
-        let (status, mut words): (_, Vec<&str>) = match (counts, there) {
-            (Some(true), _) => ("granted", vec![]),
+        let status = self.about(key, frozen).map(|it| it.status);
+        let (status, mut words): (_, Vec<&str>) = match (status, there) {
+            (Some(Status::Granted), _) => ("granted", vec![]),
+            (Some(Status::Recorded), _) => ("recorded", vec![]),
             (_, Some(There::Unsure(words) | There::Leaves(words))) => ("unknown", vec![words]),
-            (Some(false), Some(There::Whole(words))) => ("lapsed", vec![words]),
-            (Some(false), None) => ("pending", vec![]),
+            (Some(Status::Pending), Some(There::Whole(words))) => ("lapsed", vec![words]),
+            (Some(Status::Pending), None) => ("pending", vec![]),
             (None, _) => ("unknown", vec![]),
         };
         words.extend(
@@ -215,7 +238,8 @@ impl Releases {
                 let m = landing.target.mcp.iter().find(|m| &m.id == entry)?;
                 let ids = crate::v2::effects::secret_ids(&m.fields);
                 let mut uses = ids.into_iter().map(|id| (target.into(), entry.clone(), id));
-                let lapsed = uses.any(|key| self.counts(&key) == Some(false));
+                let pending = |it: grants::Use| it.status == Status::Pending;
+                let lapsed = uses.any(|key| self.about(&key, false).is_some_and(pending));
                 lapsed.then_some((entry.as_str(), words.as_str()))
             }
         })

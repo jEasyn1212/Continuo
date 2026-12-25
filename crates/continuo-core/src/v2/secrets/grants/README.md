@@ -23,3 +23,9 @@ stdio 的本机程序由宿主根据本机可信配置提供 `Host::programs[(�
 同一落点里几条连接用同一个密钥时，要指明是哪一条（`entry`），一条一条确认。一个连接的多个密钥要分别批准齐全才写。无法可靠回读脱敏的字段、缺本机凭据的 `local_only`、共享落点歧义或未验证来源保持待配置。OAuth 交给原生登录。当前处理 B2 布局，项目级覆盖接入时需把项目绑定和来源也纳入指纹。更改适配器的过滤规则前需复核已安装的密钥字段。
 
 推送之前持锁调用 `Publication::capture(env)`，在推送事务中保留返回值。响应未知时先调用 `reconcile(env, lock)`。它先处理 C2 的待决子提交，再走 C1 的远端和名单检查。仅 `Published` 可记已推。`NotPublished` 仍需重新计划。`Unknown` 保留记录并暂停，禁止试推。进程重启后，C2 已持久化的敏感事务也可直接通过 `Vault::reconcile` 复核。
+
+## 还没写的落点，和链接过来的读者
+
+`ahead.rs`：没开始、已退回的落点，放行只记进 `grants.json`（记录带 `ahead`），`local.apply` 和 `local.takeover` 用 `grants::due` 取出来，和其他内容在同一次事务里写。内容、位置或读者变了就不算，改写密钥的名字并说明。
+
+`Route::beside`：Continuo 不写、但经自己的链接读得到这个文件的 agent，由 `service::onlookers::besides` 找，和同步、接管用同一份判断。它们进确认的绑定，也记进放行记录（`Record::beside`）；多出一个没确认过的，这份放行就不算数，去掉链接又恢复。说明见 `docs/m1-interfaces.md` §12.43。

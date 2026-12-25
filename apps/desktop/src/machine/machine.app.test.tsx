@@ -1546,7 +1546,7 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
         },
       ],
       manual_steps: [],
-      reload_required: ["codex"],
+      reload_required: ["work（claude-code）"],
       unverified_native_capabilities: [],
       backup_root: `${HOME}/.config/continuo/backups`,
     });
@@ -1571,6 +1571,7 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
     "原来指向 /old/x，以后指向 /new/x",
     "先备份到 ~/.config/continuo/backups",
     "以后不要再运行它",
+    "重新打开 work，让它读到新内容",
   ])
     expect(shown).toContain(part);
   await click(/^接管这/);
@@ -1916,6 +1917,9 @@ test("Reverting asks about each changed file: it stays, or goes back, only when 
       restore_paths,
       restorable: [claude, soul],
       taken_back: [`${HOME}/.codex/config.toml`],
+      read_along: [
+        `${HOME}/.claude/settings.json 退回以后，Codex 读到的也跟着变：它读的 ${HOME}/.codex/AGENTS.md 经链接指到这里`,
+      ],
       fixed_links: [link],
     });
   };
@@ -1945,6 +1949,8 @@ test("Reverting asks about each changed file: it stays, or goes back, only when 
     name: "上次写到一半停了，要先恢复这些文件",
   });
   expect(preview.textContent).toContain("~/.codex/config.toml");
+  // Nothing is written for Codex, and it reads the file all the same.
+  expect(preview.textContent).toContain("Codex 读到的也跟着变");
   // A folder is never swapped for a file: it can only stay.
   expect(of(/skills/).getAllByRole("radio")).toHaveLength(1);
   // Only what Continuo stopped is started again; the rest was never stopped.
