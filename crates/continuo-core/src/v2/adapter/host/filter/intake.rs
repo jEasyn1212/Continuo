@@ -1,6 +1,95 @@
 //! Extra screening only when native values would enter the library.
 //! Keep the original spelling of positional values, including URL escaping.
 use super::*;
+use crate::format_v1::ordinary_env_name;
+
+/// Strip unsafe variable slots before the codec can turn their values into
+/// header references or even map keys. Only the native field name travels
+/// through ImportItem.untranslatable, never the rejected text.
+pub(super) fn screen_variables(
+    doc: &mut Value,
+    stripped: &mut BTreeMap<String, Vec<String>>,
+    importing: bool,
+) {
+    let Some(tables) = doc.as_object_mut() else {
+        return;
+    };
+    for (table, servers) in tables {
+        let Some(servers) = servers.as_object_mut() else {
+            continue;
+        };
+        for (id, server) in servers {
+            let Some(fields) = server.as_object_mut() else {
+                continue;
+            };
+            let mut rejected = Vec::new();
+            for (key, value) in fields.iter() {
+                let valid = match key.as_str() {
+                    "bearer_token_env_var" => value.as_str().is_some_and(ordinary_env_name),
+                    "env_vars" => value.as_array().is_some_and(|vars| {
+                        let mut seen = BTreeSet::new();
+                        fields.contains_key("command")
+                            && vars.iter().all(|v| {
+                                v.as_str().is_some_and(|name| {
+                                    ordinary_env_name(name)
+                                        && seen.insert(name)
+                                        && fields.get("env").and_then(|m| m.get(name)).is_none()
+                                })
+                            })
+                    }),
+                    "env_http_headers" => value.as_object().is_some_and(|headers| {
+                        let mut seen = BTreeSet::new();
+                        if let Some(map) = fields.get("http_headers").and_then(Value::as_object) {
+                            seen.extend(map.keys().map(|k| k.to_ascii_lowercase()));
+                        }
+                        fields.contains_key("url")
+                            && headers.iter().all(|(k, v)| {
+                                !k.contains(['\r', '\n'])
+                                    && seen.insert(k.to_ascii_lowercase())
+                                    && v.as_str().is_some_and(ordinary_env_name)
+                            })
+                    }),
+                    "env" | "headers" | "http_headers" if importing => {
+                        value.as_object().is_none_or(|map| {
+                            map.iter().all(|(k, v)| {
+                                v.as_str().is_none_or(|s| portable_variable(key, k, s))
+                            })
+                        })
+                    }
+                    _ => continue,
+                };
+                if !valid {
+                    rejected.push(key.clone());
+                }
+            }
+            if !rejected.is_empty() {
+                for key in &rejected {
+                    fields.remove(key);
+                }
+                let at = structured::encode_pointer([table.as_str(), id.as_str()]);
+                stripped.entry(at).or_default().extend(rejected);
+            }
+        }
+    }
+}
+
+fn portable_variable(group: &str, key: &str, raw: &str) -> bool {
+    if !raw.contains("${") || literal_ref(raw) {
+        // Literal library markers get their own position-specific warning.
+        return true;
+    }
+    let value = if group == "headers" && key.eq_ignore_ascii_case("authorization") {
+        raw.strip_prefix("Bearer ").unwrap_or(raw)
+    } else {
+        raw
+    };
+    value
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .is_some_and(|name| {
+            ordinary_env_name(name) && (group == "headers" || (group == "env" && key == name))
+        })
+}
 
 pub(super) fn suspect(s: &str) -> bool {
     redact::suspect(s.as_bytes()).is_some() || crate::v2::git::scan::secret_value(s)

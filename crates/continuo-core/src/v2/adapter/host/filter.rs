@@ -265,6 +265,13 @@ fn filter_structured_file_inner(
         &mut stripped_keys,
     );
 
+    if capture != Capture::Known {
+        intake::screen_variables(
+            &mut projected,
+            &mut stripped_keys,
+            matches!(capture, Capture::Import(_)),
+        );
+    }
     substitute_by_patterns(
         &mut projected,
         &[],

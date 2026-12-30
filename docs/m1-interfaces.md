@@ -2604,7 +2604,9 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 
 **哪些要问**
 
-- 请求头、环境变量、有名称的查询参数，认出密钥就只给加密、只留本机或丢弃。常见的普通设置（如 `User-Agent`、`LANG`、`version`）在值也无异常时免问。其余让人选，包括 `MCP_AUTH_ENABLED=true` 这样名字像密钥、值却是开关、短数字或 `none` 的项。Codex 的 `bearer_token_env_var` 只记变量名，入库写成 `Authorization = "Bearer ${env:PAPER_TOKEN}"`，写回 Codex 仍是 `bearer_token_env_var = "PAPER_TOKEN"`。
+- 请求头、环境变量、有名称的查询参数，认出密钥就只给加密、只留本机或丢弃。常见的普通设置（如 `User-Agent`、`LANG`、`version`）在值也无异常时免问。其余让人选，包括 `MCP_AUTH_ENABLED=true` 这样名字像密钥、值却是开关、短数字或 `none` 的项。
+- Codex 的 `bearer_token_env_var` 只填变量名。免问的名字须以大写英文字母开头，只含大写英文字母、数字和下划线，且不命中密钥检查。没有下划线时只允许 1 到 20 个大写英文字母。比如 `PAPER_TOKEN` 入库写成 `Authorization = "Bearer ${env:PAPER_TOKEN}"`，写回 Codex 仍是 `bearer_token_env_var = "PAPER_TOKEN"`。小写的 `paper_token`、像令牌的值等都只挡这一条，提示写位置，不显示原值。
+- 同一规则也适用于 Codex 的 `env_vars`、`env_http_headers` 和 Claude Code、Hermes 的 `${变量名}`。环境变量只能同名转发，整个请求头的值可引用一个变量，`Authorization` 还可带 `Bearer ` 前缀。知识库保留 `${env:变量名}` 引用，写回时用各家的原生写法。变量别名、拼接内容、带默认值的引用或重复认证配置无法在三家原样写回，预览只挡这条连接。
 - 启动命令夹着空格、工作目录 `cwd` 和逐个参数都要核对。完整的 `-y`、`--yes`、`--quiet`、`--verbose`、`--help`、`--version`、`--stdio` 免问，后一个参数单独判断。连写的选项只说「第 N 个参数」。网址路径跳过空段、`mcp`、`sse`、`api`、`v1`，其余按段问。没有等号、等号后为空或只剩等号的查询项只说「网址第 N 个查询参数」。这些位置不能放密钥引用，认不出来的只可确认明文。
 - `command`、`args`、`env`、`cwd` 里本人主目录下的路径，预览说明换法，入库写成 `${home}/…`，应用时按这台电脑的主目录展开。整个值是单条简单路径才可免问，带空格、拼接选项或夹了别的值仍要问。收回手改（`local.reclaim`）也按这条规则判断。遇到需要人选择的项，先在本机点「不再管理这一处」，再去导入页换个名字导入。
 

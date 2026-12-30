@@ -350,6 +350,9 @@ impl<'a> Held<'a> {
             Content::Vendor(Import::Ready { plan, .. }) if plan.changes.is_empty() => {
                 Some(same(&row.id))
             }
+            // A stripped variable slot must not disappear as a match with a
+            // stored connection that lacks the rejected field.
+            Content::Connection(..) if !row.selectable => None,
             Content::Connection(fields, ledger_idx) => {
                 let agent = Some(row.sources[0].agent.as_str());
                 let ledger = &ledgers[*ledger_idx];

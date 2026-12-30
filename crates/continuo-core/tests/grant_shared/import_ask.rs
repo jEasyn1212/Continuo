@@ -1381,7 +1381,8 @@ fn native_placeholders_and_compound_paths_need_review_before_writing() {
         "mixed":{"type":"stdio","command":format!("{root}/bin/fold:{CANARY}"),
                  "args":[format!("{root}/b --pin {CANARY}"),format!("{root}/b:{CANARY}"),format!("{root}/b,password={CANARY}")],
                  "env":{"DIR":format!("{root}/b;pin={CANARY}"),"LANG":format!("{root}/x={CANARY}")}},
-        "uppercase":{"command":"fold","args":["${HOME}/x","$HOME","~"],"env":{"DIR":"${HOME}"}}
+        "uppercase":{"command":"fold","args":["${HOME}/x","$HOME","~"],"env":{"HOME":"${HOME}"}},
+        "alias":{"command":"fold","args":["${HOME}/x","$HOME","~"],"env":{"DIR":"${HOME}"}}
     });
     let literals = [
         "${home}",
@@ -1405,6 +1406,10 @@ fn native_placeholders_and_compound_paths_need_review_before_writing() {
     let found = a.call("import.batch_preview", params.clone()).unwrap();
     assert!(!found.to_string().contains(CANARY));
     assert_eq!(find_item(&found, "uppercase")["selectable"], true);
+    // Codex env_vars forwards HOME as HOME. It cannot bind HOME to DIR.
+    let alias = find_item(&found, "alias");
+    assert_eq!(alias["selectable"], false);
+    assert!(alias["warnings"].to_string().contains("同名"));
     for i in 0..literals.len() {
         let id = format!("literal{i}");
         let row = find_item(&found, &id);
@@ -1893,4 +1898,211 @@ fn renamed_query_permits_release_after_duplicate_is_resolved() {
     desk.accept_all();
     desk.ok("secret.grant", p);
     assert!(desk.text(CONFIG).contains(&format!("?x={PRIVATE}&y=1")));
+}
+
+#[test]
+fn pasted_bearer_values_never_reach_the_batch_or_history() {
+    let a = Device::new();
+    a.publish();
+    a.three_natives(["A", "B", "C"]);
+    // The six review fixtures, an uppercase identifier, and the name boundaries.
+    let bad = [
+        ["ghp_", "abcdefghijklmnopqrstuvwxyz0123456789"].concat(),
+        "Hunter2fictional9081".into(),
+        "a3f5c2d17e9b4406c8d1f0a2b3c4d5e6f7a8b9c0".into(),
+        ["sk_live_", "fictional51H8abcdEFGHijkl"].concat(),
+        "tulipanchorvalue".into(),
+        ["lin_api_", "fictionalQx7TbN2vKd81Zp"].concat(),
+        "ABCDEF9081F2CD38".into(),
+        "paper_token".into(),
+        "ABCDEFGHIJKLMNOPQRSTU".into(),
+        "_PAPER_TOKEN".into(),
+        ["AKIA", "ABCD1234EFGH5678", "_TOKEN"].concat(),
+    ];
+    let mut native = String::from("[mcp_servers.good]\nurl = 'https://paper.invalid/mcp'\n");
+    for (i, value) in bad.iter().enumerate() {
+        native.push_str(&format!("[mcp_servers.bad{i}]\nurl = 'https://paper.invalid/mcp'\nbearer_token_env_var = '{value}'\n"));
+    }
+    fs::write(a.home.join(CONFIG), native).unwrap();
+    let mut params = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
+    let found = a.call("import.batch_preview", params.clone()).unwrap();
+    let mut outputs = found.to_string();
+    for i in 0..bad.len() {
+        let id = format!("bad{i}");
+        let row = find_item(&found, &id);
+        assert_eq!(row["selectable"], false);
+        let warning = row["warnings"].to_string();
+        assert!(
+            warning.contains(&id)
+                && warning.contains("bearer_token_env_var")
+                && warning.contains("这里应填变量名，看着像填了值")
+        );
+        let mut forced = params.clone();
+        forced["choices"] = json!({row["key"].as_str().unwrap():{"id":id,"set":"common"}});
+        let err = a.call("import.batch_preview", forced).unwrap_err();
+        outputs.push_str(&format!("{err:?}"));
+    }
+    let good = find_item(&found, "good");
+    params["choices"] = json!({good["key"].as_str().unwrap():{"id":"good","set":"common"}});
+    let preview = a.call("import.batch_preview", params.clone()).unwrap();
+    outputs.push_str(&preview.to_string());
+    params["preview"] = preview["digest"].clone();
+    let person = Person::default();
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(person.clone()));
+    let done = a.svc.call(&caller, "import.batch_commit", params).unwrap();
+    assert_eq!(done["published"], true);
+    let asked = person.asked.lock().unwrap();
+    assert!(!asked.is_empty());
+    outputs.push_str(&format!("{done:?}{asked:?}"));
+    let again = a
+        .call(
+            "import.batch_preview",
+            json!({"sources":[{"agent":"codex","root":"~/.codex"}]}),
+        )
+        .unwrap();
+    outputs.push_str(&again.to_string());
+    assert!(a.root().join("mcp/good.toml").exists());
+    let local = git_all_objects(&a.svc.env().paths().staging());
+    let remote = git_all_objects(&a.remote());
+    for (i, value) in bad.iter().enumerate() {
+        assert_eq!(find_item(&again, &format!("bad{i}"))["selectable"], false);
+        assert!(!a.root().join(format!("mcp/bad{i}.toml")).exists());
+        assert!(!outputs.contains(value), "output leaked fixture {i}");
+        assert_absent_in_tree(
+            a.svc.env().paths().config_dir(),
+            value.as_bytes(),
+            "local state",
+        );
+        assert!(
+            !contains_bytes(&local, value.as_bytes()) && !contains_bytes(&remote, value.as_bytes()),
+            "history leaked fixture {i}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_variables_survive_import_and_render_in_all_three_agents() {
+    let a = Device::new();
+    a.publish();
+    a.three_natives(["A", "B", "C"]);
+    fs::write(
+        a.home.join(CONFIG),
+        r#"
+[mcp_servers.zenv]
+command = "fold"
+env_vars = ["GITHUB_TOKEN"]
+[mcp_servers.zhead]
+url = "https://head.paper.invalid/mcp"
+env_http_headers = { X-API-Key = "API_KEY", Authorization = "API_AUTH" }
+[mcp_servers.zbearer]
+url = "https://auth.paper.invalid/mcp"
+bearer_token_env_var = "PAPER_2_TOKEN"
+[mcp_servers.badenv]
+command = "fold"
+env_vars = ["paper_token"]
+[mcp_servers.badhead]
+url = "https://head.paper.invalid/mcp"
+env_http_headers = { X-API-Key = "paper_token" }
+[mcp_servers.badboth]
+url = "https://head.paper.invalid/mcp"
+env_http_headers = { Authorization = "API_AUTH" }
+bearer_token_env_var = "PAPER_TOKEN"
+"#,
+    )
+    .unwrap();
+    let claude = json!({"mcpServers":{
+        "cenv":{"command":"paper","env":{"GITHUB_TOKEN":"${GITHUB_TOKEN}"}},
+        "ckey":{"type":"http","url":"https://key.paper.invalid/mcp","headers":{"X-API-Key":"${API_KEY}","Authorization":"Bearer ${PAPER_TOKEN}"}},
+        "alias":{"command":"other","env":{"GITHUB_TOKEN":"${OTHER_TOKEN}"}},
+        "lower":{"command":"other","env":{"GITHUB_TOKEN":"${paper_token}"}},
+        "defaulted":{"url":"https://default.paper.invalid/mcp","headers":{"Authorization":"Bearer ${PAPER_TOKEN:-Hunter2fictional9081}"}}
+    }});
+    fs::write(a.home.join(ACCOUNT), claude.to_string()).unwrap();
+    let mut p = json!({"sources":[{"agent":"codex","root":"~/.codex"},{"agent":"claude-code","root":"~/.claude"},{"agent":"hermes","root":"~/.hermes"}]});
+    let found = a.call("import.batch_preview", p.clone()).unwrap();
+    assert!(!found.to_string().contains("paper_token"));
+    assert!(!found.to_string().contains("Hunter2fictional9081"));
+    for (id, field) in [
+        ("badenv", "env_vars"),
+        ("badhead", "env_http_headers"),
+        ("badboth", "bearer_token_env_var"),
+        ("alias", "env"),
+        ("lower", "env"),
+        ("defaulted", "headers"),
+    ] {
+        let row = find_item(&found, id);
+        assert_eq!(row["selectable"], false, "{id}");
+        assert!(row["warnings"].to_string().contains(field), "{id}");
+    }
+    let mut choices = json!({});
+    for id in ["zenv", "zhead", "zbearer", "cenv", "ckey"] {
+        let row = find_item(&found, id);
+        assert_eq!(row["selectable"], true, "{row}");
+        assert_eq!(row["secrets"], json!([]));
+        choices[row["key"].as_str().unwrap()] = json!({"id":id,"set":"common"});
+    }
+    p["choices"] = choices;
+    p["preview"] = a.call("import.batch_preview", p.clone()).unwrap()["digest"].clone();
+    a.call("import.batch_commit", p).unwrap();
+    let stored = |id: &str| -> Value {
+        toml::from_str(&fs::read_to_string(a.root().join(format!("mcp/{id}.toml"))).unwrap())
+            .unwrap()
+    };
+    for id in ["zenv", "cenv"] {
+        assert_eq!(stored(id)["env"]["GITHUB_TOKEN"], "${env:GITHUB_TOKEN}");
+    }
+    for id in ["zhead", "ckey"] {
+        assert_eq!(stored(id)["headers"]["X-API-Key"], "${env:API_KEY}");
+    }
+    assert_eq!(
+        stored("zhead")["headers"]["Authorization"],
+        "${env:API_AUTH}"
+    );
+    assert_eq!(
+        stored("ckey")["headers"]["Authorization"],
+        "Bearer ${env:PAPER_TOKEN}"
+    );
+    fs::remove_file(a.home.join(CONFIG)).unwrap();
+    fs::remove_file(a.home.join(ACCOUNT)).unwrap();
+    for target in ["claude-code", "codex", "hermes"] {
+        a.call("local.apply", json!({"target":target})).unwrap();
+        assert_eq!(
+            a.call("local.apply", json!({"target":target})).unwrap()["writes"],
+            0
+        );
+    }
+    let read = |path: &str| fs::read_to_string(a.home.join(path)).unwrap();
+    let codex: Value = toml::from_str(&read(CONFIG)).unwrap();
+    let codex = &codex["mcp_servers"];
+    let account: Value = serde_json::from_str(&read(ACCOUNT)).unwrap();
+    let hermes: Value = serde_yaml::from_str(&read(".hermes/config.yaml")).unwrap();
+    for id in ["zenv", "cenv"] {
+        assert_eq!(codex[id]["env_vars"], json!(["GITHUB_TOKEN"]));
+    }
+    for id in ["zhead", "ckey"] {
+        assert_eq!(codex[id]["env_http_headers"]["X-API-Key"], "API_KEY");
+    }
+    assert_eq!(
+        codex["zhead"]["env_http_headers"]["Authorization"],
+        "API_AUTH"
+    );
+    assert_eq!(codex["ckey"]["bearer_token_env_var"], "PAPER_TOKEN");
+    assert_eq!(codex["zbearer"]["bearer_token_env_var"], "PAPER_2_TOKEN");
+    for native in [&account["mcpServers"], &hermes["mcp_servers"]] {
+        for id in ["zenv", "cenv"] {
+            assert_eq!(native[id]["env"]["GITHUB_TOKEN"], "${GITHUB_TOKEN}");
+        }
+        for id in ["zhead", "ckey"] {
+            assert_eq!(native[id]["headers"]["X-API-Key"], "${API_KEY}");
+        }
+        assert_eq!(native["zhead"]["headers"]["Authorization"], "${API_AUTH}");
+        assert_eq!(
+            native["ckey"]["headers"]["Authorization"],
+            "Bearer ${PAPER_TOKEN}"
+        );
+        assert_eq!(
+            native["zbearer"]["headers"]["Authorization"],
+            "Bearer ${PAPER_2_TOKEN}"
+        );
+    }
 }
