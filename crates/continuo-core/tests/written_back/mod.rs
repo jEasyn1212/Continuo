@@ -272,7 +272,27 @@ fn a_connection_that_shows_the_marks_stops_nobody() {
             "mcp_servers:\n  kite:\n    command: npx\n    args:\n      - |\n        {lines}\n"
         ),
     );
-    house.import_all();
+    // Positional arguments now require a decision. These are literal examples of
+    // takeover markers inside arguments, so explicitly keep their text.
+    let sources = given_back::desk();
+    let found = house.ok("import.batch_preview", json!({"sources": sources}));
+    let mut choices = house.suggested(&found);
+    for (id, count) in [("crane", 2), ("kite", 1)] {
+        let row = found["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        let args = row["secrets"].as_array().unwrap();
+        assert_eq!(args.len(), count);
+        for arg in args {
+            assert_eq!(arg["uncertain"], true);
+            choices[row["key"].as_str().unwrap()]["secrets"][arg["key"].as_str().unwrap()] =
+                json!("plain");
+        }
+    }
+    house.import(sources, choices);
     house.take_over();
     house.follows();
     assert_eq!(house.paused(), json!([]));

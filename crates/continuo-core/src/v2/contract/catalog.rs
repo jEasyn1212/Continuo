@@ -292,7 +292,7 @@ fn batch(commit: bool) -> Value {
         ],
         &["agent", "root"],
     );
-    let routes = json!({"type":"object","propertyNames":id(),"additionalProperties":one_of(&["encrypted","local_only","discard"])});
+    let routes = json!({"type":"object","propertyNames":id(),"additionalProperties":one_of(&["encrypted","local_only","discard","plain"])});
     let choice = schema(
         &[
             ("id", id()),
@@ -302,6 +302,7 @@ fn batch(commit: bool) -> Value {
                 json!({"type":"array","uniqueItems":true,"items":id()}),
             ),
             ("encrypt", json!({"type":"boolean"})),
+            ("encrypt_all_secrets", json!({"type":"boolean"})),
             ("quote_description", json!({"type":"boolean"})),
             ("secrets", routes),
         ],

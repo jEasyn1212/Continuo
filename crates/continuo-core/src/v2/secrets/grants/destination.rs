@@ -114,7 +114,10 @@ fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
                     field: Field::Query(name.into_owned(), index),
                     variable: None,
                 });
-            } else if sensitive(&name) || !safe(&decoded) || decoded.contains('%') {
+            } else if (sensitive(&name) && !crate::format_v1::setting_literal(&decoded))
+                || !safe(&decoded)
+                || decoded.contains('%')
+            {
                 return Err(pending());
             }
         }
@@ -188,7 +191,7 @@ pub(super) fn parse(mcp: &ResolvedMcp) -> Result<(String, Vec<Slot>)> {
                 ""
             };
             let Some(id) = handle(&value[prefix.len()..]) else {
-                if sensitive(name) || !safe(value) {
+                if (sensitive(name) && !crate::format_v1::setting_literal(value)) || !safe(value) {
                     return Err(pending());
                 }
                 continue;
@@ -218,6 +221,23 @@ impl Slot {
             Field::Environment(name) => format!("env.{name}"),
             Field::Query(name, _) => format!("query.{name}"),
         }
+    }
+
+    /// Same native location as the record produced by the adapter read filter.
+    pub fn pointer(&self, codec: &McpCodec, root: &str) -> Result<String> {
+        use transforms::structured::encode_pointer;
+        let tail = match &self.field {
+            Field::Header(name, _) => {
+                encode_pointer([codec.http.headers.as_deref().ok_or_else(pending)?, name])
+            }
+            Field::Environment(name) => {
+                encode_pointer([codec.stdio.env.as_deref().ok_or_else(pending)?, name])
+            }
+            Field::Query(name, _) => {
+                format!("{}?{name}", encode_pointer([codec.http.url.as_str()]))
+            }
+        };
+        Ok(format!("{root}{tail}"))
     }
 
     /// Where the value goes, for a person.

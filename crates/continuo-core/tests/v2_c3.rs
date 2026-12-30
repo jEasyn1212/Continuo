@@ -32,6 +32,7 @@ use std::{
 };
 use tempfile::TempDir;
 
+const ROTATED: &str = "fictional-replacement-of-paper";
 const TOKEN: &str = "fictional-value&part=x+y/z";
 const MCP: &str = "mcp/archive.toml";
 const LAYOUT: &str = "layouts/work.toml";
@@ -79,7 +80,12 @@ fn query(name: &str) -> String {
     format!("transport='http'\nurl='https://paper.invalid/mcp?lang=zh&{name}=${{secret:paper}}'\n")
 }
 fn clean(s: &str) {
-    assert!(!s.contains(TOKEN) && !s.contains("fictional-value") && !s.contains("AGE-SECRET-KEY-"));
+    assert!(
+        !s.contains(ROTATED)
+            && !s.contains(TOKEN)
+            && !s.contains("fictional-value")
+            && !s.contains("AGE-SECRET-KEY-")
+    );
 }
 struct Yes;
 impl LocalConfirmer for Yes {
@@ -88,7 +94,8 @@ impl LocalConfirmer for Yes {
         continuo_core::v2::contract::owner::testing::approve(r)
     }
 }
-impl LocalInput for Yes {
+struct Input(&'static str);
+impl LocalInput for Input {
     fn retype(&self, p: &SecretString) -> Result<SecretString> {
         Ok(p.clone())
     }
@@ -96,7 +103,7 @@ impl LocalInput for Yes {
         unreachable!()
     }
     fn value(&self, _: &str) -> Result<Secret> {
-        Ok(Secret::new(TOKEN.as_bytes().to_vec()))
+        Ok(Secret::new(self.0.as_bytes().to_vec()))
     }
 }
 fn interactive() -> Caller {
@@ -198,7 +205,10 @@ impl Rig {
         rig
     }
     fn c2(&self, method: &str, params: Value) {
-        let res = publish::with_local_input(Rc::new(Yes), || {
+        self.c2_with(method, params, TOKEN);
+    }
+    fn c2_with(&self, method: &str, params: Value, value: &'static str) {
+        let res = publish::with_local_input(Rc::new(Input(value)), || {
             self.service.call_with(
                 &interactive(),
                 method,
@@ -893,18 +903,128 @@ fn the_host_is_read_again_under_every_lock() {
     assert!(read.get() >= 4, "once per look: {}", read.get());
 }
 
+impl Rig {
+    /// Exercise the actual adapter inputs. Checking only a redacted service
+    /// response would miss a leak to the adapter itself.
+    fn only_handles(&self, slots: &[&str]) {
+        use continuo_core::v2::{
+            adapter::host::AdapterStatus,
+            contract::{Adapter, ReadOnlyView},
+            effective::Ledger,
+        };
+        let host = &self.host.adapters;
+        let writer = Writer::new(self.env().paths());
+        let live = Ledger::load(self.env().paths(), &writer).unwrap();
+        let landing = &live.ledger.landings["desk"];
+        let inst = &landing.instance;
+        let AdapterStatus::Available(adapter) = host.resolve(&inst.agent) else {
+            panic!()
+        };
+        let rendered = host.render(inst, &landing.target).unwrap();
+        let plan = serde_json::to_string(&rendered.plan).unwrap();
+        clean(&plan);
+        assert!(plan.contains("${secret:"));
+        let receipts = writer.receipts().unwrap();
+        let receipt = receipts
+            .iter()
+            .rev()
+            .find(|r| r.entries.iter().any(|e| e.path == self.file()))
+            .unwrap();
+        let view = host.open_read_view(inst).unwrap();
+        let raw = String::from_utf8(view.read(&self.file()).unwrap().unwrap()).unwrap();
+        clean(&raw);
+        let ledger = view.ledger();
+        for slot in slots {
+            let rec = ledger
+                .records()
+                .iter()
+                .find(|r| r.pointer == format!("/mcpServers/archive{slot}"))
+                .unwrap();
+            assert!(raw.contains(&format!("${{secret:{}}}", rec.handle.0)));
+        }
+        // Status and reclaim both get the owned region through read_owned.
+        let state = adapter.read_owned(inst, &view, receipt).unwrap();
+        let owned = serde_json::to_string(&state).unwrap();
+        clean(&owned);
+        assert_eq!(owned.matches("${secret:").count(), slots.len());
+        for input in [
+            view,
+            host.open_read_view(inst)
+                .unwrap()
+                .with_uncertain(self.env().home()),
+        ] {
+            let found = host.import(inst, &input).unwrap();
+            let result = serde_json::to_string(&found.import).unwrap();
+            clean(&result);
+            // Batch intake additionally asks about positional arguments.
+            // Match the handles by native slot, independently of these extras.
+            for slot in slots {
+                let pointer = format!("/mcpServers/archive{slot}");
+                assert!(found.secrets.records().iter().any(|r| r.pointer == pointer
+                    && result.contains(&format!("${{secret:{}}}", r.handle.0))));
+            }
+        }
+    }
+}
+
 #[test]
-fn refuse_slots_the_plugin_filter_cannot_reliably_redact() {
-    let a = Rig::init(&query("locale"));
-    let params = json!({"id":"paper","target":"desk"});
-    assert_eq!(
-        a.call(&interactive(), params.clone()).unwrap_err().message,
-        "待配置"
-    );
-    assert!(!a.file().exists());
+fn unrecognised_slots_are_named_confirmed_and_read_back_as_handles() {
+    let both = query("locale") + "[headers]\nX-Other='${secret:paper}'\n";
+    let a = Rig::init(&both);
+    a.grant_at(&["放在地址里的参数 locale、请求头 X-Other；密钥写进 "]);
+    let server = &a.native()["mcpServers"]["archive"];
+    let url = url::Url::parse(server["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.query_pairs().nth(1).unwrap().1, TOKEN);
+    assert_eq!(server["headers"]["X-Other"], TOKEN);
+    a.only_handles(&["/url?locale", "/headers/X-Other"]);
     a.change(&[(MCP, &stdio("paper", "one", "LABEL"))]);
+    a.grant_at(&["放在环境变量 LABEL；密钥写进 "]);
+    assert_eq!(a.native()["mcpServers"]["archive"]["env"]["LABEL"], TOKEN);
+    a.only_handles(&["/env/LABEL"]);
+}
+
+#[test]
+fn an_existing_connection_can_receive_a_separately_created_secret() {
+    let a = Rig::init("transport='stdio'\ncommand='paper'\nargs=['one']\n");
+    a.c2("secret.set", json!({"id":"later"}));
+    a.c2("secret.publish", json!({}));
+    a.change(&[(
+        MCP,
+        &stdio("paper", "one", "LABEL").replace("secret:paper", "secret:later"),
+    )]);
+    let caller = Caller::app(
+        Policy::FULL,
+        Box::new(Places(&["放在环境变量 LABEL；密钥写进 "])),
+    );
+    let out = a
+        .call(&caller, json!({"id":"later","target":"desk"}))
+        .unwrap();
+    assert_eq!(out["status"], "已放行");
+    assert_eq!(a.native()["mcpServers"]["archive"]["env"]["LABEL"], TOKEN);
+    a.only_handles(&["/env/LABEL"]);
+}
+
+#[test]
+fn a_changed_value_can_be_released_again_to_an_unrecognised_slot() {
+    let a = Rig::init(&stdio("paper", "one", "LABEL"));
+    a.grant_at(&["放在环境变量 LABEL；密钥写进 "]);
+    a.c2_with("secret.set", json!({"id":"paper"}), ROTATED);
+    a.c2("secret.publish", json!({}));
+    a.s.checkout(&a.lock(), &a.root, &a.head()).unwrap();
+    assert_eq!(a.status(), Status::Pending);
+    assert_eq!(a.native()["mcpServers"]["archive"]["env"]["LABEL"], TOKEN);
+    a.grant_at(&["放在环境变量 LABEL；密钥写进 "]);
+    assert_eq!(a.native()["mcpServers"]["archive"]["env"]["LABEL"], ROTATED);
+    a.only_handles(&["/env/LABEL"]);
+}
+
+#[test]
+fn still_refuse_a_slot_the_read_filter_leaves_visible() {
+    let a = Rig::init(&stdio("paper", "one", "LOG_LEVEL"));
     assert_eq!(
-        a.call(&interactive(), params).unwrap_err().message,
+        a.call(&interactive(), json!({"id":"paper","target":"desk"}))
+            .unwrap_err()
+            .message,
         "待配置"
     );
     assert!(!a.file().exists());

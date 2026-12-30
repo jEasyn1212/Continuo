@@ -194,7 +194,7 @@ impl<'a> Released<'a> {
     }
 
     /// Something was released for the connection `f` is about, and never taken back.
-    pub(super) fn evident(&self, f: &Fragment) -> bool {
+    pub(crate) fn evident(&self, f: &Fragment) -> bool {
         let evidence = |server: String| {
             let mut readers = f.readers.iter();
             readers.any(|r| self.evidence(r, &server).is_some())

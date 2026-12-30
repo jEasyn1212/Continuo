@@ -147,12 +147,14 @@ impl Batch<'_> {
             };
             // Every persona of the agent reads a shared resource, so it belongs to none.
             let capabilities = adapter.capabilities(instance);
+            let codec = adapter.mcp_codec(instance.version.as_deref());
             let shared = |resource| {
                 capabilities
                     .of(resource)
                     .any(|capability| capability.scope == "shared")
             };
-            let view = HostView::open(&scope.read, &scope.fields)?;
+            let view =
+                HostView::open(&scope.read, &scope.fields)?.with_uncertain(self.guard.home());
             let imported = self.host.import(instance, &view)?;
             inventory
                 .evidence
@@ -266,8 +268,33 @@ impl Batch<'_> {
                             digest_json(fields)?,
                             item.effects,
                         )?;
-                        private::inspect(&mut row, fields, &imported.secrets)?;
-                        if !item.untranslatable.is_empty() {
+                        private::inspect(&mut row, fields, &imported.secrets, self)?;
+                        for key in &item.untranslatable {
+                            let Some(m) = &codec else { continue };
+                            let field = Some(key);
+                            let advice = if field == m.http.bearer_env.as_ref() {
+                                "这里应填变量名，看着像填了值。请在 HTTP 连接里改用常规大写变量名，不要同时设置 Authorization 请求头"
+                            } else if field == m.stdio.env_vars.as_ref()
+                                || field == m.http.headers_env.as_ref()
+                            {
+                                "这里应填变量名，看着像填了值。请使用常规大写变量名，并检查连接类型和重复设置"
+                            } else if field == m.stdio.env.as_ref()
+                                || field == m.http.headers.as_ref()
+                            {
+                                "这处变量引用看起来含有密钥。请移除密钥值，改用变量名"
+                            } else {
+                                continue;
+                            };
+                            row.selectable = false;
+                            row.column = attention("请核对这条连接的变量引用");
+                            row.warnings.push(format!(
+                                "连接「{}」的 {key} 无法导入。{advice}，或跳过这条连接。",
+                                row.id
+                            ));
+                            // Two stripped servers can otherwise look identical.
+                            row.sha256 = digest_json(&(&row.id, &row.sha256, key))?;
+                        }
+                        if row.selectable && !item.untranslatable.is_empty() {
                             row.warnings.push("未声明字段保留在原生文件".into())
                         }
                         inventory.found.push(Found {

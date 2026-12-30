@@ -13,7 +13,7 @@ use std::{
 };
 
 pub use assets::UnchunkedSnapshots;
-pub(crate) use assets::{git_branch, git_remote};
+pub(crate) use assets::{bearer_env, git_branch, git_remote, setting_literal};
 pub use lists::merge_list;
 use slips::Slips;
 pub(crate) use slips::{told, Fault, Slip};

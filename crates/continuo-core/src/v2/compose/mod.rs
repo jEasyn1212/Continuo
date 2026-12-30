@@ -1,5 +1,6 @@
 //! Resolve one target from an approved library. No writes or adapter calls.
 //! Project mode checks inherited references but returns only project additions.
+pub(crate) mod home;
 use crate::{
     format_v1::{is_id, BadNote, Set, SkillMetadata},
     v2::{
@@ -13,7 +14,10 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 #[derive(Debug)]
 pub struct Origin {
@@ -111,9 +115,19 @@ pub fn budget(target: &ResolvedTarget) -> Budget {
 /// With a project set, pass the project destination; inherited items are not emitted.
 pub fn resolve(
     view: &Reviewed<'_>,
+    target: ResolvedTarget,
+    project: Option<&str>,
+    vars: &BTreeMap<String, String>,
+) -> Result<Composition> {
+    resolve_at(view, target, project, vars, None)
+}
+
+pub(crate) fn resolve_at(
+    view: &Reviewed<'_>,
     mut target: ResolvedTarget,
     project: Option<&str>,
     vars: &BTreeMap<String, String>,
+    home: Option<&Path>,
 ) -> Result<Composition> {
     if !view.library().root().is_absolute() || !is_id(&target.agent) {
         return Err(Code::InvalidFormat.err("invalid composition root or agent"));
@@ -263,7 +277,7 @@ pub fn resolve(
             state.skill(view, &scope, &mut target, id.clone())?;
         }
         for id in set.mcp.iter().filter(|id| allowed(EntryKind::Mcp, id)) {
-            state.connection(view, &scope, &mut target, id, vars)?;
+            state.connection(view, &scope, &mut target, id, vars, home)?;
         }
     }
     view.recheck()?;
@@ -422,6 +436,7 @@ impl State {
         target: &mut ResolvedTarget,
         id: &str,
         vars: &BTreeMap<String, String>,
+        home: Option<&Path>,
     ) -> Result<()> {
         let path = format!("mcp/{id}.toml");
         let mut fields: Value = view.parse(&path)?;
@@ -452,6 +467,9 @@ impl State {
                     }
                     e
                 })?;
+                if let Some(home) = home {
+                    home::expand(key, v, home);
+                }
             }
         }
         let (service, accounts) = account_key(&transport, &fields)?;

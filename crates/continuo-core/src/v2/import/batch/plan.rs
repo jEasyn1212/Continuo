@@ -1,5 +1,72 @@
 use super::{held::Held, *};
 
+/// Keep the final cross-file and preview checks even for unselected sources.
+/// Identify the connection owning the protected bytes without quoting a value.
+fn check_overlap(
+    bytes: &[u8],
+    metadata: bool,
+    ledgers: &[SecretLedger],
+    protected: &BTreeMap<Vec<u8>, String>,
+) -> Result<()> {
+    let collision = |id: &str| {
+        let name = if is_id(id)
+            && !ledgers.iter().any(|l| l.leaks_into(id.as_bytes()))
+            && !protected
+                .keys()
+                .any(|raw| !raw.is_empty() && id.as_bytes().windows(raw.len()).any(|w| w == raw))
+        {
+            format!("连接「{id}」")
+        } else {
+            "原配置里一条名称不能安全显示的连接".into()
+        };
+        Code::Blocked.err(format!(
+            "{name}的受保护值也出现在导入内容或预览里。请移除重复的明文，或将它一起加密后再导入。"
+        ))
+    };
+    for ledger in ledgers {
+        let record = if metadata {
+            ledger.leaked_text(bytes)
+        } else {
+            ledger.leaked_record(bytes)
+        };
+        if let Some(record) = record {
+            let id = record.pointer.split('/').nth(2).unwrap_or_default();
+            return Err(collision(id));
+        }
+    }
+    for (value, id) in protected {
+        if value.len() >= 8 && bytes.windows(value.len()).any(|w| w == value) {
+            return Err(collision(id));
+        }
+    }
+    Ok(())
+}
+
+// Only string contents can carry a captured value. JSON field names,
+// delimiters and generated flags (e.g. selectable: true) are not native data.
+fn check_preview(
+    value: &Value,
+    ledgers: &[SecretLedger],
+    protected: &BTreeMap<Vec<u8>, String>,
+) -> Result<()> {
+    match value {
+        Value::String(text) => check_overlap(text.as_bytes(), true, ledgers, protected),
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|v| check_preview(v, ledgers, protected)),
+        Value::Object(map) => map
+            .iter()
+            .filter(|(key, value)| match key.as_str() {
+                // Closed enums, including the destination selected for a handle.
+                "options" | "kind" | "origin" | "type" | "compared" | "basis" => false,
+                "secrets" if value.is_object() => false,
+                _ => true,
+            })
+            .try_for_each(|(_, v)| check_preview(v, ledgers, protected)),
+        _ => Ok(()),
+    }
+}
+
 fn add_reference(set: &mut Set, row: &Candidate, choice: &Choice) -> Result<()> {
     let id = choice.id.as_str();
     if !choice.only.is_empty() {
@@ -56,39 +123,52 @@ impl Batch<'_> {
         }
     }
 
-    fn screen(&self, changes: &RepoChangeset, ledgers: &[SecretLedger]) -> Result<()> {
+    fn contains_root(&self, bytes: &[u8]) -> bool {
+        [self.guard.home(), self.library.library().root()]
+            .iter()
+            .any(|path| {
+                let root = path.as_os_str().as_encoded_bytes();
+                !root.is_empty() && bytes.windows(root.len()).any(|w| w == root)
+            })
+    }
+
+    pub(super) fn local_path(&self, text: &str) -> bool {
+        self.contains_root(text.as_bytes())
+            || crate::v2::compose::home::local_marker(text)
+            || crate::v2::git::scan::absolute_path(text)
+    }
+
+    fn screen(
+        &self,
+        changes: &RepoChangeset,
+        ledgers: &[SecretLedger],
+        encrypted_values: &BTreeMap<Vec<u8>, String>,
+    ) -> Result<()> {
         for change in &changes.changes {
             let Some(blob) = &change.after else { continue };
             let bytes = &blob.content;
-            if ledgers.iter().any(|l| l.leaks_into(bytes)) {
-                return Err(blocked());
-            }
-            for path in [self.guard.home(), self.library.library().root()] {
-                let root = path.as_os_str().as_encoded_bytes();
-                if !root.is_empty() && bytes.windows(root.len()).any(|w| w == root) {
-                    return Err(blocked());
-                }
+            let refuse = || match change
+                .path
+                .strip_prefix("mcp/")
+                .and_then(|p| p.strip_suffix(".toml"))
+            {
+                Some(id) => private::refuse(id),
+                None => blocked(),
+            };
+            check_overlap(bytes, false, ledgers, encrypted_values)?;
+            if self.contains_root(bytes) {
+                return Err(refuse());
             }
             // B9 validates binary approvals, chunks and embedded credentials.
             if change.path.starts_with("vendor/") {
                 continue;
             }
             if redact::suspect(bytes).is_some() {
-                return Err(blocked());
+                return Err(refuse());
             }
-            let text = std::str::from_utf8(bytes).map_err(|_| blocked())?;
-            if [
-                "/Users/",
-                "/home/",
-                "/private/",
-                "/tmp/",
-                "file://",
-                ":\\Users\\",
-            ]
-            .iter()
-            .any(|p| text.contains(p))
-            {
-                return Err(blocked());
+            let text = std::str::from_utf8(bytes).map_err(|_| refuse())?;
+            if crate::v2::compose::home::local_marker(text) {
+                return Err(refuse());
             }
         }
         Ok(())
@@ -102,7 +182,7 @@ impl Batch<'_> {
             parent: Some(self.parent.into()),
             changes: vec![],
         };
-        let held = Held::new(self.library)?;
+        let held = Held::new(self.library, self.guard.home())?;
         let mut existing = vec![];
         let mut differences = BTreeMap::new();
         let mut items = vec![];
@@ -114,6 +194,7 @@ impl Batch<'_> {
         let mut used = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let mut stored = 0u64;
+        let mut encrypted_values = BTreeMap::new();
         for found in inventory.found {
             let quoted = found.quoted();
             let Found {
@@ -124,9 +205,9 @@ impl Batch<'_> {
             if !seen.insert(row.key.clone()) {
                 return Err(invalid());
             }
-            let mut known = held.find(&row, &content)?;
+            let mut known = held.find(&row, &content, &inventory.ledgers)?;
             if let (None, Some(files)) = (&known, &quoted) {
-                known = held.find(&row, &Content::Package(files.clone()))?;
+                known = held.find(&row, &Content::Package(files.clone()), &inventory.ledgers)?;
             }
             if let Some((id, compared)) = known {
                 skipped.extend(row.sources.iter().map(|loc| Skip {
@@ -162,6 +243,9 @@ impl Batch<'_> {
                     None => return Err(invalid()),
                 }
                 let id = &choice.id;
+                if !row.selectable && row.kind == EntryKind::Mcp && !row.warnings.is_empty() {
+                    return Err(Code::InvalidParams.err(row.warnings.join(" ")));
+                }
                 if !row.selectable
                     || !is_id(id)
                     || !is_id(&choice.set)
@@ -169,7 +253,8 @@ impl Batch<'_> {
                     || choice.only.iter().collect::<BTreeSet<_>>().len() != choice.only.len()
                     || !used.insert((row.kind, id.clone()))
                     || self.occupied(row.kind, id)
-                    || (row.kind != EntryKind::Mcp && !choice.secrets.is_empty())
+                    || (row.kind != EntryKind::Mcp
+                        && (!choice.secrets.is_empty() || choice.encrypt_all_secrets))
                     || (choice.encrypt
                         && !matches!(content, Content::Note(_) | Content::Package(_)))
                 {
@@ -182,7 +267,19 @@ impl Batch<'_> {
                 add_reference(sets.get_mut(name).ok_or_else(invalid)?, &row, choice)?;
                 // Whoever confirms the batch reads which entry each effect belongs to.
                 let mut own = row.effects.clone();
-                if !choice.secrets.is_empty() || choice.encrypt {
+                let has_private_route = row.secrets.iter().any(|f| {
+                    matches!(
+                        choice.route_for(f),
+                        Some(Destination::Encrypted | Destination::LocalOnly)
+                    )
+                });
+                if !has_private_route
+                    && !row.secrets.is_empty()
+                    && row.secrets.iter().all(|f| f.uncertain)
+                {
+                    own.0.retain(|e| e.kind != EffectKind::SecretDestination);
+                }
+                if has_private_route || choice.encrypt {
                     own.push(
                         EffectKind::SecretDestination,
                         None,
@@ -266,15 +363,20 @@ impl Batch<'_> {
                             .iter()
                             .any(|f| self.library.contains(&format!("secrets/{}.age", f.key)))
                         {
-                            return Err(blocked());
+                            return Err(Code::Blocked.err(format!(
+                                "连接「{id}」的密钥引用已被占用，请换个名字再导入。"
+                            )));
                         }
-                        let text = private::connection(
+                        let (text, chosen_encrypted) = private::connection(
                             &row,
                             fields,
                             &inventory.ledgers[ledger],
+                            self.guard.home(),
                             choice,
                             &mut private,
                         )?;
+                        encrypted_values
+                            .extend(chosen_encrypted.into_iter().map(|v| (v, id.clone())));
                         changes.changes.push(RepoFileChange {
                             path: format!("mcp/{id}.toml"),
                             before: None,
@@ -309,7 +411,7 @@ impl Batch<'_> {
             // No partial batch, even if another item would fit.
             changes.changes.clear();
         }
-        self.screen(&changes, &inventory.ledgers)?;
+        self.screen(&changes, &inventory.ledgers, &encrypted_values)?;
         let summaries = changes
             .changes
             .iter()
@@ -355,10 +457,9 @@ impl Batch<'_> {
             incomplete,
             binding,
         };
-        let output = serde_json::to_vec(&preview).map_err(|_| blocked())?;
-        if inventory.ledgers.iter().any(|l| l.leaks_into(&output)) {
-            return Err(blocked());
-        }
+        let output = serde_json::to_value(&preview)
+            .map_err(|_| Code::Blocked.err("无法生成导入预览，请重新扫描。"))?;
+        check_preview(&output, &inventory.ledgers, &encrypted_values)?;
         Ok(Prepared {
             preview,
             changes,

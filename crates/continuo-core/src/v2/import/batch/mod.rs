@@ -97,13 +97,21 @@ pub enum Destination {
     Encrypted,
     LocalOnly,
     Discard,
+    Plain,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SecretField {
     pub key: String,
     pub field: String,
-    pub options: [Destination; 3],
+    pub options: Vec<Destination>,
+    /// True when the field name and value do not match known secret rules, so the person must
+    /// decide whether to encrypt it or store it in plain text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
+    /// Fixed warning explaining that storing without encryption writes plain text to the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -117,6 +125,10 @@ pub struct Choice {
     pub only: Vec<String>,
     #[serde(default)]
     pub secrets: BTreeMap<String, Destination>,
+    /// Encrypt every secret or unrecognized field on this connection not explicitly set in
+    /// `secrets`.
+    #[serde(default)]
+    pub encrypt_all_secrets: bool,
     /// Encrypt an entire note or own skill before its first commit.
     #[serde(default)]
     pub encrypt: bool,
@@ -124,6 +136,17 @@ pub struct Choice {
     /// stays as it is.
     #[serde(default)]
     pub quote_description: bool,
+}
+
+impl Choice {
+    /// The chosen destination for `field`, honoring `encrypt_all_secrets` when no per-field
+    /// route was given.
+    pub fn route_for(&self, field: &SecretField) -> Option<Destination> {
+        self.secrets
+            .get(&field.key)
+            .copied()
+            .or_else(|| self.encrypt_all_secrets.then_some(Destination::Encrypted))
+    }
 }
 
 pub type Selection = BTreeMap<String, Choice>;

@@ -86,6 +86,8 @@ pub struct HostView {
     rules: Vec<FieldRule>,
     /// Canonical/physical paths corresponding to each rule (same index as `rules`).
     rules_real: Vec<Option<PathBuf>>,
+    /// Only batch intake classifies portable paths and asks about uncertain values.
+    import_home: Option<PathBuf>,
     state: Mutex<HostViewState>,
 }
 
@@ -146,6 +148,7 @@ impl HostView {
             backend: Backend::Disk(fs),
             rules: rules.to_vec(),
             rules_real,
+            import_home: None,
             state: Mutex::new(HostViewState::default()),
         })
     }
@@ -183,8 +186,20 @@ impl HostView {
             }),
             rules: rules.to_vec(),
             rules_real,
+            import_home: None,
             state: Mutex::new(HostViewState::default()),
         })
+    }
+
+    /// Enable capturing unrecognized headers, env vars, URL query parameters, and args as
+    /// `uncertain` secret handles (used by import discovery).
+    pub fn with_uncertain(mut self, home: &Path) -> Self {
+        self.import_home = Some(home.to_owned());
+        self
+    }
+
+    pub(super) fn batch_intake(&self) -> bool {
+        self.import_home.is_some()
     }
 
     /// Snapshot of all secret handles issued so far by this view.
@@ -195,6 +210,16 @@ impl HostView {
     /// Snapshot of non-portable keys stripped per file and parent JSON pointer.
     pub fn stripped_keys(&self) -> BTreeMap<PathBuf, BTreeMap<String, Vec<String>>> {
         self.state.lock().unwrap().stripped.clone()
+    }
+
+    /// The adapter sees handles for ambiguous settings and no field at all
+    /// for a screened variable list. Neither is the host's recorded value.
+    pub(crate) fn needs_private_comparison(&self, path: &Path, locator: Option<&str>) -> bool {
+        let state = self.state.lock().unwrap();
+        state.ledger.records().iter().any(|r| r.uncertain)
+            || locator
+                .and_then(|at| state.stripped.get(path)?.get(at))
+                .is_some_and(|keys| keys.iter().any(|k| filter::variable_field(k)))
     }
 
     pub(super) fn find_rule(&self, requested: &Path, real: &Path) -> Option<&FieldRule> {
@@ -212,7 +237,11 @@ impl HostView {
 
     fn apply_rule(&self, rule: &FieldRule, raw: &[u8]) -> Result<Vec<u8>> {
         let mut guard = self.state.lock().unwrap();
-        let filtered = filter::filter_structured_file(rule, raw, &mut guard.ledger)?;
+        let filtered = if let Some(home) = &self.import_home {
+            filter::filter_structured_file_with_uncertain(rule, raw, &mut guard.ledger, home)?
+        } else {
+            filter::filter_structured_file(rule, raw, &mut guard.ledger)?
+        };
         if !filtered.stripped_keys.is_empty() {
             guard
                 .stripped

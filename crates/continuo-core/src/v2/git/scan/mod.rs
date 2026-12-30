@@ -12,7 +12,12 @@
 //! packages), `invalid_ciphertext` (`.age` without an age header) and `gitattributes` (anything
 //! but `format_v1::GITATTRIBUTES`). Commit messages are checked for secrets and local paths too.
 mod rules;
-pub(crate) use rules::{known, mask_local_paths};
+pub(crate) use rules::{absolute_path, known, mask_local_paths};
+
+/// Catch the same credential shapes at import, while the offending connection is still known.
+pub(crate) fn secret_value(text: &str) -> bool {
+    rules::text_rules(text, true, &[]).contains(&rules::SECRET)
+}
 
 use crate::{
     format_v1::{self, SkillMetadata, Slip},

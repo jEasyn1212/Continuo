@@ -4,7 +4,10 @@ use super::{
     *,
 };
 use crate::v2::{
-    adapter::host::{filter::filter_structured_file, SecretLedger},
+    adapter::host::{
+        filter::{filter_structured_file, filter_structured_file_with_uncertain},
+        SecretLedger,
+    },
     contract::paths::{not_a_file, InTheWay},
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
@@ -597,7 +600,13 @@ impl Batch {
     ) -> Result<Vec<(ResolvedMcp, Result<(At, Taker)>)>> {
         // Composition already narrows `x` to the selected agent's flat options (B5), the
         // only members B3's codec accepts.
-        let mut resolved = match compose::resolve(view, target.clone(), None, &expansion.vars) {
+        let mut resolved = match compose::resolve_at(
+            view,
+            target.clone(),
+            None,
+            &expansion.vars,
+            Some(env.home()),
+        ) {
             // A landing stopped by an encrypted entry has nothing to release; the
             // others do not wait for it.
             Err(e) if sealed::refused(&e) => return Ok(vec![]),
@@ -1115,7 +1124,7 @@ impl Batch {
             }
             for slot in route.asks.slots.iter().filter(|s| s.variable.is_none()) {
                 let secret = envelope::decrypt(&self.cipher(&slot.id)?, &key)?;
-                expected.push(sha256_hex(&secret));
+                expected.push((slot, sha256_hex(&secret)));
                 let text = std::str::from_utf8(&secret).map_err(|_| pending())?;
                 let around = route.asks.entry.to_string();
                 lost |= known::common([&around, &route.pointer], text);
@@ -1135,27 +1144,67 @@ impl Batch {
         // match B3's sensitive-name rules. Do not persist such a value.
         if !expected.is_empty() {
             let mut ledger = SecretLedger::new();
+            let prefix = format!("{}/", route.pointer);
             let filtered = filter_structured_file(&route.asks.rule, content, &mut ledger);
-            let filtered = filtered.and_then(|f| match ledger.leaks_into(&f.bytes) {
-                true => Err(pending()),
-                false => Ok(()),
+            let filtered = filtered.and_then(|f| {
+                // Every released value inside this connection must not appear anywhere outside
+                // it, including inside another connection's unrecognized header/env/arg.
+                let released_values: Vec<Vec<u8>> = ledger
+                    .records()
+                    .iter()
+                    .filter(|r| {
+                        r.pointer.starts_with(&prefix)
+                            && expected.iter().any(|(_, sha)| sha == &r.value_sha256)
+                    })
+                    .filter_map(|r| ledger.raw_value(&r.handle).map(|v| v.as_bytes().to_vec()))
+                    .collect();
+                let contains_released = |haystack: &[u8]| {
+                    released_values.iter().any(|v| {
+                        v.len() >= 8 && haystack.windows(v.len()).any(|w| w == v.as_slice())
+                    })
+                };
+                let outside_uncertain = ledger.records().iter().any(|r| {
+                    r.uncertain
+                        && !r.pointer.starts_with(&prefix)
+                        && (expected.iter().any(|(_, sha)| sha == &r.value_sha256)
+                            || ledger.raw_value(&r.handle).is_some_and(|raw| {
+                                ledger.leaks_into(raw.as_bytes())
+                                    || contains_released(raw.as_bytes())
+                            }))
+                });
+                match ledger.leaks_into(&f.bytes)
+                    || contains_released(&f.bytes)
+                    || outside_uncertain
+                {
+                    true => Err(pending()),
+                    false => Ok(()),
+                }
             });
             filtered.map_err(|e| match lost {
                 true => too_common(route),
                 false => in_plain_sight(route, node, &ledger).unwrap_or(e),
             })?;
-            let prefix = format!("{}/", route.pointer);
-            for record in ledger
-                .records()
-                .iter()
-                .filter(|r| r.pointer.starts_with(&prefix))
-            {
-                if let Some(i) = expected.iter().position(|s| s == &record.value_sha256) {
-                    expected.swap_remove(i);
+            // Batch re-import additionally recognises portable paths and native
+            // interpolation. Both adapter views must hide this exact slot.
+            let mut intake = SecretLedger::new();
+            filter_structured_file_with_uncertain(
+                &route.asks.rule,
+                content,
+                &mut intake,
+                lock.guard().home(),
+            )
+            .map_err(|_| pending())?;
+            for (slot, digest) in expected {
+                let pointer = slot.pointer(&route.asks.codec, &route.pointer)?;
+                for view in [&ledger, &intake] {
+                    if !view
+                        .records()
+                        .iter()
+                        .any(|r| r.pointer == pointer && r.value_sha256 == digest)
+                    {
+                        return Err(if lost { too_common(route) } else { pending() });
+                    }
                 }
-            }
-            if !expected.is_empty() {
-                return Err(if lost { too_common(route) } else { pending() });
             }
         }
         let digest = transforms::fragment_sha256(&op.0, after.0.as_ref())?;
@@ -1189,10 +1238,15 @@ fn in_plain_sight(
     let (all, _) = route.pointer.rsplit_once('/')?;
     let secret = |key: &Key| {
         let mut records = ledger.records().iter();
-        key.within(&route.pointer) || !key.name && records.any(|r| r.pointer == key.at)
+        key.within(&route.pointer)
+            || !key.name && records.any(|r| !r.uncertain && r.pointer == key.at)
     };
     let mut lines = BTreeSet::new();
-    for record in ledger.records() {
+    for record in ledger
+        .records()
+        .iter()
+        .filter(|r| r.pointer.starts_with(&format!("{}/", route.pointer)))
+    {
         let value = ledger.raw_value(&record.handle)?.as_bytes();
         let spots = spots(
             route.asks.rule.format,

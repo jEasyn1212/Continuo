@@ -252,6 +252,41 @@ fn secrets(tree: &Tree) -> Result<Names> {
     Ok(names)
 }
 
+/// Configuration switches and short counts can have names like MCP_AUTH_ENABLED.
+/// Import still requires an explicit choice before storing one in plaintext.
+pub(crate) fn setting_literal(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() < 8
+        && (value.bytes().all(|b| b.is_ascii_digit())
+            || matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "false" | "yes" | "no" | "on" | "off" | "none" | "null" | "auto"
+            ))
+}
+
+/// References in a library need not follow the naming conventions used
+/// when importing a bare name from a native configuration.
+fn forwarded_env(raw: &str) -> bool {
+    raw.strip_prefix("${env:")
+        .and_then(|s| s.strip_suffix('}'))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && redact::suspect(name.as_bytes()).is_none()
+                && !crate::v2::git::scan::secret_value(name)
+        })
+}
+
+/// Keep reading existing libraries. Native names get the stricter intake check above.
+pub(crate) fn bearer_env(raw: &str) -> bool {
+    raw.strip_prefix("Bearer ${env:")
+        .and_then(|s| s.strip_suffix('}'))
+        .is_some_and(|name| {
+            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
 fn sensitive(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     ["TOKEN", "KEY", "SECRET", "PASSWORD", "AUTH"]
@@ -320,7 +355,7 @@ fn valid_query(url: &url::Url, secrets: &Names) -> bool {
         if key.contains("${secret:") {
             return false;
         }
-        if sensitive(&key) || value.contains("${secret:") {
+        if (sensitive(&key) && !setting_literal(&value)) || value.contains("${secret:") {
             return value
                 .strip_prefix("${secret:")
                 .and_then(|v| v.strip_suffix('}'))
@@ -479,6 +514,11 @@ fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
             }
             let value = raw.strip_prefix("Bearer ").unwrap_or(raw);
             if sensitive(key)
+                && !forwarded_env(raw)
+                && !(field == "headers"
+                    && key.eq_ignore_ascii_case("authorization")
+                    && bearer_env(raw))
+                && !setting_literal(raw)
                 && !value
                     .strip_prefix("${secret:")
                     .and_then(|v| v.strip_suffix('}'))
