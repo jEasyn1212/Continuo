@@ -600,8 +600,9 @@ function takenBack(done: Revoked | null) {
     return changed
       ? "收回了，配置文件里不再有它的密钥。"
       : `${did}文件里没有它的密钥。`;
+  // What another released connection has there is still looked after.
   if (remains === "yes")
-    return `${did}和这个密钥一样的内容还留在文件里，没有动，以后不再提醒。`;
+    return `${did}和这个密钥一样的内容还留在文件里，没有动${changed ? "" : "，以后不再提醒"}。`;
   return `${did}没法确认文件里还有没有这个密钥，请自己打开看一眼。`;
 }
 
