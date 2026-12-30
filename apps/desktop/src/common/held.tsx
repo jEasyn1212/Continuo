@@ -108,7 +108,7 @@ export const sharersOf = (entries: Standing[] = []): Unreached[] =>
   });
 /** What becomes of entries that wait for a place on this machine, once it is right again. */
 export const GOES_ON =
-  "处理好以后不用点什么，下一次同步会接着写，带命令或脚本这类的会先问你。";
+  "按提示处理好以后，下一次同步会接着写，带命令或脚本这类的会先问你。";
 /** Every landing that stands still, once, however many of its places are the reason. */
 export const standStill = (items: Unreached[] = [], entries?: Standing[]) =>
   new Set([...items, ...sharersOf(entries)].map((i) => i.target));
@@ -137,7 +137,7 @@ export function UnreachedLandings({
         {items.map(({ target, path, reason }) => (
           <li key={`${target} ${path}`}>
             {title(target)}：
-            <PathText path={path} /> {visible(reason)}。
+            <PathText path={path} /> {visible(reason).replace(/。$/, "")}。
           </li>
         ))}
         {[...all]

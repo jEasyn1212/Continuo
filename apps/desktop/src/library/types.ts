@@ -189,6 +189,7 @@ export interface Written {
   version: string | null;
   apply: {
     applied?: { target: string; slot: string; id: string }[];
+    unreachable?: { target: string; reason: string }[];
     /** Everything that waits on this machine; `new`: only since this change. */
     held?: {
       item: string;

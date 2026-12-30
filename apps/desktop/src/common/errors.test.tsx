@@ -317,6 +317,7 @@ test("Why a landing is not written has its own words, and what to do", () => {
   const standing = read("crates/continuo-core/src/v2/effective/standing.rs");
   for (const reason of [
     "given_back",
+    "abandoned",
     "not_started",
     "takeover_lost",
     "takeover_record",

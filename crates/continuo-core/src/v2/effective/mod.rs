@@ -539,6 +539,10 @@ pub struct Ledger {
     /// end of it is kept here, so it is written, and rolled back, with the apply that ended it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resumed: BTreeMap<String, String>,
+    /// The owner released these damaged landings without changing their files.
+    /// Only a takeover can identify and claim the unmanaged fragments again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub abandoned: BTreeSet<String>,
     /// Hashes only. Maps an approved symbolic MCP operation to its exact
     /// materialized fragment. This is evidence of installation, never authority
     /// to release a value. C3 still requires a fresh destination grant.
@@ -841,6 +845,7 @@ impl Ledger {
                     landings,
                     started: wire.started,
                     resumed: wire.resumed,
+                    abandoned: wire.abandoned,
                     released: wire.released,
                     released_secrets: wire.released_secrets,
                     held: wire.held,
@@ -1009,6 +1014,7 @@ impl Ledger {
             private_texts,
             started: self.started.clone(),
             resumed: self.resumed.clone(),
+            abandoned: self.abandoned.clone(),
             released: self.released.clone(),
             released_secrets: self.released_secrets.clone(),
             held: self.held.clone(),

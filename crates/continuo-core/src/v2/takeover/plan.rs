@@ -1968,6 +1968,7 @@ impl Takeover<'_> {
                     },
                 });
             }
+            next_ledger.abandoned.remove(tid);
             next_ledger.open(tid, &landing.instance, &takeover);
             let old = next_ledger.landings.insert(tid.clone(), landing.clone());
             let old = old.filter(|old| old.moved_to(&landing.instance));

@@ -4040,6 +4040,7 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 - 一个落点无法还原时，保留原有引用，停下这个落点。`local.status.unavailable` 标出落点和原因，`error.details.reapply` 为真时，可用 `local.plan` 预览改动文件，`local.apply` 经本机机主确认后先备份再按知识库当前内容重新应用。其他独立落点照常同步和退回，退回不能改变读不出的引用。落点引用不明时暂停清理留用副本和推进检出。缺失的历史应用只影响需要它的撤回。
 - 重建会换掉手改内容时，确认框会提醒并列出完整备份路径。写完后，`local.apply.backups` 按原文件路径给出同一份备份。重建写入的回执用 `rebuilt` 记下落点。退回这次写入只还原文件，保留重建后的可用记录。
 - 损坏的落点已移出布局时，`error.details.abandon` 为真。用 `continuo plan --target ID --action abandon` 预览，`continuo apply --target ID --action abandon --plan SHA256` 提交。对应 `local.plan` 和 `local.apply` 的 `action` 都是 `abandon`。本机机主确认后，Continuo 放弃这个落点的管理记录，保留原处的文件、链接、共享文件的其他读者和放行过的密钥编号。即使 agent 目录已经没了也能放弃。
+- 放弃过的落点重新回到布局时，`local.status.targets[].abandoned` 给出原因。普通 `local.plan` 和 `local.apply` 返回 `blocked`（`reason: abandoned`），`sync.run` 在 `apply.unreachable` 列出它，其他落点照常更新。在本机点「重新接管」预览并确认，接管成功才恢复写入。
 - `local.receipts` 按条检查回滚依赖。所需的落点、应用记录或备份损坏时，该行的 `unavailable` 给出原因，回滚区仍可预览并退回其他写入。
 - 清理逐份核对，读不出的备份清单按引用不明处理，普通原文先留，清单自身仍按原保留期限清理。清理出错或清单损坏会写进 `sync.status.cleanup`。旧落点记录只要提到后来加密的笔记或技能，连同标题、简介整份都按敏感内容处理。账本的 `private_texts` 只为含加密内容的落点另存它引用的私有原文名。某个落点读不出时保留它可能用到的原文，其他已不用的加密内容和放行过密钥的备份照常满 30 天清理。`sync.status.cleanup` 有提示时列出损坏原因和修复办法。
 - 落点记录损坏，仍可在本机确认 `secret.revoke`。用放行记录和文件当前内容核对这次要收回的密钥。其他写入仍受落点暂停限制。

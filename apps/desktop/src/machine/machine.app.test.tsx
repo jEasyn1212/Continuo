@@ -2069,6 +2069,42 @@ test("What was given back says so, and is applied or taken over again from there
   await waitFor(() => expect(text()).not.toContain("已退回"));
 });
 
+test("An abandoned landing opens takeover directly and never offers an ordinary apply", async () => {
+  const reason = "这个落点已放弃过，要重新接管才会继续写。";
+  sync = {
+    last_error: {
+      at: 1,
+      code: "blocked",
+      message: "没有更新",
+      landings: [
+        {
+          target: "claude-code",
+          agent: "claude-code",
+          path: "~/.claude",
+          reason,
+        },
+      ],
+    },
+  };
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [],
+      abandoned: reason,
+    },
+  ];
+  answers["local.takeover_preview"] = () => no("internal_error");
+  await open();
+  const detail = await region_("Claude Code");
+  await within(detail).findByText(reason);
+  expect(calls("local.plan")).toHaveLength(0);
+  expect(calls("local.takeover_preview")).toHaveLength(0);
+  await click("重新接管", detail);
+  await waitFor(() => expect(calls("local.takeover_preview")).toHaveLength(1));
+  expect(calls("local.apply")).toHaveLength(0);
+});
+
 test("Reverting asks about each changed file: it stays, or goes back, only when chosen", async () => {
   const changed = [
     `${HOME}/.claude/CLAUDE.md`,

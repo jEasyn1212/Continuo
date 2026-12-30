@@ -2245,6 +2245,7 @@ impl Engine<'_> {
         // Never applied here: not rendered either, but nothing there is recorded as its own, so
         // it holds no other landing back.
         // Not while an earlier tool writes there either: the same as given back for as long.
+        let mut abandoned = BTreeSet::new();
         let (mut given_back, mut not_started) = (BTreeSet::new(), BTreeSet::new());
         let (mut written_back, mut lost) = (BTreeSet::new(), false);
         for (instance, id) in (l.landings.iter().map(|(id, a)| (&a.instance, id)))
@@ -2261,6 +2262,10 @@ impl Engine<'_> {
                     };
                     not_started.remove(id);
                 }
+                Standing::Abandoned => {
+                    absent.insert(id.clone(), Some(instance.home.clone()));
+                    abandoned.insert(id.clone());
+                }
                 Standing::NotStarted if given_back.contains(id) || written_back.contains(id) => {}
                 Standing::NotStarted => {
                     absent.entry(id.clone()).or_default();
@@ -2269,6 +2274,7 @@ impl Engine<'_> {
             }
         }
         let standing = |id: &str| match (given_back.contains(id), not_started.contains(id)) {
+            _ if abandoned.contains(id) => Standing::Abandoned,
             (true, _) if lost => Standing::Lost,
             (true, _) => Standing::GivenBack,
             (_, true) => Standing::NotStarted,
@@ -2277,6 +2283,7 @@ impl Engine<'_> {
         };
         let mut by_hand: BTreeSet<String> = given_back.union(&not_started).cloned().collect();
         by_hand.extend(written_back.iter().cloned());
+        by_hand.extend(abandoned.iter().cloned());
         let confidential = Confidential::load(self.staging);
         // Targets whose agent has no version Continuo writes for now: they wait, and what is on
         // record about them stays (a version nobody writes for would outlive the moment).
@@ -2390,7 +2397,7 @@ impl Engine<'_> {
                     // A broken baseline leaves the approved entries readable but
                     // deliberately excludes the landing from this round's render.
                     // Keep its existing decisions, never propose deleting the lot.
-                    if broken.contains(&k.target) {
+                    if broken.contains(&k.target) || abandoned.contains(&k.target) {
                         continue;
                     }
                     let a = approved.get(k);
@@ -3965,6 +3972,15 @@ impl Engine<'_> {
             all.any(|h| h.key.target == id && h.class == Class::Pause)
         };
         places.retain(|u| u.reason != TWICE || waits(&u.target));
+        for (at, t) in pairs.iter().filter(|(_, t)| abandoned.contains(&t.id)) {
+            places.push(Unreachable {
+                target: t.id.clone(),
+                agent: at.agent.clone(),
+                path: self.host.shown(&at.home),
+                reason: Standing::ABANDONED.into(),
+                library: false,
+            });
+        }
         for (id, reason) in l
             .unavailable()
             .filter(|(id, _)| !damaged.contains_key(*id))

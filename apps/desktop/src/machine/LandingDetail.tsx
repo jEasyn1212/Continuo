@@ -88,8 +88,9 @@ export function LandingDetail({
   const nameOf = useNames();
   const itemName = useItemName();
   const { id } = landing;
+  const row = status?.targets.find((t) => t.target === id);
   // What others wrote to a file it shares is not its own yet.
-  const fresh = notStarted(status, id);
+  const fresh = !!row?.abandoned || notStarted(status, id);
   const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
   const sorted = byWaiting(waits?.held, waits?.code_changes);
@@ -109,22 +110,21 @@ export function LandingDetail({
   const stopped = stoppedOf(status, id);
   // Nothing can be told or done about its files before that.
   const edits = stopped ? [] : editsOf(regions, held);
-  const kept = status?.targets.find((t) => t.target === id)?.kept_packages;
+  const kept = row?.kept_packages;
   const exposed =
     status?.readable_by_others?.paths.filter((path) =>
       regions.some((r) => r.region.path === path),
     ) ?? [];
-  const row = status?.targets.find((t) => t.target === id);
   const change = useChange(reread, status && [row, held, exposed]);
   const unavailable = status?.unavailable.find((u) => u.target === id);
   const repair = unavailable?.error.details?.reapply === true;
-  const steps =
-    status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
+  const steps = row?.manual_steps ?? [];
   const stuck = unfinished(status);
-  const back = !stuck && givenBack(status, id);
+  const back = !stuck && (!!row?.abandoned || givenBack(status, id));
   const writable =
     status &&
     !stuck &&
+    !row?.abandoned &&
     landing.status.state === "ready" &&
     (!unavailable || repair) &&
     !stopped &&

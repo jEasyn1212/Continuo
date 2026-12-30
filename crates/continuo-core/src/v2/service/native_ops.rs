@@ -687,6 +687,23 @@ struct Materialized {
     confidential: Confidential,
 }
 
+/// A shared block cannot be reclaimed while any reader is unavailable.
+/// Point to that reader instead of sending the owner from apply to reclaim and back.
+fn missing_reader<'a>(ledger: &'a Ledger, owned: &Ownership, e: &crate::Error) -> Option<&'a str> {
+    let details = e.details.as_ref()?;
+    if !Code::ExternalChange.is(e) || details["locator"] != transforms::marked::START {
+        return None;
+    }
+    let fragments = owned.get(Path::new(details["path"].as_str()?))?;
+    let block = fragments
+        .iter()
+        .find(|f| f.locator.as_deref() == Some(transforms::marked::START) && f.readers.len() > 1)?;
+    ledger
+        .unavailable()
+        .find(|(id, _)| block.readers.contains(id))
+        .map(|(id, _)| id.as_str())
+}
+
 /// Render `shown` (sources served, `${skill_dir:}` expanded) for `resolved` and hold it against
 /// this machine's files. `copies` are held copies it reads that are not written yet, and
 /// `expansion` the layout it belongs to (`None` for what is approved). `clears` also takes away
@@ -831,7 +848,16 @@ fn materialize(
             }
         }
     }
-    transforms::check_owned(&plan, &changes, &checked).map_err(|e| {
+    transforms::check_owned(&plan, &changes, &checked).map_err(|mut e| {
+        if let Some(id) = missing_reader(ledger, &owned, &e) {
+            let hint =
+                format!("请先另存手改内容，手动把共用段落改回上次写入的原文，再重新应用落点 {id}");
+            e.message = format!("这段文字由多个落点共用，落点 {id} 的记录读不了。{hint}");
+            if let Some(details) = &mut e.details {
+                details["reason"] = json!("shared_record_missing");
+                details["next"] = json!(hint);
+            }
+        }
         let e = ledger.renamed(&host, &owned, [(&target.id, &resolved.instance)], e);
         grants::Released::new(ledger, &host, env.paths(), Some(env)).edited(&owned, &read, e)
     })?;
@@ -1151,7 +1177,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         &resolved.instance,
     );
     let given_back = standing == Standing::GivenBack;
-    if standing == Standing::Lost {
+    if matches!(standing, Standing::Lost | Standing::Abandoned) {
         standing.check(&resolved.target.id)?;
     }
     // Where an earlier tool writes again nothing is written by itself; the person may.

@@ -279,6 +279,9 @@ export function stateOf(
     return code === "not_found" ? ABSENT : UNREADABLE;
   }
   if (status.takeover?.lost) return LOST;
+  const abandoned = status.targets.find((t) => t.target === id)?.abandoned;
+  if (abandoned)
+    return { rank: 4, mark: "⚠", text: "需要重新接管", about: abandoned };
   if (barred)
     return {
       ...UNREADABLE,

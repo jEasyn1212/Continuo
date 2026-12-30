@@ -289,6 +289,10 @@ const CLOSED: Record<string, [title: string, next: string]> = {
     "你退回了这个落点的接管，没有写任何文件",
     "要恢复，在本机应用页对它重新应用，或者重新接管。",
   ],
+  abandoned: [
+    "这个落点已放弃过，没有写任何文件",
+    "到本机应用页点「重新接管」，以后才会继续写。",
+  ],
   not_started: [
     "还没有写进这个 agent，没有写任何文件",
     "先在本机应用页应用这个落点，或者接管，以后才会自动更新。",
@@ -373,7 +377,12 @@ const STOPS: Record<string, string> = {
 };
 
 /** One place in a file only a person can put right; core's message says which and how. */
-const IN_FILE = ["duplicate_key", "unusual_format", "value_remains"];
+const IN_FILE = [
+  "duplicate_key",
+  "unusual_format",
+  "value_remains",
+  "shared_record_missing",
+];
 
 type Title = (landing: string) => string;
 

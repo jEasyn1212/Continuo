@@ -2401,6 +2401,104 @@ mod damaged_history {
         }
     }
     #[test]
+    fn abandoned_landing_needs_takeover_before_writing_again() {
+        let lab = ready();
+        let id = "claude-code";
+        for target in [id, "claude-work"] {
+            lab.ok("local.apply", json!({"target":target}));
+        }
+        lab.ok("sync.run", json!({}));
+        let file = lab.home.join(".claude/CLAUDE.md");
+        let before = fs::read(&file).unwrap();
+        fs::remove_file(landing_file(&lab, id)).unwrap();
+        lab.ok("sync.run", json!({}));
+        let original = fs::read_to_string(lab.home.join("library/layouts/default.toml")).unwrap();
+        layout(&lab, |text| {
+            let start = text.find("[[targets]]").unwrap();
+            let end = start + 1 + text[start + 1..].find("[[targets]]").unwrap();
+            format!("{}{}", &text[..start], &text[end..])
+        });
+        lab.ok("sync.run", json!({}));
+        lab.ok("local.apply", json!({"target":id,"action":"abandon"}));
+        lab.ok("sync.run", json!({}));
+        layout(&lab, |_| original.clone());
+        lab.ok("sync.run", json!({}));
+
+        let status = || {
+            lab.ok("local.status", json!({}))["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["target"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert!(status()["abandoned"].as_str().unwrap().contains("重新接管"));
+        for method in ["local.plan", "local.apply"] {
+            let (done, asked) = asked(&lab, method, json!({"target":id}));
+            let e = done.unwrap_err();
+            assert_eq!(e.code, "blocked");
+            assert_eq!(e.details.unwrap()["reason"], "abandoned");
+            assert!(e.message.contains("放弃过，要重新接管"));
+            assert!(asked.is_empty());
+        }
+        let cur = lab.ok("library.read", json!({"kind":"note","id":"claude-note"}));
+        let edit = json!({
+            "kind": "note", "id": "claude-note", "expected": cur["version"],
+            "content": "---\ntitle: Claude\n---\nClaude rules v7.\n",
+        });
+        let mut look = edit.clone();
+        look["action"] = json!("write");
+        let impact = lab.ok("library.preview", look);
+        let row = impact["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["target"] == id)
+            .unwrap();
+        assert_eq!(row["reasons"], json!([{"reason":"abandoned"}]));
+        assert_eq!(row["class"], "pause");
+        assert_eq!(row["files"], json!([]));
+        let changed = lab.ok("library.write", edit);
+        for round in [changed, lab.ok("sync.run", json!({}))] {
+            let report = &round["apply"];
+            assert!(report["applied"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["target"] != id));
+            assert!(report["unreachable"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["target"] == id && r["reason"].as_str().unwrap().contains("重新接管")));
+        }
+        assert!(lab.ok("sync.status", json!({}))["last_error"]
+            .to_string()
+            .contains("重新接管"));
+        assert_eq!(fs::read(&file).unwrap(), before);
+        lab.update_note("work-note", "---\ntitle: Work\n---\nWork rules v2.\n");
+        assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
+            .unwrap()
+            .contains("Work rules v2."));
+        let preview = lab.ok("local.takeover_preview", json!({}));
+        assert_eq!(preview["ready"], true, "{preview}");
+        assert!(!status()["abandoned"].is_null());
+        lab.ok("local.takeover", json!({"plan":preview["plan"]}));
+        assert!(status()["abandoned"].is_null());
+        lab.update_note("claude-note", "---\ntitle: Claude\n---\nClaude rules v8.\n");
+        lab.ok("sync.run", json!({}));
+        let text = fs::read_to_string(file).unwrap();
+        assert!(
+            text.contains("Claude rules v8.")
+                && text.contains("My words above.")
+                && text.contains("My words below.")
+        );
+        assert_eq!(text.matches("continuo:start").count(), 1);
+        assert!(lab.ok("sync.status", json!({}))["last_error"].is_null());
+    }
+
+    #[test]
     fn ordinary_rollback_and_undo_restore_original_native_bytes() {
         let lab = ready();
         let first = native(&lab);

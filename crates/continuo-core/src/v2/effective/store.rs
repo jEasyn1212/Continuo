@@ -114,6 +114,10 @@ pub(crate) struct WireLedger {
     pub started: Option<BTreeMap<String, Instance>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resumed: BTreeMap<String, String>,
+    /// The owner released these damaged landings without changing their files.
+    /// Only a takeover can identify and claim the unmanaged fragments again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub abandoned: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub released: BTreeMap<String, String>,
     pub released_secrets: Option<super::Traces>,

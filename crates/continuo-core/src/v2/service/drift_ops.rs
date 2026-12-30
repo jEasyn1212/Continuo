@@ -331,6 +331,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
                 let g = takeover.given_back(&target.id, instance);
                 row["given_back"] = json!(g.map(|g| json!({"batch_id": g.batch_id, "at": g.at})));
             }
+            Standing::Abandoned => row["abandoned"] = json!(Standing::ABANDONED),
             Standing::NotStarted => row["not_started"] = json!(true),
         }
         if let Some(stopped) = targets::stopped(ctx.env, instance) {

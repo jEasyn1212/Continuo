@@ -480,7 +480,10 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
     let mut live: BTreeSet<(PathBuf, PathBuf)> = BTreeSet::new();
     for (instance, target) in back.ledger.rendered(env.paths())? {
         let standing = Standing::of(&back.ledger, &given_back, &target.id, &instance);
-        if matches!(standing, Standing::GivenBack | Standing::NotStarted) {
+        if matches!(
+            standing,
+            Standing::GivenBack | Standing::NotStarted | Standing::Abandoned
+        ) {
             continue;
         }
         let away = host.left_skills(&instance)?;
@@ -765,6 +768,7 @@ fn abandon(ctx: &Ctx, target: &str) -> Result<Departure> {
     let mut effects = Effects::none();
     let mut summary = vec![
         format!("放弃落点 {target} 的损坏记录。以后 Continuo 不再替这个落点管理这些文件，现有文件和链接原样保留。"),
+        "如果把这个落点放回布局，要重新接管才会继续写。".to_owned(),
         "文件里可能还有放行过的密钥。放行记录会保留，需要时请另行收回放行。".to_owned(),
     ];
     effects.push(EffectKind::Takeover, None, summary[0].clone());
@@ -792,6 +796,7 @@ fn abandon(ctx: &Ctx, target: &str) -> Result<Departure> {
     next.rebuilding(target);
     next.close(target);
     next.resumed.remove(target);
+    next.abandoned.insert(target.to_owned());
     next.left.retain(|l| l.target.id != target);
     let staged = next.stage(env.paths(), &loaded.node, &native_ops::confidential(ctx)?)?;
     let binding = ConfirmationBinding::new(

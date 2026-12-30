@@ -1529,6 +1529,34 @@ mod damaged_manifest {
     }
 
     #[test]
+    fn shared_edit_with_a_missing_reader_explains_manual_recovery() {
+        let desk = Desk::new();
+        let file = ".codex/AGENTS.md";
+        let path = desk.d.home.join(file);
+        let before = desk.text(file);
+        let mine = before.replacen("Use the blue swatches.", "Words only I have.", 1);
+        assert_ne!(before, mine);
+        fs::write(&path, &mine).unwrap();
+        let paths = desk.d.svc.env().paths();
+        let ledger = continuo_core::v2::effective::ledger_path(paths);
+        let id = "codex/personal";
+        fs::remove_file(texts(&desk).join(json_of(&ledger)["landings"][id].as_str().unwrap()))
+            .unwrap();
+        desk.d.timed().unwrap();
+        let e = desk.call("local.apply", json!({"target":id})).unwrap_err();
+        assert!(
+            e.message.contains("先另存手改内容") && e.message.contains(id),
+            "{e}"
+        );
+        assert_eq!(e.details.unwrap()["reason"], "shared_record_missing");
+        assert_eq!(desk.text(file), mine);
+        fs::write(path, &before).unwrap();
+        desk.ok("local.apply", json!({"target":id}));
+        desk.d.timed().unwrap();
+        assert_eq!(desk.ok("local.status", json!({}))["unavailable"], json!([]));
+    }
+
+    #[test]
     fn abandoning_a_departed_profile_preserves_released_secrets() {
         let desk = released();
         let paths = desk.d.svc.env().paths();
