@@ -15,6 +15,7 @@ use crate::v2::{
     contract::{Receipt, ReceiptEntry, StructFormat},
     git::control::read_blobs,
     secrets::publish::Reader,
+    writer::SwitchOutcome,
 };
 use std::cell::OnceCell;
 use zeroize::Zeroizing;
@@ -347,21 +348,21 @@ impl Released<'_> {
         out
     }
 
-    /// The file at `path` as Continuo put it back, when that is, by the digests of both, how it
-    /// was before anything was released into a file of its name, and nothing was since. A setting
-    /// that has a value there had it from the person: a takeover given back leaves them their own.
+    /// The file at `path` as a takeover given back left it, when that is, by the digests of both,
+    /// how it was before anything was released into a file of its name, and nothing was since. A
+    /// setting that has a value there had it from the person: they have their own back.
     fn given_back(&self, path: &Path) -> Option<Zeroizing<String>> {
         let record = ledger::record_path(self.paths);
         let connection = |g: &Fragment| g.sha256.is_some() && server(g).is_some();
-        let released = |r: &Receipt, at: &dyn Fn(&Path) -> bool| {
-            let mut all = r.entries.iter().filter(|e| at(&e.path));
+        // One in another directory may have been copied here.
+        let named = |e: &&ReceiptEntry| e.path.file_name() == path.file_name();
+        let released = |r: &Receipt| {
+            let mut all = r.entries.iter().filter(named);
             r.entries.iter().any(|e| e.path == record)
                 && all.any(|e| e.fragments.iter().any(connection))
         };
-        // One in another directory may have been copied here.
-        let named = |p: &Path| p.file_name() == path.file_name();
         let receipts = self.receipts();
-        let first = receipts.iter().position(|r| released(r, &named))?;
+        let first = receipts.iter().position(released)?;
         let mut earlier: BTreeSet<&String> = BTreeSet::new();
         for (n, r) in receipts[..=first].iter().enumerate() {
             let here = r.entries.iter().find(|e| e.path == path);
@@ -369,15 +370,51 @@ impl Released<'_> {
             let after = here.and_then(|e| e.after.as_ref());
             earlier.extend(after.filter(|_| n < first));
         }
-        let back = |r: &&Receipt| {
+        let same = |r: &Receipt| {
             let mut all = r.entries.iter().filter(|e| e.path == path);
             all.any(|e| e.after.as_ref().is_some_and(|a| earlier.contains(a)))
         };
-        let since = receipts[first + 1..].iter().rev();
-        let mut since = since.take_while(|r| back(r) || !released(r, &|p| p == path));
-        let writer = Writer::new(self.paths);
-        let node = writer.baseline(&since.find(back)?.id, path);
-        text(private::Node(node.ok()?).0.as_ref())
+        let whole = OnceCell::new();
+        for r in receipts[first + 1..].iter().rev() {
+            // A release may leave the very bytes the person had: the digests alone say nothing.
+            if same(r) && whole.get_or_init(|| self.whole()).contains(&r.id) {
+                let node = Writer::new(self.paths).baseline(&r.id, path).ok()?;
+                return text(private::Node(node).0.as_ref());
+            }
+            if released(r) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The receipts of takeovers given back as a whole, by the operation on record for each: the
+    /// revert a person asked for, and what took back a takeover that failed. A revert that was
+    /// itself undone is none; where the records do not tell, there are none.
+    fn whole(&self) -> BTreeSet<&String> {
+        let receipts = self.receipts();
+        let mut out = BTreeSet::new();
+        for done in Writer::new(self.paths)
+            .switch_receipts()
+            .unwrap_or_default()
+        {
+            let since = receipts.iter().skip(done.switch.receipts_before);
+            let mut own = since.filter(|r| r.changeset == done.switch.changeset);
+            let Some(own) = own.next() else {
+                continue;
+            };
+            match (done.switch.kind.as_str(), done.outcome) {
+                ("local.takeover_revert", SwitchOutcome::Completed) => {
+                    out.insert(&own.id);
+                }
+                ("local.takeover", SwitchOutcome::RolledBack) => {
+                    let undid = |r: &&Receipt| r.reverts.as_ref() == Some(&own.id);
+                    out.extend(receipts.iter().filter(undid).map(|r| &r.id));
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// The settings that had `value` before the first of the releases `kept`, newest first: what
@@ -625,5 +662,190 @@ impl<'e> Library<'e> {
             out.push(Zeroizing::new(value.to_owned()));
         }
         (!out.is_empty()).then_some(out)
+    }
+}
+
+/// The file ends up as the person had it, byte for byte, every time. Whether that is a takeover
+/// given back is told by what was done, not by the bytes.
+#[cfg(test)]
+#[test]
+fn only_a_takeover_given_back_puts_back_what_was_the_persons() {
+    use crate::v2::{
+        contract::{EntryKind, FragmentSource, Layer, LegacyDirs},
+        writer::{Switch, SwitchNode},
+    };
+    use std::os::unix::fs::PermissionsExt;
+    const MINE: &str = "mine";
+
+    struct Bench {
+        home: PathBuf,
+        env: ServiceEnv,
+        lock: TxLock,
+        writer: Writer,
+        writes: std::cell::Cell<usize>,
+        _temp: tempfile::TempDir,
+    }
+    impl Bench {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+            for dir in ["one", "other"] {
+                std::fs::create_dir(home.join(dir)).unwrap();
+            }
+            Self {
+                lock: env.lock().unwrap(),
+                writer: Writer::new(env.paths()),
+                writes: Default::default(),
+                _temp: temp,
+                home,
+                env,
+            }
+        }
+        fn node(&self, path: &Path) -> Option<NodeState> {
+            let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+            Some(NodeState::file_mode(std::fs::read(path).unwrap(), mode))
+        }
+        /// `text` in the file of `dir`, with the connection in it, and the record of releases.
+        fn change(&self, dir: &str, text: &str, connection: bool, record: bool) -> Changeset {
+            self.writes.set(self.writes.get() + 1);
+            let file = |path: PathBuf, text: String, fragments| FileChange {
+                before: self.node(&path),
+                after: Some(NodeState::file_mode(text.into_bytes(), 0o600)),
+                path,
+                fragments,
+            };
+            let source = FragmentSource {
+                kind: EntryKind::Mcp,
+                id: "press".into(),
+                layer: Layer::Common,
+                sha256: sha256_hex(b"press"),
+            };
+            let ours = Fragment {
+                locator: Some("/mcp_servers/press".into()),
+                sources: vec![source],
+                readers: Vec::new(),
+                sha256: Some(sha256_hex(text.as_bytes())),
+                mode: None,
+            };
+            let ours = Vec::from_iter(connection.then_some(ours));
+            let mut changes = vec![file(
+                self.home.join(dir).join("config.toml"),
+                text.into(),
+                ours,
+            )];
+            if record {
+                let path = ledger::record_path(self.env.paths());
+                changes.push(file(path, self.writes.get().to_string(), Vec::new()));
+            }
+            Changeset {
+                changes,
+                ..Changeset::default()
+            }
+        }
+        fn write(&self, changes: &Changeset) -> String {
+            let _by_hand = self.lock.by_hand();
+            self.writer.apply(&self.lock, changes).unwrap().unwrap().id
+        }
+        fn undo(&self, id: &str) {
+            self.write(&self.writer.rollback_plan(id).unwrap());
+        }
+        /// `changes` as the operation `kind`, which is undone again unless it is completed.
+        fn switch(&self, kind: &str, changes: &Changeset, outcome: SwitchOutcome) {
+            let switch = Switch {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: kind.into(),
+                plan: String::new(),
+                worktree: self.home.join("library"),
+                from: None,
+                to: None,
+                changeset: changes.digest().unwrap(),
+                receipts_before: self.writer.receipts().unwrap().len(),
+                nodes: Vec::new(),
+                links: Vec::new(),
+                held: Vec::new(),
+                ledger: SwitchNode {
+                    path: effective::Ledger::path(self.env.paths()),
+                    before: None,
+                    after: None,
+                },
+                record: None,
+            };
+            self.writer.begin_switch(&self.lock, &switch).unwrap();
+            let id = self.write(changes);
+            if outcome == SwitchOutcome::RolledBack {
+                self.undo(&id);
+            }
+            self.writer
+                .finish_switch(&self.lock, &switch, outcome, 0)
+                .unwrap();
+        }
+        fn found(&self) -> Option<String> {
+            let live = effective::Ledger::default();
+            let host = AdapterHost::new(&self.home);
+            let released = Released::new(&live, &host, self.env.paths(), None);
+            let text = released.given_back(&self.home.join("one/config.toml"))?;
+            Some(text.to_string())
+        }
+    }
+    use SwitchOutcome::{Completed, RolledBack};
+    const REVERT: &str = "local.takeover_revert";
+
+    // Taken over, released, and what `then` does.
+    let after = |then: &dyn Fn(&Bench)| {
+        let bench = Bench::new();
+        let file = bench.home.join("one/config.toml");
+        std::fs::write(&file, MINE).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let taken = bench.change("one", "ours", true, false);
+        bench.switch("local.takeover", &taken, Completed);
+        bench.write(&bench.change("one", "released", true, true));
+        then(&bench);
+        bench.found()
+    };
+    let revert =
+        |b: &Bench, outcome| b.switch(REVERT, &b.change("one", MINE, false, true), outcome);
+    let theirs = Some(MINE.to_owned());
+    // The person gives it back, whatever is written into the file later but a release.
+    assert_eq!(after(&|b| revert(b, Completed)), theirs);
+    let and_applied = |b: &Bench| {
+        revert(b, Completed);
+        b.write(&b.change("one", "applied", true, false));
+    };
+    assert_eq!(after(&and_applied), theirs);
+    // The next takeover would write what was released before it, and fails.
+    let and_failed = |b: &Bench| {
+        revert(b, Completed);
+        let next = b.change("one", "released", true, true);
+        b.switch("local.takeover", &next, RolledBack);
+        let now = std::fs::read(b.home.join("one/config.toml")).unwrap();
+        assert_eq!(now, MINE.as_bytes());
+    };
+    assert_eq!(after(&and_failed), theirs);
+
+    // The same bytes, written by anything else.
+    for (connection, record) in [(true, true), (false, true), (true, false), (false, false)] {
+        let same = |b: &Bench| {
+            b.write(&b.change("one", MINE, connection, record));
+        };
+        assert_eq!(after(&same), None, "{connection} {record}");
+    }
+    for kind in ["round", "decide", "undo", "local.takeover"] {
+        let same = |b: &Bench| b.switch(kind, &b.change("one", MINE, false, true), Completed);
+        assert_eq!(after(&same), None, "{kind}");
+    }
+    let rolled_back = |b: &Bench| {
+        let last = b.writer.receipts().unwrap().pop().unwrap();
+        b.undo(&last.id);
+    };
+    assert_eq!(after(&rolled_back), None);
+    // Given back, which was undone; and released again afterwards, here or under the same name.
+    assert_eq!(after(&|b| revert(b, RolledBack)), None);
+    for dir in ["one", "other"] {
+        let again = |b: &Bench| {
+            revert(b, Completed);
+            b.write(&b.change(dir, MINE, true, true));
+        };
+        assert_eq!(after(&again), None, "{dir}");
     }
 }

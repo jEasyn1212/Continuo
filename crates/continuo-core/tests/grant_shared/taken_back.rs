@@ -12,7 +12,11 @@ fn edit(text: &str, change: impl Fn(&mut toml_edit::DocumentMut)) -> String {
 
 /// `press` is for `codex/work` alone; its file is read by every Codex profile.
 pub(super) fn solo() -> Desk {
-    alone(|targets| {
+    solo_on(Desk::new())
+}
+
+pub(super) fn solo_on(desk: Desk) -> Desk {
+    alone_on(desk, |targets| {
         let mut all = targets.iter_mut();
         let codex = all.find(|t| t["id"].as_str() == Some("codex")).unwrap();
         let profiles = codex["native_profiles"].as_table_like_mut().unwrap();
@@ -22,7 +26,10 @@ pub(super) fn solo() -> Desk {
 
 /// `press` is for those alone who are given the set `solo`.
 pub(super) fn alone(give: impl Fn(&mut toml_edit::ArrayOfTables)) -> Desk {
-    let desk = Desk::new();
+    alone_on(Desk::new(), give)
+}
+
+fn alone_on(desk: Desk, give: impl Fn(&mut toml_edit::ArrayOfTables)) -> Desk {
     let common = fs::read_to_string(desk.d.root().join("sets/common.toml")).unwrap();
     let common = edit(&common, |doc| {
         let all = doc["mcp"].as_array_mut().unwrap();
