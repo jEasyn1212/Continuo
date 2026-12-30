@@ -19,8 +19,9 @@ use crate::{
             paths, sha256_hex, RepoChangeset, TxLock,
         },
         effective::{
+            standing::Standing,
             status::{Status, Unreachable},
-            Held, Ledger,
+            Held, Landing, Ledger,
         },
         effects::{EntryKey, Reason},
         git::{control::Git, publish::Staging, scan::Host},
@@ -28,6 +29,7 @@ use crate::{
         library::Library,
         secrets::sealed::Opener,
         sync::not_as_approved,
+        takeover::store::load_state,
     },
     Error, Result,
 };
@@ -182,7 +184,13 @@ impl HeldBack {
         }
         let stays = "知识库先停在这台电脑确认过的版本";
         let mut message = match message.is_empty() {
-            true if links.is_empty() => vec![format!("{stays}；再同步一次")],
+            true if links.is_empty() => {
+                let first = self.written_back(env);
+                vec![format!(
+                    "{stays}；{}",
+                    first.as_deref().unwrap_or("再同步一次")
+                )]
+            }
             true => Vec::new(),
             false => vec![format!("{stays}。{}", message.join("；"))],
         };
@@ -245,6 +253,18 @@ impl HeldBack {
         out
     }
 
+    /// What comes first where an earlier tool wrote to a landing again: no round goes on there
+    /// before that.
+    fn written_back(&self, env: &ServiceEnv) -> Option<String> {
+        let takeover = load_state(env.paths()).unwrap_or_default();
+        let stopped = |(id, l): (&String, &Landing)| {
+            Standing::of(&self.ledger, &takeover, id, &l.instance) == Standing::WrittenBack
+        };
+        self.ledger.landings.iter().any(stopped).then(|| {
+            "旧工具又写了 agent 的文件，那里先停着：先停掉旧工具，删掉它写的内容（是哪个工具、怎么停，写在 local.status 的 `takeover.alerts`），再同步一次（sync.run）".to_owned()
+        })
+    }
+
     /// Connections that would load other code from the active worktree at `main` than they were
     /// approved with.
     fn other_code(&self, env: &ServiceEnv) -> Result<BTreeSet<EntryKey>> {
@@ -301,10 +321,19 @@ impl HeldBack {
         }
         if steps.is_empty() {
             // Also for who reads the library's folder itself: what was refused stays there.
-            if !(self.ledger.held.is_empty() && self.ledger.pins.is_empty()) {
-                steps.push(self.ledger.settle(None).into());
+            let settle = !(self.ledger.held.is_empty() && self.ledger.pins.is_empty());
+            let settle = settle.then(|| self.ledger.settle(None));
+            // Nothing of a landing an earlier tool writes to can be decided before that is over.
+            match self.written_back(env) {
+                Some(first) => {
+                    steps.push(first);
+                    steps.extend(settle.map(|then| format!("然后{then}")));
+                }
+                None => {
+                    steps.extend(settle.map(Into::into));
+                    steps.push("再同步一次（sync.run）就会跟上".into());
+                }
             }
-            steps.push("再同步一次（sync.run）就会跟上".into());
         }
         steps.push(meanwhile.into());
         let items = why.asks.iter().chain(&why.refused).chain(&why.of_agents);

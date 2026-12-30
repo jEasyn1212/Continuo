@@ -237,14 +237,24 @@ fn a_landing_written_back_lets_nothing_through() {
             let runs = |dir: &str| house.has(&format!("{dir}/run.sh"));
             assert!(!runs(MINE) && !runs(CLAUDE), "{refused} {later}: {at}");
         };
+        // No round moves the folder before the tool is stopped, and that is what is said.
+        let stop_it_first = |first: bool| {
+            let back = house.ok("local.status", json!({}))["held_back"].clone();
+            let next = back["next"].as_str().unwrap();
+            assert_eq!(next.starts_with("旧工具又写了"), first, "{next}");
+            assert_eq!(next.contains("先停掉旧工具"), first, "{next}");
+            assert_eq!(next.contains("就会跟上"), !first, "{next}");
+        };
         neither("written back");
         house.pushed_by_another(NOTE, &format!("{DESK}Fourth.\n"));
         house.round();
         neither("and text came");
+        stop_it_first(true);
         // The tool is stopped: the text comes, the script is asked about as before.
         house.put(SHARED, &house.read(SHARED).replace(BLOCK, ""));
         house.round();
         neither("the tool is gone");
+        stop_it_first(false);
         assert_eq!(house.times(SHARED, "Fourth."), 1);
         if refused {
             assert_eq!(house.waiting(), Vec::<Value>::new());
