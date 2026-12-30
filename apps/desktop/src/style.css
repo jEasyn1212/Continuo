@@ -366,6 +366,27 @@ main > * {
 .rows small {
   display: block;
 }
+/* Beside the tick, not below it, however much is said about it. */
+.release-many label {
+  display: flex;
+  flex: 1 1 260px;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.release-many label > span {
+  min-width: 0;
+}
+.release-many,
+.release-all {
+  justify-self: stretch;
+}
+.release-all {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
 .agent-label {
   display: inline-flex;
   align-items: center;

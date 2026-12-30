@@ -267,7 +267,9 @@ set = "work-only"
             }],
         };
         let head = staging.commit(&lock, &changes).unwrap();
-        staging.checkout(&lock, &self.home.join("library"), &head).unwrap();
+        staging
+            .checkout(&lock, &self.home.join("library"), &head)
+            .unwrap();
     }
 
     /// Push a new ciphertext commit for an already-encrypted note on the bare remote.
@@ -276,7 +278,11 @@ set = "work-only"
         let path = format!("notes/{id}.md.age");
         let git = Git::default();
         let list_raw = git
-            .run(&self.remote, &["show", "main:secrets/recipients.toml"], None)
+            .run(
+                &self.remote,
+                &["show", "main:secrets/recipients.toml"],
+                None,
+            )
             .unwrap();
         let list: toml::Table = String::from_utf8(list_raw).unwrap().parse().unwrap();
         let mut keys = vec![list["recovery"].as_str().unwrap().to_owned()];
@@ -330,8 +336,12 @@ set = "work-only"
             ("secrets/manifest.toml".to_owned(), manifest_bytes),
         ] {
             let oid = String::from_utf8(
-                git.run(&self.remote, &["hash-object", "-w", "--stdin"], Some(&bytes))
-                    .unwrap(),
+                git.run(
+                    &self.remote,
+                    &["hash-object", "-w", "--stdin"],
+                    Some(&bytes),
+                )
+                .unwrap(),
             )
             .unwrap()
             .trim()
@@ -361,7 +371,11 @@ set = "work-only"
                 c.wait_with_output()
             })
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let tree_oid = String::from_utf8(
             std::process::Command::new("git")
                 .current_dir(&self.remote)
@@ -384,7 +398,14 @@ set = "work-only"
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "test")
                 .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .args(["commit-tree", &tree_oid, "-p", &parent, "-m", "edit sealed note"])
+                .args([
+                    "commit-tree",
+                    &tree_oid,
+                    "-p",
+                    &parent,
+                    "-m",
+                    "edit sealed note",
+                ])
                 .output()
                 .unwrap()
                 .stdout,
@@ -470,10 +491,7 @@ fn commit2_preview_is_pure_sync_is_idempotent_and_rollback_works() {
     let work_file = ids_before["claude-work"].path(lab.paths());
     let work_mtime = fs::metadata(&work_file).unwrap().modified().unwrap();
 
-    lab.update_note(
-        "claude-note",
-        "---\ntitle: Claude\n---\nClaude rules v2.\n",
-    );
+    lab.update_note("claude-note", "---\ntitle: Claude\n---\nClaude rules v2.\n");
     lab.ok("sync.run", json!({}));
     let loaded_after = Ledger::load(lab.paths(), &writer).unwrap().ledger;
     let ids_after = loaded_after.landing_text_ids();
@@ -516,10 +534,7 @@ fn commit2_preview_is_pure_sync_is_idempotent_and_rollback_works() {
 
     // Edit claude-work (plain) and apply v2, test direct rollback, then apply v3 and advance
     // claude-code (encrypted) so rolling back v3 exercises `rebased_ledger` alongside `Apart`.
-    lab.commit_note_only(
-        "work-note",
-        "---\ntitle: Work\n---\nWork rules v2.\n",
-    );
+    lab.commit_note_only("work-note", "---\ntitle: Work\n---\nWork rules v2.\n");
     let plan_v2 = lab.ok("local.plan", json!({"target": "claude-work"}));
     let applied_v2 = lab.ok(
         "local.apply",
@@ -548,10 +563,7 @@ fn commit2_preview_is_pure_sync_is_idempotent_and_rollback_works() {
         .unwrap()
         .contains("Work rules v2."));
 
-    lab.commit_note_only(
-        "work-note",
-        "---\ntitle: Work\n---\nWork rules v3.\n",
-    );
+    lab.commit_note_only("work-note", "---\ntitle: Work\n---\nWork rules v3.\n");
     let applied_v3 = lab.ok("local.apply", json!({"target": "claude-work"}));
     let receipt_v3 = applied_v3["receipt"].as_str().unwrap().to_owned();
     assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
@@ -690,7 +702,10 @@ fn commit2_interruption_at_every_step_recovers_cleanly() {
             parent: Some(base.clone()),
             changes: vec![
                 change("sets/common.toml", common),
-                change("notes/rules.md", format!("---\ntitle: Rules\n---\n{body}\n")),
+                change(
+                    "notes/rules.md",
+                    format!("---\ntitle: Rules\n---\n{body}\n"),
+                ),
             ],
         };
         staging.commit(&lock, &changes).unwrap()

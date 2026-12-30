@@ -36,7 +36,7 @@ use crate::{
         },
         drift::left,
         effects::{Class, EntryKey, Reason, Slot},
-        secrets::sealed::Confidential,
+        secrets::{grants::Traces, sealed::Confidential},
         writer::Writer,
     },
     Error, Result,
@@ -537,6 +537,10 @@ pub struct Ledger {
     /// to release a value. C3 still requires a fresh destination grant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub released: BTreeMap<String, String>,
+    /// The secrets that were released into each file and not seen gone since, by name alone
+    /// (`secrets::grants::traces`). Missing only from a ledger older than this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_secrets: Option<Traces>,
     #[serde(default)]
     pub held: Vec<Held>,
     #[serde(default)]
@@ -739,9 +743,7 @@ impl Ledger {
                     .and_then(|v| v.as_u64())
                     .ok_or_else(untrusted)?;
                 if format < u64::from(FORMAT) {
-                    return Err(
-                        Code::InvalidFormat.err("生效记录是旧格式，这一版不支持直接读")
-                    );
+                    return Err(Code::InvalidFormat.err("生效记录是旧格式，这一版不支持直接读"));
                 }
                 if format > u64::from(FORMAT) {
                     return Err(Code::InvalidFormat.err("生效记录的格式不认识，请升级 Continuo"));
@@ -763,6 +765,7 @@ impl Ledger {
                     started: wire.started,
                     resumed: wire.resumed,
                     released: wire.released,
+                    released_secrets: wire.released_secrets,
                     held: wire.held,
                     pins: wire.pins,
                     records: wire.records,
@@ -790,6 +793,7 @@ impl Ledger {
             None => Ledger {
                 format: FORMAT,
                 started: Some(BTreeMap::new()),
+                released_secrets: Some(Traces::new()),
                 ..Ledger::default()
             },
         })
@@ -844,6 +848,33 @@ impl Ledger {
         }
     }
 
+    /// Giving back a takeover changes only the traces of files still holding a release.
+    /// Preserve the exact old references, even when the ledger is over the write limit.
+    pub(crate) fn with_traces(
+        &self,
+        paths: &LocalPaths,
+        before: &Option<NodeState>,
+    ) -> Result<Option<NodeState>> {
+        let Some(NodeState::File { content, .. }) = before else {
+            return Ok(self
+                .stage(paths, before, &Confidential::default())?
+                .change
+                .after);
+        };
+        let mut wire: store::WireLedger =
+            serde_json::from_slice(content).map_err(|_| untrusted())?;
+        wire.released_secrets.clone_from(&self.released_secrets);
+        Ok(Some(NodeState::file_mode(
+            serde_json::to_vec(&wire)?,
+            0o600,
+        )))
+    }
+
+    /// Nothing was released, or all of it is gone again.
+    pub fn nothing_released(&self) -> bool {
+        self.released.is_empty() && self.released_secrets.iter().flatten().next().is_none()
+    }
+
     /// Plan the ledger write without touching the disk: chooses names for any new or changed
     /// landings and their texts, and checks size limits for every text and for `effective.json`.
     pub fn stage(
@@ -877,6 +908,7 @@ impl Ledger {
             started: self.started.clone(),
             resumed: self.resumed.clone(),
             released: self.released.clone(),
+            released_secrets: self.released_secrets.clone(),
             held: self.held.clone(),
             pins: self.pins.clone(),
             records: self.records.clone(),

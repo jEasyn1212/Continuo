@@ -115,7 +115,7 @@ fn nothing_is_named_when_one_of_them_cannot_go_back() {
     assert_eq!(details["first"], Value::Null, "{details:#}");
     assert_eq!(details["targets"], json!(["codex/personal", "codex/work"]));
     let next = details["next"].as_str().unwrap();
-    assert!(next.contains("or change the library"), "{next}");
+    assert!(next.contains("或者改知识库里的内容"), "{next}");
 }
 
 /// The same landing was written again. Somebody else's edit is no write of Continuo, and then

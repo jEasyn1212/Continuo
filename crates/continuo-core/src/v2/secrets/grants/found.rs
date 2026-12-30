@@ -129,6 +129,8 @@ enum How {
     Left,
     /// The file cannot be read now.
     Unread,
+    /// Its directory is not there.
+    Away,
 }
 
 impl Unsure {
@@ -248,6 +250,12 @@ impl Unsure {
             How::Left => "已经没有落点用它，但还留在文件里",
             How::Unread => {
                 return format!("{place}，现在读不到这个文件，里面{there}。等能读到了再试一次");
+            }
+            How::Away => {
+                return format!(
+                    "{place}，它的目录现在不在，现在读不到这个文件，里面{there}。目录放回来以后再试一次；不会再回来了，就收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {}），由你确认里面的密钥已经处理掉",
+                    self.target, self.server
+                );
             }
         };
         if self.unknown {
@@ -430,12 +438,16 @@ impl Seen {
 impl Released<'_> {
     /// What of `f`, a connection on record in `path`, is in the file now.
     pub fn found(&self, path: &Path, f: &Fragment, node: &Result<Option<NodeState>>) -> Found {
-        let Some(server) = connection(f).filter(|_| self.has(f)) else {
+        let Some(server) = connection(f).filter(|_| self.has(path, f)) else {
             return Found::Nothing(Apart::default());
         };
         let op = self.op(path, f);
         let mut all = f.readers.iter();
         let target = all.find(|r| self.evidence(r, &server).is_some());
+        let mut here = f.readers.iter();
+        let target = target
+            .or_else(|| here.find(|r| self.live.landings.contains_key(*r)))
+            .or(f.readers.first());
         let mut unsure = Unsure {
             path: path.to_owned(),
             target: target.cloned().unwrap_or_default(),
@@ -470,7 +482,11 @@ impl Released<'_> {
                 return Found::Nothing(Apart::default())
             }
             // Of a directory that is not there nobody can say what is in it.
-            _ => {
+            Ok(None) => {
+                unsure.how = How::Away;
+                return Found::Unsure(unsure);
+            }
+            Err(_) => {
                 unsure.how = How::Unread;
                 return Found::Unsure(unsure);
             }
@@ -643,7 +659,8 @@ impl Released<'_> {
                 seen
             };
             let left = look(&after);
-            out.closed = known.closed;
+            // As long as nobody knows all there is to look for, more may be there.
+            out.closed = known.closed || !known.sure;
             if !left.rest.is_empty() {
                 let now = text(now).map(|now| look(&now));
                 let now = now.filter(|now| !now.rest.is_empty());
@@ -668,6 +685,61 @@ impl Released<'_> {
             out.first = self.first(path, f, now, &out.lines);
         }
         out
+    }
+
+    /// Whether `node`, the file `f` is in, has none of the secrets `ids`, each of which is one that
+    /// `f` answers for.
+    pub(super) fn none_of(
+        &self,
+        path: &Path,
+        f: &Fragment,
+        ids: &BTreeSet<String>,
+        node: &NodeState,
+    ) -> bool {
+        let known = self.known(path, f);
+        let (Some((format, at)), Some(text)) = (self.shape(path, f), text(Some(node))) else {
+            return false;
+        };
+        if !known.sure || known.closed {
+            return false;
+        }
+        // One that has the same value as another is known by the name of that one.
+        let named = |id: &String| known.tokens.iter().any(|t| &t.name == id);
+        let all = !ids.iter().all(named);
+        let seen = self.seen((path, &at), format, &text, &known.tokens);
+        let mut rest = seen.rest.iter();
+        !rest.any(|(n, _)| all || ids.contains(&known.tokens[*n].name))
+    }
+
+    /// The connection `f` stands in `node` as it was released. What is said of the secrets that
+    /// were released into the file before and that nobody takes any more, when they are there or
+    /// nobody can tell.
+    pub fn left_behind(&self, path: &Path, f: &Fragment, node: &NodeState) -> Option<String> {
+        let strays = self.strays(path);
+        if strays.is_empty() || self.none_of(path, f, &strays, node) {
+            return None;
+        }
+        let lines: BTreeSet<usize> = self.beside(path, f, Some(node)).into_iter().collect();
+        let file = path.display();
+        if !lines.is_empty() {
+            return Some(format!(
+                "{file} 第 {} 行还有以前放行过的密钥，打开这个文件把那几行里的删掉",
+                numbers(&lines)
+            ));
+        }
+        let known = self.known(path, f);
+        let target = f
+            .readers
+            .iter()
+            .find(|r| self.live.landings.contains_key(*r));
+        (known.closed || !known.sure).then(|| {
+            format!(
+                "{file} 里可能还有以前放行过的密钥{}，本机查不了。打开这个文件，确认没有以后，收回放行一次就不再提醒（命令行是 secret.revoke，target 填 {}，entry 填 {}），还要用就再放行",
+                quoted(&strays),
+                target.or(f.readers.first()).map_or("", String::as_str),
+                connection(f).unwrap_or_default()
+            )
+        })
     }
 
     /// `op` stands in `node` as it was written: the lines beside it that have a value of `f` as
@@ -862,5 +934,18 @@ fn renamed(node: &mut Value, value: &str, name: &str) {
         Value::Array(items) => items.iter_mut().for_each(|v| renamed(v, value, name)),
         Value::Object(map) => map.values_mut().for_each(|v| renamed(v, value, name)),
         _ => {}
+    }
+}
+
+/// The names of `ids` in brackets, as far as they have any.
+pub(super) fn quoted(ids: &BTreeSet<String>) -> String {
+    let ids: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .collect();
+    match ids.is_empty() {
+        true => String::new(),
+        false => format!("（{}）", ids.join("、")),
     }
 }

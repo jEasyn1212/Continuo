@@ -3,13 +3,19 @@
 //! rolled back. What a hand edit is compared with stays, and so does everything else.
 use super::{
     by_hand::lose_copies,
-    known::{at, renew},
+    known::{at, draft_as, publish, renew},
     new_value::Kept,
     taken_back::{row, says, solo, steps},
     *,
 };
 use crate::stored;
-use continuo_core::v2::writer::Writer;
+use continuo_core::v2::{
+    contract::{catalog, Changeset, Confirm, TxLock},
+    effective::Ledger,
+    git::control::Git,
+    secrets::grants::Traces,
+    writer::Writer,
+};
 
 const NOTES: &str = ".claude/CLAUDE.md";
 const TARGET: &str = "codex/work";
@@ -60,6 +66,10 @@ impl Desk {
     /// only `codex/work` has, so nobody else has to agree. `args` are not those of `fold`, which
     /// has a secret for the same program. Its receipt.
     fn beside(&self, args: &str) -> String {
+        self.beside_in(TARGET, args)
+    }
+
+    fn beside_in(&self, target: &str, args: &str) -> String {
         let read = |path: &str| -> toml_edit::DocumentMut {
             let text = fs::read_to_string(self.d.root().join(path)).unwrap();
             text.parse().unwrap()
@@ -77,7 +87,7 @@ impl Desk {
             all.push("tally");
             self.d.reviewed("sets/solo.toml", &set.to_string());
         }
-        let done = self.ok("local.apply", json!({ "target": TARGET }));
+        let done = self.ok("local.apply", json!({ "target": target }));
         assert!(self.text(CONFIG).contains(args));
         done["receipt"].as_str().unwrap().to_owned()
     }
@@ -281,8 +291,8 @@ fn what_a_person_changed_is_found_without_the_old_copies() {
 
 /// Somebody gave the connection another name, and the library's was put back beside it: no
 /// record says where the value is, so no copy of this file since the release is older than a
-/// month. Nor is one once no landing has the connection: what to look for is not known then,
-/// and the value counts as there until the person says that it is gone.
+/// month. Nor is one once no landing has the connection: the record names what was released, and
+/// the value counts as there until it is gone.
 #[test]
 fn a_value_that_may_be_somewhere_else_in_the_file_counts_as_there() {
     let desk = solo();
@@ -323,17 +333,631 @@ fn a_value_that_may_be_somewhere_else_in_the_file_counts_as_there() {
     clear(&desk);
     let said = steps(&desk, TARGET);
     println!("{said}");
-    says(&said, &["「press」", "本机查不了", "secret.revoke"]);
+    says(&said, &["「press」", &line]);
     desk.spare();
     let comes = || desk.call("local.apply", json!({ "target": "codex/spare" }));
     let e = comes().unwrap_err();
     assert_eq!(e.code, "blocked", "{e}");
-    says(&e.message, &["codex/spare", "本机查不了"]);
-    // The way out: the person looks.
+    says(&e.message, &["codex/spare", &line]);
     let clean = desk.text(CONFIG).replace(PRIVATE, "mine");
     fs::write(&path, &clean).unwrap();
-    let params = json!({"target": TARGET, "id": desk.press, "entry": "press"});
-    desk.ok("secret.revoke", params);
     comes().unwrap();
     assert_eq!(desk.text(CONFIG), clean);
+}
+
+const SECOND: &str = "press-second";
+
+/// `press` was released, a copy of its value stands elsewhere in the file, and the library has
+/// given the connection another secret since.
+fn switched() -> Desk {
+    let desk = solo();
+    desk.beside("--third");
+    // A release needs what is published.
+    desk.d.timed().unwrap();
+    desk.release(TARGET, "press");
+    let path = desk.d.home.join(CONFIG);
+    let mine = desk
+        .text(CONFIG)
+        .replace("mcp_servers.press", "mcp_servers.mine");
+    fs::write(&path, &mine).unwrap();
+    desk.ok(
+        "local.reclaim",
+        json!({"target": TARGET, "path": path, "locator": "/mcp_servers/press",
+            "action": "restore"}),
+    );
+    let was = format!("${{secret:{}}}", desk.press);
+    let new = SECOND;
+    draft_as(&desk, new, NEW);
+    publish(&desk);
+    let press = fs::read_to_string(desk.d.root().join("mcp/press.toml")).unwrap();
+    assert!(press.contains(&was), "{press}");
+    let press = press.replace(&was, &format!("${{secret:{new}}}"));
+    desk.d.reviewed("mcp/press.toml", &press);
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    desk
+}
+
+/// The library gave the connection another secret since, and the person kept the old value
+/// somewhere else in the file. What was released is looked for all the same, by its name alone:
+/// before and after the new secret is released, and also once the library has no version of the
+/// old one that says what it was.
+#[test]
+fn a_released_secret_the_connection_has_no_more_is_looked_for() {
+    let desk = switched();
+    let (path, new) = (desk.d.home.join(CONFIG), SECOND);
+    desk.beside("--odd");
+    desk.beside("--both");
+    desk.d.timed().unwrap();
+    let start = Kept::of(&desk);
+    for released in [false, true] {
+        println!("released: {released}");
+        start.back(&desk);
+        if released {
+            let params = json!({"target": TARGET, "id": new});
+            desk.ok("secret.grant", params);
+            desk.beside("--odd");
+            desk.beside("--both");
+        }
+        desk.after(30);
+        let left = desk.with_value();
+        assert!(left.is_subset(&desk.compared()), "{left:?}");
+        desk.spare();
+        assert!(lose_copies(&desk.d.home) > 0);
+        let text = desk.text(CONFIG);
+        let line = at(&text, PRIVATE);
+        let comes = || desk.call("local.apply", json!({ "target": "codex/spare" }));
+        let revoke = || {
+            let params = json!({"target": TARGET, "id": new, "entry": "press"});
+            desk.call("secret.revoke", params)
+        };
+        let (state, said) = row(&desk, TARGET, "press");
+        println!("{state}: {said}");
+        // The connection itself is as it was released: what stands beside it is said to those
+        // who come.
+        assert_eq!(state == "granted", released, "{state}");
+        assert_ne!(state, "pending");
+        says(&said, &["config.toml", &line]);
+        let e = comes().expect_err("reads the old value");
+        assert_eq!(e.code, "blocked", "{e}");
+        says(&e.message, &["codex/spare", &line]);
+        let e = revoke().expect_err("the old value is still there");
+        says(&e.message, &[&line]);
+        assert!(desk.text(CONFIG).contains(PRIVATE));
+        assert!(comes().is_err(), "the refusal keeps what is on record");
+
+        // Nobody can open what it was: it is not called gone, although nothing is found.
+        let clean = text.replace(PRIVATE, "mine");
+        fs::write(&path, &clean).unwrap();
+        let cut = Kept::of(&desk);
+        unnamed(&desk);
+        let (state, said) = row(&desk, TARGET, "press");
+        if !released {
+            assert_ne!(state, "pending");
+            says(&said, &["「press」", "本机查不了"]);
+        }
+        let e = comes().expect_err("nobody can say that it is gone");
+        assert_eq!(e.code, "blocked", "{e}");
+        says(&e.message, &["codex/spare", "本机"]);
+        cut.back(&desk);
+
+        // With its name and value it is known to be gone.
+        if released {
+            assert_eq!(row(&desk, TARGET, "press").0, "granted");
+            revoke().unwrap();
+        } else {
+            assert_eq!(row(&desk, TARGET, "press").0, "pending");
+        }
+        comes().unwrap();
+        assert!(!desk.text(CONFIG).contains(PRIVATE));
+    }
+}
+
+/// The effective ledger with another record of what was released.
+fn rewrite(desk: &Desk, change: impl Fn(&mut Option<Traces>)) {
+    let env = desk.d.svc.env();
+    let paths = env.paths();
+    let lock = TxLock::acquire(env.guard(), paths).unwrap();
+    let writer = Writer::new(paths);
+    let mut now = Ledger::load(paths, &writer).unwrap();
+    change(&mut now.ledger.released_secrets);
+    let changes = Changeset {
+        changes: vec![now.ledger.change(&lock, &now.node).unwrap()],
+        reverts: None,
+        links: vec![],
+    };
+    writer.apply(&lock, &changes).unwrap();
+}
+
+/// The record names a secret the library never had, as after its history was written anew.
+fn unnamed(desk: &Desk) {
+    rewrite(desk, |all| {
+        for trace in all.iter_mut().flat_map(|all| all.iter_mut()) {
+            assert!(trace.secrets.remove(&desk.press), "{trace:?}");
+            trace.secrets.insert("no-such-secret".into());
+        }
+    });
+}
+
+/// Every secret on record, whatever file it is in.
+fn traced(desk: &Desk) -> BTreeSet<String> {
+    let paths = desk.d.svc.env().paths();
+    let now = Ledger::load(paths, &Writer::new(paths)).unwrap().ledger;
+    let all = now.released_secrets.expect("there is a record");
+    all.into_iter().flat_map(|t| t.secrets).collect()
+}
+
+/// The copies that say what the person had before the release are gone, and one that is there
+/// yet says what was released: a setting of their own with the same value is not taken for the
+/// released one. The person is told where it is, and nothing is written.
+#[test]
+fn a_setting_from_before_a_release_is_never_changed_without_the_copy_that_shows_it() {
+    let desk = solo();
+    desk.beside("--third");
+    desk.d.timed().unwrap();
+    // Two of them: what is before the second has a released value, so it goes after a month.
+    desk.release(TARGET, "fold");
+    let path = desk.d.home.join(CONFIG);
+    let own = format!(
+        "{}\n[mcp_servers.own]\nurl = \"https://own.paper.invalid\"\n\n[mcp_servers.own.http_headers]\nX-Token = \"{PRIVATE}\"\n",
+        desk.text(CONFIG)
+    );
+    fs::write(&path, &own).unwrap();
+    desk.release(TARGET, "press");
+    desk.beside("--odd");
+    desk.beside("--both");
+    desk.after(30);
+    let was = format!("Authorization = \"Bearer {PRIVATE}\"");
+    let text = desk.text(CONFIG);
+    assert!(text.contains(&was), "{text}");
+    let edited = text.replace(&was, "Authorization = \"Bearer mine\"");
+    fs::write(&path, &edited).unwrap();
+    let line = at(&edited, "X-Token");
+    let params = json!({"target": TARGET, "id": desk.press});
+    let e = desk.call("secret.revoke", params).unwrap_err();
+    says(&e.message, &[&line, "分不清是不是你原来就有的"]);
+    assert_eq!(desk.text(CONFIG), edited);
+}
+
+/// The connection goes to another landing that reads the same file, and gets its new secret
+/// there: what was released to the first one is looked for all the same, before the second
+/// release and after it, whether the first landing stays or not.
+#[test]
+fn a_released_secret_is_looked_for_when_its_connection_goes_to_another_landing() {
+    for gone in [false, true] {
+        println!("gone: {gone}");
+        let desk = switched();
+        desk.layout(|text| {
+            let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+            let targets = doc["targets"].as_array_of_tables_mut().unwrap();
+            let mut all = targets.iter_mut();
+            let codex = all.find(|t| t["id"].as_str() == Some("codex")).unwrap();
+            let profiles = codex["native_profiles"].as_table_like_mut().unwrap();
+            let common = profiles.get("personal").unwrap().clone();
+            profiles.insert("personal", toml_edit::value("solo"));
+            profiles.insert("work", common);
+            if gone {
+                profiles.remove("work");
+            }
+            drop(all);
+            doc.to_string()
+        });
+        desk.accept_all();
+        let user = "codex/personal";
+        let line = at(&desk.text(CONFIG), PRIVATE);
+        let comes = || desk.call("local.apply", json!({ "target": "codex/spare" }));
+        let waits = |when: &str| {
+            let kept = Kept::of(&desk);
+            desk.spare();
+            for all in [false, true] {
+                if all {
+                    assert!(lose_copies(&desk.d.home) > 0);
+                }
+                let e = comes().expect_err(when);
+                assert_eq!(e.code, "blocked", "{when} {all}: {e}");
+                says(&e.message, &["codex/spare", &line]);
+                assert!(traced(&desk).contains(&desk.press), "{when}");
+            }
+            kept.back(&desk);
+        };
+        waits("before the new one is released");
+        desk.ok("secret.grant", json!({"target": user, "id": SECOND}));
+        waits("after that");
+        desk.beside_in(user, "--odd");
+        desk.beside_in(user, "--both");
+        desk.d.timed().unwrap();
+        desk.after(30);
+        waits("a month later");
+
+        let line = at(&desk.text(CONFIG), PRIVATE);
+        says(&row(&desk, user, "press").1, &[&line]);
+        let params = json!({"target": user, "id": SECOND, "entry": "press"});
+        let e = desk.call("secret.revoke", params.clone()).unwrap_err();
+        says(&e.message, &[&line]);
+        assert!(traced(&desk).contains(&desk.press));
+        // Gone from the file, it goes from the record with the next round.
+        let clean = desk.text(CONFIG).replace(PRIVATE, "mine");
+        fs::write(desk.d.home.join(CONFIG), clean).unwrap();
+        desk.ok("secret.revoke", params);
+        assert_eq!(traced(&desk), BTreeSet::new());
+        desk.spare();
+        comes().unwrap();
+    }
+}
+
+/// The directory gets another name, and the layout follows: what was released into the file is
+/// looked for under the new one.
+#[test]
+fn a_released_secret_is_looked_for_when_its_directory_has_another_name() {
+    for month in [false, true] {
+        println!("a month later: {month}");
+        let desk = switched();
+        if month {
+            desk.after(30);
+            assert!(lose_copies(&desk.d.home) > 0);
+        }
+        let [old, new] = [".codex", ".codex-new"].map(|dir| desk.d.home.join(dir));
+        fs::rename(&old, &new).unwrap();
+        desk.layout(|text| text.replace("\"~/.codex\"", "\"~/.codex-new\""));
+        let file = new.join("config.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        let line = at(&text, PRIVATE);
+        let held = desk.ok("sync.held", json!({}))["held"].clone();
+        let item = held.as_array().unwrap().iter().find(|h| {
+            let target = h["key"]["target"].as_str().unwrap();
+            target.starts_with("codex")
+        });
+        let accept = json!({"item": item.unwrap()["item"], "decision": "accept"});
+        let e = desk.call("sync.decide", accept).unwrap_err();
+        println!("{}: {}", e.code, e.message);
+        says(&e.message, &[".codex-new/config.toml", &line]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+
+        fs::write(&file, text.replace(PRIVATE, "mine")).unwrap();
+        desk.d.timed().unwrap();
+        desk.accept_all();
+        assert!(!fs::read_to_string(&file).unwrap().contains(PRIVATE));
+        // It stays on record until the person says so, by the new name of the directory.
+        assert_eq!(traced(&desk), BTreeSet::from([desk.press.clone()]));
+        desk.asked();
+        let params = json!({"target": TARGET, "id": desk.press, "entry": "press"});
+        desk.ok("secret.revoke", params);
+        let asked = desk.asked().pop().unwrap().summary.join("\n");
+        println!("{asked}");
+        says(&asked, &[".codex-new/config.toml", &desk.press]);
+        assert_eq!(traced(&desk), BTreeSet::new());
+    }
+}
+
+/// Two connections with secrets of their own in one file: taking one back leaves the other on
+/// record, and says nothing about it.
+#[test]
+fn of_two_secrets_in_one_file_the_one_taken_back_alone_is_forgotten() {
+    let desk = solo();
+    renew(&desk, "press", NEW);
+    desk.release(TARGET, "press");
+    desk.release(TARGET, "fold");
+    let both = BTreeSet::from([desk.press.clone(), desk.fold.clone()]);
+    assert_eq!(traced(&desk), both);
+    desk.after(30);
+    assert!(lose_copies(&desk.d.home) > 0);
+    desk.asked();
+    desk.ok("secret.revoke", json!({"target": TARGET, "id": desk.press}));
+    let asked = desk.asked().pop().unwrap().summary.join("\n");
+    assert!(!asked.contains("说不准"), "{asked}");
+    assert_eq!(traced(&desk), BTreeSet::from([desk.fold.clone()]));
+    assert!(!desk.text(CONFIG).contains(NEW));
+    assert!(desk.text(CONFIG).contains(PRIVATE));
+    assert_eq!(row(&desk, TARGET, "press").0, "pending");
+    assert_eq!(row(&desk, TARGET, "fold").0, "granted");
+    // Whoever comes was not confirmed to read the other one: it goes first.
+    desk.spare();
+    desk.ok("local.apply", json!({ "target": "codex/spare" }));
+    assert!(!desk.text(CONFIG).contains(PRIVATE));
+}
+
+/// A ledger from before this record says nothing about the file: a person looks once.
+#[test]
+fn a_release_older_than_the_record_is_settled_by_looking_once() {
+    let desk = solo();
+    desk.release(TARGET, "press");
+    let params = json!({"target": TARGET, "id": desk.press});
+    rewrite(&desk, |all| *all = None);
+    desk.spare();
+    let comes = || desk.call("local.apply", json!({ "target": "codex/spare" }));
+    let e = comes().unwrap_err();
+    assert_eq!(e.code, "blocked", "{e}");
+    says(&e.message, &["codex/spare", "config.toml", "secret.revoke"]);
+    let said = row(&desk, TARGET, "press").1;
+    says(&said, &["config.toml", "确认没有", "secret.revoke"]);
+    desk.asked();
+    desk.ok("secret.revoke", params);
+    let asked = desk.asked().pop().unwrap().summary.join("\n");
+    says(&asked, &["请自己打开这个文件看一遍"]);
+    assert_eq!(traced(&desk), BTreeSet::new());
+    comes().unwrap();
+    // From now on there is a record.
+    desk.release(TARGET, "press");
+    assert_eq!(traced(&desk), BTreeSet::from([desk.press.clone()]));
+}
+
+/// The person had the same value in a setting of their own before the release. Taken back, the
+/// secret is off the record and the setting stays; the value is no plain text for that. Nobody
+/// is shown it, the library has it encrypted or not at all, and the copies made while it was
+/// released go after a month.
+#[test]
+fn a_value_that_is_off_the_record_is_no_plain_text() {
+    let desk = solo();
+    desk.beside("--third");
+    desk.d.timed().unwrap();
+    let path = desk.d.home.join(CONFIG);
+    let own = format!(
+        "{}\n[mcp_servers.kept]\nurl = \"https://kept.paper.invalid\"\n\n[mcp_servers.kept.http_headers]\nX-Token = \"{PRIVATE}\"\n",
+        desk.text(CONFIG)
+    );
+    fs::write(&path, &own).unwrap();
+    assert_eq!(desk.with_value(), BTreeSet::new());
+    desk.release(TARGET, "press");
+    desk.beside("--odd");
+    desk.beside("--both");
+    desk.d.timed().unwrap();
+    // The library has another value for it by now.
+    renew(&desk, "press", NEW);
+    // The value stands there, whoever wrote it: only a person takes it off the record.
+    assert_eq!(traced(&desk), BTreeSet::from([desk.press.clone()]));
+    desk.ok(
+        "secret.revoke",
+        json!({"target": TARGET, "id": desk.press, "entry": "press"}),
+    );
+    assert_eq!(traced(&desk), BTreeSet::new());
+    let text = desk.text(CONFIG);
+    assert_eq!(text.matches(PRIVATE).count(), 1, "{text}");
+    // Only what was released has it like this. A copy with nothing but the setting is an ordinary
+    // one, as it was before the release.
+    let released = || {
+        let paths = desk.d.svc.env().paths();
+        &stored::with(paths, &format!("Bearer {PRIVATE}")) & &desk.with_value()
+    };
+    let during = released();
+    assert!(during.len() > 2, "{during:?}");
+
+    // `call` looks at every answer and every confirmation. The setting was edited as well.
+    fs::write(&path, text.replace("X-Token", "X-Other-Token")).unwrap();
+    let codex = json!([{"agent": "codex", "root": "~/.codex"}]);
+    for op in catalog().iter().filter(|op| op.confirm == Confirm::Never) {
+        let params = match op.method {
+            "library.read" => json!({"kind": "mcp", "id": "press"}),
+            "import.batch_preview" => json!({ "sources": codex }),
+            method if method.starts_with("local.") => json!({ "target": TARGET }),
+            _ => json!({}),
+        };
+        let _ = desk.call(op.method, params);
+    }
+    desk.beside("--odd");
+    desk.d.timed().unwrap();
+
+    // It comes into the library like any setting of theirs: as a secret.
+    let mut params = json!({ "sources": codex });
+    let found = desk.ok("import.batch_preview", params.clone());
+    let mut rows = found["items"].as_array().unwrap().iter();
+    let kept = rows.find(|r| r["id"] == "kept").unwrap();
+    let key = kept["secrets"][0]["key"].as_str().unwrap();
+    params["choices"] = json!({ kept["key"].as_str().unwrap(): {
+        "id": "kept", "set": "solo", "encrypt": false, "secrets": { key: "encrypted" }}});
+    let preview = desk.ok("import.batch_preview", params.clone());
+    params["preview"] = preview["digest"].clone();
+    let done = desk.ok("import.batch_commit", params);
+    assert_eq!(done["published"], true, "{done}");
+    let entry = fs::read_to_string(desk.d.root().join("mcp/kept.toml")).unwrap();
+    assert!(entry.contains("${secret:"), "{entry}");
+    // Every object, reachable or not.
+    let args = ["cat-file", "--batch-all-objects", "--batch"];
+    let all = Git::default().run(&desk.d.root(), &args, None).unwrap();
+    let has = |part: &str| all.windows(part.len()).any(|w| w == part.as_bytes());
+    assert!(has("kept.paper.invalid") && !has(PRIVATE));
+
+    desk.after(30);
+    assert_eq!(released(), BTreeSet::new());
+}
+
+/// `press` takes another secret now, which is released; the one from before stands elsewhere.
+fn second() -> Desk {
+    let desk = switched();
+    desk.ok("secret.grant", json!({"target": TARGET, "id": SECOND}));
+    assert_eq!(traced(&desk), both(&desk));
+    desk
+}
+
+fn both(desk: &Desk) -> BTreeSet<String> {
+    BTreeSet::from([desk.press.clone(), SECOND.into()])
+}
+
+/// A month later, without the copies, somebody new comes to read the file.
+fn comes_late(desk: &Desk) -> Result<Value> {
+    desk.after(30);
+    lose_copies(&desk.d.home);
+    desk.spare();
+    desk.call("local.apply", json!({ "target": "codex/spare" }))
+}
+
+/// The way out: the person deletes the old value, takes the release back, and nothing is left on
+/// record for the file.
+fn settled(desk: &Desk, file: &str) {
+    let path = desk.d.home.join(file);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace(PRIVATE, "mine")).unwrap();
+    assert_eq!(traced(desk), both(desk), "a person's edit settles nothing");
+    let params = json!({"target": TARGET, "id": SECOND, "entry": "press"});
+    desk.ok("secret.revoke", params);
+    desk.ok("local.apply", json!({ "target": "codex/spare" }));
+}
+
+/// A second takeover is given back, and another file stays as it is: what was released into the
+/// file that is put back stays on record.
+#[test]
+fn a_takeover_given_back_keeps_what_was_released_before_it() {
+    for keep in [false, true] {
+        let desk = second();
+        desk.release("claude-code-work", "fold");
+        let again = desk.ok("local.takeover_preview", json!({}));
+        let done = desk.ok("local.takeover", json!({"plan": again["plan"]}));
+        let mut params = json!({"batch": done["batch_id"]});
+        if keep {
+            let account = desk.d.home.join(ACCOUNT);
+            let text = desk.text(ACCOUNT).replace("\"paper\"", "\"card\"");
+            fs::write(&account, text).unwrap();
+            params["keep"] = json!([account]);
+        }
+        let shown = desk.ok("local.takeover_revert_preview", params.clone());
+        params["plan"] = shown["plan"].clone();
+        if shown["plan"].is_null() {
+            params.as_object_mut().unwrap().remove("plan");
+        }
+        desk.ok("local.takeover_revert", params);
+        assert!(traced(&desk).is_superset(&both(&desk)), "keep: {keep}");
+        desk.d.timed().unwrap();
+        let e = comes_late(&desk).expect_err("reads the old value");
+        assert_eq!(e.code, "blocked", "{e}");
+        let line = at(&desk.text(CONFIG), PRIVATE);
+        says(&e.message, &["codex/spare", &line]);
+    }
+}
+
+/// The first takeover is given back. What it goes back to knows of no release, and the person's
+/// own file has the same value: what was released since stays on record until the next takeover
+/// writes it away.
+#[test]
+fn a_first_takeover_given_back_keeps_what_was_released_since() {
+    let desk = Desk::new();
+    assert_eq!(traced(&desk), BTreeSet::new());
+    desk.release(TARGET, "press");
+    let known = BTreeSet::from([desk.press.clone()]);
+    assert_eq!(traced(&desk), known);
+    desk.ok("local.takeover_revert", json!({"batch": desk.batch}));
+    assert!(desk.text(CONFIG).contains(PRIVATE));
+    assert_eq!(traced(&desk), known);
+    let again = desk.ok("local.takeover_preview", json!({}));
+    desk.ok("local.takeover", json!({"plan": again["plan"]}));
+    assert!(!desk.text(CONFIG).contains(PRIVATE));
+    assert_eq!(traced(&desk), BTreeSet::new());
+}
+
+/// The file is away for a round, or another one without the value is in its place, and it comes
+/// back as it was.
+#[test]
+fn a_file_that_was_away_for_a_while_is_as_it_was() {
+    for clean in [false, true] {
+        let desk = second();
+        let (path, text) = (desk.d.home.join(CONFIG), desk.text(CONFIG));
+        let away = desk.d.home.join(".codex/away");
+        fs::rename(&path, &away).unwrap();
+        if clean {
+            fs::write(&path, text.replace(PRIVATE, "mine")).unwrap();
+        }
+        let _ = desk.d.timed();
+        assert_eq!(traced(&desk), both(&desk), "clean: {clean}");
+        fs::rename(&away, &path).unwrap();
+        desk.d.timed().unwrap();
+        let e = comes_late(&desk).expect_err("reads the old value");
+        assert_eq!(e.code, "blocked", "{e}");
+        says(&e.message, &["codex/spare", &at(&text, PRIVATE)]);
+        settled(&desk, CONFIG);
+        assert_eq!(traced(&desk), BTreeSet::new());
+    }
+}
+
+/// A file that is gone for good: the person says so once.
+#[test]
+fn a_file_that_is_gone_is_settled_by_the_person() {
+    for all in [false, true] {
+        let desk = second();
+        let path = desk.d.home.join(CONFIG);
+        match all {
+            true => fs::remove_dir_all(path.parent().unwrap()).unwrap(),
+            false => fs::remove_file(&path).unwrap(),
+        }
+        let _ = desk.d.timed();
+        assert_eq!(traced(&desk), both(&desk), "the directory: {all}");
+        if all {
+            let (_, said) = row(&desk, TARGET, "press");
+            says(&said, &["目录现在不在", "secret.revoke"]);
+        }
+        desk.asked();
+        let params = json!({"target": TARGET, "id": SECOND, "entry": "press"});
+        desk.ok("secret.revoke", params);
+        let asked = desk.asked().pop().unwrap().summary.join("\n");
+        println!("{asked}");
+        says(&asked, &["config.toml", &desk.press, "确认"]);
+        assert_eq!(traced(&desk), BTreeSet::new());
+        assert!(!path.exists());
+    }
+}
+
+/// The directory got another name and the agent made a new one with the old: the record is about
+/// the one it was written into, however clean the other is, and the person is told which.
+#[test]
+fn a_directory_made_anew_does_not_stand_for_the_one_it_was_written_into() {
+    let desk = second();
+    let (old, new) = (desk.d.home.join(".codex"), desk.d.home.join(".codex-new"));
+    fs::rename(&old, &new).unwrap();
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("config.toml"), "model = \"paper\"\n").unwrap();
+    for _ in 0..2 {
+        let _ = desk.d.timed();
+        assert_eq!(traced(&desk), both(&desk));
+    }
+    desk.after(30);
+    lose_copies(&desk.d.home);
+    desk.layout(|text| text.replace("\"~/.codex\"", "\"~/.codex-new\""));
+    desk.d
+        .put(".codex-new/spare.config.toml", "model = \"foil\"\n", 0o644);
+    desk.layout(|text| profile(text, "spare", true));
+    let file = ".codex-new/config.toml";
+    let line = |part: &str| {
+        let text = desk.text(file);
+        text.lines().position(|l| l.contains(part)).unwrap() + 1
+    };
+    let mut lines = [line(PRIVATE), line(NEW)];
+    lines.sort();
+    let lines = format!("第 {}、{} 行", lines[0], lines[1]);
+    let comes = || desk.call("local.apply", json!({ "target": "codex/spare" }));
+    let revoke = || {
+        let params = json!({"target": TARGET, "id": SECOND, "entry": "press"});
+        desk.call("secret.revoke", params)
+    };
+    says(&comes().unwrap_err().message, &["codex/spare", &lines]);
+    let e = revoke().expect_err("both are still there");
+    println!("{e}");
+    says(&e.message, &[".codex-new/config.toml", &lines]);
+    assert_eq!(traced(&desk), both(&desk));
+    assert!(comes().is_err());
+
+    let start = Kept::of(&desk);
+    for gone in [false, true] {
+        start.back(&desk);
+        let text = desk.text(file);
+        let clean = text.replace(PRIVATE, "mine").replace(NEW, "mine");
+        match gone {
+            // Where it went nobody can find.
+            true => {
+                fs::create_dir(desk.d.home.join("away")).unwrap();
+                fs::rename(&new, desk.d.home.join("away/codex")).unwrap();
+            }
+            false => fs::write(desk.d.home.join(file), clean).unwrap(),
+        }
+        desk.asked();
+        revoke().unwrap();
+        let asked = desk.asked().pop().unwrap().summary.join("\n");
+        println!("{asked}");
+        says(&asked, &["原来的", &desk.press, SECOND]);
+        match gone {
+            // It is there, only not where anybody looked: that is what is said.
+            true => says(&asked, &["别的地方没有找", "先去那里把旧密钥删掉"]),
+            false => says(&asked, &[".codex-new/config.toml"]),
+        }
+        assert_eq!(traced(&desk), BTreeSet::new());
+        if !gone {
+            comes().unwrap();
+        }
+    }
 }

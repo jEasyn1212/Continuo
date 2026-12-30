@@ -508,20 +508,22 @@ fn an_import_names_the_linked_directory_it_will_not_read_through() {
         assert!(details["reason"].as_str().unwrap().contains("链接"));
         let shown = format!("{} {details}", e.message);
         assert!(!shown.contains(a.home.to_str().unwrap()), "{shown}");
-        assert!(!shown.contains("elsewhere"), "{shown}");
+        shown
     };
     let skills = a.at(".claude/skills");
     let _ = fs::remove_dir_all(&skills);
     std::os::unix::fs::symlink(&real, &skills).unwrap();
     let before = tree(&a.at(".claude"));
-    refused(batch("claude-code", "~/.claude"), "~/.claude/skills");
-    refused(
+    let shown = refused(batch("claude-code", "~/.claude"), "~/.claude/skills");
+    assert!(!shown.contains("elsewhere"), "{shown}");
+    let shown = refused(
         a.call(
             "import.preview",
             json!({"agent": "claude-code", "root": "~/.claude"}),
         ),
         "~/.claude/skills",
     );
+    assert!(!shown.contains("elsewhere"), "{shown}");
     assert_eq!(tree(&a.at(".claude")), before);
     // The other agents are not held up by it.
     batch("codex", "~/.codex").unwrap();
@@ -534,7 +536,8 @@ fn an_import_names_the_linked_directory_it_will_not_read_through() {
 
     fs::rename(a.at(".codex"), a.at("elsewhere/codex")).unwrap();
     std::os::unix::fs::symlink(a.at("elsewhere/codex"), a.at(".codex")).unwrap();
-    refused(batch("codex", "~/.codex"), "~/.codex");
+    let shown = refused(batch("codex", "~/.codex"), "~/.codex");
+    assert!(shown.contains("指到 ~/elsewhere/codex。"), "{shown}");
 }
 
 /// A link to a directory with a part Codex keeps to itself (`skills/.system`): that part is not

@@ -3568,6 +3568,14 @@ impl Engine<'_> {
             !moving_away.contains(key) && key.split_once(":mcp:").is_some_and(here)
                 || released.lingers(key, &owned, &rendered.native, &read)
         });
+        grants::follow(&mut next, &l, self.host);
+        grants::settle(
+            &mut next,
+            self.host,
+            self.lock.paths(),
+            self.staging.env(),
+            &rendered.native,
+        );
         let mut moved = Vec::new();
         for (k, target) in &moving {
             let from = approved.get(k);

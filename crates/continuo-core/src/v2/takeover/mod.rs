@@ -610,7 +610,11 @@ impl Takeover<'_> {
             .ok_or_else(|| Code::Internal.err("ready takeover plan missing effective ledger"))?;
         let confidential = crate::v2::secrets::sealed::Confidential::load(self.staging);
         let staged = next_ledger.stage(self.paths, &computed.ledger_before_node, &confidential)?;
-        if let Err(err) = staged.texts.write(lock).and_then(|()| self.fault("after_texts")) {
+        if let Err(err) = staged
+            .texts
+            .write(lock)
+            .and_then(|()| self.fault("after_texts"))
+        {
             return abort_before_write(&mut state, &mut sync_status, err);
         }
         let mut ledger_change = staged.change;

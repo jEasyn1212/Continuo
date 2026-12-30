@@ -116,6 +116,12 @@ let world: {
   lacking?: boolean;
   /** What the next sync leaves to the person. */
   byHand?: string[];
+  /** The one connection with a secret, once it is released. */
+  released?: boolean;
+  /** Something here is not in the private repository yet. */
+  unsynced?: boolean;
+  /** What keeps the library's folder at an earlier version. */
+  back?: Json;
 };
 let sent: { command: string; method: string; params: Json }[];
 /** Answers used once instead of the service's own, by `command method`. */
@@ -132,10 +138,19 @@ const CONFIRMED = new Set([
   "local.apply",
   "local.takeover",
   "secret.grant",
+  "secret.grant_again",
   "recovery.create",
   "sync.acknowledge",
 ]);
 const head = () => digest(world.commit);
+/** What the service says of a connection nobody released yet. */
+const GALLERY = {
+  ...{ target: "claude-code", with: ["codex"], entry: "gallery" },
+  ...{ ids: ["import-1"], only_read: [], beside: [], before: false },
+  to: "https://gallery.invalid/mcp",
+  writes: [`放在请求头 Authorization；密钥写进 ${HOME}/.claude.json`],
+  message: "这台电脑上没有放行它的记录",
+};
 
 const service: Record<string, (params: Json) => Answer> = {
   "system.describe": () =>
@@ -211,6 +226,7 @@ const service: Record<string, (params: Json) => Answer> = {
   "sync.run": () => {
     if (world.approved) world.pushed = true;
     world.checkout = world.commit;
+    world.unsynced = false;
     return ok({
       remote: world.pushed ? head() : null,
       apply: world.byHand && { manual_steps: world.byHand },
@@ -256,9 +272,18 @@ const service: Record<string, (params: Json) => Answer> = {
       paused: false,
       // Shown and marked together, as landings that read one place are.
       uses: ["claude-code", "codex"].map((target, _, all) => ({
-        ...{ id: "import-1", entry: "gallery", target, status: "pending" },
+        ...{ id: "import-1", entry: "gallery", target },
+        status:
+          world.unsynced || world.back
+            ? "unknown"
+            : world.released
+              ? "granted"
+              : "pending",
         with: all.filter((other) => other !== target),
       })),
+      sync_first: !!world.unsynced,
+      ...(world.back && { held_back: world.back }),
+      first: world.unsynced || world.back || world.released ? [] : [GALLERY],
     }),
   // Nothing in it yet, so 知识库 offers the import.
   "library.list": () =>
@@ -462,7 +487,12 @@ const service: Record<string, (params: Json) => Answer> = {
       unverified_native_capabilities: [],
     });
   },
-  "secret.grant": () => ok({ status: "已放行" }),
+  "secret.grant_again": () => {
+    world.released = true;
+    const { target, entry, ids } = GALLERY;
+    const targets = [target, ...GALLERY.with];
+    return ok({ results: [{ target, entry, ids, targets, status: "已放行" }] });
+  },
   "recovery.create": () => {
     world.recipients = ["studio-mac"];
     return ok({});
@@ -614,13 +644,26 @@ test("Import: from nothing to a finished takeover, one step after another", asyn
   await step("收尾");
   expect(changes("local.takeover")[0].params).toEqual({ plan: digest(30) });
 
-  await click("放行");
+  // Everything about it is on the page, nothing is ticked, and one answer is for both landings.
+  const waiting = await screen.findByRole("region", { name: "要放行的连接" });
+  expect(waiting.textContent).toContain("有 1 条连接还没有放行");
+  expect(waiting.textContent).toContain("Claude Code、Codex");
+  expect(waiting.textContent).toContain("交给：https://gallery.invalid/mcp");
+  expect(waiting.textContent).toContain("密钥写进 ~/.claude.json");
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "先勾上要放行的" })
+      .disabled,
+  ).toBe(true);
+  await act(async () =>
+    fireEvent.click(within(waiting).getByRole("checkbox", { name: /gallery/ })),
+  );
+  await click("放行这 1 条");
   await confirm();
   await screen.findByText("上次在这里放行过");
-  expect(changes("secret.grant")[0].params).toEqual({
-    id: "import-1",
-    target: "claude-code",
-    entry: "gallery",
+  expect(screen.getByText(/放行了 1 条，已经写进配置文件/)).toBeTruthy();
+  expect(screen.queryByRole("region", { name: "要放行的连接" })).toBeNull();
+  expect(changes("secret.grant_again")[0].params).toEqual({
+    items: [{ target: "claude-code", entry: "gallery" }],
   });
   await click("完成，打开知识库");
   await screen.findByRole("heading", { level: 1, name: "知识库" });
@@ -1520,22 +1563,42 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   await click("做完了，重新检查");
   await click("同步");
   await step("收尾");
-  const [release, ...others] = await screen.findAllByRole("button", {
+  await screen.findByRole("region", { name: "要放行的连接" });
+
+  // New code of the library waits: no sync changes that, so the wizard leads to where it is.
+  const item = "codex:mcp:crane";
+  world.back = {
+    items: [item],
+    next: "新代码在等你决定：在同步页接受或者不要",
+  };
+  await reopen();
+  await step("收尾");
+  const back = await screen.findByRole("region", {
+    name: "知识库文件夹停在旧的一版",
+  });
+  expect(back.textContent).toContain("新代码在等你决定");
+  within(back).getByRole("button", { name: "去「等你处理」" });
+  expect(screen.queryByRole("button", { name: "先同步" })).toBeNull();
+  const single = screen.getAllByRole<HTMLButtonElement>("button", {
     name: "放行",
   });
-  expect(others).toHaveLength(1);
-  // Both read one place here, so one answer is for both.
-  expect(
-    await screen.findAllByText(/也读得到这个文件，其中用这条连接的会一起放行/),
-  ).toHaveLength(2);
-  next(
-    "api_confirm secret.grant",
-    ok({ status: "已放行", targets: ["claude-code", "codex"] }),
+  expect(single.map((button) => button.disabled)).toEqual([true, true]);
+  world.back = undefined;
+
+  // Something here is not in the private repository: nothing can be told before a sync.
+  world.unsynced = true;
+  await reopen();
+  await step("收尾");
+  await click("先同步");
+  // Both read one place here, so there is one to release, and one answer is for both.
+  await act(async () =>
+    fireEvent.click(await screen.findByRole("checkbox", { name: /gallery/ })),
   );
-  await act(async () => fireEvent.click(release));
+  await click("放行这 1 条");
   await confirm();
   expect(await screen.findAllByText("上次在这里放行过")).toHaveLength(2);
-  expect(changes("secret.grant")).toHaveLength(1);
+  expect(changes("secret.grant_again")).toHaveLength(1);
+  expect(changes("secret.grant")).toHaveLength(0);
 });
 
 test("A value the layout lacks is set where the files are written, and what a sync leaves is told", async () => {

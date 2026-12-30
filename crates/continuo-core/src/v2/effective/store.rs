@@ -112,6 +112,7 @@ pub(crate) struct WireLedger {
     pub resumed: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub released: BTreeMap<String, String>,
+    pub released_secrets: Option<super::Traces>,
     #[serde(default)]
     pub held: Vec<Held>,
     #[serde(default)]
@@ -138,13 +139,16 @@ pub(crate) fn landing_confidential(landing: &Landing, confidential: &Confidentia
         .iter()
         .map(|n| n.id.as_str())
         .chain(landing.target.on_demand.iter().map(|n| n.id.as_str()));
-    let skills = landing
-        .target
-        .skills
-        .iter()
-        .map(|s| s.id.as_str())
-        .chain(landing.bound.values().flatten().map(|b| b.skill.id.as_str()));
-    notes.into_iter().any(|id| confidential.holds(EntryKind::Note, id))
+    let skills = landing.target.skills.iter().map(|s| s.id.as_str()).chain(
+        landing
+            .bound
+            .values()
+            .flatten()
+            .map(|b| b.skill.id.as_str()),
+    );
+    notes
+        .into_iter()
+        .any(|id| confidential.holds(EntryKind::Note, id))
         || skills
             .into_iter()
             .any(|id| confidential.holds(EntryKind::Skill, id))
@@ -425,7 +429,13 @@ mod tests {
         }
     }
 
-    fn landing(home: &Path, id: &str, agent: &str, note_body: &str, skills_home: Option<PathBuf>) -> Landing {
+    fn landing(
+        home: &Path,
+        id: &str,
+        agent: &str,
+        note_body: &str,
+        skills_home: Option<PathBuf>,
+    ) -> Landing {
         let root = home.join(format!(".{id}"));
         let s = skill("paper", "skills/paper", home, "s1");
         let bound_s = skill("helper", "skills/helper", home, "h1");
@@ -648,4 +658,3 @@ mod tests {
         assert_eq!(after.ledger, next);
     }
 }
-

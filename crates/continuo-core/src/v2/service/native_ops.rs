@@ -333,6 +333,8 @@ fn recorded(
             }
         }
     }
+    grants::follow(&mut next, &loaded.ledger, &host);
+    grants::settle(&mut next, &host, paths, Some(ctx.env), &m.changes);
     // Something of a landing that leaves or moves with this may stay where it was.
     let moves = |id: &String, l: &effective::Landing| {
         replaced.contains(id) || id == &resolved.target.id && l.moved_to(&resolved.instance)
@@ -1280,7 +1282,7 @@ pub(super) fn plan(ctx: &Ctx, params: &Value) -> Result<Value> {
     let planned = native_plan(ctx, params)?;
     let mut preview = planned.preview;
     let ledger = effective_ops::ledger(ctx.env)?;
-    if !ledger.released.is_empty() {
+    if !ledger.nothing_released() {
         let releases = Releases::load(ctx.env, &ledger)?;
         let target = &planned.resolved.target.id;
         let steps = releases.steps(&ledger, target);
@@ -1861,7 +1863,10 @@ pub(super) fn applied(
         return Ok(None);
     }
     let before = Ledger::parse(ctx.env.paths(), &writer.backed_up(&receipts[at].id, &path)?)?;
-    let after = Ledger::parse(ctx.env.paths(), &ledger_after(writer, receipts, at, &path, now)?)?;
+    let after = Ledger::parse(
+        ctx.env.paths(),
+        &ledger_after(writer, receipts, at, &path, now)?,
+    )?;
     let of = standing::touched(&before, &after)?;
     Ok((!of.is_empty()).then_some(of))
 }
@@ -2006,6 +2011,9 @@ pub(super) fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
         .collect();
     let mut next = after.clone();
     code_as_it_is(&mut next, &now.ledger);
+    grants::carry(&mut next, &now.ledger);
+    let (env, written) = (Some(ctx.env), &settled.changes);
+    grants::settle(&mut next, &host, ctx.env.paths(), env, written);
     let recorded = left::after(&owned, &settled.changes);
     left::keep(&mut next, gone, &recorded, &ctx.env.adapters());
     let left = (settled.changes.changes.iter())
