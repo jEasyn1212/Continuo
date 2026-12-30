@@ -20,7 +20,9 @@ pub(crate) use intake::{
 use crate::{
     v2::{
         adapter::transforms::structured,
-        contract::{error::Code, redact, sha256_hex, FieldRule, SecretHandle},
+        contract::{
+            error::Code, redact, sha256_hex, EntryKind, FieldRule, SecretHandle, SourceRef,
+        },
     },
     Result,
 };
@@ -70,6 +72,16 @@ pub struct SecretLedger {
     /// Keyed by handle string; never serialized.
     raw: BTreeMap<String, SecretBytes>,
     next_id: u64,
+    /// Batch intake only. Keep the location, never the rejected payload.
+    pub(crate) withheld: Vec<Withheld>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Withheld {
+    pub kind: EntryKind,
+    pub id: String,
+    pub source: SourceRef,
+    pub owner: Option<String>,
 }
 
 impl SecretLedger {
@@ -133,30 +145,97 @@ impl SecretLedger {
                 .is_some_and(|(_, i)| i.parse::<usize>().is_ok())
     }
 
-    pub(super) fn in_note(&self, note: &str) -> bool {
-        self.recognized().any(|(r, raw)| {
-            if Self::short_argument(r, raw) && raw.iter().all(u8::is_ascii_alphanumeric) {
-                note.split(|c: char| !c.is_alphanumeric())
-                    .any(|word| word.as_bytes() == raw)
-            } else {
-                note.as_bytes().windows(raw.len()).any(|w| w == raw)
+    /// Only a credential format or a protected native field can withhold
+    /// a note during discovery. The final byte scan still uses leaked_record.
+    pub(crate) fn note_overlap(&self, note: &[u8]) -> Option<&SecretRecord> {
+        self.recognized().find_map(|(r, raw)| {
+            if !note.windows(raw.len()).any(|w| w == raw) {
+                return None;
             }
+            if r.pointer
+                .rsplit_once("/args/")
+                .is_some_and(|(_, i)| i.parse::<usize>().is_ok())
+                && !std::str::from_utf8(raw).is_ok_and(arguments::matches_format)
+            {
+                return None;
+            }
+            Some(r)
         })
+    }
+
+    pub(super) fn withhold(
+        &mut self,
+        kind: EntryKind,
+        id: &str,
+        source: SourceRef,
+        owner: Option<String>,
+    ) {
+        self.withheld.push(Withheld {
+            kind,
+            id: id.to_owned(),
+            source,
+            owner,
+        });
+    }
+
+    // Reject individual MCP entries before the adapter sees the document.
+    // A secret may be repeated as a key or in another server's public field.
+    fn screen_servers(&mut self, projected: &mut Value, path: &Path) {
+        let Some(tables) = projected.as_object_mut() else {
+            return;
+        };
+        for (table, value) in tables {
+            let Some(servers) = value.as_object_mut() else {
+                continue;
+            };
+            servers.retain(|id, server| {
+                if !server.is_object() {
+                    return true;
+                }
+                let bytes = server.to_string();
+                // Keep short name-only collisions available for ownership
+                // checks. The preview still screens each unowned row by ID.
+                let hidden =
+                    self.key_overlap(id, server) || redact::suspect(id.as_bytes()).is_some();
+                if !hidden && !self.in_values(server) && redact::suspect(bytes.as_bytes()).is_none()
+                {
+                    return true;
+                }
+                let digest = sha256_hex(format!("{table}/{id}/{bytes}").as_bytes());
+                let label = format!("hidden-{}", &digest[..8]);
+                self.withhold(
+                    EntryKind::Mcp,
+                    if hidden { &label } else { id },
+                    SourceRef {
+                        path: path.to_owned(),
+                        locator: Some(format!("withheld-{}", &digest[..16])),
+                        link: None,
+                        sha256: digest,
+                    },
+                    None,
+                );
+                false
+            });
+        }
+    }
+
+    fn key_overlap(&self, key: &str, value: &Value) -> bool {
+        let server =
+            key.len() < 8 && (value.get("command").is_some() || value.get("url").is_some());
+        if server {
+            self.recognized()
+                .any(|(r, raw)| raw == key.as_bytes() && !Self::short_argument(r, raw))
+        } else {
+            self.leaked_text(key.as_bytes()).is_some()
+        }
     }
 
     pub(super) fn in_values(&self, value: &Value) -> bool {
         match value {
             Value::String(s) => self.leaked_text(s.as_bytes()).is_some(),
-            Value::Object(map) => map.iter().any(|(k, v)| {
-                let server = k.len() < 8 && (v.get("command").is_some() || v.get("url").is_some());
-                let leaked = if server {
-                    self.recognized()
-                        .any(|(r, raw)| raw == k.as_bytes() && !Self::short_argument(r, raw))
-                } else {
-                    self.leaked_text(k.as_bytes()).is_some()
-                };
-                leaked || self.in_values(v)
-            }),
+            Value::Object(map) => map
+                .iter()
+                .any(|(k, v)| self.key_overlap(k, v) || self.in_values(v)),
             Value::Array(list) => list.iter().any(|v| self.in_values(v)),
             _ => false,
         }
@@ -369,14 +448,18 @@ fn filter_structured_file_inner(
     // Defense-in-depth sweep: no suspected credential may survive anywhere in the filtered output.
     sweep_suspected(&mut projected, &[], &rule.path, ledger);
 
+    if matches!(capture, Capture::Import(_)) {
+        ledger.screen_servers(&mut projected, &rule.path);
+    }
     let bytes = structured::serialize_document(rule.format, &projected)?;
     let leak = match capture {
         Capture::Import(_) => ledger.in_values(&projected),
         _ => ledger.leaks_into(&bytes),
     };
     if redact::suspect(&bytes).is_some() || leak {
-        return Err(Code::Blocked
-            .err("filtered structured file still matches a credential rule; refused to expose"));
+        return Err(
+            Code::Blocked.err("配置文件中仍有无法定位的疑似密钥，请先移除明文密钥或跳过这个来源。")
+        );
     }
 
     Ok(FilteredFile {

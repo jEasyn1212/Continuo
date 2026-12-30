@@ -2335,3 +2335,182 @@ fn yd_pasted_references_use_the_name_rule_only_at_intake() {
         }
     }
 }
+
+#[test]
+fn codex_note_overlap_is_local_to_the_affected_page() {
+    let shaped = format!("ghp_{}", "z".repeat(36));
+    for (args, note, protected, source) in [
+        (
+            vec!["--auth", "none", "--auth-type", "basic"],
+            "If none apply, keep it basic.\n".to_owned(),
+            "",
+            "",
+        ),
+        (
+            vec!["--auth-type", "persistent"],
+            "Keep persistent notes.\n".into(),
+            "persistent",
+            "alpha",
+        ),
+        (
+            vec!["--password", "abc12x"],
+            "A word abc12x here.\n".into(),
+            "abc12x",
+            "alpha",
+        ),
+        (
+            vec!["--password", &shaped],
+            format!("甲{shaped}乙\n"),
+            shaped.as_str(),
+            "shape",
+        ),
+        (
+            vec!["--password", &shaped],
+            format!("left{shaped}right\n"),
+            shaped.as_str(),
+            "shape",
+        ),
+        (
+            vec!["--auth", "none"],
+            format!("before{SECRET_HDR}after\n"),
+            SECRET_HDR,
+            "gamma",
+        ),
+        (
+            vec!["--password", "abc12x"],
+            "密码是abc12x，别外传。\n".into(),
+            "abc12x",
+            "alpha",
+        ),
+        (
+            vec!["--password", "abc12x"],
+            "deskabc12xpaper\n".into(),
+            "abc12x",
+            "alpha",
+        ),
+        (
+            vec!["--auth", "none"],
+            format!("甲{PRIVATE}乙\n"),
+            PRIVATE,
+            "beta",
+        ),
+        (
+            vec!["--auth", "none"],
+            format!("left{PRIVATE}right\n"),
+            PRIVATE,
+            "beta",
+        ),
+    ] {
+        let d = Device::new();
+        d.publish();
+        setup_device(&d);
+        d.put(
+            ".local/lib/node_modules/@openai/codex/package.json",
+            r#"{"name":"@openai/codex","version":"0.177.4"}"#,
+            0o644,
+        );
+        d.put(".codex/AGENTS.md", &note, 0o644);
+        d.put(CONFIG, &format!(
+            "[mcp_servers.alpha]\ncommand=\"npx\"\nargs={}\n\
+             [mcp_servers.beta]\ncommand=\"node\"\nenv={{PAPER_TOKEN={PRIVATE:?}}}\n\
+             [mcp_servers.gamma]\nurl=\"https://paper.invalid/mcp\"\nhttp_headers={{Authorization={SECRET_HDR:?}}}\n",
+            json!(args)),0o600);
+        if protected == "abc12x" {
+            let file = d.home.join(CONFIG);
+            let text = fs::read_to_string(&file).unwrap();
+            fs::write(file, text + "[mcp_servers.abc12x]\ncommand=\"example\"\n").unwrap();
+        }
+        let desk = Desk {
+            d,
+            person: Person::default(),
+            press: String::new(),
+            fold: String::new(),
+            original: vec![],
+            batch: Value::Null,
+        };
+        let mut request = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
+        let preview = desk.ok("import.batch_preview", request.clone());
+        let rows = preview["items"].as_array().unwrap();
+        if protected == "abc12x" {
+            let hidden = rows
+                .iter()
+                .find(|row| row["id"].as_str().is_some_and(|s| s.starts_with("hidden-")))
+                .unwrap();
+            assert_eq!(hidden["selectable"], false);
+            assert!(hidden["warnings"].to_string().contains("跳过"));
+        }
+        let page = rows.iter().find(|r| r["kind"] == "note").unwrap();
+        let deferred = source == "alpha";
+        assert_eq!(page["selectable"], source.is_empty() || deferred, "{page}");
+        if !source.is_empty() && !deferred {
+            let warning = page["warnings"].to_string();
+            assert!(
+                warning.contains("笔记") && warning.contains("跳过"),
+                "{page}"
+            );
+            if source != "shape" {
+                assert!(warning.contains(source), "{page}");
+            }
+        }
+        assert_eq!(
+            find_item(&preview, "alpha")["selectable"],
+            !deferred && source != "shape"
+        );
+        let mut choices = json!({});
+        for row in rows.iter().filter(|r| r["selectable"] == true) {
+            let mut answers = json!({});
+            for field in row["secrets"].as_array().unwrap() {
+                answers[field["key"].as_str().unwrap()] = if field["uncertain"] == true {
+                    json!("plain")
+                } else {
+                    json!("encrypted")
+                };
+            }
+            let id = if row["kind"] == "note" {
+                "guide"
+            } else {
+                row["id"].as_str().unwrap()
+            };
+            choices[row["key"].as_str().unwrap()] =
+                json!({"id":id,"set":"common","secrets":answers});
+        }
+        request["choices"] = choices;
+        if deferred {
+            let err = desk
+                .call("import.batch_preview", request.clone())
+                .unwrap_err();
+            assert!(
+                err.message.contains("alpha")
+                    && err.message.contains("guide")
+                    && !format!("{err:?}").contains(protected),
+                "{err}"
+            );
+            request["choices"]
+                .as_object_mut()
+                .unwrap()
+                .remove(page["key"].as_str().unwrap());
+        }
+        let chosen = desk.ok("import.batch_preview", request.clone());
+        request["preview"] = chosen["digest"].clone();
+        let result = desk.ok("import.batch_commit", request);
+        let output = format!("{preview} {chosen} {result} {:?}", desk.asked());
+        assert!(desk.d.root().join("mcp/beta.toml").is_file());
+        assert!(desk.d.root().join("mcp/gamma.toml").is_file());
+        assert!(!output.contains(PRIVATE) && !output.contains(SECRET_HDR));
+        if source.is_empty() {
+            assert_eq!(
+                fs::read_to_string(desk.d.root().join("notes/guide.md")).unwrap(),
+                note
+            );
+            assert!(desk.d.root().join("mcp/alpha.toml").is_file());
+        } else {
+            assert!(!desk.d.root().join("notes/guide.md").exists());
+            assert!(!output.contains(protected));
+            assert_absent_in_tree(&desk.d.root(), protected.as_bytes(), "library");
+            assert!(!contains_bytes(
+                &git_all_objects(&desk.d.svc.env().paths().staging()),
+                protected.as_bytes()
+            ));
+        }
+    }
+}
