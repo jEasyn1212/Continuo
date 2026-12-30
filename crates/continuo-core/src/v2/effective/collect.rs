@@ -75,7 +75,7 @@ impl Live {
                     None => "",
                 };
                 self.paused.insert(format!(
-                    "落点 {target} 的记录丢失或损坏{kept}。请在本机预览并重新应用该落点，再同步。"
+                    "落点 {target} 的记录丢失或损坏{kept}。请在本机重新应用，已移出布局的落点请放弃损坏记录，再同步。"
                 ));
             } else {
                 self.issues.insert(format!(
@@ -190,17 +190,27 @@ pub(crate) fn retiring(
             let Ok(l) = serde_json::from_slice::<StoredLanding>(&raw) else {
                 continue;
             };
+            // Titles and on-demand descriptions live in the landing itself.
+            // Treat that whole file as confidential even if it predates encryption.
+            let skills = l
+                .target
+                .skills
+                .iter()
+                .chain(l.bound.values().flatten().map(|b| &b.skill));
+            for skill in skills.filter(|s| conf.holds(EntryKind::Skill, &s.id)) {
+                sensitive.insert(id.clone());
+                sensitive.insert(skill.files.clone());
+            }
             let notes = l
                 .target
                 .always
                 .into_iter()
                 .map(|n| (n.id, n.body))
                 .chain(l.target.on_demand.into_iter().map(|n| (n.id, n.body)));
-            sensitive.extend(
-                notes
-                    .filter(|(id, _)| conf.holds(EntryKind::Note, id))
-                    .map(|(_, body)| body),
-            );
+            for (_, body) in notes.filter(|(id, _)| conf.holds(EntryKind::Note, id)) {
+                sensitive.insert(id.clone());
+                sensitive.insert(body);
+            }
         }
         for m in wire.records.into_iter().flat_map(|r| r.changes) {
             if conf.holds(m.key.slot.kind(), &m.key.id) {
@@ -231,10 +241,19 @@ pub(crate) fn collect(
         live.ledger(paths, node, now, conf, true)?;
     }
     let mut copies = std::collections::BTreeMap::new();
+    let mut damaged_manifests = Vec::new();
     for name in writer.copies()? {
-        if let Some(id) = writer.retained_text(&name)? {
-            live.texts.insert(id.clone());
-            copies.insert(name, id);
+        match writer.retained_text(&name) {
+            Ok(Some(id)) => {
+                live.texts.insert(id.clone());
+                copies.insert(name, id);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                live.unknown_ledger = true;
+                live.unknown_shared = true;
+                damaged_manifests.push(format!("清单 {name} 损坏，依赖它的留底无法使用。"));
+            }
         }
     }
     let ledger = ledger_path(paths);
@@ -287,14 +306,14 @@ pub(crate) fn collect(
     })?;
     texts::expire_saved(lock, now, retiring)?;
     writer.checkpoint("collect", "texts")?;
-    if live.paused.is_empty() && live.issues.is_empty() {
+    if live.paused.is_empty() && damaged_manifests.is_empty() && live.issues.is_empty() {
         return Ok(None);
     }
     // Never bury the recovery instructions under a long list of old records.
     let details: String = live
         .paused
         .into_iter()
-        .chain(live.issues.into_iter().take(6))
+        .chain(damaged_manifests.into_iter().chain(live.issues).take(6))
         .collect();
     Ok(Some(format!(
         "清理时发现本机记录不完整，引用不明的普通原文已保留。{details}"

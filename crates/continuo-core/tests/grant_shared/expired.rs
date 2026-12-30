@@ -1248,3 +1248,247 @@ mod damaged_retention {
         assert_eq!(desk.text(CONFIG), text);
     }
 }
+
+mod damaged_manifest {
+    use super::*;
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+
+    fn json_of(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn texts(desk: &Desk) -> PathBuf {
+        desk.d.svc.env().paths().state().join("texts")
+    }
+
+    fn released() -> Desk {
+        let desk = solo();
+        renew(&desk, "press", NEW);
+        desk.release(TARGET, "press");
+        desk
+    }
+
+    fn cleanup(desk: &Desk) -> String {
+        desk.ok("sync.status", json!({}))["cleanup"].to_string()
+    }
+
+    /// One of the lists of what a write replaced is broken: `words` is what is in it then.
+    fn manifest(words: Option<&str>) {
+        let desk = released();
+        desk.ok("secret.revoke", json!({"target": TARGET, "id": desk.press}));
+        let paths = desk.d.svc.env().paths();
+        assert!(!stored::containing(paths, NEW).is_empty());
+        // Of an agent's file without the value, and not what is compared now.
+        let now = desk.compared();
+        let with = stored::with(paths, NEW);
+        let ledger = continuo_core::v2::effective::ledger_path(paths);
+        let mut all = Writer::new(paths)
+            .receipts()
+            .unwrap()
+            .into_iter()
+            .flat_map(|r| r.entries);
+        let name = all
+            .find_map(|e| {
+                let name = e.backup.filter(|_| e.path != ledger)?;
+                (!with.contains(&name) && !now.contains(&name)).then_some(name)
+            })
+            .unwrap();
+        let file = paths.writer_state().join(&name);
+        if let Some(words) = words {
+            fs::write(&file, words).unwrap();
+        }
+        desk.after(30);
+        if words.is_some() {
+            assert!(cleanup(&desk).contains(&name), "{}", cleanup(&desk));
+        }
+        let month = stored::containing(paths, NEW).len();
+        stored::applies(paths, &desk.d.home, 60);
+        desk.after(400);
+        // This fixture's first backup belongs to a takeover still in force.
+        // A separate test ages out a damaged ordinary backup.
+        let year = stored::containing(paths, NEW).len();
+        assert_eq!((month, year), (0, 0));
+    }
+    #[test]
+    fn a_manifest_whole() {
+        manifest(None);
+    }
+    #[test]
+    fn a_manifest_cut_short() {
+        manifest(Some("{\"digest\":\"12"));
+    }
+
+    /// The stored copy of a file with the value is damaged, put right from the file, and what was
+    /// damaged is set aside: with the value in it.
+    #[test]
+    fn a_damaged_copy_with_the_value_goes_as_well() {
+        let desk = released();
+        let paths = desk.d.svc.env().paths();
+        let writer = Writer::new(paths);
+        let path = desk.d.home.join(CONFIG);
+        let entry = writer
+            .receipts()
+            .unwrap()
+            .into_iter()
+            .rev()
+            .flat_map(|r| r.entries)
+            .find(|e| e.path == path)
+            .unwrap();
+        let id = json_of(&paths.writer_state().join(entry.baseline.unwrap()))["data"]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let file = texts(&desk).join(&id);
+        let was = fs::read_to_string(&file).unwrap();
+        assert!(was.contains(NEW));
+        fs::write(&file, format!("{was}\n# spoiled\n")).unwrap();
+        desk.d.timed().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), was, "put right");
+        let aside = || -> Vec<PathBuf> {
+            let all = stored::containing(paths, "# spoiled");
+            all.into_iter().collect()
+        };
+        assert_eq!(aside().len(), 1);
+        desk.ok("secret.revoke", json!({"target": TARGET, "id": desk.press}));
+        desk.after(29);
+        assert_eq!(aside().len(), 1);
+        desk.after(30);
+        assert_eq!(stored::containing(paths, NEW), BTreeSet::new());
+    }
+
+    /// The copy of a file several landings read is damaged while the file is not what it was:
+    /// `edit` is what changed there (the agent's own words, or what the landings share).
+    fn shared_place(edit: Option<(&str, &str)>, harm: bool, accept: bool) {
+        let desk = Desk::new();
+        desk.release_all();
+        let paths = desk.d.svc.env().paths();
+        let path = desk.d.home.join(CONFIG);
+        let last = || {
+            Writer::new(paths)
+                .receipts()
+                .unwrap()
+                .into_iter()
+                .rev()
+                .flat_map(|r| r.entries)
+                .find(|e| e.path == path)
+                .unwrap()
+        };
+        let text = desk.text(CONFIG);
+        if let Some((was, now)) = edit {
+            assert!(text.contains(was), "{text}");
+            fs::write(&path, text.replacen(was, now, 1)).unwrap();
+        }
+        let edited = desk.text(CONFIG);
+        if harm {
+            let id = json_of(&paths.writer_state().join(last().baseline.unwrap()))["data"]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            fs::write(texts(&desk).join(id), "spoiled").unwrap();
+        }
+        for round in 1..=2 {
+            desk.d.timed().unwrap();
+            assert_eq!(
+                desk.ok("sync.held", json!({}))["held"],
+                json!([]),
+                "round {round}"
+            );
+            if accept && round == 1 {
+                for item in [
+                    "codex:mcp:press",
+                    "codex/personal:mcp:press",
+                    "codex/work:mcp:press",
+                    "codex:always:note-0",
+                ] {
+                    assert!(desk
+                        .call("sync.decide", json!({"item": item, "decision": "accept"}))
+                        .is_err());
+                }
+            }
+            assert!(desk.text(CONFIG) == edited);
+            assert!(desk.text(".codex/AGENTS.md").contains("blue swatches"));
+        }
+    }
+    const OWN: (&str, &str) = ("persistence = \"none\"", "persistence = \"all\"");
+    const THEIRS: (&str, &str) = ("args = [\"--even\"]", "args = [\"by-hand\"]");
+    #[test]
+    fn a_shared_place_edited_by_hand() {
+        shared_place(Some(THEIRS), false, false);
+    }
+    #[test]
+    fn a_shared_place_with_a_damaged_copy() {
+        shared_place(None, true, false);
+    }
+    #[test]
+    fn a_shared_place_the_agent_wrote_to_with_a_damaged_copy() {
+        shared_place(Some(OWN), true, false);
+    }
+    #[test]
+    fn a_shared_place_edited_by_hand_with_a_damaged_copy() {
+        shared_place(Some(THEIRS), true, false);
+    }
+    #[test]
+    fn a_shared_place_with_a_damaged_copy_and_what_it_asks_accepted() {
+        shared_place(Some(OWN), true, true);
+    }
+
+    /// Everything can still be given back while the record of one landing cannot be read.
+    fn given_back(harm: bool) {
+        let desk = Desk::new();
+        desk.release_all();
+        let paths = desk.d.svc.env().paths();
+        let ledger = continuo_core::v2::effective::ledger_path(paths);
+        if harm {
+            let id = json_of(&ledger)["landings"]["claude-code-work"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            fs::remove_file(texts(&desk).join(id)).unwrap();
+            desk.d.timed().unwrap();
+        }
+        let batch = json!({"batch": desk.batch});
+        desk.call("local.takeover_revert_preview", batch.clone())
+            .unwrap();
+        let done = desk.call("local.takeover_revert", batch);
+        done.unwrap();
+        assert!(desk.found() == desk.original);
+    }
+    #[test]
+    fn a_takeover_is_given_back() {
+        given_back(false);
+    }
+    #[test]
+    fn a_takeover_is_given_back_with_a_damaged_record() {
+        given_back(true);
+    }
+
+    #[test]
+    fn abandoning_a_departed_profile_preserves_released_secrets() {
+        let desk = released();
+        let paths = desk.d.svc.env().paths();
+        let ledger = continuo_core::v2::effective::ledger_path(paths);
+        let id = json_of(&ledger)["landings"][TARGET]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let before = desk.text(CONFIG);
+        let traces = json_of(&ledger)["released_secrets"].clone();
+        assert!(traced(&desk).contains(&desk.press));
+        fs::remove_file(texts(&desk).join(id)).unwrap();
+        desk.layout(|text| profile(text, "work", false));
+        let args = json!({"target":TARGET,"action":"abandon"});
+        desk.ok("local.apply", args);
+        assert_eq!(desk.text(CONFIG), before);
+        assert_eq!(json_of(&ledger)["released_secrets"], traces);
+        desk.d.timed().unwrap();
+        assert!(traced(&desk).contains(&desk.press));
+        assert!(desk.text(CONFIG).contains(NEW));
+        desk.ok(
+            "secret.revoke",
+            json!({"target":TARGET,"entry":"press","id":desk.press}),
+        );
+        assert!(!desk.text(CONFIG).contains(NEW));
+        assert!(!traced(&desk).contains(&desk.press));
+    }
+}

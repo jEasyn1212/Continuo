@@ -790,10 +790,12 @@ impl Ledger {
     /// An inverse may carry an opaque reference unchanged, never replace, add
     /// or drop one when we cannot tell what it would restore.
     pub(crate) fn check_unavailable(&self, other: &Self) -> Result<()> {
-        if self.kept.unavailable != other.kept.unavailable {
-            return Err(
-                Code::Blocked.err("这次退回涉及丢失或损坏的落点记录，请先在本机重新应用该落点")
-            );
+        let a = &self.kept.unavailable;
+        let b = &other.kept.unavailable;
+        if let Some(id) = a.keys().chain(b.keys()).find(|id| a.get(*id) != b.get(*id)) {
+            return Err(Code::Blocked.err(format!(
+                "这次写入所需的落点 {id} 记录丢失或损坏，不能退回这次写入。"
+            )));
         }
         Ok(())
     }

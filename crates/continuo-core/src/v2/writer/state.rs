@@ -92,10 +92,8 @@ pub(super) fn copy_of(name: &str) -> Option<&str> {
     let rest = name
         .strip_prefix("backup-")
         .or_else(|| name.strip_prefix("baseline-"))?;
-    rest.strip_suffix(".json")?
-        .rsplit_once('-')
-        .map(|(id, _)| id)
-        .filter(|id| valid_id(id))
+    let (id, index) = rest.strip_suffix(".json")?.rsplit_once('-')?;
+    (valid_id(id) && index.parse::<usize>().ok()?.to_string() == index).then_some(id)
 }
 
 /// The name [`Writer::save`] gives a file before it is moved into place.
@@ -145,6 +143,7 @@ pub(super) fn make_receipt(
         })
         .collect();
     Ok(Receipt {
+        rebuilt: None,
         changeset: changes.digest()?,
         id,
         writes: changes.effective().count(),
@@ -221,6 +220,7 @@ impl Writer {
         };
         let r = &j.receipt;
         let mut made = make_receipt(r.id.clone(), &j.changes, r.reverts.clone())?;
+        made.rebuilt.clone_from(&r.rebuilt);
         // An earlier version did not mark these.
         made.tightens &= r.tightens;
         // An earlier version kept no permissions of directories.
@@ -256,6 +256,9 @@ impl Writer {
                         entry.backup.as_deref()?,
                         change.before.as_ref()?,
                         apart.contains(&entry.path),
+                        self.rebuild
+                            .as_ref()
+                            .and_then(|r| r.backups.get(&entry.path)),
                     ))
                 });
         self.store_copies(lock, "backup", nodes)
@@ -277,6 +280,7 @@ impl Writer {
                     entry.baseline.as_deref()?,
                     change.after.as_ref()?,
                     apart.contains(&entry.path),
+                    None,
                 ))
             });
         self.store_copies(lock, "baseline", nodes)

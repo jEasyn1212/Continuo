@@ -21,6 +21,7 @@
 //! lists below it does not exist and is never looked up through the link.
 //! Transaction order and recovery extracted from K/native.rs @ fb30d4a.
 mod copies;
+pub(crate) use copies::Rebuild;
 #[cfg(feature = "test-halfway")]
 mod halfway;
 mod index;
@@ -87,6 +88,7 @@ pub struct Writer {
     paths: LocalPaths,
     dir: PathBuf,
     fault: Option<fn(&str, &str) -> bool>,
+    rebuild: Option<Rebuild>,
 }
 
 impl Writer {
@@ -95,6 +97,7 @@ impl Writer {
         Self {
             dir: paths.writer_state(),
             paths: paths.clone(),
+            rebuild: None,
             #[cfg(not(feature = "test-halfway"))]
             fault: None,
             #[cfg(feature = "test-halfway")]
@@ -225,7 +228,9 @@ impl Writer {
             self.save("receipt", &receipt_name(seq, &receipt.id), &receipt)?;
             return Ok(Some(receipt));
         }
-        let receipt = make_receipt(Uuid::new_v4().to_string(), changes, changes.reverts.clone())?;
+        let mut receipt =
+            make_receipt(Uuid::new_v4().to_string(), changes, changes.reverts.clone())?;
+        receipt.rebuilt = self.rebuild.as_ref().map(|r| r.target.clone());
         let seq = self.next_seq()?;
         nodes::private_dir(&self.dir)?;
         let places = Places::of(&self.dir, changes)?;

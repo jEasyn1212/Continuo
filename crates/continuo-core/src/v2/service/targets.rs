@@ -153,6 +153,28 @@ pub(super) struct Live {
     pub pairs: Vec<(Instance, ResolvedTarget)>,
 }
 
+/// Membership in the reviewed layout, including disabled or undetectable
+/// agents. The checkout can lag behind that layout while a landing is paused.
+pub(super) fn selected_ids(env: &ServiceEnv, lock: &TxLock) -> Result<(String, BTreeSet<String>)> {
+    let (approved, back) = Approved::readable(env)?;
+    let (head, expansion) = if let Some(back) = back {
+        let state = &approved.active.state;
+        let staging = trusted_staging(env, state);
+        let entries = staging.approved_entries(&back.head)?;
+        let export = staging.export(lock, &back.head)?;
+        let library = Library::open(export.path())?;
+        if library.repo_id() != state.repo_id {
+            return Err(Code::RepoMismatch.err("那个提交是另一个知识库的"));
+        }
+        let view = library.reviewed(&entries)?;
+        (back.head, approved.expansion(env, &view)?)
+    } else {
+        let expansion = approved.expansion(env, &approved.view()?)?;
+        (approved.head, expansion)
+    };
+    Ok((head, expansion.landings.into_iter().map(|l| l.id).collect()))
+}
+
 impl Live {
     /// `None` unless the worktree is held back (see `state::HeldBack`).
     pub fn load(env: &ServiceEnv) -> Result<Option<Self>> {

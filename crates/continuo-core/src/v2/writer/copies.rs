@@ -2,7 +2,7 @@
 //! the complete node, including mode. The journal never depends on these files.
 use super::{state::corrupt, NodeState, ReceiptEntry, Result, Writer};
 use crate::v2::{
-    contract::{sha256_hex, PathGuard, Receipt, TxLock},
+    contract::{sha256_hex, Changeset, PathGuard, Receipt, TxLock},
     effective::texts::{self, Kept, TextId},
 };
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,55 @@ impl Copy {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct Rebuild {
+    pub target: String,
+    pub backups: BTreeMap<PathBuf, TextId>,
+}
+
 impl Writer {
+    /// Reserve the names without writing anything. A private name is random;
+    /// reuse it on the second prepare, never on another operation.
+    pub(crate) fn rebuild_plan(
+        &self,
+        lock: &TxLock,
+        target: &str,
+        changes: &Changeset,
+        prior: Option<&Rebuild>,
+    ) -> Result<Rebuild> {
+        let receipt = super::state::make_receipt(uuid::Uuid::new_v4().to_string(), changes, None)?;
+        let private =
+            crate::v2::service::retention::apart(lock, self, &receipt, super::Side::Before)?;
+        let mut backups = BTreeMap::new();
+        for c in changes
+            .effective()
+            .filter(|c| !c.path.starts_with(self.paths.config_dir()))
+        {
+            let Some(NodeState::File { content, .. }) = &c.before else {
+                continue;
+            };
+            let apart = private.contains(&c.path);
+            let kept = if apart { Kept::Apart } else { Kept::Shared };
+            let id = prior
+                .and_then(|r| r.backups.get(&c.path))
+                .cloned()
+                .unwrap_or_else(|| TextId::of(content, kept));
+            if apart != id.is_apart() || id.sha256() != sha256_hex(content) {
+                return Err(crate::v2::contract::Code::ConfirmationStale
+                    .err("确认后备份内容已改变，请重新预览"));
+            }
+            backups.insert(c.path.clone(), id);
+        }
+        Ok(Rebuild {
+            target: target.to_owned(),
+            backups,
+        })
+    }
+
+    pub(crate) fn with_rebuild(mut self, rebuild: Option<Rebuild>) -> Self {
+        self.rebuild = rebuild;
+        self
+    }
     pub(super) fn load_copy(&self, name: &str) -> Result<Option<NodeState>> {
         self.load::<Copy>(name)?.map(|c| c.node(self)).transpose()
     }
@@ -142,11 +190,11 @@ impl Writer {
         &self,
         lock: &TxLock,
         phase: &str,
-        nodes: impl Iterator<Item = (&'a str, &'a NodeState, bool)>,
+        nodes: impl Iterator<Item = (&'a str, &'a NodeState, bool, Option<&'a TextId>)>,
     ) -> Result<()> {
         let mut pending = texts::Pending::default();
         let mut new = Vec::new();
-        for (name, node, apart) in nodes {
+        for (name, node, apart, reviewed) in nodes {
             if let Some(known) = self.load::<Copy>(name)? {
                 // Only the journal supplies the bytes of an interrupted write.
                 if let (
@@ -167,6 +215,15 @@ impl Writer {
                 if known.node(self)? != *node {
                     return Err(corrupt());
                 }
+            } else if let (Some(text), NodeState::File { content, mode }) = (reviewed, node) {
+                pending.reviewed(text, content, apart)?;
+                new.push((
+                    name,
+                    Copy::File {
+                        text: text.clone(),
+                        mode: *mode,
+                    },
+                ));
             } else {
                 let copy = Copy::of(node, &mut pending, apart);
                 new.push((name, copy));

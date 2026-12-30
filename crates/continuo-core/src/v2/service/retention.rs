@@ -50,8 +50,22 @@ pub(super) fn after(env: &ServiceEnv, caller: &Caller, writes: bool) {
     let opened = || OPENED.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = env.paths().config_dir();
     let first = caller.origin() == Origin::App && !opened().contains(dir);
-    if (writes || first) && clear(env, now(), LIMIT).is_ok() && first {
-        opened().insert(dir.to_path_buf());
+    if writes || first {
+        match clear(env, now(), LIMIT) {
+            Ok(_) if first => {
+                opened().insert(dir.to_path_buf());
+            }
+            Err(e) if !crate::v2::contract::Code::Busy.is(&e) => {
+                // The operation is already complete. Never copy a path or raw I/O
+                // error from private storage into a status response.
+                if let Ok(_lock) = env.clone().with_lock_wait(Duration::ZERO).lock() {
+                    let path = env.paths().state().join("cleanup.txt");
+                    let _ = super::state::write_private(env, &path,
+                        "本机清理未完成，可能仍有过期的敏感内容。请检查本机记录、磁盘空间和权限后再同步。");
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -113,7 +127,11 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
         let at = |id: &String| receipts.iter().position(|r| &r.id == id);
         match batch.receipt_id.as_ref().and_then(at) {
             Some(at) => batches.push(at),
-            None => return Ok(0),
+            None => {
+                return Err(
+                    crate::v2::contract::Code::Io.err("缺少接管批次的写入回执，不能清理备份")
+                )
+            }
         }
     }
     let switches = writer.switch_receipts()?;
@@ -166,7 +184,7 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
     }
     first.append(&mut out);
     let out = first;
-    let gone = left + writer.discard(&lock, out, limit - left)?;
+    let gone = left + writer.discard_expired(&lock, out, limit - left)?;
     let warning = effective::collect(
         &lock,
         &writer,
@@ -443,20 +461,25 @@ impl<'a> History<'a> {
                 Side::After => &e.after,
             };
             if e.path == self.ledger {
-                let quotes = || {
-                    let node = writer.copy(r, *index, *side);
-                    node.is_some_and(|n| match Ledger::current(self.paths, &Some(n)) {
-                        Ok(l) => {
-                            l.unavailable_private()
-                                || l.quotes().iter().any(|(k, id)| confidential.holds(*k, id))
-                        }
-                        // Keep an unreadable ledger until it can be checked.
-                        Err(_) => false,
-                    })
+                let key = digest.as_deref().unwrap_or_default();
+                if let Some(&known) = ledgers.get(key) {
+                    return known;
+                }
+                // A broken manifest tells us nothing about another copy with
+                // the same digest. Only cache answers from a readable ledger.
+                let Some(node) = writer.copy(r, *index, *side) else {
+                    return false;
                 };
-                return *ledgers
-                    .entry(digest.as_deref().unwrap_or_default())
-                    .or_insert_with(quotes);
+                let Ok(l) = Ledger::current(self.paths, &Some(node)) else {
+                    return false;
+                };
+                let encrypted = l.unavailable_private()
+                    || l.landings.values().any(|landing| {
+                        effective::store::landing_confidential(landing, confidential)
+                    })
+                    || l.quotes().iter().any(|(k, id)| confidential.holds(*k, id));
+                ledgers.insert(key, encrypted);
+                return encrypted;
             }
             if let Some(entry) = held::entry_of(self.paths, &e.path) {
                 return confidential.covers(&entry);
@@ -539,6 +562,7 @@ mod tests {
                     fragments,
                 }],
                 reverts: None,
+                rebuilt: None,
                 tightens: false,
             })
             .collect();
@@ -627,6 +651,7 @@ mod tests {
                     writes: 1,
                     entries: record.into_iter().chain([file]).collect(),
                     reverts: None,
+                    rebuilt: None,
                     tightens: false,
                 }
             })
@@ -739,6 +764,7 @@ mod tests {
                     })
                     .collect(),
                 reverts: None,
+                rebuilt: None,
                 tightens,
             })
             .collect();

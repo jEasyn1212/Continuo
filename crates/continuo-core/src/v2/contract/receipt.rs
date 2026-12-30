@@ -16,6 +16,10 @@ pub struct Receipt {
     /// Native nodes actually written. Re-applying the same change set yields no receipt.
     pub writes: usize,
     pub entries: Vec<ReceiptEntry>,
+    /// The landing the owner rebuilt. Its inverse restores files, never the
+    /// damaged effective record it superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuilt: Option<String>,
     /// For a rollback receipt, the receipt it reverted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverts: Option<String>,

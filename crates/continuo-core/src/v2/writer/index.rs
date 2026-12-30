@@ -104,8 +104,8 @@ impl Directory {
 }
 
 impl Writer {
-    /// A lookup can run without a lock. Only the status reader holding the lock
-    /// updates the cache. Previews and unlocked reads always leave it alone.
+    /// The committing operation refreshes the cache under the lock. Status can
+    /// rebuild it under the same lock. Previews and unlocked reads leave it alone.
     pub(crate) fn current_receipts(
         &self,
         lock: Option<&TxLock>,

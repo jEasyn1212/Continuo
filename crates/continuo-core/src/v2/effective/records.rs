@@ -259,6 +259,13 @@ impl Index {
         Ok(row)
     }
 
+    pub(crate) fn verify(&self, paths: &LocalPaths) -> Result<()> {
+        let path = file(paths, &self.id)?;
+        texts::read_private(paths, &path, &self.sha256)
+            .map(|_| ())
+            .map_err(|_| lost())
+    }
+
     pub fn read(&self, paths: &LocalPaths) -> Result<Record> {
         if self.expired {
             return Err(expired());

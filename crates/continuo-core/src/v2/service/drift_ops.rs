@@ -249,6 +249,10 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let ledger = Ledger::load_among(ctx.env.paths(), &writer, &records.receipts)?.ledger;
     let mut inputs = Inputs::load_among(ctx, Some((&records, &ledger)))?;
     let damaged = writer.damaged_baselines(&records.receipts, lock.guard(), None);
+    let selected = ledger
+        .unavailable()
+        .next()
+        .and_then(|_| targets::selected_ids(ctx.env, lock).ok());
     inputs.records = Some(records);
     for (id, reason) in ledger
         .unavailable()
@@ -257,12 +261,16 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     {
         inputs.pairs.retain(|(_, t)| &t.id != id);
         inputs.unavailable.retain(|(target, _)| target != id);
-        inputs.unavailable.push((
-            id.clone(),
-            Code::Blocked
-                .err(reason.clone())
-                .details(json!({"reapply":true})),
-        ));
+        let outside = ledger.available(id).is_err()
+            && selected.as_ref().is_some_and(|(_, ids)| !ids.contains(id));
+        let (why, action) = if outside {
+            (format!("{reason}。落点已移出布局，请在本机确认放弃损坏记录（local.apply，action 填 abandon），不会改动文件。"), json!({"abandon": true}))
+        } else {
+            (format!("{reason}。请在本机重新应用。如果 agent 目录已移除，请先把落点移出布局并同步，再放弃损坏记录。"), json!({"reapply":true}))
+        };
+        inputs
+            .unavailable
+            .push((id.clone(), Code::Blocked.err(why).details(action)));
     }
     let behind = left::left(&ledger, &*inputs.ownership()?, &inputs.host);
     let takeover = load_state(ctx.env.paths())?;

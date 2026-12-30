@@ -521,6 +521,11 @@ function AppliedReceipt({
       {done.recovery != null && (
         <p>{removing ? "移除" : "写入"}前，先处理好了上次中断的写入。</p>
       )}
+      {Object.entries(done.backups ?? {}).map(([path, backup]) => (
+        <p key={path}>
+          <PathText path={path} /> 的完整备份在 <PathText path={backup} />
+        </p>
+      ))}
       {!!done.kept?.length && (
         <p>
           这些文件那时被其他程序改过，留着没动：

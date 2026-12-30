@@ -390,6 +390,14 @@ impl Service {
     pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value> {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
+        let allowed = operation(method).is_some_and(|op| permitted(op, caller));
+        let writes = allowed && Self::handler_kind(method) == Some(HandlerKind::Mutate);
+        let directory = || {
+            std::fs::symlink_metadata(env.paths().writer_state())
+                .ok()
+                .and_then(|m| unchanged::identity(&m))
+        };
+        let before = writes.then(directory);
         let result = super::contract::cancel::scope(caller.cancel(), || {
             serving(&env, caller, || {
                 super::git::control::reading(|| {
@@ -402,9 +410,18 @@ impl Service {
             })
         });
         // The operation is over, whatever came of it; its result stands as it is.
-        if operation(method).is_some_and(|op| permitted(op, caller)) {
-            let writes = Self::handler_kind(method) == Some(HandlerKind::Mutate);
+        if allowed {
             retention::after(&self.env, caller, writes);
+        }
+        // Refresh after a write (including a sync round), so ordinary status
+        // reads leave the machine untouched. A lost cache can be rebuilt later.
+        if before.is_some_and(|was| was != directory()) {
+            if let Ok(lock) = self.env.clone().with_lock_wait(Duration::ZERO).lock() {
+                let writer = Writer::new(lock.paths());
+                if writer.settled().is_ok() {
+                    let _ = writer.current_receipts(Some(&lock), None);
+                }
+            }
         }
         result
     }

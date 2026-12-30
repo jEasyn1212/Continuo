@@ -742,11 +742,10 @@ impl Back {
         paths: &crate::v2::contract::LocalPaths,
         record: &effective::RecordIndex,
     ) -> Result<bool> {
+        record.verify(paths)?;
         let placed = record.placed;
         for movement in &record.changes {
-            let Ok(ch) = movement.resolve(paths) else {
-                return Ok(false);
-            };
+            let ch = movement.resolve(paths)?;
             let ch = &ch;
             let (current, now) = self
                 .now
@@ -2166,6 +2165,10 @@ impl Engine<'_> {
             .map(|(id, _)| id.clone())
             .chain(damaged.keys().cloned())
             .collect();
+        let mut outside = broken.clone();
+        for (_, t) in &pairs {
+            outside.remove(&t.id);
+        }
         pairs.retain(|(_, t)| !broken.contains(&t.id));
         if let Request::Decide { keys } = request {
             for k in keys {
@@ -2227,6 +2230,9 @@ impl Engine<'_> {
             None => Absent::new(),
         };
         for id in &broken {
+            if absent.contains_key(id) {
+                outside.remove(id);
+            }
             let home = l
                 .started
                 .as_ref()
@@ -2381,6 +2387,12 @@ impl Engine<'_> {
                 let mut keys: BTreeSet<EntryKey> = approved.keys().cloned().collect();
                 keys.extend(desired.keys().chain(unreadable.keys()).cloned());
                 for k in keys.difference(later) {
+                    // A broken baseline leaves the approved entries readable but
+                    // deliberately excludes the landing from this round's render.
+                    // Keep its existing decisions, never propose deleting the lot.
+                    if broken.contains(&k.target) {
+                        continue;
+                    }
                     let a = approved.get(k);
                     let d = desired.get(k);
                     // The one thing of a landing left to the person that a round may not pass over: a
@@ -3959,11 +3971,16 @@ impl Engine<'_> {
             .chain(&damaged)
         {
             let at = l.started.as_ref().and_then(|s| s.get(id));
+            let hint = if outside.contains(id) && l.available(id).is_err() && commit.is_some() {
+                "落点已移出布局，请在本机放弃损坏记录（local.apply，action 填 abandon），文件不动"
+            } else {
+                "请在本机重新应用，已卸载的 agent 请先移出布局并同步，再放弃损坏记录"
+            };
             places.push(Unreachable {
                 target: id.clone(),
                 agent: at.map(|i| i.agent.clone()).unwrap_or_default(),
                 path: at.map(|i| self.host.shown(&i.home)).unwrap_or_default(),
-                reason: reason.clone(),
+                reason: format!("{reason}。{hint}"),
                 library: true,
             });
         }

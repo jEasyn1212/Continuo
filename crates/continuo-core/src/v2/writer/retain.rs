@@ -6,7 +6,7 @@
 //! takeover is given back along, and which receipts belong to an apply record.
 //!
 //! The service decides what is still needed (`service/retention.rs`). Here only files a receipt
-//! lists and whose bytes match its digests are removed, and what a write that never got a
+//! lists under their exact names are removed, and what a write that never got a
 //! receipt left behind; one by one under the lock. Every one of them was already unneeded, so
 //! stopping anywhere in between leaves nothing half done.
 use super::{
@@ -27,6 +27,17 @@ pub enum Side {
     Before,
     /// What the write left: a hand edit is compared with it.
     After,
+}
+
+/// Unknown nodes are not expired descriptors. The writer rechecks both
+/// kind and link count in the parent directory when removing a file.
+fn removable(path: &std::path::Path) -> Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Ok(false);
+    }
+    Ok(meta.is_file())
 }
 
 impl Writer {
@@ -117,9 +128,30 @@ impl Writer {
     }
 
     /// Remove up to `limit` of `copies` that are still stored; the count says how many went.
-    /// An expired, intact manifest can go even when its text is gone or damaged.
-    /// A malformed descriptor or an unexpected node is left alone.
+    /// Without proof of expiry, leave unreadable or replaced descriptors alone.
     pub fn discard<'a>(
+        &self,
+        lock: &TxLock,
+        copies: impl IntoIterator<Item = (&'a Receipt, usize, Side)>,
+        limit: usize,
+    ) -> Result<usize> {
+        let known =
+            copies.into_iter().filter(|&(r, i, side)| {
+                let name = match side {
+                    Side::Before => backup_name(&r.id, i),
+                    Side::After => baseline_name(&r.id, i),
+                };
+                self.copy(r, i, side).is_some()
+                    || self.retained_text(&name).ok().flatten().is_some_and(|id| {
+                        crate::v2::effective::texts::read(&self.paths, &id).is_err()
+                    })
+            });
+        self.discard_expired(lock, known, limit)
+    }
+
+    /// Retention already checked the age, ownership and live references.
+    /// The receipt identifies the descriptor even when it is truncated.
+    pub(crate) fn discard_expired<'a>(
         &self,
         lock: &TxLock,
         copies: impl IntoIterator<Item = (&'a Receipt, usize, Side)>,
@@ -137,18 +169,17 @@ impl Writer {
                 Side::Before => backup_name(&receipt.id, index),
                 Side::After => baseline_name(&receipt.id, index),
             };
-            if !stored.contains(OsStr::new(&name)) {
+            let entry = &receipt.entries[index];
+            let recorded = match side {
+                Side::Before => &entry.backup,
+                Side::After => &entry.baseline,
+            };
+            if recorded.as_ref() != Some(&name) || !stored.contains(OsStr::new(&name)) {
                 continue;
             }
-            if self.copy(receipt, index, side).is_none() {
-                let Ok(Some(id)) = self.retained_text(&name) else {
-                    continue;
-                };
-                if crate::v2::effective::texts::read(&self.paths, &id).is_ok() {
-                    continue;
-                }
-            }
-            if nodes::remove(&self.dir.join(&name)).is_ok() {
+            let file = self.dir.join(&name);
+            if removable(&file)? {
+                nodes::remove(&file)?;
                 removed += 1;
                 self.checkpoint("discard", "remove")?;
             }
@@ -162,8 +193,13 @@ impl Writer {
         self.check_lock(lock)?;
         self.settled()?;
         let mut removed = 0;
-        for name in self.leftovers(now)?.into_iter().take(limit) {
-            if nodes::remove(&self.dir.join(name)).is_ok() {
+        for name in self.leftovers(now)? {
+            if removed == limit {
+                break;
+            }
+            let path = self.dir.join(name);
+            if removable(&path)? {
+                nodes::remove(&path)?;
                 removed += 1;
                 self.checkpoint("discard", "leftover")?;
             }

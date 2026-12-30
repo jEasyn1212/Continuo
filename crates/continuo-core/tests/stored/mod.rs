@@ -36,6 +36,7 @@ pub fn applies(paths: &LocalPaths, home: &Path, count: usize) {
                 fragments: vec![],
             }],
             reverts: None,
+            rebuilt: None,
             tightens: false,
             id: id.clone(),
         };

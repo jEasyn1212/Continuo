@@ -378,6 +378,55 @@ test("A damaged record offers a confirmed reapply even when file bytes already m
   await click("重新应用到这个 agent");
   await click("取消", await screen.findByRole("dialog"));
   expect(calls("local.apply", "api_confirm")).toHaveLength(0);
+  confirmed = () =>
+    ok({
+      receipt: "r",
+      writes: 1,
+      files: [],
+      backups: { "~/.claude/CLAUDE.md": "~/state/texts/old-original" },
+    });
+  await click("重新应用到这个 agent");
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText(/old-original/);
+});
+
+test("A damaged landing outside the layout can be abandoned without removing agent files", async () => {
+  status.unavailable = [
+    {
+      target: "old-agent",
+      error: {
+        code: "blocked",
+        message: "已移出布局",
+        details: { abandon: true },
+      },
+    },
+  ];
+  answers["local.plan"] = ({ action }) =>
+    ok(
+      action === "abandon"
+        ? plan([], {
+            binding: "out",
+            tier: "confirm",
+            manual_steps: ["原样保留文件，可能还有放行过的密钥"],
+          })
+        : plan([]),
+    );
+  answers["local.apply"] = () => needs("local.apply");
+  await open();
+  await screen.findByText(/原样保留文件/);
+  expect(calls("local.apply")).toHaveLength(0);
+  await click("放弃损坏记录");
+  await click("取消", await screen.findByRole("dialog"));
+  expect(calls("local.apply", "api_confirm")).toHaveLength(0);
+  confirmed = () => ok({ receipt: "a", writes: 0, files: [] });
+  await click("放弃损坏记录");
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText(/已放弃 old-agent/);
+  expect(calls("local.apply", "api_confirm")[0].params).toEqual({
+    target: "old-agent",
+    action: "abandon",
+    plan: "out",
+  });
 });
 
 test("What stays the agent's own is named where the library's can be put there", async () => {
@@ -1062,6 +1111,14 @@ test("Hidden characters in a difference and a path can be seen", async () => {
 test("Rolling back is previewed and bound to that preview", async () => {
   const receipts = [
     {
+      id: "r-4",
+      targets: ["claude-code"],
+      files: [{ path: "a", change: "modify" }],
+      kind: "apply",
+      latest: false,
+      unavailable: "落点 claude-code 的旧记录损坏，不能退回这一次",
+    },
+    {
       id: "r-3",
       targets: ["claude-code", "codex"],
       files: [{ path: "a", change: "modify" }],
@@ -1099,6 +1156,7 @@ test("Rolling back is previewed and bound to that preview", async () => {
       : no("plan_changed");
   await open();
   const history = await region_("回滚");
+  expect(history.textContent).toContain("旧记录损坏，不能退回这一次");
   expect(history.textContent).toContain("同时写了 codex");
   // A takeover is only undone as a whole.
   expect(history.textContent).toContain("要整批退回");

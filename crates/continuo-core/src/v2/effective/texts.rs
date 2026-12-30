@@ -138,6 +138,17 @@ impl Pending {
         id
     }
 
+    /// The owner was shown this exact name before the write.
+    pub(crate) fn reviewed(&mut self, id: &TextId, bytes: &[u8], apart: bool) -> Result<()> {
+        if id.is_apart() != apart || crate::v2::contract::sha256_hex(bytes) != id.sha256() {
+            return Err(Code::PlanChanged.err("备份内容或保留方式已改变，请重新预览"));
+        }
+        self.entries
+            .entry(id.clone())
+            .or_insert_with(|| bytes.to_vec());
+        Ok(())
+    }
+
     pub fn extend(&mut self, other: Pending) {
         self.entries.extend(other.entries);
         self.applies.extend(other.applies);
@@ -364,17 +375,24 @@ pub(super) fn sweep_unused(
     };
     paths::sweep(&dir, UNFINISHED);
     let mut gone = 0;
+    let mut problem = None;
     for entry in entries {
         let entry = entry?;
         let id = entry.file_name().into_string().ok();
         let id = id.and_then(|name| TextId::try_from(name).ok());
         let unused = id.is_some_and(|id| !referred.contains(&id) && eligible(&id));
-        if unused && entry.file_type()?.is_file() && fs::remove_file(entry.path()).is_ok() {
-            gone += 1;
+        if unused && entry.file_type()?.is_file() {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => gone += 1,
+                Err(e) => problem = Some(e),
+            }
         }
     }
     if gone > 0 {
         fs::File::open(dir)?.sync_all()?;
+    }
+    if let Some(e) = problem {
+        return Err(e.into());
     }
     Ok(gone)
 }

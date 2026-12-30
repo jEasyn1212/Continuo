@@ -142,6 +142,8 @@ export interface LocalStatus {
         missing_directory?: string;
         /** A damaged local record can be rebuilt with a confirmed local.apply. */
         reapply?: boolean;
+        /** Only after a damaged landing has left the current layout. */
+        abandon?: boolean;
       } | null;
     };
   }[];

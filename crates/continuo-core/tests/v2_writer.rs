@@ -1399,3 +1399,100 @@ fn damage_interrupted_write_repairs_copies_only_from_its_journal() {
     h.rollback(&r.id).unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"old");
 }
+
+/// Two processes write the same words at the same time, one of the copies damaged now
+/// and then between their writes.
+#[test]
+fn two_processes_write_the_same_words() {
+    const CHILD: &str = "CONTINUO_TEST_SHARED_WRITER";
+    const ROUNDS: usize = 60;
+    let words = [
+        "fold ".repeat(4000),
+        "crane ".repeat(4000),
+        "short".to_owned(),
+    ];
+    if let Ok(who) = std::env::var(CHILD) {
+        // SAFETY: as in `Home::new`.
+        unsafe { libc::umask(0o022) };
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        assert!(matches!(who.as_str(), "a" | "b"));
+        assert!(home.join("shared-writer-fixture").is_file());
+        let paths = LocalPaths::for_home(&home);
+        let path = home.join("fake-agent").join(&who);
+        let mut before = None;
+        for n in 0..ROUNDS {
+            let lock =
+                TxLock::acquire_within(&guard(&home), &paths, std::time::Duration::from_secs(60))
+                    .unwrap();
+            let writer = Writer::new(&paths);
+            writer.settled().unwrap();
+            let after = file(&words[n % 3]);
+            if n % 7 == 3 {
+                // What the other one is about to use, too.
+                let body = paths
+                    .state()
+                    .join("texts")
+                    .join(sha256_hex(words[n % 3].as_bytes()));
+                if body.exists() {
+                    fs::write(body, "damaged").unwrap();
+                }
+            }
+            let c = batch_of(vec![change(path.clone(), before.clone(), after.clone())]);
+            writer.apply(&lock, &c).unwrap().unwrap();
+            before = after;
+        }
+        return;
+    }
+    let h = Home::new();
+    fs::write(h._home.path().join("shared-writer-fixture"), []).unwrap();
+    drop(h.lock);
+    let exe = std::env::current_exe().unwrap();
+    let mut all: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|who| {
+            Command::new(&exe)
+                .args([
+                    "--exact",
+                    "two_processes_write_the_same_words",
+                    "--nocapture",
+                ])
+                .env("HOME", h._home.path())
+                .env(CHILD, who)
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    // A reader without the lock never sees half a text.
+    let mut seen = 0;
+    while all.iter_mut().any(|c| c.try_wait().unwrap().is_none()) {
+        for who in ["a", "b"] {
+            if let Ok(text) = fs::read_to_string(h.root.join(who)) {
+                assert!(words.contains(&text));
+            }
+        }
+        let _ = Writer::new(&h.paths).receipts().unwrap();
+        seen += 1;
+    }
+    assert!(all.iter_mut().all(|c| c.wait().unwrap().success()));
+    let lock = TxLock::acquire(&guard(h._home.path()), &h.paths).unwrap();
+    h.writer.recover(&lock).unwrap();
+    let receipts = h.writer.receipts().unwrap();
+    assert_eq!(receipts.len(), 2 * ROUNDS);
+    let mut good = 0;
+    for r in &receipts {
+        let path = &r.entries[0].path;
+        if h.writer.baseline(&r.id, path).is_ok() && h.writer.backed_up(&r.id, path).is_ok() {
+            good += 1;
+        }
+    }
+    let texts = h.paths.state().join("texts");
+    let names: Vec<_> = fs::read_dir(&texts)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let saved = names.iter().filter(|n| n.starts_with(".damaged-")).count();
+    assert!(seen > 0);
+    assert_eq!(good, 2 * ROUNDS);
+    assert!(saved > 0);
+    assert_eq!(names.len() - saved, 3);
+}

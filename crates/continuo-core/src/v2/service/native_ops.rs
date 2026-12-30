@@ -68,7 +68,7 @@ use crate::{
             store::{load_state, TakeoverState},
             verify,
         },
-        writer::{check_permissions, past, Side, SwitchReceipt, Writer},
+        writer::{check_permissions, past, Rebuild, Side, SwitchReceipt, Writer},
     },
     Result,
 };
@@ -82,6 +82,7 @@ use std::{
 /// recomputes it.
 struct NativePlan {
     repairing: bool,
+    overwrites_edit: bool,
     preview: PlanPreview,
     binding: ConfirmationBinding,
     changes: Changeset,
@@ -661,6 +662,7 @@ pub(super) fn retired_steps(retired: &Retired) -> Vec<String> {
 /// The native side of one render: the adapter's plan, what it changes over the current bytes,
 /// and who owns those bytes.
 struct Materialized {
+    overwrites_edit: bool,
     plan: Plan,
     /// What the adapter itself reported, before copies were expanded into their files.
     reported: Effects,
@@ -810,6 +812,7 @@ fn materialize(
     // Rebuilding takes explicit owner approval of the current bytes. Only
     // fragments solely owned by this landing can be reclaimed this way.
     let mut checked = std::borrow::Cow::Borrowed(&owned);
+    let mut overwrites_edit = false;
     if repairing {
         for op in &plan.ops {
             let path = op.op.path();
@@ -822,7 +825,9 @@ fn materialize(
                     && f.sha256.is_some()
                     && f.readers == [target.id.as_str()]
             }) {
-                f.sha256 = transforms::fragment_sha256(&op.op, change.before.as_ref())?;
+                let now = transforms::fragment_sha256(&op.op, change.before.as_ref())?;
+                overwrites_edit |= !change.is_noop() && now.is_some() && f.sha256 != now;
+                f.sha256 = now;
             }
         }
     }
@@ -881,6 +886,7 @@ fn materialize(
     changes.links = host.links([&resolved.instance], &changes)?;
     let readers = keep.readers;
     Ok(Materialized {
+        overwrites_edit,
         plan,
         reported,
         changes,
@@ -1206,6 +1212,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let (new, along): (Vec<_>, Vec<_>) = looking.into_iter().partition(|(_, told)| told.is_some());
     effects.0.extend(new.into_iter().map(|(effect, _)| effect));
     let Materialized {
+        overwrites_edit,
         plan,
         changes,
         owned,
@@ -1350,6 +1357,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     };
     Ok(NativePlan {
         repairing,
+        overwrites_edit,
         linked,
         tightened,
         connections: retired.connections(),
@@ -1388,6 +1396,7 @@ pub(super) fn plan(ctx: &Ctx, params: &Value) -> Result<Value> {
 }
 
 struct WritePlan {
+    rebuild: Option<Rebuild>,
     changes: Changeset,
     texts: effective::texts::Pending,
     files: Vec<FileSummary>,
@@ -1436,10 +1445,14 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if let Some(left) = leaving::departed(ctx, params)? {
         check_shown(params, &left.preview)?;
         let target = left.preview.targets.join("、");
-        let mut summary = summary_lines(
-            &format!("移除落点 {target} 离开以后留在这台电脑上的内容"),
-            &left.preview.files,
-        );
+        let mut summary = if text(params, "action") == Some("abandon") {
+            Vec::new()
+        } else {
+            summary_lines(
+                &format!("移除落点 {target} 离开以后留在这台电脑上的内容"),
+                &left.preview.files,
+            )
+        };
         summary.extend(left.connections);
         summary.extend(left.stays);
         let mut changes = left.changes;
@@ -1454,6 +1467,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             summary,
             details: Vec::new(),
             state: Box::new(WritePlan {
+                rebuild: None,
                 changes,
                 texts,
                 files: left.preview.files,
@@ -1486,6 +1500,9 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             0,
             "落点记录损坏或丢失。先备份现有文件，再按知识库当前内容重建。".to_owned(),
         );
+        if planned.overwrites_edit {
+            summary.insert(1, "文件里有不是 Continuo 写的内容，会被换掉。".to_owned());
+        }
     }
     let mut details = Vec::new();
     summary.extend(planned.connections);
@@ -1495,6 +1512,14 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     summary.extend(planned.due.iter().flat_map(grants::Due::summary));
     summary.extend(planned.stays);
     let live = effective_ops::ledger(ctx.env)?;
+    if planned.repairing {
+        for p in live.pins.iter().filter(|p| p.key.target == *target) {
+            summary.push(format!(
+                "你曾对「{}」选了不要或撤回过改动。重建会解除这个选择，写入知识库当前版本。",
+                p.key.id
+            ));
+        }
+    }
     let prior = live.landings.get(&planned.resolved.target.id);
     for m in &planned.resolved.target.mcp {
         let old = prior.and_then(|p| p.target.mcp.iter().find(|old| old.id == m.id));
@@ -1512,12 +1537,33 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         changes.changes.push(ledger.change);
         texts.extend(ledger.texts);
     }
+    let rebuild = if planned.repairing {
+        let previous = ctx
+            .confirmed
+            .and_then(|p| p.state.downcast_ref::<WritePlan>())
+            .and_then(|p| p.rebuild.as_ref());
+        let lock = ctx
+            .lock
+            .ok_or_else(|| Code::NotFound.err("没有这份落点记录"))?;
+        let rebuild = writer(ctx).rebuild_plan(lock, target, &changes, previous)?;
+        for (file, text) in &rebuild.backups {
+            summary.push(format!(
+                "{} 的完整备份在 {}",
+                super::below_home(ctx.env.home(), file),
+                super::below_home(ctx.env.home(), &text.path(ctx.env.paths()))
+            ));
+        }
+        Some(rebuild)
+    } else {
+        None
+    };
     Ok(Prepared {
         binding: planned.binding,
         effects: planned.preview.effects,
         summary,
         details,
         state: Box::new(WritePlan {
+            rebuild,
             changes,
             texts,
             files: planned.preview.files,
@@ -1536,8 +1582,13 @@ fn recovery(tx: &Tx) -> Option<Recovery> {
 }
 
 /// Write `changes`. When the system refuses one of the nodes, the error says which, and whose.
-fn write(ctx: &Ctx, lock: &TxLock, changes: &Changeset) -> Result<Option<Receipt>> {
-    let writer = writer(ctx);
+fn write(
+    ctx: &Ctx,
+    lock: &TxLock,
+    changes: &Changeset,
+    rebuild: Option<Rebuild>,
+) -> Result<Option<Receipt>> {
+    let writer = writer(ctx).with_rebuild(rebuild);
     let readers = readers(changes, &writer.ownership()?);
     let placed = |e| ctx.env.adapters().placed(e, &readers);
     writer.apply(lock, changes).map_err(placed)
@@ -1556,11 +1607,24 @@ pub(super) fn apply_commit(
     }
     let receipt = {
         let _by_hand = tx.lock.by_hand();
-        write(ctx, &tx.lock, &plan.changes)?
+        write(ctx, &tx.lock, &plan.changes, plan.rebuild)?
     };
     // Native files only: the ledger node and held copies are bookkeeping.
     let config = ctx.env.paths().config_dir();
+    let mut backups = BTreeMap::new();
+    if let Some(r) = receipt.as_ref().filter(|r| r.rebuilt.is_some()) {
+        let writer = writer(ctx);
+        for e in r.entries.iter().filter(|e| !e.path.starts_with(config)) {
+            if let Some(path) = writer.original(e) {
+                backups.insert(
+                    super::below_home(ctx.env.home(), &e.path),
+                    super::below_home(ctx.env.home(), &path),
+                );
+            }
+        }
+    }
     Ok(serde_json::to_value(Apply {
+        backups,
         writes: receipt.as_ref().map_or(0, |r| {
             r.entries
                 .iter()
@@ -1670,6 +1734,10 @@ fn rebased_ledger(
     let Some(at) = receipts.iter().position(|r| r.id == id) else {
         return Ok(None);
     };
+    if receipts[at].rebuilt.is_some() {
+        // Restore native bytes only. Never reinstall an untrusted old ledger.
+        return Ok(Some(None));
+    }
     let Some(entry) = receipts[at]
         .entries
         .iter()
@@ -1956,6 +2024,9 @@ pub(super) fn applied(
     at: usize,
     now: &Option<NodeState>,
 ) -> Result<Option<BTreeSet<String>>> {
+    if let Some(target) = &receipts[at].rebuilt {
+        return Ok(Some(BTreeSet::from([target.clone()])));
+    }
     let path = effective::ledger_path(ctx.env.paths());
     let wrote = |e: &ReceiptEntry| e.written && e.path == path;
     if !receipts[at].entries.iter().any(wrote) {
@@ -2379,6 +2450,7 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str, asked: Option<&str>) -
         summary,
         details,
         state: Box::new(WritePlan {
+            rebuild: None,
             changes,
             texts,
             files,
@@ -2486,7 +2558,7 @@ pub(super) fn rollback_commit(
     }
     let plan: WritePlan = downcast(prepared)?;
     plan.texts.write(&tx.lock)?;
-    let receipt = write(ctx, &tx.lock, &plan.changes)?
+    let receipt = write(ctx, &tx.lock, &plan.changes, None)?
         .ok_or_else(|| Code::Internal.err("这次退回没有写任何内容"))?;
     let config = ctx.env.paths().config_dir();
     Ok(serde_json::to_value(Rollback {
@@ -2524,6 +2596,7 @@ mod tests {
                 fragments: vec![],
             }],
             reverts: None,
+            rebuilt: None,
             tightens: false,
         };
         let repo = Path::new("/lab/library");
