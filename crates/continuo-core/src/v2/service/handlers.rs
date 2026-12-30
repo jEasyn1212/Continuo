@@ -412,6 +412,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             "beside": beside(|s| &s.beside),
             "newcomers": beside(|s| &s.newcomers),
             "why": about.as_ref().and_then(|s| s.why.as_ref()),
+            "program": about.as_ref().and_then(|s| s.program.as_ref()),
             "target": target,
             "entry": entry,
             "status": status,

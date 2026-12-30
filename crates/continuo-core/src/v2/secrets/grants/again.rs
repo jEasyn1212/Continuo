@@ -91,7 +91,7 @@ impl Shown {
         let slots: Vec<usize> = (0..route.asks.slots.len()).collect();
         Self {
             to: route.display.clone(),
-            writes: route.placed(&slots),
+            writes: route.writes(&slots),
             only_read: only_read(route).into_iter().map(str::to_owned).collect(),
             beside: route.looking_on().collect(),
         }
@@ -112,6 +112,7 @@ pub(crate) struct Lapsed {
     first: Option<First>,
     /// `None`: it cannot be judged.
     shown: Option<Shown>,
+    program: Option<Value>,
     /// Everything that changed, or why it is not among those released together.
     how: std::result::Result<Vec<Because>, Alone>,
     /// Every ciphertext is the one of the release, so every value is. Without a value in the
@@ -142,6 +143,7 @@ impl Lapsed {
             "message": self.words(),
         });
         let shown = self.shown.as_ref();
+        out["program"] = json!(self.program);
         out["to"] = json!(shown.map(|s| &s.to));
         out["writes"] = json!(shown.map(|s| &s.writes));
         out["only_read"] = json!(shown.map(|s| &s.only_read));
@@ -274,6 +276,7 @@ pub(super) fn lapsed(batch: &Batch, ledger: &Ledger) -> Result<Vec<Lapsed>> {
             same: first.is_some() || was.is_some_and(secrets),
             first,
             shown: Some(Shown::of(route)),
+            program: route.asks.program.info.as_ref().map(|p| json!(p)),
             how,
             new: None,
         });
@@ -302,7 +305,13 @@ pub(super) fn lapsed(batch: &Batch, ledger: &Ledger) -> Result<Vec<Lapsed>> {
                 ids,
                 first: (!had).then_some(First::Never),
                 shown: None,
-                how: Err(alone("not_now", "现在还放行不了，单独放行时会说明差在哪里")),
+                program: details.and_then(|d| d.get("program")).cloned(),
+                how: Err(alone(
+                    "not_now",
+                    details
+                        .and_then(|d| d["says"].as_str())
+                        .unwrap_or("现在还放行不了，单独放行时会说明差在哪里"),
+                )),
                 same: false,
                 new: None,
             });
@@ -472,7 +481,7 @@ fn asked(params: &Value) -> Option<Vec<(&str, &str)>> {
 }
 
 fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    let batch = Batch::read(ctx.env, host(ctx.env)?).map_err(diagnostic)?;
+    let batch = Batch::chosen(ctx.env, params)?;
     let mut ledger = Ledger::or_afresh(ctx.env)?;
     ledger.retain(&batch)?;
     let mut found = lapsed(&batch, &ledger)?;
@@ -503,6 +512,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             left.push(l);
             continue;
         };
+        batch.routes[index].require_program()?;
         let new = match l.same {
             true => Ok(Vec::new()),
             false => {

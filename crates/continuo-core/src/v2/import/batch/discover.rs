@@ -50,6 +50,7 @@ fn candidate(
         quote: None,
         external: None,
         warnings: vec![],
+        grant_warning: None,
         selectable: true,
         suggestion: None,
     })

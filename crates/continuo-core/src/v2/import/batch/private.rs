@@ -256,6 +256,19 @@ pub(super) fn inspect(
             ));
         }
     }
+    if row.selectable
+        && row
+            .secrets
+            .iter()
+            .any(|s| s.options.contains(&Destination::Encrypted))
+    {
+        if let Some(words) =
+            crate::v2::secrets::grants::import_warning(batch.guard, batch.library, &proposed)
+        {
+            row.grant_warning = Some(words.clone());
+            row.warnings.push(words);
+        }
+    }
     if row.selectable {
         if let Err(e) = encode(row, &row.id, proposed, batch.guard.home()) {
             row.selectable = false;

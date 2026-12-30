@@ -173,6 +173,57 @@ pub(super) struct Destination {
     pub references: Vec<String>,
 }
 
+/// Only report positions. This also runs over unconfirmed native input.
+pub(super) fn stdio<'a>(
+    fields: &'a Value,
+    references: &mut Vec<String>,
+) -> std::result::Result<&'a str, String> {
+    let command = fields["command"]
+        .as_str()
+        .ok_or("命令、参数或工作目录的格式有误")?;
+    if command.is_empty()
+        || !safe(command)
+        || !Path::new(command).is_absolute()
+            && (command.starts_with('-')
+                || command
+                    .chars()
+                    .any(|c| c.is_whitespace() || ";|&`$<>()\"'".contains(c)))
+    {
+        return Err("启动命令不完整或混有其他内容，请把程序和参数分开填写".into());
+    }
+    if let Some(args) = fields.get("args") {
+        for (i, arg) in args
+            .as_array()
+            .ok_or("命令、参数或工作目录的格式有误")?
+            .iter()
+            .enumerate()
+        {
+            let arg = arg.as_str().ok_or("命令、参数或工作目录的格式有误")?;
+            let vars = variable_names(arg, None).map_err(|_| {
+                format!(
+                    "第 {} 个参数含无效引用或受保护的值，请把密钥放在环境变量中",
+                    i + 1
+                )
+            })?;
+            if !vars.is_empty() {
+                references.push(format!("第 {} 个参数 引用 {}", i + 1, vars.join("、")));
+            }
+            if arg.starts_with('-') && sensitive(arg.split('=').next().unwrap_or_default()) {
+                return Err(format!(
+                    "第 {} 个参数看起来在传密钥，请改放在环境变量中",
+                    i + 1
+                ));
+            }
+        }
+    }
+    if let Some(cwd) = fields.get("cwd") {
+        if !safe(cwd.as_str().ok_or("命令、参数或工作目录的格式有误")?) {
+            return Err("工作目录含不支持的引用或受保护的值，请使用固定路径".into());
+        }
+    }
+    Ok(command)
+}
+
 pub(super) fn parse(mcp: &ResolvedMcp) -> Result<Destination> {
     let mut references = vec![];
     let fields = &mcp.fields;
@@ -181,33 +232,8 @@ pub(super) fn parse(mcp: &ResolvedMcp) -> Result<Destination> {
     let destination = if http {
         query(fields["url"].as_str().ok_or_else(pending)?, &mut slots)?
     } else if mcp.transport == "stdio" {
-        let command = fields["command"].as_str().ok_or_else(pending)?;
-        if command.is_empty()
-            || !safe(command)
-            || command.starts_with('-')
-            || command
-                .chars()
-                .any(|c| c.is_whitespace() || ";|&`$<>()\"'".contains(c))
-        {
-            return Err(pending());
-        }
-        if let Some(args) = fields.get("args") {
-            for (i, arg) in args.as_array().ok_or_else(pending)?.iter().enumerate() {
-                let arg = arg.as_str().ok_or_else(pending)?;
-                let vars = variable_names(arg, None)?;
-                if !vars.is_empty() {
-                    references.push(format!("第 {} 个参数 引用 {}", i + 1, vars.join("、")));
-                }
-                if arg.starts_with('-') && sensitive(arg.split('=').next().unwrap_or_default()) {
-                    return Err(pending());
-                }
-            }
-        }
-        if let Some(cwd) = fields.get("cwd") {
-            if !safe(cwd.as_str().ok_or_else(pending)?) {
-                return Err(pending());
-            }
-        }
+        let command = stdio(fields, &mut references)
+            .map_err(|message| about(reason("program_invalid"), "says", json!(message)))?;
         format!(
             "{command} {}",
             fields.get("args").cloned().unwrap_or_else(|| json!([]))
