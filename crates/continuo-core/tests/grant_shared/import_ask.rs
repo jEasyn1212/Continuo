@@ -210,16 +210,16 @@ fn encrypt_all_secrets_leaves_zero_plaintext_in_repo_backups_preview_and_prompts
     let own = format!(
         "{}\n\
          [mcp_servers.kept-hdr]\n\
-         url = \"https://kept.paper.invalid/mcp\"\n\
+         url = \"https://hdr.paper.invalid/mcp\"\n\
          [mcp_servers.kept-hdr.http_headers]\n\
          X-Other = \"{SECRET_HDR}\"\n\n\
          [mcp_servers.kept-env]\n\
          command = \"fold-mcp\"\n\
-         args = [\"--even\"]\n\
+         args = [\"--custom\"]\n\
          [mcp_servers.kept-env.env]\n\
          CUSTOM_VAR = \"{SECRET_ENV}\"\n\n\
          [mcp_servers.kept-url]\n\
-         url = \"https://kept.paper.invalid/mcp?x={SECRET_URL}\"\n",
+         url = \"https://url.paper.invalid/mcp?x={SECRET_URL}\"\n",
         desk.text(CONFIG)
     );
     fs::write(&path, &own).unwrap();
@@ -272,7 +272,10 @@ fn encrypt_all_secrets_leaves_zero_plaintext_in_repo_backups_preview_and_prompts
         "不加密会明文进库",
         "已选加密",
     ] {
-        assert!(summary.contains(expected), "missing {expected} in {summary}");
+        assert!(
+            summary.contains(expected),
+            "missing {expected} in {summary}"
+        );
     }
 
     // Active worktree entries contain handles, never raw values.
@@ -328,8 +331,6 @@ fn encrypt_all_secrets_leaves_zero_plaintext_in_repo_backups_preview_and_prompts
 
     // Encrypted unrecognized header, env, and URL query params are published and can be released
     // cleanly via `secret.grant`.
-    desk.d.timed().unwrap();
-    let list = desk.ok("secret.list", json!({}));
     fs::write(
         &path,
         desk.text(CONFIG)
@@ -338,8 +339,8 @@ fn encrypt_all_secrets_leaves_zero_plaintext_in_repo_backups_preview_and_prompts
             .unwrap(),
     )
     .unwrap();
-    desk.accept_all();
     desk.ok("local.apply", json!({ "target": "codex/work" }));
+    let list = desk.ok("secret.list", json!({}));
     for (id, expected_fragment) in [
         ("kept-hdr", format!("X-Other = \"{SECRET_HDR}\"")),
         ("kept-env", format!("CUSTOM_VAR = \"{SECRET_ENV}\"")),
@@ -372,6 +373,7 @@ fn encrypt_all_secrets_leaves_zero_plaintext_in_repo_backups_preview_and_prompts
             desk.text(CONFIG)
         );
     }
+    desk.settled(&CODEX);
 }
 
 /// Choosing `"plain"` explicitly confirms with "会明文进库" (still hiding values), stores the
@@ -450,7 +452,10 @@ fn plain_choice_confirms_and_second_import_does_not_reask() {
         "/args/0 (other)",
         "已选照旧明文，会明文进库",
     ] {
-        assert!(summary.contains(expected), "missing {expected} in {summary}");
+        assert!(
+            summary.contains(expected),
+            "missing {expected} in {summary}"
+        );
     }
 
     assert!(fs::read_to_string(desk.d.root().join("mcp/kept-hdr.toml"))
@@ -597,7 +602,11 @@ fn mixed_encrypted_and_plain_fields_work_and_do_not_reask() {
         &git_all_objects(&desk.d.remote()),
         enc_val.as_bytes()
     ));
-    assert_absent_in_tree(paths.config_dir(), enc_val.as_bytes(), "local config & state");
+    assert_absent_in_tree(
+        paths.config_dir(),
+        enc_val.as_bytes(),
+        "local config & state",
+    );
 
     // Second import does not re-ask.
     let again = desk.ok(
@@ -628,14 +637,17 @@ url = \"https://already.paper.invalid/mcp?x=kept-plain\"\n\
 [headers]\n\
 X-Custom = \"already-in-library\"\n";
     desk.d.reviewed("mcp/already.toml", conn);
-    desk.d
-        .reviewed("sets/solo.toml", "title = \"Solo\"\nmcp = [\"press\", \"already\"]\n");
-    desk.d.timed().unwrap();
-    desk.accept_all();
+    desk.d.reviewed(
+        "sets/solo.toml",
+        "title = \"Solo\"\nmcp = [\"press\", \"already\"]\n",
+    );
     let applied = desk.ok("local.apply", json!({ "target": "codex/work" }));
     assert!(applied["writes"].as_u64().unwrap_or(0) >= 1, "{applied}");
     let config = desk.text(CONFIG);
-    assert!(config.contains("X-Custom = \"already-in-library\""), "{config}");
+    assert!(
+        config.contains("X-Custom = \"already-in-library\""),
+        "{config}"
+    );
     assert!(config.contains("?x=kept-plain"), "{config}");
     desk.settled(&CODEX);
 

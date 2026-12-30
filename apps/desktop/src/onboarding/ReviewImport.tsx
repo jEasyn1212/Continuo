@@ -242,9 +242,7 @@ export function ReviewImport({
         {picked.map((item) => {
           const choice = choices[item.key];
           const plainFields = item.secrets
-            .filter(
-              (s) => s.uncertain && choice.secrets?.[s.key] === "plain",
-            )
+            .filter((s) => s.uncertain && choice.secrets?.[s.key] === "plain")
             .map((s) => s.field);
           const hasSecretRoute =
             wants(choice, "encrypted") ||

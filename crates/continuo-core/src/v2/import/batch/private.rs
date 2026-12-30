@@ -231,10 +231,7 @@ pub(super) fn encode_query_value(raw: &str) -> String {
     let encoded: String = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("k", raw)
         .finish();
-    encoded
-        .strip_prefix("k=")
-        .unwrap_or(&encoded)
-        .to_owned()
+    encoded.strip_prefix("k=").unwrap_or(&encoded).to_owned()
 }
 
 pub(super) fn connection(

@@ -136,8 +136,9 @@ fn match_string(held: &str, found: &str, ledger: &SecretLedger, used_secret: &mu
                         if hv == "（密钥）" {
                             matched = true;
                             local_secret = true;
-                        } else if let Some(handle_id) =
-                            fv.strip_prefix("${secret:").and_then(|r| r.strip_suffix('}'))
+                        } else if let Some(handle_id) = fv
+                            .strip_prefix("${secret:")
+                            .and_then(|r| r.strip_suffix('}'))
                         {
                             let rec = ledger.records().iter().find(|r| r.handle.0 == handle_id);
                             if rec.is_some_and(|r| r.uncertain) {

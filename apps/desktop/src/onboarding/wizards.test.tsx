@@ -1860,6 +1860,7 @@ test("A place that cannot be looked at is named, and the agents elsewhere are li
 });
 
 test("Unrecognized MCP fields warn about plaintext, block until chosen, and support plain or encrypt-all", async () => {
+  world.recipients = ["studio-mac"];
   world.items = [
     item("kept-hdr", {
       kind: "mcp",
@@ -1903,8 +1904,12 @@ test("Unrecognized MCP fields warn about plaintext, block until chosen, and supp
   await act(async () =>
     fireEvent.click(screen.getByRole("checkbox", { name: /^kept-hdr/ })),
   );
-  expect(now()).toContain("请先决定是否加密（未选择不能导入）：/http_headers/X-Other");
-  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(true);
+  expect(now()).toContain(
+    "请先决定是否加密（未选择不能导入）：/http_headers/X-Other",
+  );
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(
+    true,
+  );
 
   await act(async () =>
     fireEvent.change(
@@ -1912,14 +1917,20 @@ test("Unrecognized MCP fields warn about plaintext, block until chosen, and supp
       { target: { value: "plain" } },
     ),
   );
-  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(false);
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(
+    false,
+  );
 
   await act(async () =>
     fireEvent.click(screen.getByRole("checkbox", { name: /^kept-env/ })),
   );
-  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(true);
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(
+    true,
+  );
   await click("把 kept-env 认不出来的字段全部选加密");
-  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(false);
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(
+    false,
+  );
 
   await click("核对要导入的内容");
   await screen.findByRole("button", { name: "导入这 2 项" });
@@ -1942,27 +1953,36 @@ test("Unrecognized MCP fields warn about plaintext, block until chosen, and supp
 });
 
 test("Standalone re-import uses the same unrecognized-field choices and batch encrypt-all", async () => {
-  await inUse();
-  world.items = [
-    item("kept-url", {
-      kind: "mcp",
-      column: {
-        column: "attention",
-        reason: "有认不出来的字段，不加密会明文进库，需逐项选择或全选加密",
-      },
-      secrets: [
-        {
-          key: "import-url",
-          field: "/url?x",
-          options: ["encrypted", "plain", "local_only", "discard"],
-          uncertain: true,
-          notice: "认不出是不是密钥；不加密的话会明文进库",
+  Object.assign(world, {
+    library: true,
+    approved: true,
+    pushed: true,
+    layouts: true,
+    selected: true,
+    recipients: ["studio-mac"],
+    held: {
+      entries: [{ id: "press", kind: "note", title: "press", sets: [] }],
+      preview: {},
+    },
+    items: [
+      item("kept-url", {
+        kind: "mcp",
+        column: {
+          column: "attention",
+          reason: "有认不出来的字段，不加密会明文进库，需逐项选择或全选加密",
         },
-      ],
-    }),
-  ];
-  // Reload preview with the uncertain connection in standalone re-import (再导入).
-  cleanup();
+        secrets: [
+          {
+            key: "import-url",
+            field: "/url?x",
+            options: ["encrypted", "plain", "local_only", "discard"],
+            uncertain: true,
+            notice: "认不出是不是密钥；不加密的话会明文进库",
+          },
+        ],
+      }),
+    ],
+  });
   render(<App />);
   await click("再导入");
   await step("挑选要加进来的");
@@ -1970,9 +1990,13 @@ test("Standalone re-import uses the same unrecognized-field choices and batch en
   await act(async () =>
     fireEvent.click(screen.getByRole("checkbox", { name: /^kept-url/ })),
   );
-  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(true);
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(
+    true,
+  );
   await click("认不出来的字段全部选加密");
-  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(false);
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(
+    false,
+  );
   await click("核对要导入的内容");
   await click("导入这 1 项");
   await confirm();

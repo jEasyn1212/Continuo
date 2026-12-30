@@ -86,6 +86,9 @@ pub struct HostView {
     rules: Vec<FieldRule>,
     /// Canonical/physical paths corresponding to each rule (same index as `rules`).
     rules_real: Vec<Option<PathBuf>>,
+    /// When true (import reads), unrecognized headers, env vars, URL query params, and args are
+    /// replaced with `uncertain` handles so import asks the person before storing plain text.
+    capture_uncertain: bool,
     state: Mutex<HostViewState>,
 }
 
@@ -146,6 +149,7 @@ impl HostView {
             backend: Backend::Disk(fs),
             rules: rules.to_vec(),
             rules_real,
+            capture_uncertain: false,
             state: Mutex::new(HostViewState::default()),
         })
     }
@@ -183,8 +187,16 @@ impl HostView {
             }),
             rules: rules.to_vec(),
             rules_real,
+            capture_uncertain: false,
             state: Mutex::new(HostViewState::default()),
         })
+    }
+
+    /// Enable capturing unrecognized headers, env vars, URL query parameters, and args as
+    /// `uncertain` secret handles (used by import discovery).
+    pub fn with_uncertain(mut self) -> Self {
+        self.capture_uncertain = true;
+        self
     }
 
     /// Snapshot of all secret handles issued so far by this view.
@@ -212,7 +224,11 @@ impl HostView {
 
     fn apply_rule(&self, rule: &FieldRule, raw: &[u8]) -> Result<Vec<u8>> {
         let mut guard = self.state.lock().unwrap();
-        let filtered = filter::filter_structured_file(rule, raw, &mut guard.ledger)?;
+        let filtered = if self.capture_uncertain {
+            filter::filter_structured_file_with_uncertain(rule, raw, &mut guard.ledger)?
+        } else {
+            filter::filter_structured_file(rule, raw, &mut guard.ledger)?
+        };
         if !filtered.stripped_keys.is_empty() {
             guard
                 .stripped

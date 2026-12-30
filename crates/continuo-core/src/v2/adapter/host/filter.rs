@@ -175,6 +175,26 @@ pub fn filter_structured_file(
     raw_bytes: &[u8],
     ledger: &mut SecretLedger,
 ) -> Result<FilteredFile> {
+    filter_structured_file_inner(rule, raw_bytes, ledger, false)
+}
+
+/// Like [`filter_structured_file`], additionally capturing unrecognized headers, environment
+/// variables, URL query parameters, and command-line arguments as `uncertain` handles so import
+/// asks the person before storing any value in plain text.
+pub fn filter_structured_file_with_uncertain(
+    rule: &FieldRule,
+    raw_bytes: &[u8],
+    ledger: &mut SecretLedger,
+) -> Result<FilteredFile> {
+    filter_structured_file_inner(rule, raw_bytes, ledger, true)
+}
+
+fn filter_structured_file_inner(
+    rule: &FieldRule,
+    raw_bytes: &[u8],
+    ledger: &mut SecretLedger,
+    capture_uncertain: bool,
+) -> Result<FilteredFile> {
     let text = std::str::from_utf8(raw_bytes)
         .map_err(|_| Code::Blocked.err("structured native file is not UTF-8 text"))?;
     let doc = structured::parse_document(rule.format, Some(text))?;
@@ -200,15 +220,13 @@ pub fn filter_structured_file(
         &mut stripped_keys,
     );
 
-    // Substitute secrets declared by `rule.secret` (capturing unrecognized headers, env vars,
-    // URL query parameters, and command-line arguments so import asks the person).
     substitute_by_patterns(
         &mut projected,
         &[],
         &secret_patterns,
         &rule.path,
         ledger,
-        true,
+        capture_uncertain,
     );
 
     // Defense-in-depth sweep: no suspected credential may survive anywhere in the filtered output.
@@ -401,9 +419,7 @@ const HARMLESS_ARG_FLAGS: &[&str] = &[
 ];
 
 fn is_harmless_header(key: &str) -> bool {
-    HARMLESS_HEADERS
-        .iter()
-        .any(|h| key.eq_ignore_ascii_case(h))
+    HARMLESS_HEADERS.iter().any(|h| key.eq_ignore_ascii_case(h))
 }
 
 fn is_harmless_env(key: &str) -> bool {
@@ -489,7 +505,14 @@ fn substitute_by_patterns(
             for (idx, item) in items.iter_mut().enumerate() {
                 let mut child = path.to_vec();
                 child.push(idx.to_string());
-                substitute_by_patterns(item, &child, patterns, file_path, ledger, capture_uncertain);
+                substitute_by_patterns(
+                    item,
+                    &child,
+                    patterns,
+                    file_path,
+                    ledger,
+                    capture_uncertain,
+                );
             }
         }
         _ => {}
@@ -545,9 +568,7 @@ fn sanitize_args_array(
             continue;
         }
         if let Some(flag_name) = prev_flag.take() {
-            if (flag_name.eq_ignore_ascii_case("header") || flag_name == "H")
-                && arg.contains(':')
-            {
+            if (flag_name.eq_ignore_ascii_case("header") || flag_name == "H") && arg.contains(':') {
                 if let Some((h_name, h_rest)) = arg.split_once(':') {
                     let trimmed_name = h_name.trim();
                     let trimmed_val = h_rest.trim();
@@ -808,14 +829,7 @@ pub fn sanitize_mcp_fields(
         vec!["headers".to_string(), "*".to_string()],
         vec!["env".to_string(), "*".to_string()],
     ];
-    substitute_by_patterns(
-        &mut sanitized,
-        &[],
-        &patterns,
-        &virtual_path,
-        ledger,
-        false,
-    );
+    substitute_by_patterns(&mut sanitized, &[], &patterns, &virtual_path, ledger, false);
     sweep_suspected(&mut sanitized, &[], &virtual_path, ledger);
     Ok(sanitized)
 }

@@ -152,7 +152,7 @@ impl Batch<'_> {
                     .of(resource)
                     .any(|capability| capability.scope == "shared")
             };
-            let view = HostView::open(&scope.read, &scope.fields)?;
+            let view = HostView::open(&scope.read, &scope.fields)?.with_uncertain();
             let imported = self.host.import(instance, &view)?;
             inventory
                 .evidence
