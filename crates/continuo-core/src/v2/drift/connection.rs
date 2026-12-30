@@ -113,13 +113,7 @@ impl Drift<'_> {
         change: &FileChange,
         owned: &mut OwnedRegion,
     ) -> Result<()> {
-        let FileOp::StructKey {
-            path,
-            pointer,
-            format,
-            ..
-        } = op
-        else {
+        let FileOp::StructKey { path, pointer, .. } = op else {
             return Err(stale());
         };
         let paths = self.lock.paths();
@@ -148,11 +142,10 @@ impl Drift<'_> {
         let Some(NodeState::File { content, .. }) = &change.before else {
             return Err(stale());
         };
-        let filtered = crate::v2::adapter::host::filter::for_comparison(rule, content)?;
-        let text = std::str::from_utf8(&filtered.bytes).map_err(|_| stale())?;
-        let current = structured::extract(*format, text, pointer)?.ok_or_else(stale)?;
-        owned.current = Some(structured::canonical_digest(&current)?);
-        owned.text = Some(current.to_string());
+        let (digest, text) =
+            crate::v2::adapter::host::filter::for_comparison(rule, content, pointer)?;
+        owned.current = Some(digest);
+        owned.text = text;
         Ok(())
     }
 

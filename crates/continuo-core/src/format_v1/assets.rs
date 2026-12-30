@@ -264,23 +264,17 @@ pub(crate) fn setting_literal(value: &str) -> bool {
             ))
 }
 
-/// A variable slot can contain a pasted credential. Check the name alone,
-/// before surrounding it with reference syntax or making it a map key.
-pub(crate) fn ordinary_env_name(name: &str) -> bool {
-    name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        && (name.contains('_') || (name.len() <= 20 && !name.bytes().any(|b| b.is_ascii_digit())))
-        && redact::suspect(name.as_bytes()).is_none()
-        && !crate::v2::git::scan::secret_value(name)
-}
-
-/// Codex forwards env_vars by the same name. A header can name a different variable.
-fn forwarded_env(field: &str, key: &str, raw: &str) -> bool {
+/// References in a library need not follow the naming conventions used
+/// when importing a bare name from a native configuration.
+fn forwarded_env(raw: &str) -> bool {
     raw.strip_prefix("${env:")
         .and_then(|s| s.strip_suffix('}'))
-        .is_some_and(|name| (field == "headers" || key == name) && ordinary_env_name(name))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && redact::suspect(name.as_bytes()).is_none()
+                && !crate::v2::git::scan::secret_value(name)
+        })
 }
 
 /// Keep reading existing libraries. Native names get the stricter intake check above.
@@ -520,7 +514,7 @@ fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
             }
             let value = raw.strip_prefix("Bearer ").unwrap_or(raw);
             if sensitive(key)
-                && !forwarded_env(field, key, raw)
+                && !forwarded_env(raw)
                 && !(field == "headers"
                     && key.eq_ignore_ascii_case("authorization")
                     && bearer_env(raw))

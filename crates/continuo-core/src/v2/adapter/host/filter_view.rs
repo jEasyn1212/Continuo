@@ -212,6 +212,16 @@ impl HostView {
         self.state.lock().unwrap().stripped.clone()
     }
 
+    /// The adapter sees handles for ambiguous settings and no field at all
+    /// for a screened variable list. Neither is the host's recorded value.
+    pub(crate) fn needs_private_comparison(&self, path: &Path, locator: Option<&str>) -> bool {
+        let state = self.state.lock().unwrap();
+        state.ledger.records().iter().any(|r| r.uncertain)
+            || locator
+                .and_then(|at| state.stripped.get(path)?.get(at))
+                .is_some_and(|keys| keys.iter().any(|k| filter::variable_field(k)))
+    }
+
     pub(super) fn find_rule(&self, requested: &Path, real: &Path) -> Option<&FieldRule> {
         let req_norm = normal(requested).ok();
         for (i, rule) in self.rules.iter().enumerate() {

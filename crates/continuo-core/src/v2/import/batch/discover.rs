@@ -281,7 +281,7 @@ impl Batch<'_> {
                             } else if field == m.stdio.env.as_ref()
                                 || field == m.http.headers.as_ref()
                             {
-                                "这处变量引用无法在三家原样写回。请只引用一个常规大写变量名，环境变量要同名，勿拼接内容或填写默认值"
+                                "这处变量引用看起来含有密钥。请移除密钥值，改用变量名"
                             } else {
                                 continue;
                             };

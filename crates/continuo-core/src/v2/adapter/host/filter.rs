@@ -10,6 +10,7 @@
 //!   opaque `${secret:<handle>}` placeholders before the adapter sees a single byte.
 //! - Raw secret bytes are never included in `Debug`, `Serialize`, errors, or logs.
 mod intake;
+
 use crate::v2::compose::home;
 pub(crate) use intake::{field_label, literal_ref, literal_warning, review_edit};
 
@@ -209,10 +210,58 @@ pub fn filter_structured_file(
     filter_structured_file_inner(rule, raw_bytes, ledger, Capture::Read)
 }
 
-/// Host-only comparison of an owned plaintext region. The adapter must
-/// always receive the more restrictive read view, including for hand edits.
-pub(crate) fn for_comparison(rule: &FieldRule, raw: &[u8]) -> Result<FilteredFile> {
-    filter_structured_file_inner(rule, raw, &mut SecretLedger::new(), Capture::Known)
+const BARE_NAMES: [&str; 3] = ["env_vars", "env_http_headers", "bearer_token_env_var"];
+const REFERENCES: [&str; 3] = ["env", "headers", "http_headers"];
+
+pub(super) fn variable_field(key: &str) -> bool {
+    BARE_NAMES.contains(&key) || REFERENCES.contains(&key)
+}
+
+/// Compare only projected fields. A pasted token in a variable slot may
+/// have been masked by the final sweep. It counts as an edit, but only
+/// its digest may leave this function. Keep actual credentials masked.
+pub(crate) fn for_comparison(
+    rule: &FieldRule,
+    raw: &[u8],
+    pointer: &str,
+) -> Result<(String, Option<String>)> {
+    let mut ledger = SecretLedger::new();
+    let file = filter_structured_file_inner(rule, raw, &mut ledger, Capture::Known)?;
+    let extract = |bytes: &[u8]| {
+        let missing = || Code::PlanChanged.err("connection changed while comparing");
+        let text = std::str::from_utf8(bytes).map_err(|_| missing())?;
+        structured::extract(rule.format, text, pointer)?.ok_or_else(missing)
+    };
+    let mut current = extract(&file.bytes)?;
+    let mut private = false;
+    if !ledger.records().is_empty() {
+        let original = extract(raw)?;
+        for record in ledger.records() {
+            let Some(at) = record
+                .pointer
+                .strip_prefix(pointer)
+                .filter(|s| s.starts_with('/'))
+            else {
+                continue;
+            };
+            let Some(input) = original.pointer(at) else {
+                continue;
+            };
+            let field = at[1..].split('/').next().unwrap_or_default();
+            if BARE_NAMES.contains(&field)
+                || (REFERENCES.contains(&field) && input.as_str().is_some_and(is_symbolic_ref))
+            {
+                if let Some(slot) = current.pointer_mut(at) {
+                    slot.clone_from(input);
+                    private = true;
+                }
+            }
+        }
+    }
+    Ok((
+        structured::canonical_digest(&current)?,
+        (!private).then(|| current.to_string()),
+    ))
 }
 
 /// Like [`filter_structured_file`], additionally capturing unrecognized headers, environment

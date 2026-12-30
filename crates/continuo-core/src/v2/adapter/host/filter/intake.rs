@@ -1,7 +1,23 @@
 //! Extra screening only when native values would enter the library.
 //! Keep the original spelling of positional values, including URL escaping.
 use super::*;
-use crate::format_v1::ordinary_env_name;
+
+// Unlike explicit references, native name-only slots can be mistaken for
+// credential inputs. Apply this convention only at the intake boundary.
+fn ordinary_env_name(name: &str) -> bool {
+    let proxy = matches!(
+        name,
+        "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy" | "ftp_proxy"
+    );
+    let uppercase = name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && (name.contains('_')
+            || name.len() < 12
+            || (name.len() <= 20 && !name.bytes().any(|b| b.is_ascii_digit())));
+    (proxy || uppercase) && !suspect(name)
+}
 
 /// Strip unsafe variable slots before the codec can turn their values into
 /// header references or even map keys. Only the native field name travels
@@ -49,13 +65,13 @@ pub(super) fn screen_variables(
                                     && v.as_str().is_some_and(ordinary_env_name)
                             })
                     }),
-                    "env" | "headers" | "http_headers" if importing => {
-                        value.as_object().is_none_or(|map| {
-                            map.iter().all(|(k, v)| {
-                                v.as_str().is_none_or(|s| portable_variable(key, k, s))
+                    k if REFERENCES.contains(&k) => value.as_object().is_none_or(|map| {
+                        map.values().all(|v| {
+                            v.as_str().is_none_or(|s| {
+                                (!importing && !is_symbolic_ref(s)) || portable_variable(s)
                             })
                         })
-                    }
+                    }),
                     _ => continue,
                 };
                 if !valid {
@@ -73,21 +89,17 @@ pub(super) fn screen_variables(
     }
 }
 
-fn portable_variable(group: &str, key: &str, raw: &str) -> bool {
+fn portable_variable(raw: &str) -> bool {
     if !raw.contains("${") || literal_ref(raw) {
         // Literal library markers get their own position-specific warning.
         return true;
     }
-    let value = if group == "headers" && key.eq_ignore_ascii_case("authorization") {
-        raw.strip_prefix("Bearer ").unwrap_or(raw)
-    } else {
-        raw
-    };
-    value
-        .strip_prefix("${")
-        .and_then(|s| s.strip_suffix('}'))
-        .is_some_and(|name| {
-            ordinary_env_name(name) && (group == "headers" || (group == "env" && key == name))
+    !suspect(raw)
+        && raw.split("${").skip(1).all(|part| {
+            let Some((body, _)) = part.split_once('}') else {
+                return true;
+            };
+            body.split(":-").all(|piece| !suspect(piece))
         })
 }
 

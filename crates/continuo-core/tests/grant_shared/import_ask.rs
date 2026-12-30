@@ -1381,8 +1381,7 @@ fn native_placeholders_and_compound_paths_need_review_before_writing() {
         "mixed":{"type":"stdio","command":format!("{root}/bin/fold:{CANARY}"),
                  "args":[format!("{root}/b --pin {CANARY}"),format!("{root}/b:{CANARY}"),format!("{root}/b,password={CANARY}")],
                  "env":{"DIR":format!("{root}/b;pin={CANARY}"),"LANG":format!("{root}/x={CANARY}")}},
-        "uppercase":{"command":"fold","args":["${HOME}/x","$HOME","~"],"env":{"HOME":"${HOME}"}},
-        "alias":{"command":"fold","args":["${HOME}/x","$HOME","~"],"env":{"DIR":"${HOME}"}}
+        "uppercase":{"command":"fold","args":["${HOME}/x","$HOME","~"],"env":{"DIR":"${HOME}"}}
     });
     let literals = [
         "${home}",
@@ -1406,10 +1405,6 @@ fn native_placeholders_and_compound_paths_need_review_before_writing() {
     let found = a.call("import.batch_preview", params.clone()).unwrap();
     assert!(!found.to_string().contains(CANARY));
     assert_eq!(find_item(&found, "uppercase")["selectable"], true);
-    // Codex env_vars forwards HOME as HOME. It cannot bind HOME to DIR.
-    let alias = find_item(&found, "alias");
-    assert_eq!(alias["selectable"], false);
-    assert!(alias["warnings"].to_string().contains("同名"));
     for i in 0..literals.len() {
         let id = format!("literal{i}");
         let row = find_item(&found, &id);
@@ -1900,13 +1895,8 @@ fn renamed_query_permits_release_after_duplicate_is_resolved() {
     assert!(desk.text(CONFIG).contains(&format!("?x={PRIVATE}&y=1")));
 }
 
-#[test]
-fn pasted_bearer_values_never_reach_the_batch_or_history() {
-    let a = Device::new();
-    a.publish();
-    a.three_natives(["A", "B", "C"]);
-    // The six review fixtures, an uppercase identifier, and the name boundaries.
-    let bad = [
+fn invalid_bare_names() -> Vec<String> {
+    vec![
         ["ghp_", "abcdefghijklmnopqrstuvwxyz0123456789"].concat(),
         "Hunter2fictional9081".into(),
         "a3f5c2d17e9b4406c8d1f0a2b3c4d5e6f7a8b9c0".into(),
@@ -1918,7 +1908,15 @@ fn pasted_bearer_values_never_reach_the_batch_or_history() {
         "ABCDEFGHIJKLMNOPQRSTU".into(),
         "_PAPER_TOKEN".into(),
         ["AKIA", "ABCD1234EFGH5678", "_TOKEN"].concat(),
-    ];
+    ]
+}
+
+#[test]
+fn pasted_bearer_values_never_reach_the_batch_or_history() {
+    let a = Device::new();
+    a.publish();
+    a.three_natives(["A", "B", "C"]);
+    let bad = invalid_bare_names();
     let mut native = String::from("[mcp_servers.good]\nurl = 'https://paper.invalid/mcp'\n");
     for (i, value) in bad.iter().enumerate() {
         native.push_str(&format!("[mcp_servers.bad{i}]\nurl = 'https://paper.invalid/mcp'\nbearer_token_env_var = '{value}'\n"));
@@ -2010,18 +2008,22 @@ bearer_token_env_var = "PAPER_TOKEN"
 "#,
     )
     .unwrap();
+    // Explicit aliases, lower-case references and defaults are allowed.
+    // Exercise the same rejection paths with a recognized credential in each.
+    let pasted = ["ghp_", "abcdefghijklmnopqrstuvwxyz0123456789"].concat();
     let claude = json!({"mcpServers":{
         "cenv":{"command":"paper","env":{"GITHUB_TOKEN":"${GITHUB_TOKEN}"}},
         "ckey":{"type":"http","url":"https://key.paper.invalid/mcp","headers":{"X-API-Key":"${API_KEY}","Authorization":"Bearer ${PAPER_TOKEN}"}},
-        "alias":{"command":"other","env":{"GITHUB_TOKEN":"${OTHER_TOKEN}"}},
-        "lower":{"command":"other","env":{"GITHUB_TOKEN":"${paper_token}"}},
-        "defaulted":{"url":"https://default.paper.invalid/mcp","headers":{"Authorization":"Bearer ${PAPER_TOKEN:-Hunter2fictional9081}"}}
+        "alias":{"command":"other","env":{"GITHUB_TOKEN":format!("${{{pasted}}}")}},
+        "lower":{"command":"other","env":{"GITHUB_TOKEN":format!("${{paper_token:-{pasted}}}")}},
+        "defaulted":{"url":"https://default.paper.invalid/mcp","headers":{"Authorization":format!("Bearer ${{PAPER_TOKEN:-Hunter2fictional9081 {pasted}}}")}}
     }});
     fs::write(a.home.join(ACCOUNT), claude.to_string()).unwrap();
     let mut p = json!({"sources":[{"agent":"codex","root":"~/.codex"},{"agent":"claude-code","root":"~/.claude"},{"agent":"hermes","root":"~/.hermes"}]});
     let found = a.call("import.batch_preview", p.clone()).unwrap();
     assert!(!found.to_string().contains("paper_token"));
     assert!(!found.to_string().contains("Hunter2fictional9081"));
+    assert!(!found.to_string().contains(&pasted));
     for (id, field) in [
         ("badenv", "env_vars"),
         ("badhead", "env_http_headers"),
@@ -2104,5 +2106,81 @@ bearer_token_env_var = "PAPER_TOKEN"
             native["zbearer"]["headers"]["Authorization"],
             "Bearer ${PAPER_2_TOKEN}"
         );
+    }
+}
+
+#[test]
+fn yc_pasted_codex_names_and_short_names_in_one_batch() {
+    let d = Device::new();
+    d.publish();
+    d.three_natives(["A", "B", "C"]);
+    let mut native = String::from(
+        r#"
+[mcp_servers.valid]
+command = "fold"
+env_vars = ["S3", "PROXY2", "ABCDEFGHIJ1", "http_proxy", "https_proxy", "no_proxy", "all_proxy", "ftp_proxy"]
+[mcp_servers.auth]
+url = "https://auth.paper.invalid/mcp"
+bearer_token_env_var = "PROXY2"
+env_http_headers = { X-Team = "S3" }
+"#,
+    );
+    let mut bad = invalid_bare_names();
+    bad.extend([
+        "QX7TBN2VKD81ZPFICTIONAL9081HUNTER2TULIP".to_owned(),
+        "A3F5C2D17E9B4406C8D1F0A2B3C4D5E6F7A8B9C0".to_owned(),
+        "ABCDEFGHIJK1".to_owned(),
+        "trace_id".to_owned(),
+    ]);
+    for (i, value) in bad.iter().enumerate() {
+        native.push_str(&format!(
+            r#"
+[mcp_servers.list{i}]
+command = "fold"
+env_vars = ["HOME", "{value}"]
+[mcp_servers.header{i}]
+url = "https://test.paper.invalid/mcp"
+env_http_headers = {{ X-Trace = "{value}" }}
+[mcp_servers.bearer{i}]
+url = "https://test.paper.invalid/mcp"
+bearer_token_env_var = "{value}"
+"#
+        ));
+    }
+    fs::write(d.home.join(CONFIG), native).unwrap();
+    let mut params = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
+    let found = d.call("import.batch_preview", params.clone()).unwrap();
+    for i in 0..bad.len() {
+        for (prefix, key) in [
+            ("list", "env_vars"),
+            ("header", "env_http_headers"),
+            ("bearer", "bearer_token_env_var"),
+        ] {
+            let row = find_item(&found, &format!("{prefix}{i}"));
+            assert_eq!(row["selectable"], false);
+            assert!(row["warnings"].to_string().contains(key));
+        }
+    }
+    let mut choices = json!({});
+    for id in ["valid", "auth"] {
+        let row = find_item(&found, id);
+        assert_eq!(row["secrets"], json!([]));
+        choices[row["key"].as_str().unwrap()] = json!({"id":id,"set":"common"});
+    }
+    params["choices"] = choices;
+    let preview = d.call("import.batch_preview", params.clone()).unwrap();
+    params["preview"] = preview["digest"].clone();
+    let person = Person::default();
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(person.clone()));
+    let done = d.svc.call(&caller, "import.batch_commit", params).unwrap();
+    let output = format!("{found}{preview}{done}{:?}", person.asked.lock().unwrap());
+    let local = git_all_objects(&d.svc.env().paths().staging());
+    let remote = git_all_objects(&d.remote());
+    for value in bad {
+        assert!(!output.contains(&value));
+        assert!(
+            !contains_bytes(&local, value.as_bytes()) && !contains_bytes(&remote, value.as_bytes())
+        );
+        assert_absent_in_tree(d.svc.env().paths().config_dir(), value.as_bytes(), "state");
     }
 }

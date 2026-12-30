@@ -553,9 +553,11 @@ impl Drift<'_> {
                 return Ok(());
             }
         }
-        // An adapter also sees handles for ambiguous plaintext settings. Compare
-        // those privately, retaining the projection and credential checks.
-        if actual != row.current && view.ledger().records().iter().any(|r| r.uncertain) {
+        // Compare masked settings and screened variable names privately,
+        // retaining the projection and credential checks.
+        if actual != row.current
+            && view.needs_private_comparison(&region.path, region.locator.as_deref())
+        {
             self.compare_connection(&op.op, fragment, &rendered.scope, &change, owned)?;
             row.current = owned.current.clone();
         }
