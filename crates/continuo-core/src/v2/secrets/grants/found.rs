@@ -67,6 +67,8 @@ pub(super) struct Rest {
     /// Those of the lines that only have what a new value nobody published says as well
     /// ([`Token::vague`]).
     pub vague: BTreeSet<usize>,
+    /// Those of the lines that may be the person's own ([`Token::back`]).
+    pub back: BTreeSet<usize>,
     /// There is yet another value and nobody here can open it ([`Known::closed`]): it may be there.
     pub closed: bool,
     pub apart: Apart,
@@ -99,6 +101,8 @@ pub(crate) struct Unsure {
     longer: BTreeMap<String, BTreeSet<usize>>,
     /// As [`Rest::vague`], when nobody can tell which of them is the value.
     vague: BTreeSet<usize>,
+    /// As [`Rest::back`].
+    back: BTreeSet<usize>,
     /// Nothing on this machine says what the value was.
     unknown: bool,
     /// As [`Rest::closed`].
@@ -194,8 +198,22 @@ impl Unsure {
         }
     }
 
-    /// Only the person can say that the value is gone: what they are asked then.
+    /// The lines that may be the person's own, when there is nothing else in the file.
+    pub fn back(&self) -> Option<&BTreeSet<usize>> {
+        let all = self.lines.iter().all(|line| self.back.contains(line));
+        Some(&self.back).filter(|back| !back.is_empty() && all)
+    }
+
+    /// Only the person can say that the value is gone, or that it is their own: what they are
+    /// asked then.
     pub fn asks(&self) -> Option<String> {
+        if let Some(back) = self.back() {
+            return Some(format!(
+                "{} {}。确认是你自己的，就只取消放行记录，不改文件，以后不再提醒，别的落点也可以读它。不是你的就先别确认，打开这个文件把那几行里的密钥删掉，再收回一次",
+                self.path.display(),
+                perhaps(back)
+            ));
+        }
         self.unknown.then(|| {
             format!(
                 "本机查不了 {} 里还有没有密钥：{}。请自己打开这个文件，确认已经删干净。确认以后只取消放行记录，不改文件",
@@ -214,7 +232,9 @@ impl Unsure {
         let place = format!("连接「{}」{was}写在 {}", self.server, self.path.display());
         let theirs: BTreeSet<usize> = self.longer.values().flatten().copied().collect();
         let mine = self.lines.iter();
-        let mine = mine.filter(|line| !theirs.contains(line) && !self.vague.contains(line));
+        let mine = mine.filter(|line| {
+            !theirs.contains(line) && !self.vague.contains(line) && !self.back.contains(line)
+        });
         let (draft, mine): (BTreeSet<usize>, BTreeSet<usize>) =
             mine.partition(|line| self.draft.contains(line));
         let (ahead, old): (BTreeSet<usize>, BTreeSet<usize>) =
@@ -233,6 +253,7 @@ impl Unsure {
         }
         there.extend(longer(&self.longer));
         there.extend(vague(&self.vague));
+        there.extend((!self.back.is_empty()).then(|| perhaps(&self.back)));
         if there.is_empty() {
             there.push(match self.closed {
                 true => "可能还有这个密钥".to_owned(),
@@ -270,11 +291,21 @@ impl Unsure {
                 self.server
             );
         }
-        let perhaps = match self.guessed {
+        let guessed = match self.guessed {
             true => "（放行时留的副本不在了，分不清是不是你原来就有的）",
             false => "",
         };
-        let place = format!("{place}，{how}，{there}{perhaps}");
+        let place = format!("{place}，{how}，{there}{guessed}");
+        if !self.back.is_empty() {
+            let first = match self.back() {
+                Some(_) => "",
+                None => "先处理别的几行，",
+            };
+            return format!(
+                "{place}。{first}{}（命令行是 secret.revoke，target 填 {}，entry 填 {}）",
+                WHOSE, self.target, self.server
+            );
+        }
         let new = !ahead.is_empty() || !draft.is_empty();
         if old.is_empty() && !new && !(theirs.is_empty() && self.vague.is_empty()) {
             return format!("{place}，再处理这一条");
@@ -328,7 +359,7 @@ impl Unsure {
     pub fn refuses(&self, mut details: Value) -> crate::Error {
         details["entry"] = json!(self.server);
         details["lines"] = json!(self.lines);
-        let revoke = self.named.is_some() || self.unknown;
+        let revoke = self.named.is_some() || self.asks().is_some();
         details["next"] = json!(revoke.then_some("secret.revoke"));
         Code::ExternalChange.err(self.words()).details(details)
     }
@@ -369,6 +400,18 @@ pub(super) fn vague(lines: &BTreeSet<usize>) -> Option<String> {
         )
     })
 }
+
+/// The same about lines that may be the person's own ([`Token::back`]).
+pub(super) fn perhaps(lines: &BTreeSet<usize>) -> String {
+    format!(
+        "第 {} 行和放行过的密钥一样，退回以后文件里就是这样，可能是你自己原来写的",
+        numbers(lines)
+    )
+}
+
+/// What to do about them.
+pub(super) const WHOSE: &str =
+    "是你自己的就不用删，收回放行确认一次，不改文件；不是你的，先打开这个文件把那几行里的密钥删掉，再收回放行";
 
 pub(super) fn numbers(lines: &BTreeSet<usize>) -> String {
     let all: Vec<String> = lines.iter().map(usize::to_string).collect();
@@ -419,6 +462,8 @@ struct Seen {
     longer: BTreeMap<String, BTreeSet<usize>>,
     /// The lines with nothing else than a [`Token::vague`] one.
     vague: BTreeSet<usize>,
+    /// The lines with nothing else than what may be the person's own ([`Token::back`]).
+    back: BTreeSet<usize>,
     apart: Apart,
 }
 
@@ -467,6 +512,7 @@ impl Released<'_> {
             gone: false,
             longer: BTreeMap::new(),
             vague: BTreeSet::new(),
+            back: BTreeSet::new(),
             unknown: false,
             closed: false,
             kept: false,
@@ -587,6 +633,9 @@ impl Released<'_> {
         let outside = unsure.lines.iter().filter(|line| !inside.contains(line));
         unsure.beside = outside.copied().collect();
         unsure.longer = seen.longer;
+        if known.sure && !known.closed && unsure.longer.is_empty() {
+            unsure.back = seen.back;
+        }
         let now = member(format, &at, Some(node));
         unsure.gone = unsure.error.is_none() && now.is_none();
         let same = now.map(|(_, sha256)| sha256) == f.sha256;
@@ -595,6 +644,7 @@ impl Released<'_> {
         // Elsewhere in the file such a value is hardly the one the person wrote.
         let clear = seen.vague.is_disjoint(&unsure.beside);
         let known_ones = known.sure && !unsure.guessed && unsure.longer.is_empty() && clear;
+        let known_ones = known_ones && unsure.back.is_empty();
         if unsure.error.is_none() && known_ones {
             let after = names(format, node, &text, &known, seen.rest);
             unsure.named = after.map(|after| {
@@ -651,6 +701,7 @@ impl Released<'_> {
                 let more = self.seen((path, &at), format, text, &all);
                 for (_, spot) in &more.rest {
                     seen.vague.remove(&spot.line);
+                    seen.back.remove(&spot.line);
                 }
                 seen.rest.extend(more.rest);
                 seen.longer.extend(more.longer);
@@ -677,6 +728,7 @@ impl Released<'_> {
                     true => lines.clone(),
                     false => &seen.vague & &lines,
                 };
+                out.back = &seen.back & &lines;
                 out.lines = lines.into_iter().collect();
             }
             out.apart = left.apart;
@@ -815,6 +867,15 @@ impl Released<'_> {
             those.map(|(_, spot)| spot.line).collect::<BTreeSet<_>>()
         };
         out.vague = &of(true) - &of(false);
+        let of = |back: bool| {
+            let all = out.rest.iter();
+            let is = |n: &usize, spot: &Spot| {
+                !spot.keys.is_empty() && spot.keys.is_subset(&tokens[*n].back)
+            };
+            let those = all.filter(|(n, spot)| is(n, spot) == back);
+            those.map(|(_, spot)| spot.line).collect::<BTreeSet<_>>()
+        };
+        out.back = &of(true) - &of(false);
         let others = self.here().iter();
         for (_, g) in others.filter(|(p, g)| p == here.0 && g.locator.as_deref() != Some(here.1)) {
             let known = self.known(here.0, g);

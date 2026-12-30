@@ -130,8 +130,15 @@ fn a_takeover_writes_what_was_released_while_nothing_was_managed() {
     assert_eq!(desk.has("fold"), all(&CODEX));
     assert_eq!(desk.held(), json!([]));
 
-    // Going back takes it away again, and it was used up: the next takeover writes the name.
+    // Going back takes it away again, and it was used up: the next takeover writes the name. The
+    // person had the same value in the file, and is asked whether that is theirs.
     desk.ok("local.takeover_revert", json!({"batch": done["batch_id"]}));
+    assert!(desk.found() == desk.original);
+    let (status, said) = super::taken_back::row(&desk, "codex", "fold");
+    assert_eq!(status, "unknown");
+    says(&said, &["可能是你自己原来写的", "不用删"]);
+    let own = json!({"target": "codex", "id": desk.fold, "entry": "fold"});
+    desk.ok("secret.revoke", own);
     assert!(desk.found() == desk.original);
     assert_eq!(desk.status("codex", "fold"), "pending");
     let again = desk.ok("local.takeover_preview", json!({}));
