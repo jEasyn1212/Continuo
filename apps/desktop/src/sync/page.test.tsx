@@ -2708,6 +2708,106 @@ test("A wrong program can be changed at any time, before and after the release",
   expect(row("kite").queryByLabelText(/完整路径/)).toBeNull();
 });
 
+test("A program that cannot be used is changed for another; what is wrong with an argument is only said", async () => {
+  const why = "无法读取所选程序来核对内容，请检查文件或另选程序";
+  const broken = {
+    ...{ command: "npx", args: [], warnings: [], candidates: ["/a/npx"] },
+    ...{ selected: "/a/npx", needs_choice: false, fixed: false },
+    ...{ error: why, error_in: "program" },
+  };
+  const row = (entry: string, program: object) => ({
+    ...{ target: "codex", with: [], entry, ids: ["github-token"], program },
+    ...{ message: "连接用的程序换过", before: true, new_value: false },
+  });
+  const use = (entry: string, program: object) => ({
+    ...{ id: "github-token", target: "codex", status: "lapsed", with: [] },
+    ...{ entry, program, why },
+  });
+  const other = (command: string, more: object = {}) => ({
+    ...broken,
+    ...{ command, ...more },
+  });
+  answers["secret.list"] = {
+    ...{ published: ["github-token"], local_only: [], drafts: [] },
+    paused: false,
+    first: [row("press", broken)],
+    again: [row("kite", other("uvx"))],
+    alone: [
+      row("mirror", other("deno")),
+      row("lamp", other("bun", { error_in: "arguments" })),
+    ],
+    uses: [
+      use("torn", other("node", { error_in: "arguments" })),
+      use("own", other("/x/own", { fixed: true })),
+      // An older service does not say which.
+      use("old", other("ruby", { error_in: undefined })),
+      use("scan", other("scan")),
+    ],
+  };
+  answers["secret.grant_again"] = new Ask({ results: [] });
+  answers["secret.grant"] = new Ask({ targets: ["codex"] });
+  await open();
+  await tab(/^设备与密钥/);
+  const part = within(screen.getByRole("region", { name: "要放行的连接" }));
+  const change = async (entry: string, command: string, where: Where) => {
+    await click(`${entry} 换成别的程序`, where);
+    const label = `${entry} 要用的 ${command} 的完整路径`;
+    // The one that cannot be used does not become usable by being filled in.
+    await type(label, "/a/npx");
+    where.getByText(`现在不能放行：${why}`);
+    await type(label, `/b/${entry}`);
+  };
+  const box = (entry: string) =>
+    part.getByRole<HTMLInputElement>("checkbox", {
+      name: new RegExp(`^${entry}`),
+    });
+  for (const [entry, command] of [
+    ["press", "npx"],
+    ["kite", "uvx"],
+  ]) {
+    expect([box(entry).disabled, box(entry).checked]).toEqual([true, false]);
+    await change(entry, command, within(box(entry).closest("li")!));
+    await act(async () => void fireEvent.click(box(entry)));
+  }
+  await click("放行这 2 条");
+  await click("去确认");
+  const place = (entry: string) => ({
+    ...{ target: "codex", entry, program_path: `/b/${entry}` },
+  });
+  expect(confirmed("secret.grant_again")[0].params).toEqual({
+    items: [place("kite"), place("press")],
+  });
+
+  const alone = (entry: string) => within(part.getByText(entry).closest("li")!);
+  expect(
+    alone("mirror").queryByRole("button", { name: "重新放行" }),
+  ).toBeNull();
+  await change("mirror", "deno", alone("mirror"));
+  await click("重新放行", alone("mirror"));
+  await click("去确认");
+  await click("放行和移除");
+  const small = (entry: string) =>
+    within(screen.getByText(entry, { selector: "small" }).closest("li")!);
+  await change("scan", "scan", small("scan"));
+  await click("重新放行", small("scan"));
+  await click("去确认");
+  expect(confirmed("secret.grant").map((c) => c.params)).toEqual(
+    ["mirror", "scan"].map((entry) => ({
+      id: "github-token",
+      ...place(entry),
+    })),
+  );
+  for (const where of [
+    alone("lamp"),
+    small("torn"),
+    small("own"),
+    small("old"),
+  ]) {
+    where.getByText(`现在不能放行：${why}`);
+    expect(where.queryByRole("button", { name: /换成|重新放行/ })).toBeNull();
+  }
+});
+
 test("Where several are found, another one or a path of one's own can still be taken", async () => {
   const program = {
     ...{ command: "npx", args: [], warnings: [], selected: "/a/npx" },

@@ -19,6 +19,8 @@ export interface LocalProgram {
   fixed: boolean;
   /** Why nothing can be released to it. */
   error: string | null;
+  /** What is wrong; another program only helps where it is the program. */
+  error_in?: "program" | "arguments" | null;
 }
 interface Place {
   target: string;
@@ -46,6 +48,8 @@ export interface Programs {
   choose: (place: Starts, edit: Edit | null) => void;
   /** Whether its secrets can be released as it stands. */
   ready: (place: Place) => boolean;
+  /** Its `error` is all there is to say: no other program is being chosen for it. */
+  barred: (place: Place) => boolean;
   /** Whether another one is chosen than the one in use. */
   changed: (place: Place) => boolean;
   /** Other connections that get the same program with it. */
@@ -54,6 +58,9 @@ export interface Programs {
   params: (place: Place) => { program_path?: string };
 }
 
+/** Another program may be chosen: nothing is wrong, or only this one is. */
+const open = ({ fixed, error, error_in }: LocalProgram) =>
+  !fixed && (!error || error_in === "program");
 const optionsOf = ({ selected, candidates }: LocalProgram) => [
   ...new Set([...(selected ? [selected] : []), ...candidates]),
 ];
@@ -75,16 +82,23 @@ export function usePrograms(uses: Starts[] = []): Programs {
     const { program } = place;
     const now = edit(place);
     if (!program) return undefined;
-    if (!now || program.fixed) return program.selected ?? undefined;
+    if (!now || !open(program)) return program.selected ?? undefined;
     const path = now.path.trim();
     const known = now.own
       ? path.startsWith("/")
       : optionsOf(program).includes(path);
     return known ? path : undefined;
   };
+  const changed = (place: Place) => {
+    const path = pathOf(place);
+    return !!edit(place) && !!path && path !== place.program?.selected;
+  };
   return {
     pathOf,
     edit,
+    changed,
+    barred: (place) =>
+      !!place.program?.error && !(open(place.program) && edit(place)),
     choose: (place, to) => {
       const { program } = place;
       if (!program) return;
@@ -97,11 +111,8 @@ export function usePrograms(uses: Starts[] = []): Programs {
       );
     },
     ready: (place) =>
-      !place.program || (!place.program.error && !!pathOf(place)),
-    changed: (place) => {
-      const path = pathOf(place);
-      return !!edit(place) && !!path && path !== place.program?.selected;
-    },
+      !place.program ||
+      (place.program.error ? changed(place) : !!pathOf(place)),
     along: (place) => {
       const targets = having(place);
       return [
@@ -145,24 +156,25 @@ export function ReleaseProgram({
   const nameOf = useNames();
   const { program } = place;
   if (!program) return null;
-  const { args, error, fixed, selected } = program;
+  const { args, error, selected } = program;
+  const free = open(program);
   const command = oneLine(program.command);
   const options = optionsOf(program);
   const edit = programs.edit(place);
   const path = programs.pathOf(place);
-  const open = !fixed && !error && (!!edit || !selected);
+  const choosing = free && (!!edit || !selected);
   const others = programs.along(place).map((entry) => nameOf("mcp", entry));
   // With nothing else to choose from there is only a path to fill in.
   const choice = options.length > (selected ? 1 : 0);
   const own = !choice || !!edit?.own;
   return (
     <div className="release-program">
-      {!open && (
+      {!choosing && (
         <div className="release-which">
           <small>
             交给：{path ? <PathText path={path} /> : <code>{command}</code>}
           </small>
-          {!fixed && !error && (
+          {free && (
             <button
               type="button"
               aria-label={`${name} 换成别的程序`}
@@ -181,7 +193,7 @@ export function ReleaseProgram({
           )}
         </div>
       )}
-      {open && choice && (
+      {choosing && choice && (
         <label>
           交给哪个 {command}
           <select
@@ -211,7 +223,7 @@ export function ReleaseProgram({
           </select>
         </label>
       )}
-      {open && own && (
+      {choosing && own && (
         <label>
           {options.length
             ? `填 ${command} 的完整路径`
@@ -232,7 +244,7 @@ export function ReleaseProgram({
           )}
         </label>
       )}
-      {open && others.length > 0 && (
+      {choosing && others.length > 0 && (
         <small className="warn-text">
           这里的 {others.join("、")} 也用 {command}，会一起
           {selected
@@ -240,7 +252,7 @@ export function ReleaseProgram({
             : "用这一个。"}
         </small>
       )}
-      {open && selected && (
+      {choosing && selected && (
         <div className="release-which">
           <small>
             现在用的是 <PathText path={selected} />
@@ -255,7 +267,7 @@ export function ReleaseProgram({
           </button>
         </div>
       )}
-      {(!released || open) && (
+      {(!released || choosing) && (
         <>
           {args.length > 0 && (
             <small className="release-args">
@@ -272,7 +284,7 @@ export function ReleaseProgram({
           ))}
         </>
       )}
-      {error && (
+      {error && !programs.changed(place) && (
         <small className="warn-text">
           现在不能放行：
           <Said text={error} />
