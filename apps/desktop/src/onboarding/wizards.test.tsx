@@ -12,6 +12,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "../App";
+import type { LocalProgram } from "../common";
 import { OPERATIONS } from "../operations";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -86,6 +87,8 @@ let world: {
   /** What a scan finds; without it, `AGENTS`. */
   agents?: Json[];
   unseen?: object[];
+  /** What `gallery` starts, where it does not lead to an address. */
+  program?: LocalProgram;
   /** Roots the preview refuses, and why. */
   refuses?: Record<string, { path: string; reason: string }>;
   library: boolean;
@@ -280,10 +283,14 @@ const service: Record<string, (params: Json) => Answer> = {
               ? "granted"
               : "pending",
         with: all.filter((other) => other !== target),
+        program: world.program,
       })),
       sync_first: !!world.unsynced,
       ...(world.back && { held_back: world.back }),
-      first: world.unsynced || world.back || world.released ? [] : [GALLERY],
+      first:
+        world.unsynced || world.back || world.released || world.program?.error
+          ? []
+          : [{ ...GALLERY, program: world.program }],
     }),
   // Nothing in it yet, so 知识库 offers the import.
   "library.list": () =>
@@ -824,6 +831,32 @@ test("The choice shows origin, merged copies, reasons to skip and where a secret
       secrets: { "import-1": "discard" },
     },
   });
+});
+
+test("A connection that would stop working is not ticked by itself, and says why", async () => {
+  const why = "第 1 个参数 ./press.js 指到知识库里，那里没有这个文件";
+  world.items = [
+    item("rules"),
+    item("press", {
+      ...{ kind: "mcp", grant_warning: why, warnings: [why, "另一句"] },
+      secrets: [
+        { key: "import-9", field: "/env/TOKEN", options: ["encrypted"] },
+      ],
+    }),
+  ];
+  await connected();
+  await screen.findByText("已勾选 1 项");
+  const press = screen.getByRole<HTMLInputElement>("checkbox", {
+    name: /^press/,
+  });
+  expect(press.checked).toBe(false);
+  const said = press.closest("li")!.textContent!;
+  expect(said).toContain(`接管以后会用不了：${why}`);
+  expect(said.split(why)).toHaveLength(2);
+  expect(said).toContain("另一句");
+  // It is the person's to bring in all the same.
+  await act(async () => fireEvent.click(press));
+  await screen.findByText("已勾选 2 项");
 });
 
 test("A skill whose description lacks quotes waits alone, and gets them only when ticked", async () => {
@@ -1590,6 +1623,25 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   await reopen();
   await step("收尾");
   await click("先同步");
+  // Nothing can be released to it: the reason stands there, and no button that would fail.
+  const program: LocalProgram = {
+    ...{ command: "npx", args: ["-y", "@paper/gallery"], warnings: [] },
+    ...{ candidates: ["/a/npx", "/b/npx"], selected: null },
+    ...{ needs_choice: true, fixed: false, error: null },
+  };
+  world.program = { ...program, error: "它是 Continuo 自己目录里的文件" };
+  await reopen();
+  await step("收尾");
+  expect(await screen.findAllByText("放行不了")).toHaveLength(2);
+  expect(now()).toContain("现在不能放行：它是 Continuo 自己目录里的文件");
+  expect(screen.queryByRole("button", { name: "放行" })).toBeNull();
+  world.program = program;
+  await reopen();
+  await step("收尾");
+  const which = await screen.findByLabelText("gallery 的密钥交给哪个 npx");
+  await act(async () =>
+    fireEvent.change(which, { target: { value: "/b/npx" } }),
+  );
   // Both read one place here, so there is one to release, and one answer is for both.
   await act(async () =>
     fireEvent.click(await screen.findByRole("checkbox", { name: /gallery/ })),
@@ -1597,7 +1649,13 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   await click("放行这 1 条");
   await confirm();
   expect(await screen.findAllByText("上次在这里放行过")).toHaveLength(2);
-  expect(changes("secret.grant_again")).toHaveLength(1);
+  expect(changes("secret.grant_again").map((c) => c.params)).toEqual([
+    {
+      items: [
+        { target: "claude-code", entry: "gallery", program_path: "/b/npx" },
+      ],
+    },
+  ]);
   expect(changes("secret.grant")).toHaveLength(0);
 });
 

@@ -2476,6 +2476,142 @@ test("Connections nobody released yet are ticked one by one or all at once, and 
   expect(panel()).toContain("放行了 3 条，已经写进配置文件");
 });
 
+test("A connection that starts a program is released with the others, once it is known which one gets the secret", async () => {
+  const row = (entry: string, more: object = {}) => ({
+    ...{ target: "codex", with: [], entry, ids: ["github-token"] },
+    ...{ to: null, before: false, beside: [], only_read: [], writes: [] },
+    ...{ message: "这台电脑上没有放行它的记录", ...more },
+  });
+  const program = (command: string, more: object = {}) => ({
+    ...{ command, args: [], warnings: [], candidates: [], selected: null },
+    ...{ needs_choice: false, fixed: false, error: null, ...more },
+  });
+  const [brew, local] = ["/opt/homebrew/bin/npx", "/usr/local/bin/npx"];
+  const LATER =
+    "第 2 个参数 @paper/press：这段代码不归 Continuo 管，它以后变了不会再问你";
+  const press = program("npx", {
+    ...{ args: ["-y", "@paper/press"], needs_choice: true },
+    ...{ warnings: ["npx 会下载并运行代码", LATER] },
+    candidates: [brew, local],
+  });
+  const why = "第 1 个参数 ./press.js 指到知识库里，那里没有这个文件";
+  const barred = program("node", { args: ["./press.js"], error: why });
+  const use = (entry: string, more: object) => ({
+    ...{ id: "github-token", entry, target: "codex", status: "pending" },
+    ...more,
+  });
+  answers["secret.list"] = {
+    ...{ published: ["github-token"], local_only: [], drafts: [] },
+    ...{ paused: false, again: [] },
+    uses: [
+      use("press", { program: press }),
+      use("torn", { program: barred, why }),
+    ],
+    first: [
+      row("kite", { to: "https://kite.invalid/mcp", program: null }),
+      row("press", { program: press }),
+      row("mirror", {
+        program: { ...press, args: ["-y", "@paper/mirror"], warnings: [] },
+      }),
+      row("scan", { program: program("paper-scan", { needs_choice: true }) }),
+      row("lamp", {
+        program: program("uvx", { candidates: ["/x/uvx"], selected: "/x/uvx" }),
+      }),
+    ],
+    alone: [
+      row("post", {
+        program: program("/opt/post", { selected: "/opt/post", fixed: true }),
+      }),
+      row("fold", {
+        program: program("deno", {
+          ...{ candidates: ["/a/deno", "/b/deno"], selected: "/b/deno" },
+        }),
+      }),
+    ],
+  };
+  answers["secret.grant_again"] = new Ask({ results: [] });
+  answers["secret.grant"] = new Ask({ targets: ["codex"] });
+  await open();
+  await tab(/^设备与密钥/);
+  const part = () => screen.getByRole("region", { name: "要放行的连接" });
+  const box = (name: string) =>
+    within(part()).getByRole<HTMLInputElement>("checkbox", {
+      name: new RegExp(`^${name}`),
+    });
+  const tick = (name: string) =>
+    act(async () => void fireEvent.click(box(name)));
+  const fill = (name: string, value: string) =>
+    act(
+      async () =>
+        void fireEvent.change(within(part()).getByLabelText(name), {
+          target: { value },
+        }),
+    );
+  // Everything the program gets, and what nobody watches later.
+  const said = box("press").closest("li")!.textContent!;
+  for (const words of ["-y", "@paper/press", "npx 会下载并运行代码", LATER])
+    expect(said).toContain(words);
+  expect(["kite", "press", "scan", "lamp"].map((n) => box(n).disabled)).toEqual(
+    [false, true, true, false],
+  );
+  expect(box("lamp").closest("li")!.textContent).toContain("交给程序：/x/uvx");
+  // All of them are those that can go.
+  await tick("全选（2 条）");
+  screen.getByRole("button", { name: "放行这 2 条" });
+
+  // One command of one landing is one program: chosen once, for both that start it.
+  await fill("press 的密钥交给哪个 npx", local);
+  expect(
+    within(part()).getByLabelText<HTMLSelectElement>(
+      "mirror 的密钥交给哪个 npx",
+    ).value,
+  ).toBe(local);
+  expect([box("press").disabled, box("press").checked]).toEqual([false, false]);
+  await tick("press");
+  const path = "scan 要用的 paper-scan 的完整路径";
+  await fill(path, "bin/scan");
+  expect(part().textContent).toContain("要写完整路径，以 / 开头");
+  expect(box("scan").disabled).toBe(true);
+  await fill(path, "/opt/paper/scan");
+  await tick("scan");
+  await click("放行这 4 条");
+  await click("去确认");
+  const place = (entry: string, program_path?: string) => ({
+    ...{ target: "codex", entry, ...(program_path && { program_path }) },
+  });
+  expect(confirmed("secret.grant_again")[0].params).toEqual({
+    items: [
+      place("kite"),
+      place("press", local),
+      place("scan", "/opt/paper/scan"),
+      place("lamp", "/x/uvx"),
+    ],
+  });
+
+  // One by one: what the connection names itself is not sent, a choice is.
+  const only = (entry: string) =>
+    within(within(part()).getByText(entry).closest("li")!);
+  await click("重新放行", only("post"));
+  await click("去确认");
+  await fill("fold 的密钥交给哪个 deno", "/a/deno");
+  await click("重新放行", only("fold"));
+  await click("去确认");
+  await click("放行和移除");
+  const uses = screen.getByText("放行和移除").closest("li")!;
+  const torn = within(uses).getByText("torn").closest("li")!;
+  // Said once, and there is no button that would only fail.
+  expect(torn.textContent!.split("那里没有这个文件")).toHaveLength(2);
+  expect(within(torn).queryByRole("button")).toBeNull();
+  await click("放行", within(within(uses).getByText("press").closest("li")!));
+  await click("去确认");
+  expect(confirmed("secret.grant").map((c) => c.params)).toEqual(
+    [place("post"), place("fold", "/a/deno"), place("press", local)].map(
+      (params) => ({ id: "github-token", ...params }),
+    ),
+  );
+  expect(panel()).not.toContain("programs.toml");
+});
+
 test("While something is not synced yet, the secrets offer to do that first", async () => {
   const list = {
     ...{ published: ["github-token"], local_only: [], drafts: [] },
