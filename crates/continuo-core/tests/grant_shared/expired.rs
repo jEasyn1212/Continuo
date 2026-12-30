@@ -5,7 +5,7 @@ use super::{
     by_hand::lose_copies,
     known::{at, draft_as, publish, renew},
     new_value::Kept,
-    taken_back::{row, says, solo, steps},
+    taken_back::{row, says, solo, solo_on, steps},
     *,
 };
 use crate::stored;
@@ -851,25 +851,14 @@ fn what_a_takeover_given_back_leaves_is_the_persons_own() {
     desk.release(TARGET, "fold");
     desk.release("claude-code-work", "press");
     desk.ok("local.takeover_revert", json!({"batch": desk.batch}));
-    let told = || {
-        let list = desk.ok("secret.list", json!({}));
-        let mut all = Vec::new();
-        for row in list["uses"].as_array().unwrap() {
-            let said = row["manual_steps"].to_string();
-            if row["status"] != "pending" || said != "[]" {
-                all.push(format!("{} {} {said}", row["target"], row["entry"]));
-            }
-        }
-        all.join("\n")
-    };
-    assert_eq!(told(), "");
+    assert_eq!(told(&desk), "");
     for (file, more) in [(CONFIG, "\n[tui]\ntheme = \"dark\"\n"), (ACCOUNT, "\n")] {
         let text = desk.text(file);
         assert!(text.contains(PRIVATE));
         fs::write(desk.d.home.join(file), text + more).unwrap();
     }
     desk.d.timed().unwrap();
-    assert_eq!(told(), "");
+    assert_eq!(told(&desk), "");
     assert_eq!(
         traced(&desk),
         BTreeSet::from([desk.press.clone(), desk.fold.clone()])
@@ -878,7 +867,83 @@ fn what_a_takeover_given_back_leaves_is_the_persons_own() {
     let text = desk.text(CONFIG) + "\n[notes]\ncopy = \"" + PRIVATE + "\"\n";
     fs::write(desk.d.home.join(CONFIG), &text).unwrap();
     let line = text.lines().count();
-    says(&told(), &["codex", "config.toml", &format!("第 {line} 行")]);
+    let line = format!("第 {line} 行");
+    says(&told(&desk), &["codex", "config.toml", &line]);
+}
+
+/// What `secret.list` leaves to the person, and every use that is not simply waiting.
+fn told(desk: &Desk) -> String {
+    let list = desk.ok("secret.list", json!({}));
+    let mut all = Vec::new();
+    for row in list["uses"].as_array().unwrap() {
+        let said = row["manual_steps"].to_string();
+        let waits = row["status"] == "pending" || row["status"] == "recorded";
+        if !waits || said != "[]" {
+            all.push(format!("{} {} {said}", row["target"], row["entry"]));
+        }
+    }
+    all.join("\n")
+}
+
+/// `press` for `codex/work` and no other connection. `config` is what the person had in the file.
+fn only_press(config: Option<&str>) -> Desk {
+    let desk = solo_on(Desk::with(config));
+    let set = "sets/common.toml";
+    let text = fs::read_to_string(desk.d.root().join(set)).unwrap();
+    let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+    let all = doc["mcp"].as_array_mut().unwrap();
+    all.retain(|v| v.as_str() != Some("fold"));
+    if doc.to_string() != text {
+        desk.d.reviewed(set, &doc.to_string());
+        desk.d.timed().unwrap();
+        desk.accept_all();
+    }
+    desk
+}
+
+/// What Continuo writes may be, byte for byte, what the person had: released again after it was
+/// taken back, the value is a released one like any other. Only the takeover given back makes it
+/// theirs again.
+#[test]
+fn the_same_bytes_again_are_not_yet_the_persons_own() {
+    let desk = only_press(None);
+    desk.release("codex/work", "press");
+    let mine = desk.text(CONFIG);
+    assert!(mine.contains(PRIVATE));
+    for back in [false, true] {
+        let desk = only_press(Some(&mine));
+        let revoke = json!({"target": "codex/work", "id": desk.press});
+        assert!(!desk.text(CONFIG).contains(PRIVATE));
+        desk.release("codex/work", "press");
+        desk.ok("secret.revoke", revoke.clone());
+        assert!(!desk.text(CONFIG).contains(PRIVATE));
+        desk.release("codex/work", "press");
+        assert_eq!(desk.text(CONFIG), mine);
+        let edit = |text: String| fs::write(desk.d.home.join(CONFIG), text).unwrap();
+        if back {
+            desk.ok("local.takeover_revert", json!({"batch": desk.batch}));
+            assert_eq!(told(&desk), "");
+            edit(desk.text(CONFIG) + "\n[tui]\ntheme = \"dark\"\n");
+            assert_eq!(told(&desk), "");
+            assert!(desk.text(CONFIG).contains(PRIVATE));
+            continue;
+        }
+
+        let text = mine.replace("press.paper.invalid/mcp", "press.paper.invalid/mcp2");
+        assert_ne!(text, mine);
+        edit(text.clone());
+        let line = at(&text, PRIVATE);
+        desk.spare();
+        let e = desk.call("local.apply", json!({"target": "codex/spare"}));
+        let e = e.expect_err("reads what was released to others");
+        assert_eq!(e.code, "blocked", "{e}");
+        says(&e.message, &["codex/spare", &line]);
+        let (status, said) = row(&desk, "codex/work", "press");
+        assert_eq!(status, "unknown");
+        says(&said, &["config.toml", &line]);
+        desk.ok("secret.revoke", revoke);
+        assert!(!desk.text(CONFIG).contains(PRIVATE));
+    }
 }
 
 /// The file is away for a round, or another one without the value is in its place, and it comes
