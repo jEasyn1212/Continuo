@@ -294,6 +294,12 @@ const EFFECT_REASONS: Record<string, string> = {
   takeover: "会替换 agent 自己的内容，原来的先备份。",
   visibility_expansion: "能看到这份内容的 agent 变多了。",
 };
+/**
+ * Whether an agent may read any of this without Continuo writing it. That it has the new content
+ * already only stands in what the service says of the entry, so nobody can say that it has not.
+ */
+export const mayBeRead = (held: Pick<Held, "effects">[]) =>
+  held.some((h) => h.effects.some((e) => e.kind === "visibility_expansion"));
 const REASONS: Record<string, string> = {
   off: "你设置了不自动应用这类改动。",
   pinned: "你在本机撤回过它，之后的改动都先问你。",

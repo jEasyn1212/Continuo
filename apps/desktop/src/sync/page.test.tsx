@@ -1076,6 +1076,31 @@ test("Nothing is counted before the list says what each entry waits for", async 
   expect(panel()).toContain("1 项改动因为 agent 的版本先不写");
 });
 
+test("What an agent may read by itself is not said to be kept from it", async () => {
+  const straight = {
+    kind: "visibility_expansion",
+    detail:
+      "Codex 直接读着知识库文件夹：它读的 ~/.codex/skills/git-flow 经链接指到 ~/library/skills/git-flow。它已经读到新内容，不等这里确认",
+  };
+  const OLD = "本机还在用原来的版本";
+  const KEPT = "这些改动不会写到 agent 里";
+  answers["sync.status"] = status({ held: [HELD.item] });
+  for (const [effects, kept] of [
+    [[straight], false],
+    [HELD.effects, true],
+  ] as const) {
+    answers["sync.held"] = lists({ held: [{ ...HELD, effects }] });
+    cleanup();
+    await open();
+    await tab(/^等你处理 \(1\)/);
+    await screen.findByText(/1 项改动等你确认/);
+    expect(panel().includes(OLD)).toBe(kept);
+    expect(panel().includes(KEPT)).toBe(kept);
+    expect(panel().includes("Continuo 不写这些改动")).toBe(!kept);
+    expect(panel().includes("它已经读到新内容")).toBe(!kept);
+  }
+});
+
 test("A list that cannot be read is said without a number", async () => {
   answers["sync.status"] = status({ held: [HELD.item] });
   answers["sync.held"] = new No("io_error");
