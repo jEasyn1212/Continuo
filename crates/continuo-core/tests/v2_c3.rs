@@ -1119,7 +1119,7 @@ fn relative_stdio_cwd_is_absolute_in_confirmation_and_native_config_only() {
 #[test]
 fn review_program_content_in_library_requires_fresh_grant() {
     let skill = "---\nname: tool\ndescription: helper\n---\nbody\n";
-    let a = Rig::init(&stdio("sh", "skills/tool/run.sh", "PAPER_TOKEN"));
+    let a = Rig::init(&stdio("sh", "./skills/tool/run.sh", "PAPER_TOKEN"));
     let script = "skills/tool/run.sh";
     assert!(a
         .call(&interactive(), json!({"target":"desk","id":"paper"}))
@@ -1259,4 +1259,28 @@ fn refuse_non_loopback_http_for_header_and_query_references() {
             .is_err());
         assert!(!a.file().exists());
     }
+}
+
+#[test]
+fn a_new_library_file_with_the_argument_name_requires_a_fresh_grant() {
+    let script = "skills/tool/run.sh";
+    let a = Rig::init(&stdio("sh", script, "PAPER_TOKEN"));
+    a.grant();
+    let old = a.native();
+    assert_eq!(old["mcpServers"]["archive"]["args"][0], script);
+    a.change(&[
+        (
+            "skills/tool/SKILL.md",
+            "---\nname: tool\ndescription: helper\n---\nbody\n",
+        ),
+        (script, "echo first\n"),
+    ]);
+    assert_eq!(a.status(), Status::Pending);
+    assert_eq!(a.native(), old);
+    a.grant();
+    assert_eq!(
+        a.native()["mcpServers"]["archive"]["args"][0],
+        a.root.join(script).to_str().unwrap()
+    );
+    assert_eq!(a.status(), Status::Granted);
 }

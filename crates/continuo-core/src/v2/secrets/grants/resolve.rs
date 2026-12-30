@@ -730,7 +730,11 @@ impl Batch {
             &mut symbolic,
         )?;
         let display = if m.transport == "stdio" {
-            let mut command = format!("{} {}", symbolic.fields["command"], symbolic.fields["args"]);
+            let mut command = format!(
+                "{} {}",
+                symbolic.fields["command"],
+                arguments::display(&symbolic.fields)["args"]
+            );
             if let Some(cwd) = symbolic.fields["cwd"].as_str() {
                 command.push_str(&format!("，工作目录 {cwd}"));
             }

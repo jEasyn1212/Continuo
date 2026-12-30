@@ -176,15 +176,22 @@ pub(super) fn inspect(
             ],
             (false, true) => {
                 row.selectable = false;
-                let advice = if command {
-                    "命令、参数和工作目录不能含密钥，请先改放到环境变量 env"
+                if tail.starts_with("/args/") {
+                    row.warnings.push(format!(
+                        "连接「{}」的{field}里直接写着密钥 {}。请改放到环境变量 env，再重新导入。",
+                        row.id, record.key_hint
+                    ));
                 } else {
-                    "请移除网址中的账号、密码或片段，将密钥改放到请求头或带名称的查询参数"
-                };
-                row.warnings.push(format!(
-                    "连接「{}」的{field}不能直接导入。{advice}，再重新导入。",
-                    row.id
-                ));
+                    let advice = if command {
+                        "命令、参数和工作目录不能含密钥，请先改放到环境变量 env"
+                    } else {
+                        "请移除网址中的账号、密码或片段，将密钥改放到请求头或带名称的查询参数"
+                    };
+                    row.warnings.push(format!(
+                        "连接「{}」的{field}不能直接导入。{advice}，再重新导入。",
+                        row.id
+                    ));
+                }
                 vec![]
             }
             (true, false) => vec![

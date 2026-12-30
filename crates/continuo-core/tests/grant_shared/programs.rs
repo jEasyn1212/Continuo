@@ -83,9 +83,9 @@ fn cycle(name: &str, args: &[&str]) {
             Some(format!("[mcp_servers.fold]\ncommand = {command:?}\nargs = {args}\nenv = {{ PAPER_TOKEN = {PRIVATE:?} }}\n"))
         },
         if name == "npx" {
-            "第 2 个参数"
+            &["第 2 个参数"]
         } else {
-            "第 1 个参数"
+            &["第 1 个参数"]
         },
     );
     fs::remove_file(desk.d.programs()).unwrap();
@@ -302,7 +302,7 @@ fn grant_problems_are_visible_before_takeover() {
     let invalid = d.put(".config/continuo/not-a-program", "fictional", 0o700);
     let mut config = String::new();
     for (name, command, arg) in [
-        ("missing", "paper-runner", "scripts/absent.js"),
+        ("missing", "paper-runner", "./scripts/absent.js"),
         ("escape", "paper-runner", "../outside.py"),
         ("unsafe", invalid.to_str().unwrap(), "plain"),
         ("ok", "paper-runner", "@scope/server-x"),
@@ -396,11 +396,304 @@ fn refuse_non_executables_and_config_links_without_touching_any_mapping() {
 
 #[test]
 fn a_missing_relative_script_names_the_argument_in_list_and_grant() {
-    let desk = fold("fold-mcp", "--script=absent/index.js");
+    let desk = fold("fold-mcp", "--script=./absent/index.js");
     let info = info_for(&desk, "codex");
     taken_back::says(info["error"].as_str().unwrap(), &["第 1 个参数", "不存在"]);
     let error = desk.grant("codex", "fold").unwrap_err();
     taken_back::says(&error.message, &["第 1 个参数", "不存在", "fold"]);
     assert!(desk.asked().is_empty());
     assert!(!desk.text(CONFIG).contains(PRIVATE));
+}
+
+const PASTED: &str = "tulip-anchor-771";
+
+#[test]
+fn inline_argument_credentials_cannot_be_chosen_as_plain() {
+    let d = Device::new();
+    d.publish();
+    let assignment = format!("OTHER_API_KEY={PASTED}");
+    let header = format!("Authorization: Bearer {PASTED}");
+    let mut config = String::new();
+    let bad = [
+        json!([assignment]),
+        json!(["run", "-e", assignment, "image"]),
+        json!(["--env", assignment]),
+        json!([format!("-e={assignment}")]),
+        json!([format!("--env={assignment}")]),
+        json!(["--header", header]),
+        json!(["-H", format!("X-Api-Key: {PASTED}")]),
+        json!(["--api-key", PASTED]),
+        json!([format!("--header={header}")]),
+        json!(["-H", format!("Cookie: name={PASTED}")]),
+    ];
+    for (i, args) in bad.iter().enumerate() {
+        config.push_str(&format!(
+            "[mcp_servers.bad{i}]\ncommand='docker'\nargs={args}\n"
+        ));
+    }
+    config.push_str(r#"[mcp_servers.valid]
+command="docker"
+args=["-e","GITHUB_TOKEN","--env=OTHER_API_KEY=${PAPER_KEY}","--header","Authorization: Bearer ${AUTH_TOKEN}"]
+"#);
+    d.put(CONFIG, &config, 0o600);
+    let params = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
+    let preview = d.call("import.batch_preview", params.clone()).unwrap();
+    assert!(!preview.to_string().contains(PASTED));
+    let rows = preview["items"].as_array().unwrap();
+    for i in 0..bad.len() {
+        let id = format!("bad{i}");
+        let row = rows.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["selectable"], false, "{id}");
+        assert!(row["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["options"] == json!([])));
+        assert!(row["warnings"].to_string().contains("环境变量"));
+        let mut request = params.clone();
+        let mut secrets = json!({});
+        for field in row["secrets"].as_array().unwrap() {
+            secrets[field["key"].as_str().unwrap()] = json!("plain");
+        }
+        request["choices"] =
+            json!({row["key"].as_str().unwrap():{"id":id,"set":"common","secrets":secrets}});
+        let e = d.call("import.batch_preview", request).unwrap_err();
+        assert!(!format!("{e:?}").contains(PASTED));
+        assert!(!d.root().join(format!("mcp/{id}.toml")).exists());
+    }
+    let valid = rows.iter().find(|row| row["id"] == "valid").unwrap();
+    assert_eq!(valid["selectable"], true, "{valid}");
+    assert!(valid["grant_warning"].is_null());
+    let mut secrets = json!({});
+    for field in valid["secrets"].as_array().unwrap() {
+        secrets[field["key"].as_str().unwrap()] = json!("plain");
+    }
+    let mut request = params;
+    request["choices"] =
+        json!({valid["key"].as_str().unwrap():{"id":"valid","set":"common","secrets":secrets}});
+    let preview = d.call("import.batch_preview", request.clone()).unwrap();
+    assert!(!preview.to_string().contains(PASTED));
+    request["preview"] = preview["digest"].clone();
+    let person = Person::default();
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(person.clone()));
+    let result = d.svc.call(&caller, "import.batch_commit", request).unwrap();
+    assert!(!result.to_string().contains(PASTED));
+    assert!(!format!("{:?}", person.asked.lock().unwrap()).contains(PASTED));
+    assert!(d.root().join("mcp/valid.toml").is_file());
+    import_ask::assert_absent_in_tree(&d.root(), PASTED.as_bytes(), "library");
+    import_ask::assert_absent_in_tree(d.svc.env().paths().config_dir(), PASTED.as_bytes(), "state");
+}
+
+#[test]
+fn already_stored_inline_credentials_are_hidden_in_grants_and_changes() {
+    let desk = fold("fold-mcp", "plain");
+    let path = "mcp/fold.toml";
+    let text = fs::read_to_string(desk.d.root().join(path)).unwrap();
+    let args = format!("OTHER_API_KEY={PASTED}");
+    desk.d.reviewed(path, &text.replace("plain", &args));
+    assert!(!desk.d.timed().unwrap().to_string().contains(PASTED));
+    desk.accept_all();
+    let list = desk.ok("secret.list", json!({}));
+    assert!(!list.to_string().contains(PASTED));
+    assert!(!desk
+        .ok("local.status", json!({}))
+        .to_string()
+        .contains(PASTED));
+    let asked = desk.asked();
+    assert!(!format!("{asked:?}").contains(PASTED));
+    assert!(format!("{asked:?}").contains("OTHER_API_KEY=（不显示）"));
+    let error = desk.grant("codex", "fold").unwrap_err();
+    assert!(!format!("{error:?}").contains(PASTED));
+    taken_back::says(&error.message, &["第 1 个参数", "直接写", "环境变量"]);
+    assert!(desk.asked().is_empty());
+}
+
+fn public_arguments(name: &str, args: &[&str], prefix: &str) -> Desk {
+    let public: Vec<_> = (1..=args.len()).map(|i| format!("第 {i} 个参数")).collect();
+    Desk::configured(
+        |d| {
+            d.put(&format!(".local/bin/{name}"), "fictional command", 0o700);
+            let args = json!(args)
+                .to_string()
+                .replace("@WORK@", d.home.join("work").to_str().unwrap());
+            let config = format!("[mcp_servers.fold]\ncommand = {name:?}\nargs = {args}\nenv = {{ AUTH_HEADER = \"{prefix}{PRIVATE}\" }}\n");
+            d.put(CONFIG, &config, 0o600);
+            let preview = d
+                .call(
+                    "import.batch_preview",
+                    json!({"sources":[{"agent":"codex","root":"~/.codex"}]}),
+                )
+                .unwrap();
+            assert!(!preview.to_string().contains(PRIVATE));
+            let row = preview["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == "fold")
+                .unwrap();
+            assert_eq!(row["selectable"], true, "{row}");
+            assert!(row["grant_warning"].is_null(), "{row}");
+            Some(config)
+        },
+        &public.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+}
+
+fn approve(desk: &Desk, name: &str, target: &str) {
+    desk.asked();
+    let params = json!({"target":target,"entry":"fold","id":desk.fold,"program_path":desk.d.home.join(".local/bin").join(name)});
+    assert_eq!(desk.ok("secret.grant", params)["status"], "已放行");
+    let asked = desk.asked();
+    assert_eq!(asked.len(), 1);
+    assert!(!format!("{asked:?}").contains(PRIVATE));
+    assert!(asked[0].summary.join("\n").contains("不归 Continuo 管"));
+}
+
+#[test]
+fn ordinary_slashes_reach_confirmation_after_a_clean_preview() {
+    for (name, args) in [
+        (
+            "docker",
+            &[
+                "run",
+                "-e",
+                "GITHUB_TOKEN",
+                "ghcr.io/github/github-mcp-server",
+            ][..],
+        ),
+        ("docker", &["run", "mcp/brave-search"]),
+        ("npx", &["-y", "owner/repo"]),
+        ("uvx", &["x", "--local-timezone=America/New_York"]),
+        ("uv", &["--directory", "@WORK@", "run", "server.py"]),
+    ] {
+        let desk = public_arguments(name, args, "");
+        let info = info_for(&desk, "codex");
+        let warnings = info["warnings"].as_array().unwrap();
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.as_str().unwrap().contains("不归 Continuo 管"))
+                .count(),
+            args.len()
+        );
+        assert_eq!(
+            info["warnings"]
+                .to_string()
+                .contains("知识库里没有这个文件"),
+            name == "uv"
+        );
+        approve(&desk, name, "codex");
+        assert!(desk.text(CONFIG).contains(PRIVATE));
+        desk.settled(&CODEX);
+        desk.ok(
+            "secret.revoke",
+            json!({"target":"codex","id":desk.fold,"entry":"fold"}),
+        );
+        assert!(!desk.text(CONFIG).contains(PRIVATE));
+    }
+}
+
+fn prefixed_environment(prefix: &str) {
+    let desk = public_arguments(
+        "mcp-remote",
+        &[
+            "https://paper.invalid/mcp",
+            "--header",
+            "Authorization:${AUTH_HEADER}",
+        ],
+        prefix,
+    );
+    for (target, path) in TARGETS {
+        approve(&desk, "mcp-remote", target);
+        let text = desk.text(path);
+        assert!(text.contains(&format!("{prefix}{PRIVATE}")));
+        assert!(text.contains("Authorization:${AUTH_HEADER}"));
+    }
+    let targets = TARGETS.map(|(t, _)| t);
+    desk.settled(&targets);
+    let original = desk.text(CONFIG);
+    let edited = original.replace(PRIVATE, "fictional-hand-edit");
+    fs::write(desk.d.home.join(CONFIG), &edited).unwrap();
+    let status = desk.ok("local.status", json!({}));
+    assert!(!status.to_string().contains("fictional-hand-edit"));
+    let changes: Vec<_> = status["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|t| t["regions"].as_array().unwrap())
+        .filter(|r| r["region"]["locator"] == "/mcp_servers/fold")
+        .map(|r| &r["status"])
+        .collect();
+    let changed = taken_back::row(&desk, "codex", "fold").0;
+    let result = desk.call("local.apply", json!({"target":"codex"}));
+    assert_ne!(changed, "granted", "{changes:?}");
+    assert!(result.is_err(), "{changed}: {changes:?}");
+    assert_eq!(desk.text(CONFIG), edited);
+    fs::write(desk.d.home.join(CONFIG), original).unwrap();
+    for (target, path) in TARGETS {
+        desk.ok(
+            "secret.revoke",
+            json!({"target":target,"id":desk.fold,"entry":"fold"}),
+        );
+        assert!(!desk.text(path).contains(PRIVATE));
+        assert!(desk.text(path).contains("Authorization:${AUTH_HEADER}"));
+    }
+    desk.settled(&targets);
+    desk.ok("local.takeover_revert", json!({"batch":desk.batch}));
+    assert!(desk.found() == desk.original);
+}
+
+#[test]
+fn bearer_in_an_environment_variable() {
+    prefixed_environment("Bearer ");
+}
+#[test]
+fn basic_in_an_environment_variable() {
+    prefixed_environment("Basic ");
+}
+#[test]
+fn token_in_an_environment_variable() {
+    prefixed_environment("Token ");
+}
+
+#[test]
+fn unsupported_environment_names_explain_the_same_problem_before_takeover_and_on_release() {
+    let native =
+        format!("[mcp_servers.fold]\ncommand='fold-mcp'\nenv={{AUTH-HEADER='Basic {PRIVATE}'}}\n");
+    let mut warning = String::new();
+    let desk = Desk::configured(
+        |d| {
+            d.put(CONFIG, &native, 0o600);
+            let preview = d
+                .call(
+                    "import.batch_preview",
+                    json!({"sources":[{"agent":"codex","root":"~/.codex"}]}),
+                )
+                .unwrap();
+            assert!(!preview.to_string().contains(PRIVATE));
+            let row = preview["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == "fold")
+                .unwrap();
+            warning = row["grant_warning"].as_str().unwrap().to_owned();
+            taken_back::says(&warning, &["环境变量 AUTH-HEADER", "名称无效"]);
+            assert!(row["warnings"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(warning)));
+            Some(native)
+        },
+        &[],
+    );
+    let list = desk.ok("secret.list", json!({}));
+    for row in list["uses"].as_array().unwrap() {
+        assert_eq!(row["why"], warning);
+        let e = desk
+            .grant(row["target"].as_str().unwrap(), "fold")
+            .unwrap_err();
+        assert!(e.message.contains(&warning));
+    }
+    assert!(desk.asked().is_empty());
 }

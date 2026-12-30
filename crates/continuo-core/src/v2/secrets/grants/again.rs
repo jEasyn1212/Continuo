@@ -639,7 +639,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             l.entry,
             route.path.display(),
             route.pointer,
-            route.asks.entry,
+            arguments::display(&route.asks.entry),
             route.fingerprint
         ));
         files.push((node_sha256(&route.before), &route.owners));

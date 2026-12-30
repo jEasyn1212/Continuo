@@ -9,6 +9,7 @@
 //!   sensitive query params) AND any remaining value matching `redact::suspect` are replaced with
 //!   opaque `${secret:<handle>}` placeholders before the adapter sees a single byte.
 //! - Raw secret bytes are never included in `Debug`, `Serialize`, errors, or logs.
+pub(crate) mod arguments;
 mod intake;
 
 use crate::v2::compose::home;
@@ -437,11 +438,7 @@ pub fn is_symbolic_ref(s: &str) -> bool {
         return true;
     }
     // Strip common auth scheme prefixes before checking symbolic ref.
-    let body = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("Basic "))
-        .or_else(|| trimmed.strip_prefix("Token "))
-        .unwrap_or(trimmed);
+    let body = &trimmed[crate::format_v1::credential_prefix(trimmed).len()..];
     is_single_ref(body)
 }
 
@@ -545,6 +542,21 @@ fn substitute_by_patterns(
     ledger: &mut SecretLedger,
     capture: Capture<'_>,
 ) {
+    // Ordinary reads must not expose pasted credentials to the adapter.
+    // Discovery additionally asks about unknown arguments below.
+    if capture == Capture::Read && path.len() == 3 && path[2] == "args" {
+        if let Value::Array(args) = node {
+            let ptr = structured::encode_pointer(path.iter().map(String::as_str));
+            for i in (0..args.len()).rev() {
+                if let Some(label) = arguments::mask(args, i) {
+                    if let Value::String(arg) = &mut args[i] {
+                        let h = ledger.issue(file_path, &format!("{ptr}/{i}"), &label, arg);
+                        *arg = format!("${{secret:{}}}", h.0);
+                    }
+                }
+            }
+        }
+    }
     // Only batch discovery asks about command lines and non-query URL components.
     if let Capture::Import(home) = capture {
         if path.len() == 3 {
@@ -649,14 +661,14 @@ pub fn substitute_string_value(
     key_hint: &str,
     ledger: &mut SecretLedger,
 ) -> String {
-    for scheme in ["Bearer ", "Basic ", "Token "] {
-        if let Some(secret_part) = value.strip_prefix(scheme) {
-            if !secret_part.is_empty() && !is_single_ref(secret_part) {
-                let handle = ledger.issue(file_path, pointer, key_hint, secret_part);
-                return format!("{scheme}${{secret:{}}}", handle.0);
-            }
-            return value.to_string();
+    let scheme = crate::format_v1::credential_prefix(value);
+    if !scheme.is_empty() {
+        let secret_part = &value[scheme.len()..];
+        if !secret_part.is_empty() && !is_single_ref(secret_part) {
+            let handle = ledger.issue(file_path, pointer, key_hint, secret_part);
+            return format!("{scheme}${{secret:{}}}", handle.0);
         }
+        return value.to_string();
     }
     let handle = ledger.issue(file_path, pointer, key_hint, value);
     format!("${{secret:{}}}", handle.0)
