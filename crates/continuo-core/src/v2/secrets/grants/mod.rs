@@ -56,6 +56,7 @@ mod ledger;
 mod place;
 mod private;
 mod program;
+pub(crate) use program::import_warning;
 mod publication;
 mod resolve;
 pub(crate) mod revoke;
@@ -101,7 +102,14 @@ pub(crate) fn refused(e: &crate::Error) -> bool {
     Code::Blocked.is(e) && (e.message == WAIT || SAID.contains(&why(e)))
 }
 /// The reasons [`said`] has words for.
-const SAID: [&str; 4] = ["variable_url", "native_changed", "no_route", "native_mode"];
+const SAID: [&str; 6] = [
+    "program_invalid",
+    "program_not_mapped",
+    "variable_url",
+    "native_changed",
+    "no_route",
+    "native_mode",
+];
 fn why(e: &crate::Error) -> &str {
     let details = e.details.as_ref();
     details.and_then(|d| d["reason"].as_str()).unwrap_or("")
@@ -127,7 +135,7 @@ fn said(mut e: crate::Error, target: &str, id: &str) -> crate::Error {
             format!("落点 {target} 没有用到密钥「{id}」的{connection}，不用放行"),
             "secret.list",
         ),
-        ("variable_url", _) => (
+        ("variable_url" | "program_invalid" | "program_not_mapped", _) => (
             format!("落点 {target} 的{connection}没有放行：{}", of("says")),
             "secret.grant",
         ),
@@ -296,6 +304,7 @@ pub enum Status {
 /// One use of a secret on this machine, and whether it is released.
 #[derive(Clone, Debug)]
 pub struct Use {
+    pub program: Option<Value>,
     pub status: Status,
     /// Who reads the place too once a landing that is not to be written yet is applied.
     pub with: Option<BTreeSet<String>>,
@@ -311,6 +320,7 @@ impl Use {
     pub fn pending() -> Self {
         Self {
             status: Status::Pending,
+            program: None,
             with: None,
             beside: BTreeSet::new(),
             newcomers: BTreeSet::new(),
@@ -448,6 +458,7 @@ pub(crate) fn released_when(env: &ServiceEnv, when: When) -> Result<State> {
                 // One secret may fill several places of a connection: all of them count.
                 let words = |all: Vec<&str>| all.into_iter().map(str::to_owned).collect();
                 let use_ = out.entry(key).or_insert(Use {
+                    program: route.asks.program.info.as_ref().map(|p| json!(p)),
                     status,
                     with,
                     beside: route.beside.values().cloned().collect(),
@@ -468,6 +479,7 @@ pub(crate) fn released_when(env: &ServiceEnv, when: When) -> Result<State> {
             let key = (stopped.target.clone(), server.clone(), id.clone());
             let mut now = Use::pending();
             now.why = says.map(str::to_owned);
+            now.program = details.and_then(|d| d.get("program")).cloned();
             out.insert(key, now);
         }
     }
@@ -499,7 +511,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
     let id = params["id"].as_str().ok_or_else(pending)?;
     let target = params["target"].as_str().ok_or_else(pending)?;
-    let batch = Batch::read(ctx.env, host(ctx.env)?).map_err(diagnostic)?;
+    let batch = Batch::chosen(ctx.env, params)?;
     let mut ledger = Ledger::or_afresh(ctx.env)?;
     ledger.retain(&batch)?;
     // Nothing can be applied either until the record is back.
@@ -514,6 +526,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let found = batch.find(target, id, params["entry"].as_str());
     let index = found.map_err(|e| said(e, target, id))?;
     let route = &batch.of(target)[index];
+    route.require_program()?;
     let ahead = route.ahead;
     // A connection may take the same secret in several places: they are shown and released
     // together.
@@ -712,7 +725,11 @@ fn release(
     let path = route.path.clone();
     let wrote = change.0.changes.iter().find(|c| c.path == path);
     let wrote = wrote.map(|c| (private::Node(c.after.clone()), c.fragments.clone()));
+    let inputs = batch
+        .remember(env, route, &mut change)
+        .map_err(Failed::Changed)?;
     let receipt = next.put(env, lock, change).map_err(Failed::Writing)?;
+    batch.inputs = inputs;
     (*ledger, batch.effective) = (next, live);
     if let Some((after, owners)) = wrote {
         let same = batch.routes.iter_mut().filter(|r| r.path == path);
@@ -743,7 +760,11 @@ fn record(
     };
     let status = plan().map_err(Failed::Refused)?;
     batch.check_release(env, [route]).map_err(Failed::Changed)?;
-    let receipt = ledger.put(env, lock, private::Writes::default());
+    let mut writes = private::Writes::default();
+    batch
+        .remember(env, route, &mut writes)
+        .map_err(Failed::Changed)?;
+    let receipt = ledger.put(env, lock, writes);
     Ok((status, receipt.map_err(Failed::Writing)?))
 }
 

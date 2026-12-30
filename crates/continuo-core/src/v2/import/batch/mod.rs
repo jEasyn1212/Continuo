@@ -186,6 +186,8 @@ pub struct Candidate {
     /// Set where the person could say what third-party skill this is.
     pub external: Option<External>,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_warning: Option<String>,
     pub selectable: bool,
     /// Where to put it and why; `None` for something that stays on this machine.
     pub suggestion: Option<Suggestion>,

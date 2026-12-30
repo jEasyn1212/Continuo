@@ -119,6 +119,15 @@ impl Route {
             format!("放在{}；{how}", places.join("、"))
         });
         let mut lines: Vec<_> = lines.collect();
+        if let Some(program) = &self.asks.program.info {
+            lines.extend(program.warnings.iter().cloned());
+            if !program.fixed && program.selected.is_some() {
+                lines.push(format!(
+                    "这台电脑会为命令 {} 记住所选程序，同一落点的这个命令也会用它",
+                    program.command
+                ));
+            }
+        }
         if !self.asks.references.is_empty() {
             lines.push(format!(
                 "普通变量只写名字，不读取变量值：{}",

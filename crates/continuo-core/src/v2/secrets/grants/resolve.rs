@@ -802,6 +802,21 @@ impl Batch {
         }
         let live: Vec<&Taker> = takers.iter().filter(|t| t.active).collect();
         if let Some(differs) = differences(&live)? {
+            // A shared file cannot get its command from just one profile.
+            for t in &live {
+                if let Some(info) = t
+                    .asks
+                    .program
+                    .info
+                    .as_ref()
+                    .filter(|p| p.selected.is_none())
+                {
+                    let error =
+                        program::missing(&info.command, "共用此配置的落点还没选程序，请统一选择");
+                    let error = about(error, "program", json!(info));
+                    return Err(about(error, "target", json!(t.target.id)));
+                }
+            }
             return Err(about(reason("readers_differ"), "differs", json!(differs)));
         }
         let active = !live.is_empty();
@@ -1274,4 +1289,78 @@ fn in_plain_sight(
                 "reason": keep::REMAINS, "path": route.path, "entry": route.server, "lines": lines,
             }))
     })
+}
+
+impl Batch {
+    /// Add the mapping to this place's journal, alongside the release. Use
+    /// the predicted digest (never a fresh unverified snapshot) as the CAS
+    /// for the next place of the same confirmation.
+    pub(super) fn remember(
+        &self,
+        env: &ServiceEnv,
+        route: &Route,
+        writes: &mut private::Writes,
+    ) -> Result<String> {
+        use crate::v2::takeover::verify::read_node;
+        let Some(info) = route.asks.program.info.as_ref().filter(|p| !p.fixed) else {
+            return Ok(self.inputs.clone());
+        };
+        let current = host(env)?;
+        let takers = route.takers.iter().filter(|(_, live)| live.is_some());
+        if takers.clone().all(|(target, _)| {
+            current
+                .programs
+                .get(&(target.clone(), info.command.clone()))
+                == info.selected.as_ref()
+        }) {
+            return Ok(self.inputs.clone());
+        }
+        let path = env.paths().config_dir().join("programs.toml");
+        let before = read_node(env.guard(), &path)?;
+        let text = match &before {
+            Some(NodeState::File { content, .. }) => {
+                Some(std::str::from_utf8(content).map_err(|_| pending())?)
+            }
+            None => None,
+            _ => return Err(pending()),
+        };
+        let local = local_inputs(env)?;
+        if digest_json(&(&local, text.map(|s| sha256_hex(s.as_bytes()))))? != self.inputs {
+            return Err(Code::PlanChanged.err(WAIT));
+        }
+        let selected = info
+            .selected
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .ok_or_else(pending)?;
+        let mut doc: toml_edit::DocumentMut =
+            text.unwrap_or_default().parse().map_err(|_| pending())?;
+        let mut changed = false;
+        for (target, _) in takers {
+            let mut table = doc.as_table_mut() as &mut dyn toml_edit::TableLike;
+            for key in ["programs", target.as_str()] {
+                table = table
+                    .entry(key)
+                    .or_insert(toml_edit::table())
+                    .as_table_like_mut()
+                    .ok_or_else(pending)?;
+            }
+            if table.get(&info.command).and_then(toml_edit::Item::as_str) != Some(selected) {
+                table.insert(&info.command, toml_edit::value(selected));
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(self.inputs.clone());
+        }
+        let bytes = doc.to_string().into_bytes();
+        let inputs = digest_json(&(&local, Some(sha256_hex(&bytes))))?;
+        writes.0.changes.push(FileChange {
+            path,
+            before,
+            after: Some(NodeState::file_mode(bytes, 0o600)),
+            fragments: vec![],
+        });
+        Ok(inputs)
+    }
 }
