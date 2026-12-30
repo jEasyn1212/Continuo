@@ -6,6 +6,12 @@ pub(super) fn suspect(s: &str) -> bool {
     redact::suspect(s.as_bytes()).is_some() || crate::v2::git::scan::secret_value(s)
 }
 
+pub(crate) fn literal_ref(s: &str) -> bool {
+    ["${home}", "${var:", "${secret:", "${env:", "${skill_dir:"]
+        .iter()
+        .any(|marker| s.contains(marker))
+}
+
 fn placeholder(
     ledger: &mut SecretLedger,
     file: &Path,
@@ -28,12 +34,13 @@ pub(super) fn capture(
     ptr: &str,
     file: &Path,
     ledger: &mut SecretLedger,
+    home: &Path,
 ) -> bool {
     match (key, node) {
         ("args", Value::Array(args)) => {
             for (index, value) in args.iter_mut().enumerate() {
                 let Value::String(arg) = value else { continue };
-                if (is_symbolic_ref(arg) && !arg.contains("${secret:"))
+                if (is_symbolic_ref(arg) && !literal_ref(arg))
                     || matches!(
                         arg.as_str(),
                         "-y" | "--yes"
@@ -47,19 +54,27 @@ pub(super) fn capture(
                     continue;
                 }
                 // No flag names in the ledger: even the first token can contain the value.
-                let known = arg.contains("${secret:")
-                    || suspect(arg)
+                let known = suspect(arg)
                     || arg
                         .strip_prefix('-')
                         .and_then(|s| s.get(1..))
                         .is_some_and(suspect);
+                if !known && home::single_path(arg, home) {
+                    continue;
+                }
                 *arg = placeholder(ledger, file, &format!("{ptr}/{index}"), "args", arg, known);
             }
         }
-        ("command", Value::String(command)) => {
-            let known = command.contains("${secret:") || suspect(command);
-            if known || command.contains(char::is_whitespace) {
-                *command = placeholder(ledger, file, ptr, "command", command, known);
+        ("command" | "cwd", Value::String(s)) => {
+            let known = suspect(s);
+            if known
+                || literal_ref(s)
+                || (!home::single_path(s, home)
+                    && (key == "cwd"
+                        || s.contains(home.to_string_lossy().as_ref())
+                        || s.contains(char::is_whitespace)))
+            {
+                *s = placeholder(ledger, file, ptr, key, s, known);
             }
         }
         ("url", Value::String(url)) => *url = address(url, ptr, file, ledger),
@@ -72,6 +87,9 @@ fn address(raw: &str, ptr: &str, file: &Path, ledger: &mut SecretLedger) -> Stri
     // Format 1 cannot carry userinfo or a fragment. Never silently remove either.
     let invalid =
         |hint: &str, ledger: &mut SecretLedger| placeholder(ledger, file, ptr, hint, raw, true);
+    if literal_ref(raw) {
+        return placeholder(ledger, file, ptr, "网址", raw, suspect(raw));
+    }
     let Ok(url) = url::Url::parse(raw) else {
         return invalid("网址", ledger);
     };
@@ -164,6 +182,10 @@ fn address(raw: &str, ptr: &str, file: &Path, ledger: &mut SecretLedger) -> Stri
     out
 }
 
+pub(crate) fn literal_warning(id: &str, field: &str) -> String {
+    format!("连接「{id}」的{field}原文含有知识库的占位符，写回时可能会替换原文。请先改成实际值或跳过这条连接。")
+}
+
 pub(crate) fn field_label(tail: &str, hint: &str) -> String {
     let ordinal = |prefix: &str| {
         tail.strip_prefix(prefix)?
@@ -177,6 +199,8 @@ pub(crate) fn field_label(tail: &str, hint: &str) -> String {
         format!("网址路径第 {i} 段")
     } else if let Some(i) = ordinal("/url/query/") {
         format!("网址第 {i} 个查询参数")
+    } else if tail == "/cwd" {
+        "工作目录 cwd".into()
     } else if tail == "/command" {
         "启动命令".into()
     } else if tail == "/url" {
@@ -200,6 +224,10 @@ pub(crate) fn review_edit(
         if let ("env", Value::Object(env)) = (key, value) {
             for (name, value) in env {
                 if let Some(raw) = value.as_str() {
+                    if !is_sensitive_key_name(name) && !suspect(raw) && home::single_path(raw, home)
+                    {
+                        continue;
+                    }
                     placeholder(
                         &mut ledger,
                         Path::new(""),
@@ -211,7 +239,14 @@ pub(crate) fn review_edit(
                 }
             }
         } else {
-            capture(key, &mut value.clone(), &ptr, Path::new(""), &mut ledger);
+            capture(
+                key,
+                &mut value.clone(),
+                &ptr,
+                Path::new(""),
+                &mut ledger,
+                home,
+            );
         }
         ledger
     };
@@ -223,22 +258,14 @@ pub(crate) fn review_edit(
             .iter()
             .any(|r| r.pointer == record.pointer && r.value_sha256 == record.value_sha256)
         {
-            // The only new literal reclaim can recognise without asking is
-            // a home path. Never infer that an entire command is safe merely
-            // because it contains a path.
-            if record.uncertain
-                && key != "url"
-                && after
-                    .raw_value(&record.handle)
-                    .and_then(|bytes| std::str::from_utf8(bytes.as_bytes()).ok())
-                    .is_some_and(|s| {
-                        Path::new(s).starts_with(home)
-                            && (key != "command" || !s.contains(char::is_whitespace))
-                    })
-            {
-                continue;
-            }
             let field = field_label(&record.pointer, &record.key_hint);
+            if after
+                .raw_value(&record.handle)
+                .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                .is_some_and(literal_ref)
+            {
+                return Err(Code::Blocked.err(literal_warning(id, &field)));
+            }
             return Err(Code::Blocked.err(format!("连接「{id}」的{field}可能含有密钥，不能直接收回知识库。请改回原值，或先选「不再管理这一处」，再到导入页换个名字导入并逐项确认。")));
         }
     }

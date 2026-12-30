@@ -7,11 +7,23 @@ use crate::{
 use serde_json::Value;
 use std::path::Path;
 
-pub(crate) const FIELDS: [&str; 3] = ["command", "args", "env"];
+pub(crate) const FIELDS: [&str; 4] = ["command", "args", "env", "cwd"];
 const HOME: &str = "${home}";
+
+/// A path can bypass review only when it occupies the entire value. Reject
+/// ambiguous shell tokens, option assignments, quotes and list separators.
+/// Folding embedded paths is still possible after explicit plaintext review.
+pub(crate) fn single_path(text: &str, home: &Path) -> bool {
+    Path::new(text).starts_with(home)
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/._-".contains(c))
+        && !text.split('/').any(|part| part == "..")
+}
 
 fn visit(key: &str, value: &mut Value, mut f: impl FnMut(&str, &mut String)) {
     match (key, value) {
+        ("cwd", Value::String(s)) => f("工作目录 cwd", s),
         ("command", Value::String(s)) => f("启动命令", s),
         ("args", Value::Array(args)) => {
             for (i, arg) in args.iter_mut().enumerate() {

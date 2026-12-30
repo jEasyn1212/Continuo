@@ -1228,6 +1228,44 @@ fn home_paths_follow_the_device_on_import_restore_and_reclaim() {
             assert!(!format!("{err:?}").contains(CANARY));
         }
     }
+    let before = a.head();
+    for (at, field, suffix) in [
+        ("/args/1", "第 2 个参数", "b --pin "),
+        ("/args/1", "第 2 个参数", "b:"),
+        ("/args/1", "第 2 个参数", "b,password="),
+        ("/env/WORK_DIR", "WORK_DIR", "b;pin="),
+        ("/command", "启动命令", "bin/fold:"),
+        ("/args/1", "第 2 个参数", "b'"),
+    ] {
+        let files = &mut changed["mcpServers"]["files"];
+        *files = original.clone();
+        *files.pointer_mut(at).unwrap() = json!(format!("{home}/{suffix}{CANARY}"));
+        fs::write(&config, changed.to_string()).unwrap();
+        for method in ["local.reclaim_preview", "local.reclaim"] {
+            let err = a.call(method, reclaim.clone()).unwrap_err();
+            assert!(
+                err.message.contains("files")
+                    && err.message.contains(field)
+                    && err.message.contains("不再管理这一处"),
+                "{err}"
+            );
+            assert!(!format!("{err:?}").contains(CANARY));
+        }
+        assert_eq!(a.head(), before);
+    }
+    for at in ["/args/1", "/command", "/env/WORK_DIR"] {
+        let files = &mut changed["mcpServers"]["files"];
+        *files = original.clone();
+        *files.pointer_mut(at).unwrap() = json!("${home}/x");
+        fs::write(&config, changed.to_string()).unwrap();
+        let err = a
+            .call("local.reclaim_preview", reclaim.clone())
+            .unwrap_err();
+        assert!(
+            err.message.contains("占位符") && err.message.contains("files"),
+            "{err}"
+        );
+    }
     let edited = server(home, "drafts");
     let files = &mut changed["mcpServers"]["files"];
     files["args"] = edited["args"].clone();
@@ -1248,4 +1286,276 @@ fn home_paths_follow_the_device_on_import_restore_and_reclaim() {
         let all = git_all_objects(&repo);
         assert!(!contains_bytes(&all, home.as_bytes()) && !contains_bytes(&all, CANARY.as_bytes()));
     }
+}
+
+#[test]
+fn native_placeholders_and_compound_paths_need_review_before_writing() {
+    let a = Device::new();
+    a.publish();
+    fs::create_dir(a.home.join(".claude")).unwrap();
+    let root = a.home.to_str().unwrap();
+    let mut servers = json!({
+        "good":{"type":"stdio","command":format!("{root}/bin/fold"),"args":[root,format!("{root}/notes")],"env":{"DIR":format!("{root}/notes")}},
+        "mixed":{"type":"stdio","command":format!("{root}/bin/fold:{CANARY}"),
+                 "args":[format!("{root}/b --pin {CANARY}"),format!("{root}/b:{CANARY}"),format!("{root}/b,password={CANARY}")],
+                 "env":{"DIR":format!("{root}/b;pin={CANARY}"),"LANG":format!("{root}/x={CANARY}")}},
+        "uppercase":{"command":"fold","args":["${HOME}/x","$HOME","~"],"env":{"DIR":"${HOME}"}}
+    });
+    let literals = [
+        "${home}",
+        "${home}/x",
+        "a${home}b",
+        "$${home}/x",
+        r"\${home}/x",
+        "${var:work}",
+        "${secret:old}",
+        "${secret:host-secret-1}",
+        "${env:NAME}",
+        "${skill_dir:fold}",
+    ];
+    for (i, raw) in literals.iter().enumerate() {
+        servers[format!("literal{i}")] = json!({"command":raw,"args":[raw],"env":{"DIR":raw}});
+    }
+    let file = a.home.join(".claude.json");
+    let original = json!({"mcpServers":servers}).to_string();
+    fs::write(&file, &original).unwrap();
+    let mut params = json!({"sources":[{"agent":"claude-code","root":"~/.claude"}]});
+    let found = a.call("import.batch_preview", params.clone()).unwrap();
+    assert!(!found.to_string().contains(CANARY));
+    assert_eq!(find_item(&found, "uppercase")["selectable"], true);
+    for i in 0..literals.len() {
+        let id = format!("literal{i}");
+        let row = find_item(&found, &id);
+        assert_eq!(row["selectable"], false, "{row}");
+        for field in ["启动命令", "第 1 个参数", "DIR"] {
+            assert!(
+                row["warnings"].as_array().unwrap().iter().any(|warning| {
+                    let msg = warning.as_str().unwrap();
+                    msg.contains(&id) && msg.contains(field) && msg.contains("占位符")
+                }),
+                "{row}"
+            );
+        }
+    }
+    let mixed = find_item(&found, "mixed");
+    assert_eq!(mixed["selectable"], true, "{mixed}");
+    let fields: BTreeSet<_> = mixed["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        fields,
+        BTreeSet::from([
+            "启动命令",
+            "第 1 个参数",
+            "第 2 个参数",
+            "第 3 个参数",
+            "/env/DIR",
+            "/env/LANG"
+        ])
+    );
+    let good = find_item(&found, "good");
+    assert_eq!(good["secrets"], json!([]), "{good}");
+    params["choices"] = json!({good["key"].as_str().unwrap():{"id":"good","set":"common"},
+        mixed["key"].as_str().unwrap():{"id":"mixed","set":"common"}});
+    let err = a.call("import.batch_preview", params.clone()).unwrap_err();
+    assert!(err.message.contains("mixed") && !format!("{err:?}").contains(CANARY));
+    params["choices"]
+        .as_object_mut()
+        .unwrap()
+        .remove(mixed["key"].as_str().unwrap());
+    params["preview"] = a.call("import.batch_preview", params.clone()).unwrap()["digest"].clone();
+    a.call("import.batch_commit", params).unwrap();
+    a.call("local.apply", json!({})).unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
+    assert!(!contains_bytes(
+        &git_all_objects(&a.remote()),
+        CANARY.as_bytes()
+    ));
+}
+
+#[test]
+fn cwd_follows_codex_and_bad_paths_only_block_their_connection() {
+    let a = Device::new();
+    a.publish();
+    a.three_natives(["A", "B", "C"]);
+    let config = a.home.join(CONFIG);
+    let home = a.home.to_str().unwrap();
+    let native = format!(
+        r#"[mcp_servers.files]
+command = "fold"
+cwd = "{home}/proj"
+
+[mcp_servers.other]
+command = "fold"
+cwd = "/Users/other/{CANARY}"
+
+[mcp_servers.header]
+url = "https://header.paper.invalid/mcp"
+http_headers = {{ X-Dir = "{home}/proj" }}
+
+[mcp_servers.address]
+url = "https://addr.paper.invalid/home/mcp"
+
+[mcp_servers.reserved]
+command = "fold"
+cwd = "${{home}}/proj"
+"#
+    );
+    fs::write(&config, &native).unwrap();
+    let mut params = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
+    let found = a.call("import.batch_preview", params.clone()).unwrap();
+    assert!(!found.to_string().contains(CANARY));
+    for (id, field) in [
+        ("other", "cwd"),
+        ("header", "请求头"),
+        ("address", "网址"),
+        ("reserved", "占位符"),
+    ] {
+        let row = find_item(&found, id);
+        assert_eq!(row["selectable"], false, "{row}");
+        let msg = row["warnings"].to_string();
+        assert!(msg.contains(id) && msg.contains(field), "{msg}");
+        let mut bad = params.clone();
+        bad["choices"] = json!({row["key"].as_str().unwrap():{"id":id,"set":"common"}});
+        let err = a.call("import.batch_preview", bad).unwrap_err();
+        assert!(
+            err.message.contains(id)
+                && err.message.contains(field)
+                && !format!("{err:?}").contains(CANARY),
+            "{err}"
+        );
+    }
+    let row = find_item(&found, "files");
+    assert_eq!(row["selectable"], true, "{row}");
+    assert_eq!(row["secrets"], json!([]), "{row}");
+    let warnings = row["warnings"].to_string();
+    assert!(warnings.contains("cwd") && warnings.contains("${home}"));
+    params["choices"] = json!({row["key"].as_str().unwrap():{"id":"files","set":"common"}});
+    params["preview"] = a.call("import.batch_preview", params.clone()).unwrap()["digest"].clone();
+    a.call("import.batch_commit", params).unwrap();
+    let stored = || -> Value {
+        toml::from_str(
+            std::str::from_utf8(&a.s.show(&a.head(), "mcp/files.toml").unwrap().unwrap()).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(stored()["cwd"], "${home}/proj");
+    a.call("local.apply", json!({})).unwrap();
+    assert_eq!(fs::read_to_string(&config).unwrap(), native);
+    let b = Device::new();
+    b.call(
+        "repo.join",
+        json!({"device":"bravo","repo":"~/library","remote":a.remote()}),
+    )
+    .unwrap();
+    b.three_natives(["A", "B", "C"]);
+    let switch = b
+        .call("layout.preview_switch", json!({"layout":"default"}))
+        .unwrap();
+    b.call(
+        "layout.select",
+        json!({"layout":"default","plan":switch["digest"]}),
+    )
+    .unwrap();
+    b.call("local.apply", json!({})).unwrap();
+    let restored: Value =
+        toml::from_str(&fs::read_to_string(b.home.join(CONFIG)).unwrap()).unwrap();
+    assert_eq!(
+        restored["mcp_servers"]["files"]["cwd"],
+        json!(b.home.join("proj"))
+    );
+    assert_eq!(b.call("local.apply", json!({})).unwrap()["writes"], 0);
+    let p =
+        json!({"target":"codex","path":config,"locator":"/mcp_servers/files","action":"reclaim"});
+    let edit =
+        |dir: &str| fs::write(&config, native.replacen(&format!("{home}/proj"), dir, 1)).unwrap();
+    edit(&format!("{home}/proj:{CANARY}"));
+    let err = a.call("local.reclaim", p.clone()).unwrap_err();
+    assert!(
+        err.message.contains("cwd") && !format!("{err:?}").contains(CANARY),
+        "{err}"
+    );
+    edit(&format!("{home}/docs"));
+    a.call("local.reclaim", p).unwrap();
+    assert_eq!(stored()["cwd"], "${home}/docs");
+    assert!(!contains_bytes(
+        &git_all_objects(&a.remote()),
+        CANARY.as_bytes()
+    ));
+}
+
+#[test]
+fn overlapping_protected_values_identify_the_connection_without_exposing_the_value() {
+    let a = Device::new();
+    a.publish();
+    fs::create_dir(a.home.join(".claude")).unwrap();
+    let file = a.home.join(".claude.json");
+    let params = json!({"sources":[{"agent":"claude-code","root":"~/.claude"}]});
+    let original = a.head();
+    for (name, route) in [("API_TOKEN", "encrypted"), ("CUSTOM", "encrypted")] {
+        let servers = json!({
+            "protected":{"command":"fold","env":{name:CANARY}},
+            "duplicate":{"command":"fold","args":[CANARY]}
+        });
+        fs::write(&file, json!({"mcpServers":servers}).to_string()).unwrap();
+        let preview = a.call("import.batch_preview", params.clone()).unwrap();
+        let mut chosen = json!({});
+        for (id, dest) in [("protected", route), ("duplicate", "plain")] {
+            let row = find_item(&preview, id);
+            chosen[row["key"].as_str().unwrap()] = json!({"id":id,"set":"common",
+                "secrets":{row["secrets"][0]["key"].as_str().unwrap():dest}});
+        }
+        let mut request = params.clone();
+        request["choices"] = chosen;
+        let err = a.call("import.batch_preview", request).unwrap_err();
+        assert!(
+            err.message.contains("protected") && !format!("{err:?}").contains(CANARY),
+            "{err}"
+        );
+    }
+    // This value collides with a fixed metadata key in the final preview.
+    fs::write(
+        &file,
+        json!({"mcpServers":{"metadata":{"command":"fold","env":{"API_TOKEN":"selectable"}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let err = a.call("import.batch_preview", params).unwrap_err();
+    assert!(
+        err.message.contains("metadata") && !format!("{err:?}").contains("selectable"),
+        "{err}"
+    );
+    assert_eq!(a.head(), original);
+}
+
+#[test]
+fn hermes_cwd_uses_the_same_path_check_as_codex() {
+    let a = Device::new();
+    a.publish();
+    a.three_natives(["A", "B", "C"]);
+    let file = a.home.join(".hermes/config.yaml");
+    let servers = json!({"mcp_servers":{
+        "files":{"enabled":true, "command":"fold","cwd":a.home.join("project")},
+        "foreign":{"command":"fold","cwd":format!("/Users/other/{CANARY}")}
+    }});
+    let original = serde_yaml::to_string(&servers).unwrap();
+    fs::write(&file, &original).unwrap();
+    let mut params = json!({"sources":[{"agent":"hermes","root":"~/.hermes"}]});
+    let found = a.call("import.batch_preview", params.clone()).unwrap();
+    let foreign = find_item(&found, "foreign");
+    assert_eq!(foreign["selectable"], false);
+    assert!(foreign["warnings"].to_string().contains("cwd") && !found.to_string().contains(CANARY));
+    let row = find_item(&found, "files");
+    assert_eq!(row["selectable"], true);
+    params["choices"] = json!({row["key"].as_str().unwrap():{"id":"files","set":"common"}});
+    params["preview"] = a.call("import.batch_preview", params.clone()).unwrap()["digest"].clone();
+    a.call("import.batch_commit", params).unwrap();
+    let stored: Value =
+        toml::from_str(&fs::read_to_string(a.root().join("mcp/files.toml")).unwrap()).unwrap();
+    assert_eq!(stored["cwd"], "${home}/project");
+    a.call("local.apply", json!({})).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
 }

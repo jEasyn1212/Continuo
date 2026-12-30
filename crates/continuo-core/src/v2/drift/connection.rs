@@ -51,6 +51,7 @@ pub(super) fn identify(
         ("command", Some(codec.stdio.command)),
         ("args", Some(codec.stdio.args)),
         ("env", codec.stdio.env),
+        ("cwd", codec.stdio.cwd),
     ] {
         let Some(native) = native else { continue };
         if actual.get(&native) == value.get(&native) {
@@ -63,7 +64,7 @@ pub(super) fn identify(
         }
         let portable = |v: &Value| {
             v.as_str().is_some_and(|s| {
-                !s.contains('$')
+                (!s.contains('$') || crate::v2::adapter::host::filter::literal_ref(s))
                     && !s.starts_with('~')
                     && (key != "url"
                         || !(s.starts_with('/') || s.contains(":\\") || s.contains("file:/")))

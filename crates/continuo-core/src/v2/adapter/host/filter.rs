@@ -10,7 +10,8 @@
 //!   opaque `${secret:<handle>}` placeholders before the adapter sees a single byte.
 //! - Raw secret bytes are never included in `Debug`, `Serialize`, errors, or logs.
 mod intake;
-pub(crate) use intake::{field_label, review_edit};
+use crate::v2::compose::home;
+pub(crate) use intake::{field_label, literal_ref, literal_warning, review_edit};
 
 use crate::{
     v2::{
@@ -90,7 +91,11 @@ impl SecretLedger {
     /// Uncertain fields (which may hold short or common plain values like `"a"` or `"http"`) are
     /// screened separately per chosen destination via [`Self::leaks_handles_into`].
     pub fn leaks_into(&self, haystack: &[u8]) -> bool {
-        self.records.iter().filter(|r| !r.uncertain).any(|r| {
+        self.leaked_record(haystack).is_some()
+    }
+
+    pub(crate) fn leaked_record(&self, haystack: &[u8]) -> Option<&SecretRecord> {
+        self.records.iter().filter(|r| !r.uncertain).find(|r| {
             self.raw.get(&r.handle.0).is_some_and(|s| {
                 !s.0.is_empty() && haystack.windows(s.0.len()).any(|w| w == s.0.as_slice())
             })
@@ -188,8 +193,9 @@ pub fn filter_structured_file_with_uncertain(
     rule: &FieldRule,
     raw_bytes: &[u8],
     ledger: &mut SecretLedger,
+    home: &Path,
 ) -> Result<FilteredFile> {
-    filter_structured_file_inner(rule, raw_bytes, ledger, Capture::Import)
+    filter_structured_file_inner(rule, raw_bytes, ledger, Capture::Import(home))
 }
 
 /// Grant verification only needs the positions where format 1 permits a secret.
@@ -202,17 +208,17 @@ pub(crate) fn filter_for_grant(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Capture {
+enum Capture<'a> {
     Known,
     Grant,
-    Import,
+    Import(&'a Path),
 }
 
 fn filter_structured_file_inner(
     rule: &FieldRule,
     raw_bytes: &[u8],
     ledger: &mut SecretLedger,
-    capture: Capture,
+    capture: Capture<'_>,
 ) -> Result<FilteredFile> {
     let text = std::str::from_utf8(raw_bytes)
         .map_err(|_| Code::Blocked.err("structured native file is not UTF-8 text"))?;
@@ -441,13 +447,29 @@ fn substitute_by_patterns(
     patterns: &[Vec<String>],
     file_path: &Path,
     ledger: &mut SecretLedger,
-    capture: Capture,
+    capture: Capture<'_>,
 ) {
     // Only batch discovery asks about command lines and non-query URL components.
-    if capture == Capture::Import && path.len() == 3 {
-        let ptr = structured::encode_pointer(path.iter().map(String::as_str));
-        if intake::capture(&path[2], node, &ptr, file_path, ledger) {
-            return;
+    if let Capture::Import(home) = capture {
+        if path.len() == 3 {
+            let ptr = structured::encode_pointer(path.iter().map(String::as_str));
+            if intake::capture(&path[2], node, &ptr, file_path, ledger, home) {
+                return;
+            }
+        }
+        // Native interpolation and library references can have the same
+        // spelling. Preserve the original before an adapter normalizes it.
+        if let Value::String(s) = node {
+            if literal_ref(s) {
+                let ptr = structured::encode_pointer(path.iter().map(String::as_str));
+                let handle = if intake::suspect(s) {
+                    ledger.issue(file_path, &ptr, "", s)
+                } else {
+                    ledger.issue_uncertain(file_path, &ptr, "", s)
+                };
+                *s = format!("${{secret:{}}}", handle.0);
+                return;
+            }
         }
     }
     let matched = !path.is_empty()
@@ -464,7 +486,7 @@ fn substitute_by_patterns(
             } else {
                 ""
             };
-            if key_name == "url" && (capture != Capture::Import || path.len() == 3) {
+            if key_name == "url" && (!matches!(capture, Capture::Import(_)) || path.len() == 3) {
                 *s = sanitize_url_string_inner(
                     s,
                     file_path,
@@ -478,18 +500,23 @@ fn substitute_by_patterns(
                 || parent_name.eq_ignore_ascii_case("http_headers");
             let is_env = parent_name.eq_ignore_ascii_case("env");
             let sensitive_container = is_header || is_env;
+            let harmless_env = match capture {
+                Capture::Import(home) if s.contains(home.to_string_lossy().as_ref()) => {
+                    home::single_path(s, home)
+                }
+                _ => is_harmless_env(key_name),
+            };
             if is_symbolic_ref(s) {
                 return;
             }
             if !sensitive_container
                 || is_sensitive_key_name(key_name)
                 || redact::suspect(s.as_bytes()).is_some()
-                || (capture == Capture::Import && intake::suspect(s))
+                || (matches!(capture, Capture::Import(_)) && intake::suspect(s))
             {
                 *s = substitute_string_value(s, file_path, &ptr, key_name, ledger);
             } else if capture != Capture::Known
-                && !((is_header && is_harmless_header(key_name))
-                    || (is_env && is_harmless_env(key_name)))
+                && !((is_header && is_harmless_header(key_name)) || (is_env && harmless_env))
             {
                 let handle = ledger.issue_uncertain(file_path, &ptr, key_name, s);
                 *s = format!("${{secret:{}}}", handle.0);

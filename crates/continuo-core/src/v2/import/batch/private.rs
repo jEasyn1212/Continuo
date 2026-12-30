@@ -2,7 +2,10 @@
 //! The service can pass the approved values directly to C2's private LocalInput.
 use super::*;
 use crate::v2::{
-    adapter::{host::filter::field_label, transforms::mcp::find_secret_handles},
+    adapter::{
+        host::filter::{field_label, literal_ref, literal_warning},
+        transforms::mcp::find_secret_handles,
+    },
     compose::home,
     secrets::envelope::{LocalInput, Secret},
 };
@@ -61,7 +64,7 @@ impl LocalInput for PrivateInputs {
 
 const UNCERTAIN_NOTICE: &str = "认不出是不是密钥；不加密的话会明文进库";
 const UNCERTAIN_ARG_NOTICE: &str =
-    "命令和参数不支持密钥引用。是密钥请先改放到环境变量 env，确认不是密钥再选照旧明文，会明文进库。";
+    "命令、参数和工作目录不支持密钥引用。是密钥请先改放到环境变量 env，确认不是密钥再选照旧明文，会明文进库。";
 const UNCERTAIN_URL_NOTICE: &str =
     "这里不支持密钥引用。是密钥请先改放到请求头或带名称的查询参数，确认不是密钥再选照旧明文，会明文进库。";
 
@@ -69,7 +72,7 @@ pub(super) fn inspect(
     row: &mut Candidate,
     fields: &Value,
     ledger: &SecretLedger,
-    home: &Path,
+    batch: &Batch<'_>,
 ) -> Result<()> {
     // Inspect possible plaintext without changing any bytes destined for encryption.
     let mut preview = fields.clone();
@@ -94,6 +97,7 @@ pub(super) fn inspect(
             index + 1
         ));
     }
+    let serialized = fields.to_string();
     for handle in find_secret_handles(fields) {
         // An existing symbolic reference must not borrow a handle issued for
         // another server in this document.
@@ -117,16 +121,43 @@ pub(super) fn inspect(
             "import-{}",
             &digest_json(&(&row.key, tail, row.secrets.len()))?[..24]
         );
-        let command = tail.starts_with("/args/") || tail == "/command";
-        if record.uncertain && (command || tail.starts_with("/env/")) {
-            let bytes = ledger.raw_value(&handle).ok_or_else(invalid)?;
-            let raw = std::str::from_utf8(bytes.as_bytes()).map_err(|_| invalid())?;
-            substitute(
-                &mut preview,
-                &format!("${{secret:{}}}", handle.0),
-                Some(raw),
-            )?;
+        let command = tail.starts_with("/args/") || matches!(tail, "/command" | "/cwd");
+        let token = format!("${{secret:{}}}", handle.0);
+        let bytes = ledger.raw_value(&handle).ok_or_else(invalid)?;
+        let raw = std::str::from_utf8(bytes.as_bytes()).map_err(|_| invalid())?;
+        if serialized.matches(&token).count() != 1 {
+            row.selectable = false;
+            row.warnings.push(format!(
+                "连接「{}」的{field}含有重复的密钥引用，请移除后再导入。",
+                row.id
+            ));
         }
+        // Reassemble the entire URL too. A single path component such as
+        // "home" is only a local-path marker with the surrounding slashes.
+        fingerprints.push((tail.to_owned(), record.value_sha256.clone()));
+        if literal_ref(raw) {
+            row.selectable = false;
+            row.warnings.push(literal_warning(&row.id, &field));
+            substitute(&mut preview, &token, Some("（占位符）"))?;
+            continue;
+        }
+        if (tail.starts_with("/headers/") || tail.starts_with("/http_headers/"))
+            && batch.local_path(raw)
+        {
+            row.selectable = false;
+            row.warnings.push(format!(
+                "连接「{}」的请求头 {field} 含有不能同步的本机路径，请移除这处路径或跳过这条连接。",
+                row.id
+            ));
+            substitute(&mut preview, &token, Some("（本机路径）"))?;
+            continue;
+        }
+        let shown = if record.uncertain {
+            raw
+        } else {
+            "（密钥）"
+        };
+        substitute(&mut preview, &token, Some(shown))?;
         let literal = command || tail == "/url" || tail.starts_with("/url/");
         let options = match (record.uncertain, literal) {
             (false, false) => vec![
@@ -137,7 +168,7 @@ pub(super) fn inspect(
             (false, true) => {
                 row.selectable = false;
                 let advice = if command {
-                    "命令和参数不能含密钥，请先改放到环境变量 env"
+                    "命令、参数和工作目录不能含密钥，请先改放到环境变量 env"
                 } else {
                     "请移除网址中的账号、密码或片段，将密钥改放到请求头或带名称的查询参数"
                 };
@@ -164,7 +195,6 @@ pub(super) fn inspect(
         } else {
             Some(UNCERTAIN_NOTICE)
         };
-        fingerprints.push((tail.to_owned(), record.value_sha256.clone()));
         row.secrets.push(SecretField {
             key,
             field,
@@ -173,18 +203,43 @@ pub(super) fn inspect(
             notice,
         });
     }
-    for key in home::FIELDS {
-        if let Some(value) = preview.get_mut(key) {
-            match home::fold(&row.id, key, value, home) {
+    for (key, value) in preview.as_object_mut().ok_or_else(invalid)? {
+        if home::FIELDS.contains(&key.as_str()) {
+            match home::fold(&row.id, key, value, batch.guard.home()) {
                 Ok(notices) => row.warnings.extend(notices),
                 Err(e) => {
                     row.selectable = false;
                     row.warnings.push(e.message);
+                    continue;
                 }
             }
         }
+        let field = match key.as_str() {
+            "headers" => "请求头",
+            "url" => "网址",
+            "x" => "扩展设置",
+            "cwd" => "工作目录 cwd",
+            "command" => "启动命令",
+            "args" => "参数",
+            "env" => "环境变量",
+            _ => "连接设置",
+        };
+        let text = value.to_string();
+        if batch.local_path(&text) {
+            row.selectable = false;
+            row.warnings.push(format!(
+                "连接「{}」的{field}含有不能同步的本机路径，请移除这处路径或跳过这条连接。",
+                row.id
+            ));
+        } else if text.contains("host-secret-") || redact::suspect(text.as_bytes()).is_some() {
+            row.selectable = false;
+            row.warnings.push(format!(
+                "连接「{}」的{field}含有受保护的值或保留引用，请移除后再导入。",
+                row.id
+            ));
+        }
     }
-    if !row.secrets.is_empty() {
+    if !row.secrets.is_empty() || !row.selectable {
         if row
             .secrets
             .iter()
@@ -252,7 +307,8 @@ pub(super) fn substitute(node: &mut Value, from: &str, to: Option<&str>) -> Resu
             // Dropping a positional argument can change command semantics.
             for v in items {
                 if !substitute(v, from, to)? {
-                    return Err(blocked());
+                    return Err(Code::Blocked
+                        .err("删除参数会改变后续参数的位置，请保留参数或跳过这条连接。"));
                 }
             }
         }
@@ -268,6 +324,12 @@ pub(super) fn encode_query_value(raw: &str) -> String {
     encoded.strip_prefix("k=").unwrap_or(&encoded).to_owned()
 }
 
+pub(super) fn refuse(id: &str) -> crate::Error {
+    Code::Blocked.err(format!(
+        "连接「{id}」含有不能直接写入的本机路径、密钥或保留引用。请检查原配置或跳过这条连接。"
+    ))
+}
+
 pub(super) fn connection(
     row: &Candidate,
     mut fields: Value,
@@ -276,6 +338,7 @@ pub(super) fn connection(
     choice: &Choice,
     inputs: &mut PrivateInputs,
 ) -> Result<(String, BTreeSet<Vec<u8>>)> {
+    let rejected = || refuse(&choice.id);
     let handles = find_secret_handles(&fields);
     if handles.len() != row.secrets.len() {
         return Err(invalid());
@@ -321,11 +384,11 @@ pub(super) fn connection(
         let token = format!("${{secret:{}}}", handle.0);
         // Reject a literal look-alike reference, even inside the same server.
         if fields.to_string().matches(&token).count() != 1 {
-            return Err(blocked());
+            return Err(rejected());
         }
         match route {
             Destination::Encrypted | Destination::LocalOnly => {
-                let value = ledger.raw_value(&handle).ok_or_else(blocked)?;
+                let value = ledger.raw_value(&handle).ok_or_else(rejected)?;
                 inputs.insert(field.key.clone(), route, value.as_bytes().to_vec())?;
                 protected_values.insert(value.as_bytes().to_vec());
                 let target = format!("${{secret:{}}}", field.key);
@@ -343,7 +406,7 @@ pub(super) fn connection(
         }
     }
     for (handle, field, token) in plain_handles {
-        let value = ledger.raw_value(&handle).ok_or_else(blocked)?;
+        let value = ledger.raw_value(&handle).ok_or_else(rejected)?;
         // Never allow a value chosen for encryption on the same connection to also go in plain.
         if protected_values.contains(value.as_bytes())
             || redact::suspect(value.as_bytes()).is_some()
@@ -353,7 +416,7 @@ pub(super) fn connection(
                 choice.id, field.field
             )));
         }
-        let text_val = std::str::from_utf8(value.as_bytes()).map_err(|_| blocked())?;
+        let text_val = std::str::from_utf8(value.as_bytes()).map_err(|_| rejected())?;
         let replacement = if field.field.starts_with("/url?") {
             encode_query_value(text_val)
         } else {
@@ -369,9 +432,9 @@ pub(super) fn connection(
     if let Some(x) = fields.as_object_mut().ok_or_else(invalid)?.remove("x") {
         fields["x"] = serde_json::json!({(row.sources[0].agent.clone()): x});
     }
-    let text = toml_edit::ser::to_string_pretty(&fields).map_err(|_| blocked())?;
-    if ledger.leaks_into(text.as_bytes()) || text.contains("host-secret-") {
-        return Err(blocked());
+    let text = toml_edit::ser::to_string_pretty(&fields).map_err(|_| rejected())?;
+    if text.contains("host-secret-") {
+        return Err(rejected());
     }
     Ok((text, protected_values))
 }

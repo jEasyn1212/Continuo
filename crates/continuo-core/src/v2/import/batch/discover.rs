@@ -152,7 +152,8 @@ impl Batch<'_> {
                     .of(resource)
                     .any(|capability| capability.scope == "shared")
             };
-            let view = HostView::open(&scope.read, &scope.fields)?.with_uncertain();
+            let view =
+                HostView::open(&scope.read, &scope.fields)?.with_uncertain(self.guard.home());
             let imported = self.host.import(instance, &view)?;
             inventory
                 .evidence
@@ -266,7 +267,7 @@ impl Batch<'_> {
                             digest_json(fields)?,
                             item.effects,
                         )?;
-                        private::inspect(&mut row, fields, &imported.secrets, self.guard.home())?;
+                        private::inspect(&mut row, fields, &imported.secrets, self)?;
                         if !item.untranslatable.is_empty() {
                             row.warnings.push("未声明字段保留在原生文件".into())
                         }
