@@ -14,6 +14,7 @@ mod in_the_way;
 mod known;
 mod left;
 mod new_value;
+mod remains;
 mod renamed;
 mod same_secret;
 mod sets;

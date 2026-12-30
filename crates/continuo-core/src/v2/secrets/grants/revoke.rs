@@ -85,6 +85,8 @@ struct Revoke {
     /// The landings that have the connection.
     users: BTreeSet<String>,
     notice: Option<String>,
+    /// Whether the file still has the value anywhere. `None`: nobody can tell.
+    remains: Option<bool>,
 }
 
 /// What became of the files of records that are not where they were written.
@@ -287,6 +289,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut written_once = evidence;
     let mut apart = Vec::new();
     let mut closed = false;
+    let mut remaining = None;
     let asked = matches!(&found, Found::Unsure(it) if it.asks().is_some() && it.back().is_none());
     let behind = matches!(&found, Found::Unsure(unsure) if unsure.left());
     let (after, named, said) = match (swap, found) {
@@ -298,6 +301,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             }
             apart = rest.apart.words();
             closed = rest.closed;
+            remaining = Some(released.anywhere(path, f, after.as_ref(), &[(&op.op, node)]));
             let rest = match (apart.is_empty(), closed) {
                 (true, true) => "只换放行时写的那一处".to_owned(),
                 (true, false) => "密钥不再留在这个文件里".to_owned(),
@@ -349,6 +353,8 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             "密钥还没写进文件，只取消已经确认过的部分".to_owned(),
         ),
     };
+    let remaining =
+        remaining.unwrap_or_else(|| released.anywhere(path, f, after.as_ref().or(node), &[]));
     let before = before.unwrap_or_default();
     let change = after.map(|mut after| {
         if let NodeState::File { mode, .. } = &mut after {
@@ -436,6 +442,9 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         ));
     }
     let elsewhere = elsewhere(ctx.env.guard(), &released, path, &records);
+    // What was written into another file says nothing about this one, nor this one about it.
+    let whole = elsewhere.words.is_empty() && elsewhere.stays.is_empty();
+    let remains = remaining.filter(|there| *there || whole);
     if let (true, Some((to, lines, words))) = (change.is_none(), elsewhere.stays.first()) {
         let details = json!({"reason": "value_remains", "path": to, "entry": name, "lines": lines});
         return Err(Code::Blocked.err(words.clone()).details(details));
@@ -504,8 +513,17 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             gone,
             users,
             notice,
+            remains,
         }),
     })
+}
+
+fn said(remains: Option<bool>) -> &'static str {
+    match remains {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
 }
 
 fn landing_fields(landing: &effective::Landing, server: &str) -> Value {
@@ -531,7 +549,14 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
             let receipt = ledger
                 .apply(ctx.env, &tx.lock, private::Writes::default())
                 .map_err(|_| reason("write_failed"))?;
-            return Ok(json!({"status": Status::Pending, "receipt": receipt, "targets": [target]}));
+            // It was never written, and nobody looked at the file.
+            return Ok(json!({
+                "status": Status::Pending,
+                "receipt": receipt,
+                "targets": [target],
+                "changed": false,
+                "remains": said(None),
+            }));
         }
         Err(state) => state,
     };
@@ -545,8 +570,10 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         gone,
         users,
         notice,
+        remains,
     } = *state.downcast::<Revoke>().map_err(|_| pending())?;
     let mut writes = private::Writes::default();
+    let changed = change.as_ref().is_some_and(|c| c.before != c.after);
     writes.0.changes.extend(change);
     let mut next = effective.ledger.clone();
     next.released.retain(|key, _| !over.contains(key));
@@ -571,7 +598,13 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         None => ledger::install(&Writer::new(tx.lock.paths()), &tx.lock, &writes.0),
     }
     .map_err(|_| reason("write_failed"))?;
-    let mut out = json!({"status": Status::Pending, "receipt": receipt, "targets": users});
+    let mut out = json!({
+        "status": Status::Pending,
+        "receipt": receipt,
+        "targets": users,
+        "changed": changed,
+        "remains": said(remains),
+    });
     if let Some(notice) = notice {
         out["notice"] = json!(notice);
     }

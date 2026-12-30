@@ -748,6 +748,21 @@ impl Released<'_> {
         out
     }
 
+    /// Whether the file `f` is in still has a value of `f` anywhere once it is `after`, whoever
+    /// answers for it there; `more` as in [`Self::rest`]. `None`: nobody can tell.
+    pub(super) fn anywhere(
+        &self,
+        path: &Path,
+        f: &Fragment,
+        after: Option<&NodeState>,
+        more: &[(&FileOp, Option<&NodeState>)],
+    ) -> Option<bool> {
+        self.shape(path, f).zip(text(after))?;
+        let rest = self.rest(path, f, None, after, more);
+        let there = !rest.lines.is_empty() || rest.apart != Apart::default();
+        (there || !rest.closed).then_some(there)
+    }
+
     /// Whether `node`, the file `f` is in, has none of the secrets `ids`, each of which is one that
     /// `f` answers for.
     pub(super) fn none_of(
