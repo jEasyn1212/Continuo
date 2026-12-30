@@ -500,6 +500,23 @@ test("What stands in the way of a release or of taking it back is told in plain 
   expect(said("not_found", "raw", {}).title).toContain("没有可收回的");
 });
 
+test("A backup that is gone after 30 days says so, and what helps instead", () => {
+  const gone = (details: object) =>
+    describeError(
+      new ServiceError(
+        "not_found",
+        "那次写入的备份已经到期，不能逐字节退回，什么都没改。要让文件回到知识库里的内容，重新应用这个落点（命令行是 local.apply）",
+        { path: "~/.codex/AGENTS.md", ...details },
+      ),
+    );
+  const { title, next } = gone({ reason: "backup_expired" });
+  expect(title).toContain("备份已经到期");
+  expect(next).toContain("什么都没改");
+  expect(next).toMatch(/重新应用这个落点。$/);
+  // Anything else that is not there is said as before.
+  expect(gone({}).title).toBe("没有找到要看的内容");
+});
+
 test("Each reason a private repository could not be used has its own words", () => {
   const reasons = [
     ...read("crates/continuo-core/src/v2/git/publish/remote.rs").matchAll(

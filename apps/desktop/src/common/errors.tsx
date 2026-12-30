@@ -689,6 +689,12 @@ export function describeError(
       next: "到同步页的「设备与密钥」里，按连接一条一条放行或收回。",
       detail: detailOf(code, message, details),
     };
+  if (code === "not_found" && details.reason === "backup_expired")
+    return {
+      title: "那次写入的备份已经到期，退不回去了",
+      next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
   if (code === "not_found" && typeof details.missing_directory === "string")
     return {
       title: `目录 ${oneLine(details.missing_directory)} 现在不在`,
