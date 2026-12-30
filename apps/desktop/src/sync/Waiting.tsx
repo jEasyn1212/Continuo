@@ -35,6 +35,7 @@ import {
 import { Can, Outcome, Unseen, useChange } from "./change";
 import {
   duration,
+  mayBeRead,
   useEntryName,
   readHeld,
   reasonText,
@@ -680,7 +681,11 @@ function HeldPanel({
         </span>
       }
     >
-      <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
+      <p>
+        {mayBeRead(entries)
+          ? "你决定之前，Continuo 不写这些改动。可能有 agent 自己就读得到，是不是已经读到，写在那一项的「具体影响」里。"
+          : "本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。"}
+      </p>
       <Can method="sync.decide" />
       <Outcome of={change} />
       {groups.map(({ change: group, parked }) => (

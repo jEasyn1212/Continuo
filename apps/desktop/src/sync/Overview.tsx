@@ -36,6 +36,7 @@ import {
 import { Can, Outcome, useChange, type Change } from "./change";
 import {
   duration,
+  mayBeRead,
   useEntryName,
   findingsOf,
   ruleText,
@@ -349,11 +350,12 @@ function Todos({
       "去看汇总",
       () => openTab("waiting"),
     ]);
+  const old = mayBeRead(held?.held ?? []) ? "" : "，本机还在用原来的版本";
   if (decide)
     rows.push([
       times < decide
-        ? `有 ${times} 处改动等你决定（共 ${decide} 项），本机还在用原来的版本`
-        : `${decide} 项改动等你确认，本机还在用原来的版本`,
+        ? `有 ${times} 处改动等你决定（共 ${decide} 项）${old}`
+        : `${decide} 项改动等你确认${old}`,
       "去确认",
       () => openTab("waiting"),
     ]);
