@@ -24,6 +24,7 @@ import {
   type DeviceList,
   type Recipients,
   type RunReport,
+  type Revoked,
   type SecretList,
 } from "./model";
 import { runText } from "./runText";
@@ -587,6 +588,23 @@ function Release({
   );
 }
 
+/** What taking a release back did to the file, and what is left in it. */
+function takenBack(done: Revoked | null) {
+  const { changed, remains } = done ?? {};
+  const did = changed
+    ? "收回了，放行时写进配置文件的那一处已经换回密钥的名字。"
+    : changed === false
+      ? "只取消了放行记录，没有改配置文件。"
+      : "收回了。";
+  if (remains === "no")
+    return changed
+      ? "收回了，配置文件里不再有它的密钥。"
+      : `${did}文件里没有它的密钥。`;
+  if (remains === "yes")
+    return `${did}和这个密钥一样的内容还留在文件里，没有动，以后不再提醒。`;
+  return `${did}没法确认文件里还有没有这个密钥，请自己打开看一眼。`;
+}
+
 function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const change = useChange(reread, list);
   const { layout } = useAgents();
@@ -644,18 +662,19 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const revoke = (use: Use) =>
     void change.change(
       () =>
-        change.run<{ targets?: string[]; notice?: string } | null>(
-          "secret.revoke",
-          {
-            id: use.id,
-            target: use.target,
-            ...(use.entry && { entry: use.entry }),
-          },
-        ),
+        change.run<Revoked | null>("secret.revoke", {
+          id: use.id,
+          target: use.target,
+          ...(use.entry && { entry: use.entry }),
+        }),
       (done) =>
         use.status === "recorded"
           ? `不再记着这次放行了，没有改文件。${users(use, done?.targets)} 应用或接管以后，要用就再放行。`
-          : `收回了，配置文件里不再有它的密钥。${users(use, done?.targets)} 用不了${use.entry ? ` ${nameOf("mcp", use.entry)} ` : "这条连接"}了，要再用就重新放行。${done?.notice ? `${done.notice}。` : ""}`,
+          : `${takenBack(done)}${
+              done?.changed || done?.remains === "no"
+                ? `${users(use, done.targets)} 用不了${use.entry ? ` ${nameOf("mcp", use.entry)} ` : "这条连接"}了，要再用就重新放行。`
+                : ""
+            }${done?.notice ? `${done.notice}。` : ""}`,
     );
   return (
     <Panel title="密钥" aside={<span className="muted">{ids.length} 个</span>}>
