@@ -2184,3 +2184,154 @@ bearer_token_env_var = "{value}"
         assert_absent_in_tree(d.svc.env().paths().config_dir(), value.as_bytes(), "state");
     }
 }
+
+#[test]
+fn yd_batch_rejects_only_connections_the_library_cannot_store() {
+    let d = Device::new();
+    d.publish();
+    d.three_natives(["A", "B", "C"]);
+    let servers = json!({
+        "basic":{"type":"http","url":"https://basic.paper.invalid/mcp","headers":{"Authorization":"Basic ${PAPER_BASIC}"}},
+        "token":{"type":"http","url":"https://token.paper.invalid/mcp","headers":{"Authorization":"Token ${PAPER_TOKEN}"}},
+        "duplicate":{"url":"https://dup.paper.invalid/mcp","headers":{"X-Team":"${TEAM}","x-team":"${OTHER}"}},
+        "newline":{"command":"fold\nmore"},
+        "good":{"url":"https://good.paper.invalid/mcp","headers":{"Authorization":"Bearer ${PAPER_AUTH}"}},
+    });
+    fs::write(
+        d.home.join(ACCOUNT),
+        json!({"mcpServers":servers}).to_string(),
+    )
+    .unwrap();
+    let mut params = json!({"sources":[{"agent":"claude-code","root":"~/.claude"}]});
+    let found = d.call("import.batch_preview", params.clone()).unwrap();
+    for (id, reason) in [
+        ("basic", "Basic"),
+        ("token", "Token"),
+        ("duplicate", "重复"),
+        ("newline", "command"),
+    ] {
+        let row = find_item(&found, id);
+        assert_eq!(row["selectable"], false, "{id}");
+        let warning = row["warnings"].to_string();
+        assert!(
+            warning.contains(id) && warning.contains(reason),
+            "{warning}"
+        );
+        if matches!(id, "basic" | "token") {
+            assert!(warning.contains("Authorization") && warning.contains("不支持"));
+        }
+    }
+    let good = find_item(&found, "good");
+    assert_eq!(good["selectable"], true);
+    params["choices"] = json!({good["key"].as_str().unwrap():{"id":"good","set":"common"}});
+    let preview = d.call("import.batch_preview", params.clone()).unwrap();
+    params["preview"] = preview["digest"].clone();
+    let person = Person::default();
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(person.clone()));
+    let done = d.svc.call(&caller, "import.batch_commit", params).unwrap();
+    assert_eq!(done["published"], true);
+    let shown = format!("{found}{preview}{done}{:?}", person.asked.lock().unwrap());
+    assert!(!shown.contains("PAPER_BASIC") && !shown.contains("PAPER_TOKEN"));
+    assert!(fs::read_to_string(d.root().join("mcp/good.toml"))
+        .unwrap()
+        .contains("Bearer ${env:PAPER_AUTH}"));
+    for id in ["basic", "token", "duplicate", "newline"] {
+        assert!(!d.root().join(format!("mcp/{id}.toml")).exists());
+    }
+}
+
+#[test]
+fn yd_pasted_references_use_the_name_rule_only_at_intake() {
+    let d = Device::new();
+    d.publish();
+    d.three_natives(["A", "B", "C"]);
+    let bad = invalid_bare_names();
+    // The same nine fixtures as the review. The first and fourth are
+    // recognized formats. Only the second and third meet the new rule.
+    let cases = [
+        (bad[0].as_str(), true),
+        (bad[1].as_str(), true),
+        (bad[2].as_str(), true),
+        (bad[3].as_str(), true),
+        (bad[4].as_str(), false),
+        (bad[5].as_str(), false),
+        (bad[6].as_str(), false),
+        ("QX7TBN2VKD81ZPFICTIONAL9081HUNTER2TULIP", false),
+        ("A3F5C2D17E9B4406C8D1F0A2B3C4D5E6F7A8B9C0", false),
+        ("abcdefghijklmno1", true),
+        ("abcdefghijklmn1", false),
+    ];
+    let mut servers = json!({
+        "forward":{"command":"fold","env":{"forwardexample123":"${forwardexample123}"}},
+        "defaulted":{"command":"fold","env":{"LOG_LEVEL":"${LOG_LEVEL:-exampledefault123}"}},
+        "pastedarg":{"command":"fold","args":[format!("${{{}}}",bad[1])]}
+    });
+    for (i, (value, _)) in cases.iter().enumerate() {
+        let var = format!("${{{value}}}");
+        servers[format!("env{i}")] = json!({"command":"fold","env":{"GITHUB_TOKEN":var}});
+        servers[format!("header{i}")] =
+            json!({"url":"https://h.paper.invalid/mcp","headers":{"X-API-Key":var}});
+        servers[format!("bearer{i}")] = json!({"url":"https://b.paper.invalid/mcp","headers":{"Authorization":format!("Bearer {var}")}});
+    }
+    fs::write(
+        d.home.join(ACCOUNT),
+        json!({"mcpServers":servers}).to_string(),
+    )
+    .unwrap();
+    let mut params = json!({"sources":[{"agent":"claude-code","root":"~/.claude"}]});
+    let found = d.call("import.batch_preview", params.clone()).unwrap();
+    let mut choices = json!({});
+    let mut choose = |id: &str, blocked: bool| {
+        let row = find_item(&found, id);
+        assert_eq!(row["selectable"], !blocked, "{id}");
+        if blocked {
+            assert!(
+                row["warnings"]
+                    .to_string()
+                    .contains("这里应填变量名，看着像填了值"),
+                "{id}"
+            );
+        } else {
+            assert_eq!(row["secrets"], json!([]), "{id}");
+            choices[row["key"].as_str().unwrap()] = json!({"id":id,"set":"common"});
+        }
+    };
+    for (i, (_, blocked)) in cases.iter().enumerate() {
+        for field in ["env", "header", "bearer"] {
+            choose(&format!("{field}{i}"), *blocked);
+        }
+    }
+    choose("pastedarg", true);
+    choose("forward", false);
+    choose("defaulted", false);
+    params["choices"] = choices;
+    let preview = d.call("import.batch_preview", params.clone()).unwrap();
+    params["preview"] = preview["digest"].clone();
+    let person = Person::default();
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(person.clone()));
+    let done = d.svc.call(&caller, "import.batch_commit", params).unwrap();
+    assert_eq!(done["published"], true);
+    let shown = format!("{found}{preview}{done}{:?}", person.asked.lock().unwrap());
+    let local = git_all_objects(&d.svc.env().paths().staging());
+    let remote = git_all_objects(&d.remote());
+    for (i, (value, blocked)) in cases.iter().enumerate() {
+        if *blocked {
+            assert!(!shown.contains(value), "output leaked fixture {i}");
+            assert!(
+                !contains_bytes(&local, value.as_bytes())
+                    && !contains_bytes(&remote, value.as_bytes()),
+                "history leaked fixture {i}"
+            );
+            assert_absent_in_tree(d.svc.env().paths().config_dir(), value.as_bytes(), "state");
+        }
+        for field in ["env", "header", "bearer"] {
+            let path = d.root().join(format!("mcp/{field}{i}.toml"));
+            assert_eq!(path.exists(), !*blocked);
+            if !blocked {
+                assert!(fs::read_to_string(path)
+                    .unwrap()
+                    .contains(&format!("${{env:{value}}}")));
+            }
+        }
+    }
+}

@@ -66,9 +66,11 @@ pub(super) fn screen_variables(
                             })
                     }),
                     k if REFERENCES.contains(&k) => value.as_object().is_none_or(|map| {
-                        map.values().all(|v| {
+                        map.iter().all(|(name, v)| {
+                            let forwarded = (k == "env").then_some(name.as_str());
                             v.as_str().is_none_or(|s| {
-                                (!importing && !is_symbolic_ref(s)) || portable_variable(s)
+                                (!importing && !is_symbolic_ref(s))
+                                    || (portable_variable(s) && !pasted_name(s, forwarded))
                             })
                         })
                     }),
@@ -86,6 +88,49 @@ pub(super) fn screen_variables(
                 stripped.entry(at).or_default().extend(rejected);
             }
         }
+    }
+}
+
+/// Inspect just the variable name, not its default or surrounding text.
+/// A same-name env forwarding is unambiguous. It still gets the existing
+/// credential-format checks in portable_variable.
+fn pasted_name(raw: &str, forwarded: Option<&str>) -> bool {
+    raw.split("${").skip(1).any(|part| {
+        let Some((body, _)) = part.split_once('}') else {
+            return false;
+        };
+        let name = body.split_once(":-").map_or(body, |(name, _)| name);
+        Some(name) != forwarded
+            && !name.contains(':')
+            && name.chars().count() >= 16
+            && !name.contains('_')
+            && name.bytes().any(|b| b.is_ascii_lowercase())
+            && name.bytes().any(|b| b.is_ascii_digit())
+    })
+}
+
+pub(crate) const PASTED_NAME: &str = "这里应填变量名，看着像填了值。请移除密钥值，改用变量名";
+
+/// Check only new native values. A pre-existing reference must not prevent
+/// an unrelated edit or change how the stored connection renders.
+pub(crate) fn pasted_reference(field: &str, value: &Value, previous: Option<&Value>) -> bool {
+    let check = |v: &Value, before: Option<&Value>, forwarded: Option<&str>| {
+        Some(v) != before && v.as_str().is_some_and(|s| pasted_name(s, forwarded))
+    };
+    match (field, value) {
+        ("env" | "headers" | "http_headers", Value::Object(map)) => map.iter().any(|(key, v)| {
+            check(
+                v,
+                previous.and_then(|p| p.get(key)),
+                (field == "env").then_some(key.as_str()),
+            )
+        }),
+        ("args", Value::Array(args)) => args
+            .iter()
+            .enumerate()
+            .any(|(i, v)| check(v, previous.and_then(|p| p.get(i)), None)),
+        ("command" | "url" | "cwd", _) => check(value, previous, None),
+        _ => false,
     }
 }
 

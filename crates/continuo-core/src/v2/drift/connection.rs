@@ -23,7 +23,9 @@ pub(super) fn identify(
     current: &OwnedRegion,
     adapter: &DeclarativeAdapter,
     instance: &Instance,
+    warning: &mut Option<String>,
 ) -> Option<Edit> {
+    use crate::v2::adapter::host::filter::{pasted_reference, PASTED_NAME};
     let (
         [s],
         [old],
@@ -44,6 +46,17 @@ pub(super) fn identify(
     let mcp = target.mcp.iter().find(|m| m.id == s.id)?;
     let codec = adapter.mcp_codec(instance.version.as_deref())?;
     let actual: Value = serde_json::from_str(current.text.as_deref()?).ok()?;
+    if let Some((key, _)) = actual
+        .as_object()?
+        .iter()
+        .find(|(key, v)| pasted_reference(key, v, value.get(*key)))
+    {
+        *warning = Some(format!(
+            "连接「{}」的 {key} 无法收回。{PASTED_NAME}。",
+            s.id
+        ));
+        return None;
+    }
     let mut trial = value.clone();
     let mut fields = vec![];
     for (key, native) in [
