@@ -60,7 +60,7 @@ use crate::{
         },
         effective::{
             exec::MergeDriver, standing::Standing, status::Status, status::Summary,
-            status::Unreachable, Held, Landing, Ledger, Pin, Record, State,
+            status::Unreachable, Held, Landing, Ledger, Pin, RecordIndex, State,
         },
         effects::{AutoApply, Class, EntryKey, Reason, Slot, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
@@ -413,7 +413,7 @@ impl Engine<'_> {
     }
 
     /// Apply records, oldest first.
-    pub fn records(&self) -> Result<Vec<Record>> {
+    pub fn records(&self) -> Result<Vec<RecordIndex>> {
         Ok(Ledger::load(self.lock.paths(), self.writer)?.ledger.records)
     }
 

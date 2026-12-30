@@ -185,7 +185,12 @@ impl<'a> Writes<'a> {
         if let Some(SwitchOwner::Round(record)) = self.owner(r) {
             if let Some(record) = self.now.record(&record) {
                 let of = |item: &Option<Item>| item.as_ref().map(Item::version).transpose();
-                let changes = record.changes.iter();
+                let changes = record
+                    .changes
+                    .iter()
+                    .map(|c| c.resolve(self.ctx.env.paths()))
+                    .collect::<Result<Vec<_>>>()?;
+                let changes = changes.iter();
                 return changes
                     .map(|c| Ok((c.key.clone(), (of(&c.from)?, of(&c.to)?))))
                     .collect();

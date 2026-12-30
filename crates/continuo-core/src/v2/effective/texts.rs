@@ -125,6 +125,7 @@ pub fn dir(paths: &LocalPaths) -> PathBuf {
 #[derive(Debug, Clone, Default)]
 pub struct Pending {
     entries: BTreeMap<TextId, Vec<u8>>,
+    applies: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 impl Pending {
@@ -138,14 +139,21 @@ impl Pending {
 
     pub fn extend(&mut self, other: Pending) {
         self.entries.extend(other.entries);
+        self.applies.extend(other.applies);
+    }
+
+    pub(super) fn apply(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+        TEXT.room(&path, bytes.len())?;
+        self.applies.insert(path, bytes);
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.applies.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.applies.len()
     }
 
     /// Check that every planned text fits within [`TEXT`], without touching the disk.
@@ -171,7 +179,7 @@ impl Pending {
         let (guard, paths) = (lock.guard(), lock.paths());
         self.check(paths)?;
         if self.entries.is_empty() {
-            return Ok(());
+            return super::records::persist(lock, &self.applies, fault);
         }
         let dir = dir(paths);
         guard.create_dir_all(&dir)?;
@@ -189,7 +197,7 @@ impl Pending {
             return Err(Code::Io.err("injected text store interruption"));
         }
         fs::File::open(dir)?.sync_all()?;
-        Ok(())
+        super::records::persist(lock, &self.applies, fault)
     }
 }
 
@@ -219,12 +227,12 @@ fn private(paths: &LocalPaths, id: &TextId) -> bool {
 }
 
 /// Every directory along `config/state/texts` must be a real directory, never a link.
-fn verify_dirs(paths: &LocalPaths) -> std::result::Result<(), Lost> {
+fn verify_dirs(paths: &LocalPaths, dir: &Path) -> std::result::Result<(), Lost> {
     let lost = |e: std::io::Error| match e.kind() {
         ErrorKind::NotFound => Lost::Gone,
         other => Lost::Unread(other),
     };
-    for p in [paths.config_dir(), &paths.state(), &dir(paths)] {
+    for p in [paths.config_dir(), &paths.state(), dir] {
         let meta = fs::symlink_metadata(p).map_err(lost)?;
         if !meta.is_dir() {
             return Err(Lost::Changed);
@@ -233,7 +241,7 @@ fn verify_dirs(paths: &LocalPaths) -> std::result::Result<(), Lost> {
     Ok(())
 }
 
-fn read_checked(file: &Path, id: &TextId) -> std::result::Result<Vec<u8>, Lost> {
+fn read_checked(file: &Path, digest: &str) -> std::result::Result<Vec<u8>, Lost> {
     let lost = |e: std::io::Error| match e.kind() {
         ErrorKind::NotFound => Lost::Gone,
         other => Lost::Unread(other),
@@ -251,10 +259,18 @@ fn read_checked(file: &Path, id: &TextId) -> std::result::Result<Vec<u8>, Lost> 
     }
     let mut text = Vec::new();
     let open = options.open(file).map_err(lost)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = open.metadata().map_err(lost)?;
+        if m.mode() & 0o077 != 0 || m.nlink() != 1 {
+            return Err(Lost::Changed);
+        }
+    }
     open.take(TEXT.most + 1)
         .read_to_end(&mut text)
         .map_err(lost)?;
-    match format!("{:x}", Sha256::digest(&text)) == id.sha256() {
+    match format!("{:x}", Sha256::digest(&text)) == digest {
         true => Ok(text),
         false => Err(Lost::Changed),
     }
@@ -262,8 +278,16 @@ fn read_checked(file: &Path, id: &TextId) -> std::result::Result<Vec<u8>, Lost> 
 
 /// The text of `id`, verified by digest and never through a link below `config_dir`.
 pub(crate) fn read(paths: &LocalPaths, id: &TextId) -> std::result::Result<Vec<u8>, Lost> {
-    verify_dirs(paths)?;
-    read_checked(&id.file(paths), id)
+    read_private(paths, &id.file(paths), id.sha256())
+}
+
+pub(super) fn read_private(
+    paths: &LocalPaths,
+    file: &Path,
+    digest: &str,
+) -> std::result::Result<Vec<u8>, Lost> {
+    verify_dirs(paths, file.parent().ok_or(Lost::Changed)?)?;
+    read_checked(file, digest)
 }
 
 /// The text of `id`, just as it was put. Never through a link.
@@ -282,7 +306,7 @@ pub fn get(
         return Err(Lost::Changed);
     }
     guard.verify_node(&file).map_err(|_| Lost::Changed)?;
-    read_checked(&file, id)
+    read_checked(&file, id.sha256())
 }
 
 /// Take away every text that is not one of `referred`, and what a killed [`put`] left. Refused
@@ -423,7 +447,7 @@ mod tests {
             ),
             (
                 &|| fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap(),
-                None,
+                Some(Lost::Changed),
             ),
         ];
         for (damage, lost) in damages {

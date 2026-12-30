@@ -3,7 +3,7 @@
 //! and skill file lists.
 use super::{
     texts::{self, Kept, Lost, Pending, TextId},
-    Bound, Held, Landing, Pin, Record,
+    Bound, Held, Landing, Pin, RecordIndex,
 };
 use crate::{
     v2::{
@@ -118,7 +118,7 @@ pub(crate) struct WireLedger {
     #[serde(default)]
     pub pins: Vec<Pin>,
     #[serde(default)]
-    pub records: Vec<Record>,
+    pub records: Vec<RecordIndex>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Landing>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -154,7 +154,7 @@ pub(crate) fn landing_confidential(landing: &Landing, confidential: &Confidentia
             .any(|id| confidential.holds(EntryKind::Skill, id))
 }
 
-fn store_skill(
+pub(super) fn store_skill(
     skill: &ResolvedSkill,
     pending: &mut Pending,
     confidential: &Confidential,
@@ -172,6 +172,61 @@ fn store_skill(
     })
 }
 
+pub(super) fn note(
+    n: &ResolvedNote,
+    pending: &mut Pending,
+    confidential: &Confidential,
+) -> StoredNote {
+    let kept = kept_for(confidential, EntryKind::Note, &n.id);
+    StoredNote {
+        id: n.id.clone(),
+        layer: n.layer,
+        title: n.title.clone(),
+        body: pending.add(n.body.as_bytes().to_vec(), kept),
+        sha256: n.sha256.clone(),
+    }
+}
+pub(super) fn on_demand(
+    n: &ResolvedOnDemand,
+    pending: &mut Pending,
+    confidential: &Confidential,
+) -> StoredOnDemand {
+    let kept = kept_for(confidential, EntryKind::Note, &n.id);
+    StoredOnDemand {
+        id: n.id.clone(),
+        layer: n.layer,
+        path: n.path.clone(),
+        when: n.when.clone(),
+        title: n.title.clone(),
+        body: pending.add(n.body.as_bytes().to_vec(), kept),
+        sha256: n.sha256.clone(),
+        paths: n.paths.clone(),
+    }
+}
+pub(super) fn load_note(paths: &LocalPaths, n: StoredNote) -> Result<ResolvedNote> {
+    let body = read_utf8(paths, "笔记正文", &n.body)?;
+    Ok(ResolvedNote {
+        id: n.id,
+        layer: n.layer,
+        title: n.title,
+        body,
+        sha256: n.sha256,
+    })
+}
+pub(super) fn load_on_demand(paths: &LocalPaths, n: StoredOnDemand) -> Result<ResolvedOnDemand> {
+    let body = read_utf8(paths, "按需笔记正文", &n.body)?;
+    Ok(ResolvedOnDemand {
+        id: n.id,
+        layer: n.layer,
+        path: n.path,
+        when: n.when,
+        title: n.title,
+        body,
+        sha256: n.sha256,
+        paths: n.paths,
+    })
+}
+
 pub(crate) fn stage_landing(
     landing: &Landing,
     pending: &mut Pending,
@@ -181,33 +236,12 @@ pub(crate) fn stage_landing(
     let always = t
         .always
         .iter()
-        .map(|n| {
-            let kept = kept_for(confidential, EntryKind::Note, &n.id);
-            StoredNote {
-                id: n.id.clone(),
-                layer: n.layer,
-                title: n.title.clone(),
-                body: pending.add(n.body.as_bytes().to_vec(), kept),
-                sha256: n.sha256.clone(),
-            }
-        })
+        .map(|n| note(n, pending, confidential))
         .collect();
     let on_demand = t
         .on_demand
         .iter()
-        .map(|n| {
-            let kept = kept_for(confidential, EntryKind::Note, &n.id);
-            StoredOnDemand {
-                id: n.id.clone(),
-                layer: n.layer,
-                path: n.path.clone(),
-                when: n.when.clone(),
-                title: n.title.clone(),
-                body: pending.add(n.body.as_bytes().to_vec(), kept),
-                sha256: n.sha256.clone(),
-                paths: n.paths.clone(),
-            }
-        })
+        .map(|n| on_demand(n, pending, confidential))
         .collect();
     let skills = t
         .skills
@@ -270,7 +304,7 @@ fn read_utf8(paths: &LocalPaths, what: &str, id: &TextId) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| Code::Io.err(format!("{what}（{}）不是文本", id.as_str())))
 }
 
-fn load_skill(paths: &LocalPaths, stored: StoredSkill) -> Result<ResolvedSkill> {
+pub(super) fn load_skill(paths: &LocalPaths, stored: StoredSkill) -> Result<ResolvedSkill> {
     let bytes = texts::read(paths, &stored.files)
         .map_err(|lost| lost_err("技能文件清单", &stored.files, lost))?;
     let files: Vec<SkillFile> = serde_json::from_slice(&bytes)
@@ -294,33 +328,12 @@ pub(crate) fn load_landing(paths: &LocalPaths, id: &TextId) -> Result<Landing> {
     let always = t
         .always
         .into_iter()
-        .map(|n| {
-            let body = read_utf8(paths, "笔记正文", &n.body)?;
-            Ok(ResolvedNote {
-                id: n.id,
-                layer: n.layer,
-                title: n.title,
-                body,
-                sha256: n.sha256,
-            })
-        })
+        .map(|n| load_note(paths, n))
         .collect::<Result<Vec<_>>>()?;
     let on_demand = t
         .on_demand
         .into_iter()
-        .map(|n| {
-            let body = read_utf8(paths, "按需笔记正文", &n.body)?;
-            Ok(ResolvedOnDemand {
-                id: n.id,
-                layer: n.layer,
-                path: n.path,
-                when: n.when,
-                title: n.title,
-                body,
-                sha256: n.sha256,
-                paths: n.paths,
-            })
-        })
+        .map(|n| load_on_demand(paths, n))
         .collect::<Result<Vec<_>>>()?;
     let skills = t
         .skills

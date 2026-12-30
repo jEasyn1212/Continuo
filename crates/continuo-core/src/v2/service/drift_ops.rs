@@ -87,6 +87,10 @@ fn unread(ctx: &Ctx, ledger: &Ledger, key: &EntryKey, why: Option<&str>) -> Resu
 
 impl Inputs {
     fn load(ctx: &Ctx) -> Result<Self> {
+        Self::load_among(ctx, None)
+    }
+
+    fn load_among(ctx: &Ctx, read: Option<(&Records, &Ledger)>) -> Result<Self> {
         let host = ctx.env.adapters();
         let writer = Writer::new(ctx.env.paths());
         if let Some(live) = Live::load(ctx.env)? {
@@ -114,8 +118,20 @@ impl Inputs {
         let (pairs, unreadable, unavailable) = {
             let view = approved.opened(ctx.env)?;
             let expansion = approved.expansion(ctx.env, &view)?;
-            let (mut resolved, failed) = targets::resolve_all(ctx.env, &view, &expansion);
-            let ledger = effective_ops::ledger(ctx.env)?;
+            let (mut resolved, failed) = match read {
+                Some((records, _)) => {
+                    targets::resolve_recorded(ctx.env, &view, &expansion, Ok(&records.owned))
+                }
+                None => targets::resolve_all(ctx.env, &view, &expansion),
+            };
+            let own;
+            let ledger = match read {
+                Some((_, ledger)) => ledger,
+                None => {
+                    own = effective_ops::ledger(ctx.env)?;
+                    &own
+                }
+            };
             let taken = load_state(ctx.env.paths())?;
             for r in &mut resolved {
                 let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
@@ -224,9 +240,11 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             e
         })?;
     }
-    let mut inputs = Inputs::load(ctx)?;
-    inputs.records = Some(Records::read(&inputs.writer, lock)?);
-    let ledger = effective_ops::ledger(ctx.env)?;
+    let writer = Writer::new(ctx.env.paths());
+    let records = Records::read(&writer, lock)?;
+    let ledger = Ledger::load_among(ctx.env.paths(), &writer, &records.receipts)?.ledger;
+    let mut inputs = Inputs::load_among(ctx, Some((&records, &ledger)))?;
+    inputs.records = Some(records);
     let behind = left::left(&ledger, &*inputs.ownership()?, &inputs.host);
     let takeover = load_state(ctx.env.paths())?;
     let releases = match ledger.nothing_released() {

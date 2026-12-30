@@ -8,19 +8,22 @@ use std::os::unix::fs::PermissionsExt;
 
 const MOST: usize = 32 * 1024 * 1024;
 
-fn bulky(id: &str, at: u64, bytes: usize) -> Record {
-    Record {
+fn bulky(id: &str, at: u64, bytes: usize) -> continuo_core::v2::effective::RecordIndex {
+    let row: continuo_core::v2::effective::RecordIndex = Record {
         id: id.into(),
         kind: RecordKind::Confirmed,
         at,
-        commit: Some("x".repeat(bytes)),
+        commit: Some("commit".into()),
         changes: vec![],
         files: vec![],
-        undo: None,
+        undo: Some("x".repeat(bytes)),
         left: vec![],
         order: BTreeMap::new(),
         replaced: Vec::new(),
     }
+    .into();
+    // Enlarge an index-only field. This synthetic row is never opened for undo.
+    serde_json::from_value(serde_json::to_value(row).unwrap()).unwrap()
 }
 
 /// Every file below `dir` with its bytes' digest.

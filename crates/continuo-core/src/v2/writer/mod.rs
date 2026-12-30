@@ -22,6 +22,7 @@
 //! Transaction order and recovery extracted from K/native.rs @ fb30d4a.
 #[cfg(feature = "test-halfway")]
 mod halfway;
+mod index;
 #[cfg(unix)]
 mod nodes;
 #[cfg(not(unix))]

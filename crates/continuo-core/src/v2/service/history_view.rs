@@ -10,7 +10,7 @@ use crate::{
         contract::error::Code,
         diff::Differ,
         drift::connection_digest,
-        effective::{self, status::SourceStop, Held, Item, Ledger, Record},
+        effective::{self, status::SourceStop, Held, Item, Ledger, RecordIndex as Record},
         effects::{self as fx, EntryKey, Slot},
         git::publish::{logical_entry, Kept, SetName, Staging},
         secrets::sealed::Confidential,
@@ -210,7 +210,11 @@ impl<'a> History<'a> {
 
     /// Entries one apply record moved. `None` when a version it names has no commit, or is not
     /// in the history any more: nothing says then what its text was.
-    pub fn of_record(&mut self, record: &Record) -> Result<Option<Vec<Move>>> {
+    pub fn of_record(
+        &mut self,
+        paths: &crate::v2::contract::LocalPaths,
+        record: &Record,
+    ) -> Result<Option<Vec<Move>>> {
         let mut out = Vec::new();
         for c in &record.changes {
             if (c.from.is_some() && c.from_commit.is_none())
@@ -218,6 +222,18 @@ impl<'a> History<'a> {
             {
                 return Ok(None);
             }
+            if c.key.slot != Slot::Mcp {
+                out.push(Move::new(
+                    &c.key,
+                    BTreeSet::new(),
+                    c.from.as_ref().and(c.from_commit.clone()),
+                    c.to.as_ref().and(c.to_commit.clone()),
+                ));
+                continue;
+            }
+            let Ok(c) = c.resolve(paths) else {
+                return Ok(None);
+            };
             let bound = c.from_bound.iter().chain(&c.to_bound);
             let mut moved = Move::new(
                 &c.key,

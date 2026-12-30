@@ -20,6 +20,8 @@
 //! commands and merge drivers) and the reader inventory used before freezing;
 //! `texts`: whole texts under `state/texts/`, each kept once, for records that name them.
 pub mod exec;
+mod records;
+pub use records::Index as RecordIndex;
 pub mod held;
 pub mod standing;
 pub mod status;
@@ -546,7 +548,7 @@ pub struct Ledger {
     #[serde(default)]
     pub pins: Vec<Pin>,
     #[serde(default)]
-    pub records: Vec<Record>,
+    pub records: Vec<RecordIndex>,
     /// Places a landing left while something of it stayed there, oldest first and without
     /// entries (`drift::left`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -696,7 +698,11 @@ impl Ledger {
     /// Read and verify against the newest writer receipt for the ledger path. One of ours is read
     /// whatever its size: earlier versions wrote ones that are too large ([`Self::change`]).
     pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
-        Self::load_among(paths, writer, &writer.receipts()?)
+        Self::load_among(
+            paths,
+            writer,
+            &writer.current_receipts(None, Some(&ledger_path(paths)))?,
+        )
     }
 
     /// [`Self::load`] with all receipts (oldest first) read already.
@@ -899,6 +905,11 @@ impl Ledger {
             };
             landing_ids.insert(id.clone(), text_id);
         }
+        let records = self
+            .records
+            .iter()
+            .map(|r| r.stage(paths, &mut pending, confidential))
+            .collect::<Result<_>>()?;
         pending.check(paths)?;
         let wire = store::WireLedger {
             format: FORMAT,
@@ -911,7 +922,7 @@ impl Ledger {
             released_secrets: self.released_secrets.clone(),
             held: self.held.clone(),
             pins: self.pins.clone(),
-            records: self.records.clone(),
+            records,
             left: self.left.clone(),
             told: self.told.clone(),
         };
@@ -976,7 +987,7 @@ impl Ledger {
         self.pins.iter().find(|p| &p.key == key)
     }
 
-    pub fn record(&self, id: &str) -> Option<&Record> {
+    pub fn record(&self, id: &str) -> Option<&RecordIndex> {
         self.records.iter().find(|r| r.id == id)
     }
 

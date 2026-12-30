@@ -636,9 +636,22 @@ pub(super) fn resolve_all(
     view: &Reviewed<'_>,
     expansion: &Expansion,
 ) -> (Vec<Resolved>, Vec<(String, crate::Error)>) {
+    resolve_recorded(
+        env,
+        view,
+        expansion,
+        recorded(env).as_ref().map_err(Clone::clone),
+    )
+}
+
+pub(super) fn resolve_recorded(
+    env: &ServiceEnv,
+    view: &Reviewed<'_>,
+    expansion: &Expansion,
+    owned: Result<&Ownership>,
+) -> (Vec<Resolved>, Vec<(String, crate::Error)>) {
     let mut ok = Vec::new();
     let mut failed = Vec::new();
-    let owned = recorded(env);
     for landing in &expansion.landings {
         let found = owned
             .as_ref()

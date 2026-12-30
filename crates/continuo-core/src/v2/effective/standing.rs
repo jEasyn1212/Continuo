@@ -340,7 +340,8 @@ pub(crate) fn check_with(
     if native.is_empty() && record.is_none_or(FileChange::is_noop) {
         return Ok(());
     }
-    let owned = writer.ownership()?;
+    let receipts = writer.receipts()?;
+    let owned = Writer::owned(receipts.iter().cloned());
     let regions: BTreeSet<(BTreeSet<&str>, bool)> = native
         .iter()
         .flat_map(|c| {
@@ -354,7 +355,7 @@ pub(crate) fn check_with(
     if regions.is_empty() && record.is_none_or(FileChange::is_noop) {
         return Ok(());
     }
-    let ledger = Ledger::load(paths, writer)?.ledger;
+    let ledger = Ledger::load_among(paths, writer, &receipts)?.ledger;
     let takeover = load_state(paths)?;
     // Where a landing is that this write brings along under a new name.
     let (next, stays) = match record {

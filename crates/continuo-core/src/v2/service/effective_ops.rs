@@ -27,7 +27,7 @@ use crate::{
             exec,
             standing::Standing,
             status::{LastError, SourceStop, Status, Unreachable},
-            Held, Landing, Ledger, Record,
+            Held, Landing, Ledger, RecordIndex as Record,
         },
         effects::{AutoApply, EntryKey, Reason, Slot},
         git::publish::Staging,
@@ -821,7 +821,9 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
             }
             for r in records.iter().take(RECORDS_WITH_CHANGES) {
                 // Several targets move the same file: named once.
-                let mut all = history.of_record(r)?.map(|moves| (moves, BTreeSet::new()));
+                let mut all = history
+                    .of_record(ctx.env.paths(), r)?
+                    .map(|moves| (moves, BTreeSet::new()));
                 if let Some((moves, files)) = &mut all {
                     for m in moves {
                         files.extend(known(history.differs(m))?.unwrap_or_default());
@@ -1547,17 +1549,19 @@ mod tests {
             switch_id: None,
             backup_path: "backup.json".into(),
         };
-        let record = |id: &str| Record {
-            id: id.into(),
-            kind: RecordKind::Confirmed,
-            at: 7,
-            commit: Some("c1".into()),
-            changes: Vec::new(),
-            files: Vec::new(),
-            undo: None,
-            left: Vec::new(),
-            order: BTreeMap::new(),
-            replaced: Vec::new(),
+        let record = |id: &str| {
+            Record::from(crate::v2::effective::Record {
+                id: id.into(),
+                kind: RecordKind::Confirmed,
+                at: 7,
+                commit: Some("c1".into()),
+                changes: Vec::new(),
+                files: Vec::new(),
+                undo: None,
+                left: Vec::new(),
+                order: BTreeMap::new(),
+                replaced: Vec::new(),
+            })
         };
         let state = TakeoverState {
             batches: vec![batch("t7")],

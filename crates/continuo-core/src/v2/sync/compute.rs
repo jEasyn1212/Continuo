@@ -737,9 +737,17 @@ impl Back {
         })
     }
 
-    pub(crate) fn allows(&self, record: &Record) -> Result<bool> {
-        let placed = !record.replaced.is_empty();
-        for ch in &record.changes {
+    pub(crate) fn allows(
+        &self,
+        paths: &crate::v2::contract::LocalPaths,
+        record: &effective::RecordIndex,
+    ) -> Result<bool> {
+        let placed = record.placed;
+        for movement in &record.changes {
+            let Ok(ch) = movement.resolve(paths) else {
+                return Ok(false);
+            };
+            let ch = &ch;
             let (current, now) = self
                 .now
                 .get(&ch.key)
@@ -2668,6 +2676,7 @@ impl Engine<'_> {
                 if r.undo.is_some() {
                     return Err(Code::AlreadyExists.err("这次应用已经撤销过了"));
                 }
+                let r = &r.read(self.lock.paths())?;
                 for change in &r.changes {
                     standing(&change.key.target).check(&change.key.target)?;
                 }
@@ -3724,26 +3733,29 @@ impl Engine<'_> {
                     next.pins.push(pin);
                 }
             }
-            next.records.push(Record {
-                id: id.clone(),
-                kind,
-                at: self.now,
-                commit: commit.clone(),
-                changes: recorded,
-                files: rendered
-                    .native
-                    .effective()
-                    .filter(|c| !transforms::swap::swept(c))
-                    .map(|c| c.path.clone())
-                    .collect(),
-                undo: undo_of.clone(),
-                left,
-                order: turned.clone(),
-                replaced: (rendered.claimed.iter())
-                    .filter(|own| own.goes().is_some())
-                    .map(|own| own.place.clone())
-                    .collect(),
-            });
+            next.records.push(
+                Record {
+                    id: id.clone(),
+                    kind,
+                    at: self.now,
+                    commit: commit.clone(),
+                    changes: recorded,
+                    files: rendered
+                        .native
+                        .effective()
+                        .filter(|c| !transforms::swap::swept(c))
+                        .map(|c| c.path.clone())
+                        .collect(),
+                    undo: undo_of.clone(),
+                    left,
+                    order: turned.clone(),
+                    replaced: (rendered.claimed.iter())
+                        .filter(|own| own.goes().is_some())
+                        .map(|own| own.place.clone())
+                        .collect(),
+                }
+                .into(),
+            );
         }
         // One that is gone starts afresh if it ever comes back.
         for (id, at) in l.started.iter().flatten() {

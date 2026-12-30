@@ -6,7 +6,7 @@ use crate::{
 };
 use continuo_core::v2::{
     contract::Changeset,
-    effective::{Ledger, Record},
+    effective::{Ledger, RecordIndex as Record},
     writer::Writer,
 };
 use serde_json::{json, Value};
@@ -101,11 +101,20 @@ fn fifty_arrivals_and_thirty_days_can_be_taken_back() {
     remember(b, |records| {
         aged(records, 29);
         let last = records.last().unwrap().clone();
-        records.extend((0..48).map(|n| Record {
-            id: format!("between-{n}"),
-            changes: vec![],
-            files: vec![],
-            ..last.clone()
+        records.extend((0..48).map(|n| {
+            continuo_core::v2::effective::Record {
+                id: format!("between-{n}"),
+                kind: last.kind,
+                at: last.at,
+                commit: last.commit.clone(),
+                changes: vec![],
+                files: vec![],
+                undo: None,
+                left: vec![],
+                order: Default::default(),
+                replaced: vec![],
+            }
+            .into()
         }));
     });
     arrives(a, b, "rules", "Label every folder in blue.\n");

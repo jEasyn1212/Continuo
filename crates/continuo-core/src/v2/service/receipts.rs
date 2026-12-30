@@ -22,7 +22,7 @@ use crate::{
             StructFormat, TxLock,
         },
         diff::format_of,
-        effective::{standing::Standing, Ledger, Loaded, Record},
+        effective::{standing::Standing, Ledger, Loaded, RecordIndex as Record},
         secrets::grants,
         sync::Back,
         takeover::{store, verify},
@@ -178,7 +178,9 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                 };
                 let changes = record.changes.iter();
                 targets = changes.map(|c| c.key.target.clone()).collect();
-                if targets.iter().any(|t| open(t) == Some(false)) || !back.allows(record)? {
+                if targets.iter().any(|t| open(t) == Some(false))
+                    || !back.allows(ctx.env.paths(), record)?
+                {
                     continue;
                 }
                 row["kind"] = json!("round");

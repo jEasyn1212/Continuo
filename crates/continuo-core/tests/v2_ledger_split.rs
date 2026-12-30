@@ -116,6 +116,9 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
+        Self::with_extra(0)
+    }
+    fn with_extra(count: usize) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let home = root.join("home");
@@ -145,11 +148,11 @@ impl Lab {
             remote,
             svc,
         };
-        lab.init_repo();
+        lab.init_repo(count);
         lab
     }
 
-    fn init_repo(&self) {
+    fn init_repo(&self, count: usize) {
         self.ok(
             "repo.init",
             json!({
@@ -172,6 +175,19 @@ agent = "claude-code"
 home = "~/.claude-work"
 set = "work-only"
 "#;
+        let mut layout = layout.to_owned();
+        for n in 0..count {
+            write_file(&self.home, &format!(".desk-{n}/settings.json"), "{}\n");
+            layout.push_str(&format!(
+                r#"
+[[targets]]
+id = "desk-{n}"
+agent = "claude-code"
+home = "~/.desk-{n}"
+set = "work-only"
+"#
+            ));
+        }
         let lib = self.home.join("library");
         self.ok(
             "library.write",
@@ -210,7 +226,7 @@ set = "work-only"
                 change("sets/common.toml", "always = [\"shared\"]\n"),
                 change("sets/claude-only.toml", "always = [\"claude-note\"]\n"),
                 change("sets/work-only.toml", "always = [\"work-note\"]\n"),
-                change("layouts/default.toml", layout),
+                change("layouts/default.toml", &layout),
             ],
         };
         let head = staging.commit(&lock, &changes).unwrap();
@@ -745,7 +761,10 @@ fn commit2_interruption_at_every_step_recovers_cleanly() {
         .contains("Version 0."));
 
     // 1. Interrupt during text write (`text`, `sync`) and after text write before tx (`after_texts`).
-    for (idx, step) in ["text", "sync", "after_texts"].into_iter().enumerate() {
+    for (idx, step) in ["text", "sync", "apply_record", "apply_sync", "after_texts"]
+        .into_iter()
+        .enumerate()
+    {
         let ledger_before = fs::read(effective::ledger_path(&paths)).unwrap();
         let native_before = fs::read(home.join(".claude/CLAUDE.md")).unwrap();
         let c = commit_note(&format!("Version before-tx-{idx}."));
@@ -829,4 +848,90 @@ fn commit2_interruption_at_every_step_recovers_cleanly() {
         Ledger::load(&paths, &writer).unwrap().ledger.checkout,
         Some(c_co)
     );
+}
+
+mod stored;
+
+#[test]
+fn receipt_index_is_rebuilt_and_never_overrules_originals() {
+    let lab = Lab::with_extra(5);
+    lab.ok("local.apply", json!({"target":"claude-code"}));
+    let paths = lab.paths();
+    let writer = Writer::new(paths);
+    let cache = writer.dir().join("directory.json");
+    let status = || lab.ok("local.status", json!({}));
+    let expected = status();
+    assert_eq!(expected["targets"].as_array().unwrap().len(), 7);
+    for count in [1000, 3650] {
+        let before = writer.receipts().unwrap().len();
+        stored::applies(paths, &lab.home, count - before);
+        let start = std::time::Instant::now();
+        assert_eq!(status(), expected);
+        let incremental = start.elapsed();
+        let start = std::time::Instant::now();
+        assert_eq!(status(), expected);
+        let warm = start.elapsed();
+        fs::remove_file(&cache).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(status(), expected);
+        eprintln!("{count} receipts, seven landings: warm {warm:?}, incremental {incremental:?}, rebuild {:?}",start.elapsed());
+    }
+    fs::write(&cache, b"damaged").unwrap();
+    assert_eq!(status(), expected);
+    let mut files: Vec<_> = fs::read_dir(writer.dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("receipt-"))
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    let first = &files[0];
+    let bytes = fs::read(first).unwrap();
+    fs::write(first, b"damaged").unwrap();
+    assert!(lab.svc.call(&cli(), "local.status", json!({})).is_err());
+    fs::write(first, bytes).unwrap();
+    assert_eq!(status(), expected);
+    fs::remove_file(files.last().unwrap()).unwrap();
+    assert_eq!(status(), expected);
+}
+
+#[test]
+fn listing_needs_no_apply_files_and_an_undo_opens_only_its_own() {
+    let lab = Lab::new();
+    lab.ok("local.apply", json!({"target":"claude-code"}));
+    for n in 2..=3 {
+        lab.update_note(
+            "claude-note",
+            &format!("---\ntitle: Claude\n---\nNew version {n}.\n"),
+        );
+        lab.ok("sync.run", json!({}));
+    }
+    let paths = lab.paths();
+    let list = || lab.ok("sync.held", json!({}))["records"].clone();
+    let rows = list();
+    let file = |n: usize| {
+        paths
+            .state()
+            .join("applies")
+            .join(format!("{}.json", rows[n]["id"].as_str().unwrap()))
+    };
+    let latest = fs::read(file(0)).unwrap();
+    assert!(!String::from_utf8_lossy(&latest).contains("New version"));
+    assert!(!fs::read_to_string(effective::ledger_path(paths))
+        .unwrap()
+        .contains("New version"));
+    fs::remove_file(file(1)).unwrap();
+    fs::write(file(0), b"damaged").unwrap();
+    assert_eq!(list(), rows);
+    let undo = |n: usize| {
+        lab.svc
+            .call(&cli(), "sync.undo_apply", json!({"record":rows[n]["id"]}))
+    };
+    assert!(undo(0).unwrap_err().message.contains("损坏"));
+    assert!(undo(1).unwrap_err().message.contains("丢失"));
+    fs::write(file(0), &latest).unwrap();
+    undo(0).unwrap();
+    assert_eq!(fs::read(file(0)).unwrap(), latest);
+    assert_eq!(list()[1]["undo"], list()[0]["id"]);
+    assert!(undo(0).is_err());
 }
