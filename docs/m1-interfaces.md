@@ -4155,15 +4155,17 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
     "selected": null,
     "needs_choice": true,
     "fixed": false,
-    "error": null
+    "error": null,
+    "error_in": null
   }
 }
 ```
 
 - `command`、`args` 是命令和按顺序分开的参数。`warnings` 逐行展示，确认框由后端列明程序路径、参数、这些提醒和密钥去向。`error` 为非空文字时放行不了，显示原因。也保留用处的 `why` 和原有状态、操作限制。
+- `program.error_in` 无错误时为 null，旧版可缺省。有错误时为 `"program"` 或 `"arguments"`。前者表示所选程序无法使用，如文件已删、不可执行或没有读取权限。只要 `fixed` 为 false 就可换成别的程序，单条、批量和重新放行照常传新 `program_path`，后端按新路径重新核对。后者表示参数或连接设置有问题，换程序无效，按 `error` 提示改连接。固定路径仍需在知识库里修改。
 - 参数指向库内已有文件时绑定内容。以 `./`、`../` 开头或含 `..` 路径段时必须能找到库内文件。其他参数按原样传给程序，逐项提醒外部代码变化不会再问。库里以后出现同名文件，去向改变，需要重新放行。
 - 参数里直接写密钥（如 `-e` 后的敏感赋值或 `--header` 后的认证头）会挡住这一条。列表、预览和确认只显示名称和「（不显示）」，命中密钥格式的整项隐藏。可改用环境变量，命令型连接的环境变量支持在密钥引用前保留 `Bearer `、`Basic ` 或 `Token `。不支持的环境变量写法在导入预览的 `grant_warning` 和放行列表的 `why` 里给出同一原因。
 - `fixed` 为 true 时连接已指定程序路径，只展示 `selected`。否则 `candidates` 是去重的绝对路径，先列本机已有选择，再查 /opt/homebrew/bin、/usr/local/bin、/usr/bin、~/.local/bin、~/.cargo/bin、~/.bun/bin 和当前 PATH。已有有效选择或只有一项时 `selected` 是预选路径。没有预选时 `needs_choice` 为 true，多项让人选，零项让人填绝对路径。能选或填的首次放行也列入 `first`，可与网址型一起勾选。
 - **单条和单独重新放行**　`secret.grant` 参数 `{id, target, entry?, program_path?}`。**批量首次和批量重新放行**　`secret.grant_again` 参数 `{items?: [{target, entry, program_path?}]}`。选中或填入的程序按绝对路径原样传回 `program_path`，包括链接本身。已有预选可省略，固定路径和网址型不用传。共用一份配置的同一处只选一次，同一落点同一命令应选同一路径。程序内容变化沿用 `alone` 的 `program` 原因，走单独重新放行。
 - 确认前重新核对程序和去向。命令只写名字时，本机选定的路径与这一处放行在同一事务写入，权限 0600，不同步。链接按最终可执行文件内容绑定。放行仍要机主验证，MCP、网页、后台不能确认。不能放行时可直接显示错误的 `message`。
-- **导入**　`import.batch_preview.items[]` 增加可选的 `grant_warning` 字符串。非空时默认不勾，显示「接管以后会用不了」和原因（也列入 `warnings`，不用重复展示）。仍按原有 `selectable` 决定能否手动选。能在放行时选或填写路径的不属于这一类。
+- **导入**　`import.batch_preview.items[]` 增加可选的 `grant_warning` 字符串。非空时默认不勾，显示「接管以后会用不了」和原因（也列入 `warnings`，不用重复展示）。仍按原有 `selectable` 决定能否手动选。能在放行时选或填写路径的不属于这一类。网址型连接和 `mcp-remote`（含带版本号的写法）都要求固定主机和 HTTPS，仅字面回环地址 `127.0.0.1` 和 `[::1]` 可用 HTTP。其余程序的网址参数仍按普通参数提醒。
