@@ -268,7 +268,7 @@ function Release({
     ...{ target, entry: dependent.connection },
     ...{ with: use?.with, program: use?.program },
   };
-  const barred = !!use?.program?.error;
+  const barred = programs.barred(place);
   return (
     <li aria-label={`${connection}，${title(target)}`}>
       <div className="ob-head">
@@ -341,7 +341,9 @@ function Release({
           也读得到这个文件，其中用这条连接的会一起放行。
         </p>
       )}
-      <ReadsAlong use={barred ? { ...use, why: undefined } : use} />
+      <ReadsAlong
+        use={use?.program?.error ? { ...use, why: undefined } : use}
+      />
       <ReleaseProgram
         of={place}
         name={connection}

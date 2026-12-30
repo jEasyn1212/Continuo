@@ -584,19 +584,20 @@ function Release({
           ) : (
             <span className="tag">现在说不准</span>
           ))}
-        {(waits || (released && !!programs.edit(use))) && !own && (
-          <button
-            type="button"
-            disabled={
-              busy ||
-              !programs.ready(use) ||
-              (released && !programs.changed(use))
-            }
-            onClick={grant}
-          >
-            {status === "pending" ? "放行" : "重新放行"}
-          </button>
-        )}
+        {(waits || (released && !!programs.edit(use))) &&
+          !programs.barred(use) && (
+            <button
+              type="button"
+              disabled={
+                busy ||
+                !programs.ready(use) ||
+                (released && !programs.changed(use))
+              }
+              onClick={grant}
+            >
+              {status === "pending" ? "放行" : "重新放行"}
+            </button>
+          )}
         {status !== "pending" && can("secret.revoke") === "ready" && (
           <button type="button" disabled={busy} onClick={revoke}>
             {status === "lapsed" ? "现在就收回" : "收回"}

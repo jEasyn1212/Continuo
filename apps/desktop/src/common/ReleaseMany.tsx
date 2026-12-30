@@ -340,7 +340,7 @@ export function ReleaseMany({
                   {about(item.row)}
                 </label>
                 {program(item.row)}
-                {!programs.ready(item.row) && !item.row.program?.error && (
+                {!programs.ready(item.row) && !programs.barred(item.row) && (
                   <span className="muted">定好交给哪个程序，才能勾上</span>
                 )}
                 {item.unsure && (
@@ -381,7 +381,7 @@ export function ReleaseMany({
               <li key={placeOf(row)}>
                 {about(row)}
                 {program(row)}
-                {can("secret.grant") === "ready" && !row.program?.error && (
+                {can("secret.grant") === "ready" && !programs.barred(row) && (
                   <span className="actions">
                     {row.ids.map((id) => (
                       <button
