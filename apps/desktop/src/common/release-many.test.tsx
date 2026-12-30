@@ -6,7 +6,9 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { type Releasable, ReleaseMany } from "./ReleaseMany";
+import { type ComponentProps } from "react";
+import { type Releasable, ReleaseMany as Many } from "./ReleaseMany";
+import { type LocalProgram, usePrograms } from "./ReleaseProgram";
 
 vi.mock("./agents", () => ({
   useNames: () => (_kind: string, id: string) => id,
@@ -16,6 +18,9 @@ vi.mock("./connection", () => ({
   useConnection: () => ({ can: () => "ready" }),
 }));
 afterEach(cleanup);
+const ReleaseMany = (props: Omit<ComponentProps<typeof Many>, "programs">) => (
+  <Many {...props} programs={usePrograms()} />
+);
 
 const ROW = {
   ...{ target: "codex", entry: "press", with: ["codex/work"] },
@@ -24,7 +29,12 @@ const ROW = {
   ...{ only_read: [] as string[], beside: [] as string[] },
   message: "这台电脑上没有放行它的记录",
 };
-type Row = typeof ROW;
+type Row = typeof ROW & { program?: LocalProgram };
+const NPX: LocalProgram = {
+  ...{ command: "npx", args: ["-y", "@paper/press"], warnings: [] },
+  ...{ candidates: ["/opt/homebrew/bin/npx"], needs_choice: false },
+  ...{ selected: "/opt/homebrew/bin/npx", fixed: false, error: null },
+};
 /** Everything a row says, each as something else. */
 const CHANGES: Partial<Row>[] = [
   { ids: ["other-token"] },
@@ -36,6 +46,9 @@ const CHANGES: Partial<Row>[] = [
   { to: "https://other.invalid/mcp" },
   { writes: ["放在请求头 X-Token；密钥写进 ~/.codex/config.toml"] },
   { message: "以前放行过。后来布局变了" },
+  { program: NPX },
+  { program: { ...NPX, args: ["-y", "@paper/other"] } },
+  { program: { ...NPX, selected: "/usr/local/bin/npx" } },
 ];
 const KINDS: [string, boolean, (row: Row) => Releasable][] = [
   ["never released", false, (row) => ({ first: [{ ...row, before: false }] })],

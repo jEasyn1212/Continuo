@@ -49,6 +49,8 @@ export interface Item {
   /** The service's own words about encrypting; only where it can be chosen, or for secrets. */
   encryption_prompt: string | null;
   warnings: string[];
+  /** Why the connection could get none of its secrets after a takeover; also in `warnings`. */
+  grant_warning?: string | null;
   selectable: boolean;
   /** Why this skill cannot be read as it is: the file and the line, in the service's words. */
   unreadable?: string | null;

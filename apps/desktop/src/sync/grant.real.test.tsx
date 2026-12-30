@@ -1,6 +1,6 @@
 // Releasing a secret and taking it back in the App against the real service: Codex and its
 // profiles read one `config.toml`, and the connection in it starts a program.
-import { chmodSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import {
   act,
@@ -310,6 +310,139 @@ test.runIf(ownerDouble())(
     await says(/备份里还有旧的密钥/);
     expect(held()).toBe(0);
     expect(lab.read(CONFIG)).toContain("--mine");
+  },
+);
+
+/** Connections that start programs of this machine in several ways; nothing here is ever run. */
+async function programs() {
+  await desk();
+  const tool = (at: string, link?: string) => {
+    lab.put(link ?? at, "#!/bin/sh\nexit 1\n");
+    chmodSync(path.join(lab.home, link ?? at), 0o755);
+    if (link) {
+      mkdirSync(path.dirname(path.join(lab.home, at)), { recursive: true });
+      symlinkSync(path.join(lab.home, link), path.join(lab.home, at));
+    }
+    return path.join(lab.home, at);
+  };
+  const at = {
+    // What a package manager installs: a link to the version there is now.
+    linked: tool(".local/bin/paper-scan", "cellar/1/paper-scan"),
+    other: tool(".bun/bin/paper-scan"),
+    lamp: tool(".cargo/bin/paper-lamp"),
+    hidden: tool("tools/paper-press"),
+  };
+  const fold = lab.read("library/mcp/fold.toml");
+  const starts = (command: string, ...args: string[]) =>
+    fold.replace(
+      /^command = .*$/m,
+      `command = ${JSON.stringify(command)}\nargs = ${JSON.stringify(args)}`,
+    );
+  const all = ["fold", "lamp", "press", "scan", "torn"];
+  lab.reviewed({
+    "mcp/scan.toml": starts("paper-scan", "-y", "@paper/scan"),
+    "mcp/lamp.toml": starts("paper-lamp", "https://lamp.invalid/mcp"),
+    "mcp/press.toml": starts("paper-press"),
+    "mcp/torn.toml": starts("paper-lamp", "./torn.js"),
+    "sets/work.toml": lab
+      .read("library/sets/work.toml")
+      .replace(/^mcp = \[[^\]]*\]/m, `mcp = ${JSON.stringify(all)}`),
+  });
+  lab.cli("sync");
+  lab.confirm("apply", "--target", "codex/work");
+  const held = () => lab.read(CONFIG).split(VALUE).length - 1;
+  expect(held()).toBe(0);
+  return { at, held };
+}
+
+test.runIf(ownerDouble())(
+  "Connections that start a program are released together, to the one chosen on the page",
+  async () => {
+    const { at, held } = await programs();
+    await row();
+    const part = await region("要放行的连接");
+    const box = (name: string) =>
+      within(part).getByRole<HTMLInputElement>("checkbox", {
+        name: new RegExp(`^${name}`),
+      });
+    const fill = (label: string, value: string) =>
+      act(
+        async () =>
+          void fireEvent.change(within(part).getByLabelText(label), {
+            target: { value },
+          }),
+      );
+    const said = (name: string) => box(name).closest("li")!.textContent!;
+    expect(said("lamp")).toMatch(/交给：.*\.cargo\/bin\/paper-lamp/);
+    expect(said("lamp")).toMatch(/lamp\.invalid.*以后变了不会再问你/);
+    expect(said("scan")).toMatch(/@paper\/scan.*以后变了不会再问你/);
+    expect([box("scan").disabled, box("press").disabled]).toEqual([true, true]);
+    // Nothing can be released to it, and it says which argument and why.
+    expect(within(part).queryByRole("checkbox", { name: /^torn/ })).toBeNull();
+    const torn = screen.getByText("torn", { selector: "small" }).closest("li")!;
+    expect(torn.textContent).toMatch(
+      /torn\.js现在不能放行：第 1 个参数：指向知识库里不存在的文件/,
+    );
+    expect(within(torn).queryByRole("button", { name: /放行/ })).toBeNull();
+
+    await fill("scan 的密钥交给哪个 paper-scan", at.linked);
+    await fill("press 要用的 paper-press 的完整路径", at.hidden);
+    await act(async () =>
+      fireEvent.click(within(part).getByRole("checkbox", { name: /^全选/ })),
+    );
+    await click("放行这 4 条", part);
+    await answer("去确认");
+    await says(/^放行了 4 条，已经写进配置文件/);
+    expect(held()).toBe(4);
+    // The link itself, not what it leads to now.
+    for (const written of [at.linked, at.lamp, at.hidden])
+      expect(lab.read(CONFIG)).toContain(JSON.stringify(written));
+    expect(page()).not.toContain("programs.toml");
+
+    // Ended together, and released together: every program is known by now.
+    lab.recovery();
+    await row();
+    const lapsed = await region("要放行的连接");
+    await click("重新放行这 4 条", lapsed);
+    await answer("去确认");
+    await says(/重新放行了 4 条，已经写进配置文件/);
+    expect(held()).toBe(4);
+
+    // Another version behind the link: nothing is taken out, and one click releases it again.
+    const next = path.join(lab.home, "cellar/2/paper-scan");
+    lab.put("cellar/2/paper-scan", "#!/bin/sh\nexit 2\n");
+    chmodSync(next, 0o755);
+    rmSync(at.linked);
+    symlinkSync(next, at.linked);
+    lab.cli("sync");
+    expect(held()).toBe(4);
+    await row("scan");
+    const upgraded = await region("要放行的连接");
+    expect(upgraded.textContent).toContain("有 1 条连接的放行失效了");
+    expect(upgraded.textContent).toContain("连接用的程序或脚本换过");
+    for (const where of upgraded.textContent!.split("写到：").slice(1))
+      expect(where).toMatch(/^放在/);
+    await click("重新放行", upgraded);
+    await answer("去确认");
+    await says(/给 .*work.* 的 scan 用了/);
+    expect(held()).toBe(4);
+    const written = lab.read(CONFIG);
+    lab.cli("sync");
+    expect(lab.read(CONFIG)).toBe(written);
+
+    const scan = await row("scan");
+    await click("收回", scan);
+    await answer("去确认");
+    await says(/work.* 用不了 scan 了/);
+    expect(held()).toBe(3);
+    // The choice is remembered.
+    await row("scan");
+    const left = await region("要放行的连接");
+    expect(
+      within(left).getByLabelText<HTMLSelectElement>(
+        "scan 的密钥交给哪个 paper-scan",
+      ).value,
+    ).toBe(at.linked);
   },
 );
 
