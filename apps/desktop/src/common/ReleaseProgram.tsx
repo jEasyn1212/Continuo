@@ -123,7 +123,7 @@ export function ReleaseProgram({
         </label>
       ) : (
         <small>
-          交给程序：{path ? <PathText path={path} /> : <code>{command}</code>}
+          交给：{path ? <PathText path={path} /> : <code>{command}</code>}
         </small>
       )}
       {args.length > 0 && (

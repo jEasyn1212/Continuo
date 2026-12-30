@@ -2554,7 +2554,7 @@ test("A connection that starts a program is released with the others, once it is
   expect(["kite", "press", "scan", "lamp"].map((n) => box(n).disabled)).toEqual(
     [false, true, true, false],
   );
-  expect(box("lamp").closest("li")!.textContent).toContain("交给程序：/x/uvx");
+  expect(box("lamp").closest("li")!.textContent).toContain("交给：/x/uvx");
   // All of them are those that can go.
   await tick("全选（2 条）");
   screen.getByRole("button", { name: "放行这 2 条" });
