@@ -5,8 +5,8 @@
 //! published. A secret that has one version and was released needs nothing opened.
 //! Kept in memory for one operation; none of it leaves this module but as a place in a file.
 use super::{
-    found::variable,
-    keep::{connection, values, Released},
+    found::{text, variable},
+    keep::{connection, server, values, Released},
     spots::{spots, Key, Spot},
     *,
 };
@@ -338,7 +338,46 @@ impl Released<'_> {
             out.sure = whole;
         }
         out.sure &= looked;
+        if let Some(text) = self.given_back(path) {
+            for token in &mut out.tokens {
+                let all = spots(format, &text, &token.text).into_iter();
+                token.own.extend(all.flat_map(|spot| spot.keys));
+            }
+        }
         out
+    }
+
+    /// The file at `path` as Continuo put it back, when that is, by the digests of both, how it
+    /// was before anything was released into a file of its name, and nothing was since. A setting
+    /// that has a value there had it from the person: a takeover given back leaves them their own.
+    fn given_back(&self, path: &Path) -> Option<Zeroizing<String>> {
+        let record = ledger::record_path(self.paths);
+        let connection = |g: &Fragment| g.sha256.is_some() && server(g).is_some();
+        let released = |r: &Receipt, at: &dyn Fn(&Path) -> bool| {
+            let mut all = r.entries.iter().filter(|e| at(&e.path));
+            r.entries.iter().any(|e| e.path == record)
+                && all.any(|e| e.fragments.iter().any(connection))
+        };
+        // One in another directory may have been copied here.
+        let named = |p: &Path| p.file_name() == path.file_name();
+        let receipts = self.receipts();
+        let first = receipts.iter().position(|r| released(r, &named))?;
+        let mut earlier: BTreeSet<&String> = BTreeSet::new();
+        for (n, r) in receipts[..=first].iter().enumerate() {
+            let here = r.entries.iter().find(|e| e.path == path);
+            earlier.extend(here.and_then(|e| e.before.as_ref()));
+            let after = here.and_then(|e| e.after.as_ref());
+            earlier.extend(after.filter(|_| n < first));
+        }
+        let back = |r: &&Receipt| {
+            let mut all = r.entries.iter().filter(|e| e.path == path);
+            all.any(|e| e.after.as_ref().is_some_and(|a| earlier.contains(a)))
+        };
+        let since = receipts[first + 1..].iter().rev();
+        let mut since = since.take_while(|r| back(r) || !released(r, &|p| p == path));
+        let writer = Writer::new(self.paths);
+        let node = writer.baseline(&since.find(back)?.id, path);
+        text(private::Node(node.ok()?).0.as_ref())
     }
 
     /// The settings that had `value` before the first of the releases `kept`, newest first: what
