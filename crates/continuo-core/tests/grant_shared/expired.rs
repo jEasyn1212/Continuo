@@ -843,32 +843,67 @@ fn a_first_takeover_given_back_keeps_what_was_released_since() {
 }
 
 /// The person had the value in their own file before the takeover, and has it again now that the
-/// takeover is given back, whatever the agent writes there since. Nobody tells them to delete it.
-/// A copy that comes later is none of theirs.
+/// takeover is given back. Nobody but them can say so: they are asked, nothing is taken out of
+/// the file, and once they said it nobody asks again.
 #[test]
-fn what_a_takeover_given_back_leaves_is_the_persons_own() {
+fn what_a_takeover_given_back_leaves_is_the_persons_to_tell() {
     let desk = Desk::new();
     desk.release(TARGET, "fold");
     desk.release("claude-code-work", "press");
     desk.ok("local.takeover_revert", json!({"batch": desk.batch}));
-    assert_eq!(told(&desk), "");
     for (file, more) in [(CONFIG, "\n[tui]\ntheme = \"dark\"\n"), (ACCOUNT, "\n")] {
         let text = desk.text(file);
         assert!(text.contains(PRIVATE));
         fs::write(desk.d.home.join(file), text + more).unwrap();
     }
     desk.d.timed().unwrap();
-    assert_eq!(told(&desk), "");
-    assert_eq!(
-        traced(&desk),
-        BTreeSet::from([desk.press.clone(), desk.fold.clone()])
-    );
+    let released = BTreeSet::from([desk.press.clone(), desk.fold.clone()]);
+    assert_eq!(traced(&desk), released);
 
-    let text = desk.text(CONFIG) + "\n[notes]\ncopy = \"" + PRIVATE + "\"\n";
+    // What was copied elsewhere since is a released value like any other, and goes first.
+    let mine = desk.text(CONFIG);
+    let text = mine.clone() + "\n[notes]\ncopy = \"" + PRIVATE + "\"\n";
     fs::write(desk.d.home.join(CONFIG), &text).unwrap();
-    let line = text.lines().count();
-    let line = format!("第 {line} 行");
-    says(&told(&desk), &["codex", "config.toml", &line]);
+    let copy = format!("第 {} 行还有放行过的密钥", text.lines().count());
+    says(&row(&desk, "codex", "fold").1, &[&copy, "先处理别的几行"]);
+    let revoke = json!({"target": "codex", "id": desk.fold, "entry": "fold"});
+    let e = desk
+        .call("secret.revoke", revoke)
+        .expect_err("a copy is left");
+    assert_eq!(e.code, "blocked", "{e}");
+    assert_eq!(desk.text(CONFIG), text);
+    fs::write(desk.d.home.join(CONFIG), &mine).unwrap();
+
+    asked_whose(&desk, "codex", "fold", CONFIG);
+    assert_eq!(traced(&desk), BTreeSet::from([desk.press.clone()]));
+    asked_whose(&desk, "claude-code-work", "press", ACCOUNT);
+    assert_eq!(traced(&desk), BTreeSet::new());
+    desk.d.timed().unwrap();
+    assert_eq!(told(&desk), "");
+}
+
+/// `entry` in `file` may be the person's own. They say it is: the file stays, and nothing is
+/// said about it any more.
+fn asked_whose(desk: &Desk, target: &str, entry: &str, file: &str) {
+    let text = desk.text(file);
+    let line = at(&text, PRIVATE);
+    let whose = [line.as_str(), "可能是你自己原来写的", "不用删", "不改文件"];
+    let (status, said) = row(desk, target, entry);
+    assert_eq!(status, "unknown");
+    says(&said, &whose);
+    says(&said, &[&format!("target 填 {target}，entry 填 {entry}")]);
+    assert!(!said.contains("只去掉密钥"), "{said}");
+    desk.asked();
+    let params = json!({"target": target, "id": desk.secret(entry), "entry": entry});
+    let done = desk.ok("secret.revoke", params);
+    let asked = desk.asked().pop().unwrap().summary.join("\n");
+    says(
+        &asked,
+        &[&line, "确认是你自己的，就只取消放行记录，不改文件"],
+    );
+    says(&done["notice"].to_string(), &[&line, "没有动"]);
+    assert_eq!(desk.text(file), text);
+    assert_eq!(row(desk, target, entry), ("pending".into(), String::new()));
 }
 
 /// What `secret.list` leaves to the person, and every use that is not simply waiting.
@@ -902,8 +937,8 @@ fn only_press(config: Option<&str>) -> Desk {
 }
 
 /// What Continuo writes may be, byte for byte, what the person had: released again after it was
-/// taken back, the value is a released one like any other. Only the takeover given back makes it
-/// theirs again.
+/// taken back, the value is a released one like any other. Only when the takeover is given back
+/// are they asked whether it is theirs.
 #[test]
 fn the_same_bytes_again_are_not_yet_the_persons_own() {
     let desk = only_press(None);
@@ -922,27 +957,97 @@ fn the_same_bytes_again_are_not_yet_the_persons_own() {
         let edit = |text: String| fs::write(desk.d.home.join(CONFIG), text).unwrap();
         if back {
             desk.ok("local.takeover_revert", json!({"batch": desk.batch}));
-            assert_eq!(told(&desk), "");
             edit(desk.text(CONFIG) + "\n[tui]\ntheme = \"dark\"\n");
+            asked_whose(&desk, "codex/work", "press", CONFIG);
             assert_eq!(told(&desk), "");
-            assert!(desk.text(CONFIG).contains(PRIVATE));
             continue;
         }
 
         let text = mine.replace("press.paper.invalid/mcp", "press.paper.invalid/mcp2");
         assert_ne!(text, mine);
         edit(text.clone());
-        let line = at(&text, PRIVATE);
-        desk.spare();
-        let e = desk.call("local.apply", json!({"target": "codex/spare"}));
-        let e = e.expect_err("reads what was released to others");
-        assert_eq!(e.code, "blocked", "{e}");
-        says(&e.message, &["codex/spare", &line]);
-        let (status, said) = row(&desk, "codex/work", "press");
-        assert_eq!(status, "unknown");
-        says(&said, &["config.toml", &line]);
+        refused(&desk);
         desk.ok("secret.revoke", revoke);
         assert!(!desk.text(CONFIG).contains(PRIVATE));
+    }
+}
+
+/// The value counts as released: it is on the list, and somebody new does not come to read it.
+fn refused(desk: &Desk) {
+    let line = at(&desk.text(CONFIG), PRIVATE);
+    let (status, said) = row(desk, "codex/work", "press");
+    assert_eq!(status, "unknown");
+    says(&said, &["config.toml", &line]);
+    desk.spare();
+    let e = desk.call("local.apply", json!({"target": "codex/spare"}));
+    let e = e.expect_err("reads what was released to others");
+    assert_eq!(e.code, "blocked", "{e}");
+    says(&e.message, &["codex/spare", &line]);
+}
+
+/// The address of the connection moves in the library, and a second takeover writes it.
+fn taken_over_again(desk: &Desk) -> Value {
+    let path = "mcp/press.toml";
+    let text = fs::read_to_string(desk.d.root().join(path)).unwrap();
+    let moved = text.replace("press.paper.invalid", "moved.paper.invalid");
+    assert_ne!(moved, text);
+    desk.d.reviewed(path, &moved);
+    let again = desk.ok("local.takeover_preview", json!({}));
+    assert_eq!(again["ready"], true, "{:#}", again["blockers"]);
+    desk.ok("local.takeover", json!({"plan": again["plan"]}))["batch_id"].clone()
+}
+
+/// What a second takeover puts back when it is given back is not what the person had: the first
+/// one still has the file, or the released value stayed in it (`kept`). Nobody calls it theirs
+/// without asking, however much it looks like it.
+#[test]
+fn a_second_takeover_given_back_makes_nothing_the_persons_own() {
+    let first = only_press(None);
+    first.release("codex/work", "press");
+    let mine = first.text(CONFIG);
+    let edited = mine.replace("press.paper.invalid/mcp", "press.paper.invalid/mcp2");
+    assert_ne!(edited, mine);
+    for (kept, both) in [(false, false), (false, true), (true, false)] {
+        let desk = only_press(Some(&mine));
+        let file = desk.d.home.join(CONFIG);
+        desk.release("codex/work", "press");
+        assert_eq!(desk.text(CONFIG), mine);
+        if kept {
+            fs::write(&file, mine.clone() + "\n[tui]\ntheme = \"dark\"\n").unwrap();
+            let mut params = json!({"batch": desk.batch, "keep": [file]});
+            let shown = desk.ok("local.takeover_revert_preview", params.clone());
+            params["plan"] = shown["plan"].clone();
+            if shown["plan"].is_null() {
+                params.as_object_mut().unwrap().remove("plan");
+            }
+            desk.ok("local.takeover_revert", params);
+            fs::write(&file, &mine).unwrap();
+        }
+        let batch = taken_over_again(&desk);
+        assert_ne!(desk.text(CONFIG), mine);
+        desk.ok("local.takeover_revert", json!({ "batch": batch }));
+        assert_eq!(desk.text(CONFIG), mine);
+        if both {
+            desk.ok("local.takeover_revert", json!({"batch": desk.batch}));
+            // The address that moved is published: before that nobody tells what waits.
+            desk.d.timed().unwrap();
+            assert_eq!(desk.text(CONFIG), mine);
+            asked_whose(&desk, "codex/work", "press", CONFIG);
+            assert_eq!(told(&desk), "");
+            continue;
+        }
+        fs::write(&file, &edited).unwrap();
+        refused(&desk);
+        let revoke = json!({"target": "codex/work", "id": desk.press, "entry": "press"});
+        if kept {
+            // It is none of theirs, so they do as they are told.
+            let said = row(&desk, "codex/work", "press").1;
+            says(&said, &["可能是你自己原来写的", "不是你的，先打开"]);
+            fs::write(&file, edited.replace(PRIVATE, "mine")).unwrap();
+        }
+        desk.ok("secret.revoke", revoke);
+        assert!(!desk.text(CONFIG).contains(PRIVATE));
+        assert_eq!(traced(&desk), BTreeSet::new());
     }
 }
 

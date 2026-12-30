@@ -286,7 +286,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut written_once = evidence;
     let mut apart = Vec::new();
     let mut closed = false;
-    let asked = matches!(&found, Found::Unsure(unsure) if unsure.asks().is_some());
+    let asked = matches!(&found, Found::Unsure(it) if it.asks().is_some() && it.back().is_none());
     let behind = matches!(&found, Found::Unsure(unsure) if unsure.left());
     let (after, named, said) = match (swap, found) {
         (Some((op, after, named)), _) => {
@@ -314,7 +314,11 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             (None, None, said)
         }
         (None, Found::Unsure(unsure)) => match (unsure.asks(), unsure.named()) {
-            (Some(asks), _) => (None, None, asks),
+            (Some(asks), _) => {
+                let kept = |lines| format!("第 {} 行按你自己的内容算，没有动", numbers(lines));
+                apart.extend(unsure.back().map(kept));
+                (None, None, asks)
+            }
             (None, Some((after, named))) => {
                 apart = unsure.apart().words();
                 closed = unsure.closed();
