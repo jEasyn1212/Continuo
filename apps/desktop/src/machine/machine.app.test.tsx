@@ -2105,6 +2105,84 @@ test("An abandoned landing opens takeover directly and never offers an ordinary 
   expect(calls("local.apply")).toHaveLength(0);
 });
 
+test("A landing that waits for a takeover is taken over also where no file changes", async () => {
+  const row = { target: "claude-code", agent: "claude-code", regions: [] };
+  const abandoned = "这个落点已放弃过，要重新接管才会继续写。";
+  status.targets = [{ ...row, abandoned }];
+  status.takeover = ACTIVE;
+  const file = {
+    path: `${HOME}/.claude/CLAUDE.md`,
+    targets: ["claude-code"],
+    before_sha256: "a",
+    after_sha256: "a",
+    legacy_blocks_replaced: [],
+    imported_duplicates_removed: 0,
+  };
+  const target = {
+    id: "claude-code",
+    agent: "claude-code",
+    home: `${HOME}/.claude`,
+    always_notes: [],
+    on_demand_notes: [],
+    skills: [],
+    vendor_skills: [],
+    mcp: [],
+    degradations: [],
+  };
+  const same = (targets: object[]) => () =>
+    ok({
+      ready: true,
+      blockers: [],
+      plan: "t1",
+      effects: [],
+      targets,
+      resources: [file],
+      links: [],
+      legacy_entries: [],
+      manual_steps: [],
+      reload_required: [],
+      unverified_native_capabilities: [],
+    });
+  answers["local.takeover_preview"] = same([target]);
+  answers["local.takeover"] = () => needs("local.takeover");
+  confirmed = () =>
+    ok({
+      batch_id: "batch-2",
+      backup_path: `${HOME}/.config/continuo/backups/t2`,
+      written_paths: [],
+      reload_required: [],
+      manual_steps: [],
+      unverified_native_capabilities: [],
+    });
+  await open();
+  await click("重新接管", await region_("Claude Code"));
+  await screen.findByText(/的文件不用改，只是重新开始由 Continuo 管。$/);
+  expect(text()).not.toContain("没有要换的");
+  await click("接管这 1 个");
+  status.targets = [row];
+  status.takeover = {
+    ...ACTIVE,
+    active: { ...ACTIVE.active, batch_id: "batch-2" },
+  };
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText(/^接管完成/);
+  expect(calls("local.takeover")[0].params).toEqual({ plan: "t1" });
+
+  // In force, and nothing to change: there is nothing to do, as before.
+  await click("再接管一次");
+  await screen.findByText("没有要换的，agent 的文件已经和知识库一致。");
+  expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
+  await click("收起接管计划");
+
+  // Nor does this takeover help a landing it leaves out.
+  status.targets = [{ ...row, abandoned }];
+  answers["local.takeover_preview"] = same([{ ...target, id: "codex" }]);
+  await click("刷新");
+  await click("再接管一次");
+  await screen.findByText("没有要换的，agent 的文件已经和知识库一致。");
+  expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
+});
+
 test("Reverting asks about each changed file: it stays, or goes back, only when chosen", async () => {
   const changed = [
     `${HOME}/.claude/CLAUDE.md`,

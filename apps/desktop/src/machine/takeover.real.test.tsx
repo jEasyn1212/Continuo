@@ -4,7 +4,13 @@
 //   cargo build -p continuo-cli --target-dir DIR \
 //     --features continuo-core/test-owner-auth,continuo-core/test-halfway
 //   CONTINUO_TEST_CLI=DIR/debug/continuo npx vitest run src/machine/takeover.real.test.tsx
-import { existsSync, mkdirSync, readlinkSync, symlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import path from "node:path";
 import {
   cleanup,
@@ -138,6 +144,54 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     const group = await screen.findByRole("group", { name: file }, LONG);
     fireEvent.click(within(group).getByRole("radio", { name }));
   };
+
+  test("A landing given up and put back is taken over again, though its file is right already", async () => {
+    lab.use("taken");
+    const written = files();
+    const layout = "layouts/default.toml";
+    const three = lab.read(`library/${layout}`);
+    const parts = three.split(/^(?=\[\[targets\]\])/m);
+    // What was written there cannot be read any more, and it leaves the layout.
+    const config = ".config/continuo";
+    const { landings } = JSON.parse(lab.read(`${config}/effective.json`));
+    rmSync(path.join(lab.home, config, "state/texts", landings["claude-code"]));
+    const others = parts.filter((p) => !p.includes('id = "claude-code"'));
+    lab.reviewed({ [layout]: others.join("") });
+    lab.cli("sync");
+    await machine();
+    // Not to be clicked before its preview is there.
+    await says("放弃记录后的影响");
+    await click("放弃损坏记录");
+    await answer("去确认");
+    await says(/已放弃/);
+
+    lab.reviewed({ [layout]: three });
+    lab.cli("sync");
+    await machine();
+    await click(/^Claude Code/);
+    const claude = await region("Claude Code");
+    await within(claude).findByText(/要重新接管才会继续写/, {}, LONG);
+    await click("重新接管", claude);
+    await says(/的文件不用改，只是重新开始由 Continuo 管。$/);
+    await click("接管这 3 个");
+    await answer("取消");
+    await click("接管这 3 个");
+    await answer("去确认");
+    await says(/^接管完成/);
+    await waitFor(() => expect(page()).not.toContain("需要重新接管"), LONG);
+    expect(files()).toEqual(written);
+    await click("再接管一次");
+    await says("没有要换的，agent 的文件已经和知识库一致。");
+
+    // It is written again by itself.
+    const { targets: rows } = lab.cli("call", "local.status");
+    const [{ id }] = rows
+      .find((t: { target: string }) => t.target === "claude-code")
+      .regions.flatMap((r: { candidates: { id: string }[] }) => r.candidates);
+    lab.write("note", id, (old) => `${old}\nWrite it down.\n`);
+    lab.cli("sync");
+    expect(lab.read(CLAUDE)).toContain("Write it down.");
+  });
 
   test("Links of an older tool go only when chosen, and come back with the batch", async (ctx) => {
     lab.use("three");

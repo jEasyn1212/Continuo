@@ -662,7 +662,11 @@ impl Batch {
         let [m] = target.mcp.as_slice() else {
             return Err(pending());
         };
-        let (display, mut slots) = destination::parse(m)?;
+        let destination::Destination {
+            display,
+            mut slots,
+            references,
+        } = destination::parse(m)?;
         let rendered = host
             .adapters
             .render(instance, target)
@@ -767,6 +771,7 @@ impl Batch {
                 codec: codec.clone(),
                 rule,
                 slots,
+                references,
                 program,
                 entry: last.entry,
                 version: instance.version.clone(),
