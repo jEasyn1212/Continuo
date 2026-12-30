@@ -190,10 +190,7 @@ impl Released<'_> {
         let mut kept: Vec<Kept> = Vec::new();
         // `None` before anything was found.
         let (mut sure, mut lost) = (None, false);
-        for release in Self::releases(self.paths, self.receipts(), path, &at)
-            .iter()
-            .rev()
-        {
+        for release in self.releases(path, &at).iter().rev() {
             let before = writer.backed_up(&release.receipt.id, path).ok().flatten();
             let before = private::Node(before);
             let Some(raw) = self.image(format, path, &at, release.sha256) else {
@@ -455,28 +452,11 @@ impl Released<'_> {
 
     /// The times a value was written at `pointer`, oldest first. Only a release writes there and
     /// in its own record; what was only put back or taken out is seen by what it says.
-    pub(crate) fn was_release(
-        paths: &crate::v2::contract::LocalPaths,
-        receipts: &[Receipt],
-        path: &Path,
-        pointer: &str,
-        digest: Option<&String>,
-    ) -> bool {
-        Self::releases(paths, receipts, path, pointer)
-            .iter()
-            .any(|r| Some(r.sha256) == digest)
-    }
-
-    fn releases<'r>(
-        paths: &crate::v2::contract::LocalPaths,
-        receipts: &'r [Receipt],
-        path: &Path,
-        pointer: &str,
-    ) -> Vec<Release<'r>> {
-        let record = ledger::record_path(paths);
+    fn releases(&self, path: &Path, pointer: &str) -> Vec<Release<'_>> {
+        let record = ledger::record_path(self.paths);
         let mut out: Vec<Release> = Vec::new();
         let mut was = None;
-        for (at, receipt) in receipts.iter().enumerate() {
+        for (at, receipt) in self.receipts().iter().enumerate() {
             let Some(entry) = receipt.entries.iter().find(|e| e.path == path) else {
                 continue;
             };

@@ -102,9 +102,13 @@ pub(crate) fn digest(path: &str, bytes: &[u8]) -> String {
 }
 
 impl Drift<'_> {
-    pub(super) fn compare_plain_connection(
+    /// Only the host can distinguish a released credential from an ambiguous
+    /// plaintext setting masked by read_owned. Use the approved landing for
+    /// release evidence even when the proposed plan changes or removes it.
+    pub(super) fn compare_connection(
         &self,
-        op: &PlanOp,
+        op: &FileOp,
+        fragment: &Fragment,
         scope: &InstanceScope,
         change: &FileChange,
         owned: &mut OwnedRegion,
@@ -113,24 +117,29 @@ impl Drift<'_> {
             path,
             pointer,
             format,
-            value: Some(value),
-        } = &op.op
+            ..
+        } = op
         else {
             return Err(stale());
         };
-        if !transforms::mcp::find_secret_handles(value).is_empty() {
-            return Err(stale());
+        let paths = self.lock.paths();
+        let live = crate::v2::effective::Ledger::load(paths, self.writer)?.ledger;
+        let released = crate::v2::secrets::grants::Released::new(&live, self.host, paths, None);
+        if released.evident(fragment) {
+            let node = change.before.as_ref();
+            if node.and_then(NodeState::mode) != Some(0o600)
+                || transforms::fragment_sha256(op, node)? != owned.recorded
+                || released.standing(path, fragment, node)?.is_empty()
+            {
+                return Err(stale());
+            }
+            // The original digest matches the approved release. Never pass
+            // the unfiltered text into review or reclaim.
+            owned.current.clone_from(&owned.recorded);
+            return Ok(());
         }
-        // A retired or edited release may still contain the last credential.
-        if crate::v2::secrets::grants::Released::was_release(
-            self.lock.paths(),
-            &self.receipts()?,
-            path,
-            pointer,
-            owned.recorded.as_ref(),
-        ) {
-            return Err(stale());
-        }
+        // Unreleased and revoked connections contain symbolic references.
+        // Compare those as written, along with any approved plain settings.
         let rule = scope
             .fields
             .iter()

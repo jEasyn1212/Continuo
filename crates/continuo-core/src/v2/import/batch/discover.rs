@@ -147,6 +147,9 @@ impl Batch<'_> {
             };
             // Every persona of the agent reads a shared resource, so it belongs to none.
             let capabilities = adapter.capabilities(instance);
+            let bearer = adapter
+                .mcp_codec(instance.version.as_deref())
+                .and_then(|m| m.http.bearer_env);
             let shared = |resource| {
                 capabilities
                     .of(resource)
@@ -268,7 +271,13 @@ impl Batch<'_> {
                             item.effects,
                         )?;
                         private::inspect(&mut row, fields, &imported.secrets, self)?;
-                        if !item.untranslatable.is_empty() {
+                        if let Some(key) =
+                            bearer.as_ref().filter(|k| item.untranslatable.contains(k))
+                        {
+                            row.selectable = false;
+                            row.column = attention("请核对这条连接的认证设置");
+                            row.warnings.push(format!("连接「{}」的 {key} 无法导入。请在 HTTP 连接中填写有效的环境变量名（以字母或下划线开头，只含字母、数字和下划线），不要同时设置 Authorization 请求头，或跳过这条连接。", row.id));
+                        } else if !item.untranslatable.is_empty() {
                             row.warnings.push("未声明字段保留在原生文件".into())
                         }
                         inventory.found.push(Found {

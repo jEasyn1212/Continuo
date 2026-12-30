@@ -1683,3 +1683,214 @@ fn settings_with_sensitive_names_are_explicit_choices_and_do_not_block_other_ser
     assert_eq!(a.call("local.apply", json!({})).unwrap()["writes"], 0);
     a.quiet();
 }
+
+fn import_headers(desk: &Desk, set: &str, body: &str, ids: &[&str]) -> Value {
+    let base = desk.text(CONFIG);
+    fs::write(desk.d.home.join(CONFIG), format!("{base}\n{body}")).unwrap();
+    let mut params = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
+    let found = desk.ok("import.batch_preview", params.clone());
+    let mut choices = json!({});
+    for &id in ids {
+        let row = find_item(&found, id);
+        assert_eq!(row["selectable"], true, "{row}");
+        let mut secrets = json!({});
+        for f in row["secrets"].as_array().unwrap() {
+            secrets[f["key"].as_str().unwrap()] = match f["field"].as_str().unwrap() {
+                "/http_headers/X-Team" => json!("plain"),
+                "/http_headers/Authorization" => json!("encrypted"),
+                field => panic!("unexpected credential {field}"),
+            };
+        }
+        choices[row["key"].as_str().unwrap()] =
+            json!({"id":id,"set":set,"encrypt":false,"secrets":secrets});
+    }
+    params["choices"] = choices;
+    params["preview"] = desk.ok("import.batch_preview", params.clone())["digest"].clone();
+    assert_eq!(desk.ok("import.batch_commit", params)["published"], true);
+    // Restore the pre-import file to exercise rendering from the library.
+    fs::write(desk.d.home.join(CONFIG), base).unwrap();
+    desk.ok("local.apply", json!({"target":"codex/work"}));
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    found
+}
+
+#[test]
+fn bearer_variable_round_trips_and_invalid_names_only_block_their_row() {
+    let desk = solo();
+    let found = import_headers(
+        &desk,
+        "solo",
+        r#"
+[mcp_servers.paper]
+url = "https://paper.invalid/mcp"
+bearer_token_env_var = "PAPER_TOKEN"
+http_headers = { X-Team = "blue" }
+[mcp_servers.invalid]
+url = "https://bad.paper.invalid/mcp"
+bearer_token_env_var = "bad-name"
+[mcp_servers.conflicting]
+url = "https://conflict.paper.invalid/mcp"
+bearer_token_env_var = "OTHER_TOKEN"
+http_headers = { authorization = "Bearer tulip-anchor" }
+[mcp_servers.numeric]
+url = "https://numeric.paper.invalid/mcp"
+bearer_token_env_var = 12
+[mcp_servers.other]
+url = "https://other.paper.invalid/mcp"
+"#,
+        &["paper", "other"],
+    );
+    for id in ["invalid", "numeric", "conflicting"] {
+        let invalid = find_item(&found, id);
+        assert_eq!(invalid["selectable"], false);
+        assert!(invalid["warnings"]
+            .to_string()
+            .contains("bearer_token_env_var"));
+    }
+    let stored = fs::read_to_string(desk.d.root().join("mcp/paper.toml")).unwrap();
+    assert!(stored.contains("Bearer ${env:PAPER_TOKEN}"), "{stored}");
+    let native: toml_edit::DocumentMut = desk.text(CONFIG).parse().unwrap();
+    let paper = &native["mcp_servers"]["paper"];
+    assert_eq!(paper["bearer_token_env_var"].as_str(), Some("PAPER_TOKEN"));
+    assert_eq!(paper["http_headers"]["X-Team"].as_str(), Some("blue"));
+    assert!(paper["http_headers"].get("Authorization").is_none());
+    assert!(native["mcp_servers"].get("other").is_some());
+    assert_eq!(
+        desk.ok("local.apply", json!({"target":"codex/work"}))["writes"],
+        0
+    );
+}
+
+#[test]
+fn mixed_lifecycle_one_landing() {
+    mixed_lifecycle(solo(), "solo", &[CONFIG], 1);
+}
+
+#[test]
+fn mixed_lifecycle_shared_landings() {
+    mixed_lifecycle(Desk::new(), "common", &FILES, SEVEN.len());
+}
+
+fn mixed_lifecycle(desk: Desk, set: &str, files: &[&str], count: usize) {
+    // Exercise all three release states together. The fourth row has no secret.
+    let ids = ["waiting", "released", "revoked", "ordinary"];
+    let mut body = String::new();
+    for id in ids {
+        body.push_str(&format!("[mcp_servers.{id}]\nurl = \"https://{id}.paper.invalid/mcp\"\n[mcp_servers.{id}.http_headers]\nX-Team = \"alpha-room\"\n"));
+        if id != "ordinary" {
+            body.push_str(&format!("Authorization = \"Bearer tulip-anchor-{id}\"\n"));
+        }
+    }
+    import_headers(&desk, set, &body, &ids);
+    let check = |expected: &str| {
+        let status = desk.ok("local.status", json!({}));
+        for id in ids {
+            let mut seen = 0;
+            for t in status["targets"].as_array().unwrap() {
+                for r in t["regions"].as_array().unwrap() {
+                    if r["region"]["locator"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .ends_with(&format!("/{id}"))
+                    {
+                        assert_eq!(r["status"], expected, "{} {r}", t["target"]);
+                        seen += 1;
+                    }
+                }
+            }
+            assert_eq!(seen, count, "{id}");
+        }
+    };
+    check("clean");
+    let list = desk.ok("secret.list", json!({}));
+    let prepare = || {
+        for entry in ["released", "revoked"] {
+            let usage = list["uses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|u| u["target"] == "codex/work" && u["entry"] == entry)
+                .unwrap();
+            let p = json!({"target":"codex/work","entry":entry,"id":usage["id"]});
+            if !desk.text(CONFIG).contains(&format!("tulip-anchor-{entry}")) {
+                desk.ok("secret.grant", p.clone());
+            }
+            assert!(desk.text(CONFIG).contains(&format!("tulip-anchor-{entry}")));
+            if entry == "revoked" {
+                desk.ok("secret.revoke", p);
+            }
+        }
+        let native = desk.text(CONFIG);
+        assert!(native.contains("tulip-anchor-released"));
+        assert!(
+            !native.contains("tulip-anchor-revoked") && !native.contains("tulip-anchor-waiting")
+        );
+        check("clean");
+    };
+    prepare();
+    for id in ids {
+        let path = format!("mcp/{id}.toml");
+        let stored = fs::read_to_string(desk.d.root().join(&path)).unwrap();
+        assert!(stored.contains("alpha-room") && !stored.contains("tulip-anchor"));
+        desk.d
+            .reviewed(&path, &stored.replace("alpha-room", "beta-room"));
+    }
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    check("clean");
+    for path in files {
+        assert_eq!(
+            desk.text(path).matches("beta-room").count(),
+            ids.len(),
+            "{path}"
+        );
+    }
+    prepare();
+    let path = format!("sets/{set}.toml");
+    let mut doc: toml_edit::DocumentMut = fs::read_to_string(desk.d.root().join(&path))
+        .unwrap()
+        .parse()
+        .unwrap();
+    doc["mcp"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|v| !ids.contains(&v.as_str().unwrap()));
+    desk.d.reviewed(&path, &doc.to_string());
+    desk.d.timed().unwrap();
+    check("remove");
+    desk.accept_all();
+    for path in files {
+        for id in ids {
+            assert!(
+                !desk.text(path).contains(&format!("{id}.paper.invalid")),
+                "{path} {id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn renamed_query_permits_release_after_duplicate_is_resolved() {
+    let desk = solo();
+    let original = format!(
+        "transport = \"http\"\nurl = \"https://query.paper.invalid/mcp?x=${{secret:{}}}&x=1\"\n",
+        desk.press
+    );
+    desk.d.reviewed("mcp/query.toml", &original);
+    desk.d.reviewed(
+        "sets/solo.toml",
+        "title = \"Solo\"\nmcp = [\"press\", \"query\"]\n",
+    );
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    let p = json!({"target":"codex/work","id":desk.press,"entry":"query"});
+    assert!(desk.call("secret.grant", p.clone()).is_err());
+    assert!(!desk.text(CONFIG).contains(PRIVATE));
+    desk.d
+        .reviewed("mcp/query.toml", &original.replace("&x=1", "&y=1"));
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    desk.ok("secret.grant", p);
+    assert!(desk.text(CONFIG).contains(&format!("?x={PRIVATE}&y=1")));
+}

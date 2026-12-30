@@ -506,6 +506,12 @@ impl McpCodec {
 
             let mut fields = Map::new();
             fields.insert("transport".into(), Value::String(transport.into()));
+            let mut untranslatable = Vec::new();
+            let bearer = self
+                .http
+                .bearer_env
+                .as_ref()
+                .filter(|k| obj.contains_key(*k));
 
             if transport == "http" {
                 if let Some(url) = obj.get(&self.http.url).and_then(Value::as_str) {
@@ -530,9 +536,20 @@ impl McpCodec {
                         }
                     }
                 }
-                if let Some(key) = &self.http.bearer_env {
-                    if let Some(var) = obj.get(key).and_then(Value::as_str) {
-                        headers.insert("Authorization".into(), format!("Bearer ${{env:{var}}}"));
+                if let Some(key) = bearer {
+                    // One portable Authorization header cannot carry two native sources.
+                    let value = obj[key]
+                        .as_str()
+                        .map(|var| format!("Bearer ${{env:{var}}}"));
+                    if let Some(value) = value.filter(|s| {
+                        crate::format_v1::bearer_env(s)
+                            && !headers
+                                .keys()
+                                .any(|k| k.eq_ignore_ascii_case("Authorization"))
+                    }) {
+                        headers.insert("Authorization".into(), value);
+                    } else {
+                        untranslatable.push(key.clone());
                     }
                 }
                 if !headers.is_empty() {
@@ -547,6 +564,9 @@ impl McpCodec {
                     );
                 }
             } else {
+                if let Some(key) = bearer {
+                    untranslatable.push(key.clone());
+                }
                 if let Some(cmd) = obj.get(&self.stdio.command).and_then(Value::as_str) {
                     fields.insert("command".into(), Value::String(cmd.to_string()));
                 }
@@ -590,7 +610,6 @@ impl McpCodec {
             }
 
             let mut x_map = Map::new();
-            let mut untranslatable = Vec::new();
             for (k, v) in obj {
                 if managed.contains(k) {
                     continue;

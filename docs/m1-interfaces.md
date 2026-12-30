@@ -942,7 +942,8 @@ scope  = "shared"
 2. 磁盘上使用 `HostView::open(&scope.read, &scope.fields)`（Unix 固定根句柄 `openat(O_NOFOLLOW)`，按请求路径和真实物理路径双重匹配 `FieldRule`，满足审查第 19 项）；纯单测使用 `HostView::from_memory(&scope.read, &scope.fields, nodes)`。
 3. **带 `FieldRule` 的结构化文件**：
    - 宿主先解析为 JSON/TOML/YAML，只保留匹配 `FieldRule.portable`（支持 `*` 通配，例如 `/mcpServers/*/url`）的字段，丢弃 `oauthAccount`、`projects` 等非可移植字段并记录受管对象内被剥离的未知键名。
-   - 再对匹配 `FieldRule.secret` 的字段做句柄替换（HTTP 敏感头、stdio 敏感 env、URL 内嵌用户密码和敏感查询参数 `token`/`key`/`secret`/`password`/`auth`），保留已符号化的 `${env:...}` / `${secret:...}` / `${VAR}` 引用和 `Bearer ` 前缀。
+   - 再对匹配 `FieldRule.secret` 的字段做句柄替换。读取 agent 文件时，除了已知凭据，认不出来的请求头、环境变量和网址查询值也先换成代号。即使放行到了 `X-Team` 这样的名字，适配器也看不到密钥值。普通读取保留已有的符号引用和 `Bearer ` 前缀。批量导入时另查字面占位符，见 §12.24。
+   - 核对本机改动（包括待移除的连接）时，宿主私下比对人选过明文的设置。还没放行或已经收回的密钥按引用比，已放行的要核对放行记录、受管内容摘要和文件权限。适配器看见的临时代号不参与这次比对。
    - 最后做纵深全树 `redact::suspect` 扫描，确保任何疑似凭据都不会原样流给适配器；序列化回原格式字节再交由 `Adapter::import` 读取。
 4. **无 `FieldRule` 的普通文件**：与 `ScopedView` 一致，命中 `redact::suspect` 直接 `Code::Blocked`。
 5. `AdapterHost::import` 负责把宿主记录的被剥离字段回填到 `ImportItem.untranslatable`，并断言整个 `ImportSet` 序列化结果不含任何已捕获密钥原值。
@@ -2589,6 +2590,25 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 ### 12.24 批量导入：归组建议、布局绑定、去向（`m1-import-layout`）
 
 目标：导入后不用手改文件，挑好的内容就能装到该去的 agent。实现在 `V/import/batch/suggest.rs`、`V/layout/single/bind.rs`、`V/service/batch_ops.rs`；端到端用例在 `tests/v2_import_layout.rs`。
+
+**连接里每一项怎么存**　首次导入和再导入都看 `import.batch_preview` 返回的 `items[].secrets[]`。每项用 `key` 标识，`field` 只说位置，`options` 列出可选去向。认不出是不是密钥的有 `uncertain: true` 和 `notice`。按 `choices[条目.key].secrets[字段.key]` 传选择，值留在宿主里。选中的连接要逐项选完才可提交，修改选择后重新预览，带同一份选择和预览摘要调用 `import.batch_commit`。
+
+| 去向 | 写进知识库的内容 |
+| --- | --- |
+| `encrypted` 加密同步 | 连接里写 `${secret:名字}`，密钥值加密后同步。导入后还要在本机确认放行，确认框列出放到哪条连接的哪个位置。 |
+| `plain` 照旧明文 | 确认这项不含密钥后把设置直接写进库。只有认不出来且允许明文的项能选，确认时再列出会明文进库的位置。 |
+| `local_only` 只留本机 | 连接里写密钥引用，清单记名字，值只留在这台电脑上。和加密同步一样，需要私有仓（§12.20）。 |
+| `discard` 丢弃 | 导入的连接去掉这一项，值不入库，需要时自己重填。 |
+
+整条的「全部选加密」和整批的「认不出来的字段全部选加密」把范围内所有能加密的认不出来的项改选为加密，跳过不支持加密的位置。整条的「这一条剩下的都不是密钥」只给这条还没选、且允许明文的项选明文，保留已有选择。没有整批选明文。接口另支持单条 `encrypt_all_secrets: true`，给所有未指定去向的项默认选加密，逐项选择优先，仍须符合每项的 `options`。
+
+**哪些要问**
+
+- 请求头、环境变量、有名称的查询参数，认出密钥就只给加密、只留本机或丢弃。常见的普通设置（如 `User-Agent`、`LANG`、`version`）在值也无异常时免问。其余让人选，包括 `MCP_AUTH_ENABLED=true` 这样名字像密钥、值却是开关、短数字或 `none` 的项。Codex 的 `bearer_token_env_var` 只记变量名，入库写成 `Authorization = "Bearer ${env:PAPER_TOKEN}"`，写回 Codex 仍是 `bearer_token_env_var = "PAPER_TOKEN"`。
+- 启动命令夹着空格、工作目录 `cwd` 和逐个参数都要核对。完整的 `-y`、`--yes`、`--quiet`、`--verbose`、`--help`、`--version`、`--stdio` 免问，后一个参数单独判断。连写的选项只说「第 N 个参数」。网址路径跳过空段、`mcp`、`sse`、`api`、`v1`，其余按段问。没有等号、等号后为空或只剩等号的查询项只说「网址第 N 个查询参数」。这些位置不能放密钥引用，认不出来的只可确认明文。
+- `command`、`args`、`env`、`cwd` 里本人主目录下的路径，预览说明换法，入库写成 `${home}/…`，应用时按这台电脑的主目录展开。整个值是单条简单路径才可免问，带空格、拼接选项或夹了别的值仍要问。收回手改（`local.reclaim`）也按这条规则判断。遇到需要人选择的项，先在本机点「不再管理这一处」，再去导入页换个名字导入。
+
+**只挡这一条**　预览把有问题的连接标为 `selectable: false`，`warnings` 写明连接、位置和处理办法，其他连接仍能勾选导入。包括命令、参数、工作目录、网址路径或无名查询项里认出的密钥，网址里的用户名密码或片段，无效的 Bearer 变量名或同一连接同时设置 Bearer 变量和 `Authorization` 请求头，不能同步的绝对路径（如别人的主目录、请求头里的本机路径），以及原值里会被误展开的字面 `${home}`、`${var:…}`、`${secret:…}`、`${env:…}`、`${skill_dir:…}`。可把密钥移到环境变量或请求头，改好路径或引用后再导入。提交时仍校验选择，同一连接里受保护的值不能同时明文进库。
 
 **来源属于哪个人格**　`sources[]` 的 `persona` 可以不传，按这个顺序定：
 

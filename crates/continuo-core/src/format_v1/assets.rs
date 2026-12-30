@@ -264,6 +264,16 @@ pub(crate) fn setting_literal(value: &str) -> bool {
             ))
 }
 
+/// Native bearer_token_env_var is a reference to a variable name.
+pub(crate) fn bearer_env(raw: &str) -> bool {
+    raw.strip_prefix("Bearer ${env:")
+        .and_then(|s| s.strip_suffix('}'))
+        .is_some_and(|name| {
+            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
 fn sensitive(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     ["TOKEN", "KEY", "SECRET", "PASSWORD", "AUTH"]
@@ -491,6 +501,9 @@ fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
             }
             let value = raw.strip_prefix("Bearer ").unwrap_or(raw);
             if sensitive(key)
+                && !(field == "headers"
+                    && key.eq_ignore_ascii_case("authorization")
+                    && bearer_env(raw))
                 && !setting_literal(raw)
                 && !value
                     .strip_prefix("${secret:")

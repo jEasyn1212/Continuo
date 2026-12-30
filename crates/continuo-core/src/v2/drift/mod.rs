@@ -522,7 +522,7 @@ impl Drift<'_> {
         let fragment = &receipt.entries[0].fragments[0];
         let op = skills::operation(&plan, target, region, self.lock.guard())?;
         let Some(op) = op else {
-            return self.compare_retired(plan, &rendered.scope, receipt, snapshot);
+            return self.compare_retired(plan, &rendered.scope, receipt, snapshot, owned);
         };
         if skills::pending(&op, target, self.lock.guard()) {
             row.status = Status::PendingReview;
@@ -556,7 +556,7 @@ impl Drift<'_> {
         // An adapter also sees handles for ambiguous plaintext settings. Compare
         // those privately, retaining the projection and credential checks.
         if actual != row.current && view.ledger().records().iter().any(|r| r.uncertain) {
-            self.compare_plain_connection(&op, &rendered.scope, &change, owned)?;
+            self.compare_connection(&op.op, fragment, &rendered.scope, &change, owned)?;
             row.current = owned.current.clone();
         }
         // A filtered value can omit credentials or native-only fields. Never
@@ -622,11 +622,11 @@ impl Drift<'_> {
         scope: &InstanceScope,
         receipt: &Receipt,
         snapshot: &mut Snapshot,
+        owned: &mut OwnedRegion,
     ) -> Result<()> {
         let row = &mut snapshot.review;
         let region = &row.region;
-        let intact = row.current.is_none() || row.current == row.base;
-        if row.current.is_none() || intact && region.locator.is_none() {
+        if row.current.is_none() || row.current == row.base && region.locator.is_none() {
             row.status = Status::Remove;
             return Ok(());
         }
@@ -651,7 +651,11 @@ impl Drift<'_> {
             }
             Err(e) => return Err(e),
         };
-        if intact {
+        if row.current != row.base && crate::v2::secrets::grants::server(fragment).is_some() {
+            self.compare_connection(&op, fragment, scope, &change, owned)?;
+            row.current = owned.current.clone();
+        }
+        if row.current == row.base {
             row.status = if removes {
                 Status::Remove
             } else {
