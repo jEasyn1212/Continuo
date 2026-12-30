@@ -184,8 +184,17 @@ pub(super) fn capture(
 ) -> bool {
     match (key, node) {
         ("args", Value::Array(args)) => {
-            for (index, value) in args.iter_mut().enumerate() {
-                let Value::String(arg) = value else { continue };
+            let masks = (0..args.len())
+                .map(|i| arguments::mask(args, i))
+                .collect::<Vec<_>>();
+            for (index, hidden) in masks.into_iter().enumerate() {
+                let Value::String(arg) = &mut args[index] else {
+                    continue;
+                };
+                if let Some(label) = hidden {
+                    *arg = placeholder(ledger, file, &format!("{ptr}/{index}"), &label, arg, true);
+                    continue;
+                }
                 if (is_symbolic_ref(arg) && !literal_ref(arg))
                     || matches!(
                         arg.as_str(),
@@ -199,16 +208,9 @@ pub(super) fn capture(
                 {
                     continue;
                 }
-                // No flag names in the ledger: even the first token can contain the value.
-                let known = suspect(arg)
-                    || arg
-                        .strip_prefix('-')
-                        .and_then(|s| s.get(1..))
-                        .is_some_and(suspect);
-                if !known && home::single_path(arg, home) {
-                    continue;
+                if !home::single_path(arg, home) {
+                    *arg = placeholder(ledger, file, &format!("{ptr}/{index}"), "args", arg, false);
                 }
-                *arg = placeholder(ledger, file, &format!("{ptr}/{index}"), "args", arg, known);
             }
         }
         ("command" | "cwd", Value::String(s)) => {

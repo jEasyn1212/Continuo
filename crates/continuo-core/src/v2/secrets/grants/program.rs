@@ -161,11 +161,13 @@ fn downloads(command: &str, args: &[String]) -> bool {
     }
 }
 
-fn package(value: &str) -> bool {
-    let Some((scope, name)) = value.strip_prefix('@').and_then(|s| s.split_once('/')) else {
-        return false;
-    };
-    !scope.is_empty() && !name.is_empty() && !name.contains('/') && !matches!(name, "." | "..")
+fn script(value: &str) -> bool {
+    Path::new(value).extension().is_some_and(|x| {
+        matches!(
+            x.to_str(),
+            Some("sh" | "py" | "rb" | "js" | "ts" | "mjs" | "cjs" | "pl")
+        )
+    })
 }
 
 fn operand(text: &str) -> (&str, &str) {
@@ -191,19 +193,9 @@ fn argument(
     if key.is_some_and(known) {
         return Ok(Some(path));
     }
-    if package(value) {
-        return Ok(None);
-    }
-    let looks_like_file = value.contains('/')
-        || Path::new(value).extension().is_some_and(|x| {
-            matches!(
-                x.to_str(),
-                Some("sh" | "py" | "rb" | "js" | "ts" | "mjs" | "cjs" | "pl")
-            )
-        });
-    if looks_like_file
-        && (key.is_some() || !Path::new(value).is_absolute() && value.split('/').any(|p| p == ".."))
-    {
+    // A slash alone says nothing about a file: image names, packages
+    // and time zones all use it. Explicit relative paths must resolve.
+    if value.starts_with("./") || value.split('/').any(|p| p == "..") {
         return Err(problem(
             "指向知识库里不存在的文件，请检查路径和工作目录，或把文件加入知识库",
         ));
@@ -248,7 +240,7 @@ impl Program {
                 .cloned()
                 .or_else(|| (choices.len() == 1).then(|| choices[0].clone()))
         };
-        let args = m.fields["args"]
+        let args = arguments::display(&m.fields)["args"]
             .as_array()
             .into_iter()
             .flatten()
@@ -293,11 +285,14 @@ impl Program {
                     program.bind_file(repo, &path, entries)?;
                     m.fields["args"][i] =
                         Value::String(format!("{prefix}{}", path.to_str().ok_or_else(pending)?));
-                } else if value.contains('/')
-                    || downloader && !arg.starts_with('-') && !matches!(value, "dlx" | "run")
-                {
+                } else {
+                    let missing = if script(value) {
+                        "知识库里没有这个文件。"
+                    } else {
+                        ""
+                    };
                     info.warnings.push(format!(
-                        "第 {} 个参数 {arg}：这段代码不归 Continuo 管，它以后变了不会再问你",
+                        "第 {} 个参数 {arg}：{missing}这段代码不归 Continuo 管，它以后变了不会再问你",
                         i + 1
                     ));
                 }
@@ -491,7 +486,7 @@ pub(crate) fn import_warning(
 ) -> Option<String> {
     let repo = library.library().root();
     fields.get("command")?;
-    let command = match destination::stdio(fields, &mut vec![]) {
+    let command = match destination::stdio(fields, &mut vec![], &mut vec![]) {
         Ok(command) => command,
         Err(words) => return Some(words),
     };

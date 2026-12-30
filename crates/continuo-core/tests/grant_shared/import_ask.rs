@@ -15,7 +15,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn assert_absent_in_tree(root: &Path, needle: &[u8], label: &str) {
+pub(super) fn assert_absent_in_tree(root: &Path, needle: &[u8], label: &str) {
     if !root.exists() {
         return;
     }

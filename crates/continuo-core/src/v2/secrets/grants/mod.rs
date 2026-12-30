@@ -14,7 +14,7 @@ use crate::v2::{
 use crate::{
     v2::{
         adapter::{
-            host::{AdapterHost, AdapterStatus},
+            host::{filter::arguments, AdapterHost, AdapterStatus},
             transforms::{
                 self,
                 mcp::{self as mcp_codec, McpCodec},
@@ -627,7 +627,10 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
     // Only reviewed symbolic data. Never serialize a native before-image.
     let details = vec![
-        format!("连接写进配置后的全部设置 {}", route.asks.entry),
+        format!(
+            "连接写进配置后的全部设置 {}",
+            arguments::display(&route.asks.entry)
+        ),
         format!("在配置里的位置 {}", route.pointer),
         format!("设备名单第 {} 代", batch.generation),
         format!("放行指纹 {}", route.fingerprint),
@@ -837,6 +840,7 @@ fn settings(fields: &Value) -> Vec<(String, String)> {
         other => other.to_string(),
     };
     let mut out = Vec::new();
+    let fields = arguments::display(fields);
     let Some(fields) = fields.as_object() else {
         return vec![("设置".into(), fields.to_string())];
     };
@@ -911,7 +915,9 @@ pub(crate) fn describe(
         if let Some(m) = item {
             details.push(format!(
                 "「{}」{label}的全部设置 {} {}",
-                m.id, m.transport, m.fields
+                m.id,
+                m.transport,
+                arguments::display(&m.fields)
             ));
         }
     }

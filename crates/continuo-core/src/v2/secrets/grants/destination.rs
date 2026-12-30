@@ -16,6 +16,9 @@ pub(super) struct Slot {
     pub id: String,
     pub field: Field,
     pub variable: Option<String>,
+    // Keep existing grant fingerprints unchanged when there is no scheme.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    env_prefix: &'static str,
 }
 
 fn handle(text: &str) -> Option<&str> {
@@ -150,6 +153,7 @@ fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
                     id: id.into(),
                     field: Field::Query(name.into_owned(), index),
                     variable: None,
+                    env_prefix: "",
                 });
             } else if (sensitive(&name) && !crate::format_v1::setting_literal(&decoded))
                 || !safe(&decoded)
@@ -177,6 +181,7 @@ pub(super) struct Destination {
 pub(super) fn stdio<'a>(
     fields: &'a Value,
     references: &mut Vec<String>,
+    slots: &mut Vec<Slot>,
 ) -> std::result::Result<&'a str, String> {
     let command = fields["command"]
         .as_str()
@@ -192,12 +197,14 @@ pub(super) fn stdio<'a>(
         return Err("启动命令不完整或混有其他内容，请把程序和参数分开填写".into());
     }
     if let Some(args) = fields.get("args") {
-        for (i, arg) in args
-            .as_array()
-            .ok_or("命令、参数或工作目录的格式有误")?
-            .iter()
-            .enumerate()
-        {
+        let args = args.as_array().ok_or("命令、参数或工作目录的格式有误")?;
+        for (i, arg) in args.iter().enumerate() {
+            if let Some(label) = arguments::mask(args, i) {
+                return Err(format!(
+                    "第 {} 个参数里直接写着密钥 {label}，请改放在环境变量中",
+                    i + 1
+                ));
+            }
             let arg = arg.as_str().ok_or("命令、参数或工作目录的格式有误")?;
             let vars = variable_names(arg, None).map_err(|_| {
                 format!(
@@ -221,6 +228,43 @@ pub(super) fn stdio<'a>(
             return Err("工作目录含不支持的引用或受保护的值，请使用固定路径".into());
         }
     }
+    if let Some(env) = fields.get("env") {
+        for (name, value) in env
+            .as_object()
+            .ok_or("环境变量的格式有误，请逐项填写名称和值")?
+        {
+            if !identifier(name) || !safe(name) {
+                let shown = if safe(name) && !crate::v2::git::scan::secret_value(name) {
+                    name
+                } else {
+                    "（不显示）"
+                };
+                return Err(format!(
+                    "环境变量 {shown} 名称无效，请使用字母、数字和下划线，不能以数字开头"
+                ));
+            }
+            let value = value
+                .as_str()
+                .ok_or_else(|| format!("环境变量 {name} 的值必须是文字"))?;
+            let prefix = crate::format_v1::credential_prefix(value);
+            if let Some(id) = handle(&value[prefix.len()..]) {
+                slots.push(Slot {
+                    id: id.into(),
+                    field: Field::Environment(name.clone()),
+                    variable: None,
+                    env_prefix: prefix,
+                });
+            } else {
+                let name_only = sensitive(name) && !crate::format_v1::setting_literal(value);
+                let vars = variable_names(value, name_only.then_some(prefix)).map_err(|_| {
+                    format!("环境变量 {name} 的值不是可识别的引用。请使用完整的密钥或变量引用，密钥前只支持 Bearer、Basic 或 Token 加一个空格")
+                })?;
+                if !vars.is_empty() {
+                    references.push(format!("环境变量 {name} 引用 {}", vars.join("、")));
+                }
+            }
+        }
+    }
     Ok(command)
 }
 
@@ -232,32 +276,33 @@ pub(super) fn parse(mcp: &ResolvedMcp) -> Result<Destination> {
     let destination = if http {
         query(fields["url"].as_str().ok_or_else(pending)?, &mut slots)?
     } else if mcp.transport == "stdio" {
-        let command = stdio(fields, &mut references)
+        let command = stdio(fields, &mut references, &mut slots)
             .map_err(|message| about(reason("program_invalid"), "says", json!(message)))?;
         format!(
             "{command} {}",
-            fields.get("args").cloned().unwrap_or_else(|| json!([]))
+            arguments::display(fields)
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| json!([]))
         )
     } else {
         return Err(pending());
     };
 
     let mut names = BTreeSet::new();
-    if let Some(map) = fields.get(if http { "headers" } else { "env" }) {
+    if let Some(map) = fields.get("headers").filter(|_| http) {
         for (name, v) in map.as_object().ok_or_else(pending)? {
-            if http
-                && (name.is_empty()
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                    || !names.insert(name.to_ascii_lowercase())
-                    || name.eq_ignore_ascii_case("host"))
-                || !http && !identifier(name)
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                || !names.insert(name.to_ascii_lowercase())
+                || name.eq_ignore_ascii_case("host")
             {
                 return Err(pending());
             }
             let value = v.as_str().ok_or_else(pending)?;
-            let prefix = if http && value.starts_with("Bearer ") {
+            let prefix = if value.starts_with("Bearer ") {
                 "Bearer "
             } else {
                 ""
@@ -269,19 +314,15 @@ pub(super) fn parse(mcp: &ResolvedMcp) -> Result<Destination> {
                 let name_only = sensitive(name) && !crate::format_v1::setting_literal(value);
                 let vars = variable_names(value, name_only.then_some(prefix))?;
                 if !vars.is_empty() {
-                    let field = if http { "请求头" } else { "环境变量" };
-                    references.push(format!("{field} {name} 引用 {}", vars.join("、")));
+                    references.push(format!("请求头 {name} 引用 {}", vars.join("、")));
                 }
                 continue;
             };
             slots.push(Slot {
                 id: id.into(),
-                field: if http {
-                    Field::Header(name.clone(), prefix.into())
-                } else {
-                    Field::Environment(name.clone())
-                },
+                field: Field::Header(name.clone(), prefix.into()),
                 variable: None,
+                env_prefix: "",
             });
         }
     }
@@ -357,17 +398,21 @@ impl Slot {
             }
             Field::Environment(k) => {
                 if codec.secret_style == SecretStyle::EnvKey
-                    && (name != k || codec.stdio.env_vars.is_none())
+                    && (!self.env_prefix.is_empty() || name != k || codec.stdio.env_vars.is_none())
                 {
                     return Ok(());
                 }
-                ("env", k, "")
+                ("env", k, self.env_prefix)
             }
         };
         if codec.secret_style == SecretStyle::Handle {
             return Ok(());
         }
-        fields[family][key] = Value::String(format!("{prefix}${{env:{name}}}"));
+        fields[family][key] = if !self.env_prefix.is_empty() {
+            Value::String(format!("{prefix}${{{name}}}"))
+        } else {
+            Value::String(format!("{prefix}${{env:{name}}}"))
+        };
         self.variable = Some(name.into());
         Ok(())
     }
@@ -404,7 +449,7 @@ impl Slot {
                 return Ok(());
             }
             Field::Header(k, prefix) => (codec.http.headers.as_ref(), k, prefix.as_str()),
-            Field::Environment(k) => (codec.stdio.env.as_ref(), k, ""),
+            Field::Environment(k) => (codec.stdio.env.as_ref(), k, self.env_prefix),
         };
         let current = entry
             .get_mut(family.ok_or_else(pending)?)

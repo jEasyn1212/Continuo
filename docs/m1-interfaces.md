@@ -2608,7 +2608,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 - 请求头、环境变量、有名称的查询参数，认出密钥就只给加密、只留本机或丢弃。常见的普通设置（如 `User-Agent`、`LANG`、`version`）在值也无异常时免问。其余让人选，包括 `MCP_AUTH_ENABLED=true` 这样名字像密钥、值却是开关、短数字或 `none` 的项。
 - Codex 的 `bearer_token_env_var`、`env_vars` 和 `env_http_headers` 的值只填变量名。导入时免问的名字以大写英文字母开头，只含大写英文字母、数字和下划线。没有下划线时最长 20 位，含数字则最长 11 位（如 `S3`、`PROXY2`）。另接受 `http_proxy`、`https_proxy`、`no_proxy`、`all_proxy`、`ftp_proxy`。其余名字、命中密钥检查的值以及重复认证配置只挡这条连接，提示写位置，不显示原值。比如 `PAPER_TOKEN` 入库写成 `Authorization = "Bearer ${env:PAPER_TOKEN}"`，写回 Codex 仍是 `bearer_token_env_var = "PAPER_TOKEN"`。
 - Claude Code、Hermes 的 `${变量名}` 和库里的 `${env:变量名}` 不限大写，支持小写、改名引用。原生的默认值和拼接内容沿用原有核对流程。引用里命中密钥格式的只挡这条连接。变量名达到 16 位、没有下划线，且同时含小写字母和数字时，导入和收回会提示可能误填了值，不显示原值。同名环境变量转发不受这条长度规则限制。Codex 只能同名转发，`DIR = "${HOME}"` 在 Claude Code 和 Hermes 原样写回，在 Codex 会写成字面值 `${env:HOME}`。导入限制不影响核对库里已有的引用。
-- 预览会逐条核对知识库格式。例如 `Authorization` 可写成单独的变量引用或带 `Bearer ` 前缀的引用。带 `Basic `、`Token ` 前缀的引用无法入库，预览会说明原因，同批其他连接仍可选。
+- 预览会逐条核对知识库格式。例如请求头 `Authorization` 可写成单独的变量引用或带 `Bearer ` 前缀的引用。该请求头带 `Basic `、`Token ` 前缀的引用无法入库，预览会说明原因，同批其他连接仍可选。
 - 启动命令夹着空格、工作目录 `cwd` 和逐个参数都要核对。完整的 `-y`、`--yes`、`--quiet`、`--verbose`、`--help`、`--version`、`--stdio` 免问，后一个参数单独判断。连写的选项只说「第 N 个参数」。网址路径跳过空段、`mcp`、`sse`、`api`、`v1`，其余按段问。没有等号、等号后为空或只剩等号的查询项只说「网址第 N 个查询参数」。这些位置不能放密钥引用，认不出来的只可确认明文。
 - `command`、`args`、`env`、`cwd` 里本人主目录下的路径，预览说明换法，入库写成 `${home}/…`，应用时按这台电脑的主目录展开。整个值是单条简单路径才可免问，带空格、拼接选项或夹了别的值仍要问。收回手改（`local.reclaim`）也按这条规则判断。遇到需要人选择的项，先在本机点「不再管理这一处」，再去导入页换个名字导入。
 
@@ -4150,7 +4150,7 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
   "program": {
     "command": "npx",
     "args": ["-y", "@scope/x"],
-    "warnings": ["npx 会下载并运行代码", "第 2 个参数 @scope/x：这段代码不归 Continuo 管，它以后变了不会再问你"],
+    "warnings": ["npx 会下载并运行代码", "第 1 个参数 -y：这段代码不归 Continuo 管，它以后变了不会再问你", "第 2 个参数 @scope/x：这段代码不归 Continuo 管，它以后变了不会再问你"],
     "candidates": ["/opt/homebrew/bin/npx", "/usr/local/bin/npx"],
     "selected": null,
     "needs_choice": true,
@@ -4161,6 +4161,8 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 ```
 
 - `command`、`args` 是命令和按顺序分开的参数。`warnings` 逐行展示，确认框由后端列明程序路径、参数、这些提醒和密钥去向。`error` 为非空文字时放行不了，显示原因。也保留用处的 `why` 和原有状态、操作限制。
+- 参数指向库内已有文件时绑定内容。以 `./`、`../` 开头或含 `..` 路径段时必须能找到库内文件。其他参数按原样传给程序，逐项提醒外部代码变化不会再问。库里以后出现同名文件，去向改变，需要重新放行。
+- 参数里直接写密钥（如 `-e` 后的敏感赋值或 `--header` 后的认证头）会挡住这一条。列表、预览和确认只显示名称和「（不显示）」，命中密钥格式的整项隐藏。可改用环境变量，命令型连接的环境变量支持在密钥引用前保留 `Bearer `、`Basic ` 或 `Token `。不支持的环境变量写法在导入预览的 `grant_warning` 和放行列表的 `why` 里给出同一原因。
 - `fixed` 为 true 时连接已指定程序路径，只展示 `selected`。否则 `candidates` 是去重的绝对路径，先列本机已有选择，再查 /opt/homebrew/bin、/usr/local/bin、/usr/bin、~/.local/bin、~/.cargo/bin、~/.bun/bin 和当前 PATH。已有有效选择或只有一项时 `selected` 是预选路径。没有预选时 `needs_choice` 为 true，多项让人选，零项让人填绝对路径。能选或填的首次放行也列入 `first`，可与网址型一起勾选。
 - **单条和单独重新放行**　`secret.grant` 参数 `{id, target, entry?, program_path?}`。**批量首次和批量重新放行**　`secret.grant_again` 参数 `{items?: [{target, entry, program_path?}]}`。选中或填入的程序按绝对路径原样传回 `program_path`，包括链接本身。已有预选可省略，固定路径和网址型不用传。共用一份配置的同一处只选一次，同一落点同一命令应选同一路径。程序内容变化沿用 `alone` 的 `program` 原因，走单独重新放行。
 - 确认前重新核对程序和去向。命令只写名字时，本机选定的路径与这一处放行在同一事务写入，权限 0600，不同步。链接按最终可执行文件内容绑定。放行仍要机主验证，MCP、网页、后台不能确认。不能放行时可直接显示错误的 `message`。
