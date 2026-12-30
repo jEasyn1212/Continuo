@@ -21,6 +21,7 @@
 //! `texts`: whole texts under `state/texts/`, each kept once, for records that name them.
 pub mod exec;
 mod records;
+mod repair;
 pub use records::Index as RecordIndex;
 pub mod held;
 pub mod standing;
@@ -477,6 +478,7 @@ pub const KEEP_SECS: u64 = 30 * 24 * 3600;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Kept {
     landings: BTreeMap<String, (Landing, texts::TextId)>,
+    unavailable: BTreeMap<String, (texts::TextId, String)>,
 }
 
 impl PartialEq for Kept {
@@ -707,6 +709,17 @@ impl Ledger {
 
     /// [`Self::load`] with all receipts (oldest first) read already.
     pub fn load_among(paths: &LocalPaths, writer: &Writer, receipts: &[Receipt]) -> Result<Loaded> {
+        let first = Self::read_among(paths, writer, receipts)?;
+        // An unlocked reader may have opened the old ledger just as its last reference went.
+        if !first.ledger.kept.unavailable.is_empty()
+            && read_private(&ledger_path(paths), None)? != first.node
+        {
+            return Self::read_among(paths, writer, &writer.receipts()?);
+        }
+        Ok(first)
+    }
+
+    fn read_among(paths: &LocalPaths, writer: &Writer, receipts: &[Receipt]) -> Result<Loaded> {
         let path = ledger_path(paths);
         let latest = receipts
             .iter()
@@ -726,19 +739,40 @@ impl Ledger {
                 return Err(untrusted());
             }
         }
-        let ledger = Self::parse(paths, &node)?;
+        let ledger = Self::current(paths, &node)?;
         Ok(Loaded { ledger, node })
     }
 
     /// What the file says while a write is unfinished, for a read that says so: nothing in it
     /// counts.
     pub fn unfinished(paths: &LocalPaths) -> Result<Ledger> {
-        Self::parse(paths, &read_private(&ledger_path(paths), None)?)
+        let file = ledger_path(paths);
+        let node = read_private(&file, None)?;
+        Self::parse(paths, &node).or_else(|_| Self::parse(paths, &read_private(&file, None)?))
     }
 
     /// The ledger a node holds (an empty one when there is none). Callers verify the node
     /// first: [`Self::load`] against the newest receipt, a rollback against its own backup.
     pub fn parse(paths: &LocalPaths, node: &Option<NodeState>) -> Result<Ledger> {
+        let ledger = Self::current(paths, node)?;
+        if let Some((target, (_, reason))) = ledger.kept.unavailable.first_key_value() {
+            return Err(Code::Io.err(format!("落点 {target} 无法退回，{reason}")));
+        }
+        Ok(ledger)
+    }
+
+    pub(crate) fn unavailable(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.kept.unavailable.iter().map(|(id, (_, e))| (id, e))
+    }
+
+    pub(crate) fn available(&self, id: &str) -> Result<()> {
+        if let Some((_, why)) = self.kept.unavailable.get(id) {
+            return Err(Code::Blocked.err(format!("落点 {id} 暂停，{why}。恢复这份记录后再同步")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn current(paths: &LocalPaths, node: &Option<NodeState>) -> Result<Ledger> {
         Ok(match node {
             Some(NodeState::File { content, .. }) => {
                 // Reject an unrecognized format before requiring the new shape of its fields.
@@ -759,7 +793,13 @@ impl Ledger {
                 let mut landings = BTreeMap::new();
                 let mut kept = Kept::default();
                 for (id, text_id) in wire.landings {
-                    let landing = store::load_landing(paths, &text_id)?;
+                    let landing = match store::load_landing(paths, &text_id) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            kept.unavailable.insert(id, (text_id, e.message));
+                            continue;
+                        }
+                    };
                     kept.landings.insert(id.clone(), (landing.clone(), text_id));
                     landings.insert(id, landing);
                 }
@@ -890,8 +930,14 @@ impl Ledger {
         confidential: &Confidential,
     ) -> Result<Staged> {
         let mut pending = texts::Pending::default();
-        let mut landing_ids = BTreeMap::new();
+        let mut landing_ids: BTreeMap<_, _> = self
+            .kept
+            .unavailable
+            .iter()
+            .map(|(id, (name, _))| (id.clone(), name.clone()))
+            .collect();
         for (id, landing) in &self.landings {
+            self.available(id)?;
             let needs_apart = store::landing_confidential(landing, confidential);
             let reused = self
                 .kept

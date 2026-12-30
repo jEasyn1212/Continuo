@@ -364,7 +364,10 @@ pub(crate) fn check_with(
             let next = match planned {
                 Some(next) => next,
                 None => {
-                    parsed = Ledger::parse(paths, &change.after)?;
+                    parsed = Ledger::current(paths, &change.after)?;
+                    if parsed.kept.unavailable != ledger.kept.unavailable {
+                        return Err(Code::Blocked.err("落点需要的记录或正文丢失、损坏，什么都没写"));
+                    }
                     &parsed
                 }
             };
@@ -385,6 +388,9 @@ pub(crate) fn check_with(
         !takeover.lost && (gone && has(&ledger.left) || !known && has(&stays))
     };
     for (readers, gone) in regions {
+        for id in &readers {
+            ledger.available(id)?;
+        }
         if readers.iter().any(|t| standing(t) == Standing::Open) {
             continue;
         }

@@ -1063,6 +1063,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let source = reviewed_target(ctx, params).map_err(|e| effective_ops::named(ctx, e))?;
     let (mut resolved, head) = (source.resolved, source.head);
     let ledger = effective_ops::ledger(env)?;
+    ledger.available(&resolved.target.id)?;
     let held_back = source.live.is_some();
     // Applying is how the person has a landing they gave back written again. What the ledger
     // records of it is from before the takeover, so it is not applied while the worktree waits.

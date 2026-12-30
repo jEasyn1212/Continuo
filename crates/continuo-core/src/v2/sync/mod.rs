@@ -440,6 +440,9 @@ impl Engine<'_> {
 
     fn rounded(&self, commit: &str, fetched_at: Option<u64>, asked: bool) -> Result<Report> {
         let recovered = self.recover()?;
+        Ledger::load(self.lock.paths(), self.writer)?
+            .ledger
+            .repair(self.lock, self.staging, self.hooks)?;
         let request = Request::Round {
             commit: commit.to_owned(),
             fetched_at,

@@ -309,6 +309,18 @@ pub fn get(
     read_checked(&file, id.sha256())
 }
 
+/// Never replace an unexpected object during recovery.
+pub(super) fn restore(lock: &TxLock, id: &TextId, content: &[u8]) -> Result<()> {
+    let path = id.file(lock.paths());
+    TEXT.room(&path, content.len())?;
+    lock.guard().verify_node(&path)?;
+    if matches!(fs::symlink_metadata(&path),Err(e) if e.kind()==ErrorKind::NotFound) {
+        paths::write_file(&path, content, UNFINISHED)?;
+        fs::File::open(dir(lock.paths()))?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Take away every text that is not one of `referred`, and what a killed [`put`] left. Refused
 /// while a write is unfinished, which may still go back to what refers to them. `referred` has to
 /// name everything there is a reference to: when one of the records cannot be read, do not call

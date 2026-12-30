@@ -463,7 +463,7 @@ impl Writer {
 
     /// Current ownership: for each path, the fragments of the newest receipt that lists it.
     pub fn ownership(&self) -> Result<Ownership> {
-        self.ownership_until(None)
+        Ok(Self::owned(self.current_receipts(None, None)?))
     }
 
     /// Ownership from receipts older than `stop` (all receipts when `None`).

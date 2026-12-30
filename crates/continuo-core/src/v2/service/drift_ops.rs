@@ -119,9 +119,13 @@ impl Inputs {
             let view = approved.opened(ctx.env)?;
             let expansion = approved.expansion(ctx.env, &view)?;
             let (mut resolved, failed) = match read {
-                Some((records, _)) => {
-                    targets::resolve_recorded(ctx.env, &view, &expansion, Ok(&records.owned))
-                }
+                Some((records, ledger)) => targets::resolve_recorded(
+                    ctx.env,
+                    &view,
+                    &expansion,
+                    Ok(&records.owned),
+                    Some(ledger),
+                ),
                 None => targets::resolve_all(ctx.env, &view, &expansion),
             };
             let own;
@@ -245,6 +249,12 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let ledger = Ledger::load_among(ctx.env.paths(), &writer, &records.receipts)?.ledger;
     let mut inputs = Inputs::load_among(ctx, Some((&records, &ledger)))?;
     inputs.records = Some(records);
+    for (id, reason) in ledger.unavailable() {
+        inputs.pairs.retain(|(_, t)| &t.id != id);
+        inputs
+            .unavailable
+            .push((id.clone(), Code::Blocked.err(reason.clone())));
+    }
     let behind = left::left(&ledger, &*inputs.ownership()?, &inputs.host);
     let takeover = load_state(ctx.env.paths())?;
     let releases = match ledger.nothing_released() {

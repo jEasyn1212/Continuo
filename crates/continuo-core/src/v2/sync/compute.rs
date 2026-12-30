@@ -2143,7 +2143,7 @@ impl Engine<'_> {
         }
         let approved = approved(&l);
         let mut approved_rendered = self.approved_rendered(&l)?;
-        let (commit, pairs) = match request {
+        let (commit, mut pairs) = match request {
             Request::Round { commit, .. } => (Some(commit.clone()), self.hooks.landings(commit)?),
             Request::Decide { .. } => {
                 let c = l
@@ -2155,6 +2155,13 @@ impl Engine<'_> {
             }
             Request::Undo { .. } => (None, Vec::new()),
         };
+        let broken: BTreeSet<String> = l.unavailable().map(|(id, _)| id.clone()).collect();
+        pairs.retain(|(_, t)| !broken.contains(&t.id));
+        if let Request::Decide { keys } = request {
+            for k in keys {
+                l.available(&k.target)?;
+            }
+        }
         // Landings this decision writes, also at a place they left before.
         let decided: BTreeSet<String> = match request {
             Request::Decide { keys } => {
@@ -2206,6 +2213,14 @@ impl Engine<'_> {
             Some(c) => self.hooks.absent(c)?,
             None => Absent::new(),
         };
+        for id in &broken {
+            let home = l
+                .started
+                .as_ref()
+                .and_then(|s| s.get(id))
+                .map(|s| s.home.clone());
+            absent.insert(id.clone(), home);
+        }
         let missing: BTreeSet<String> = absent.keys().cloned().collect();
         // Given back by the person: not rendered, and nothing of theirs is anyone's to remove.
         // Never applied here: not rendered either, but nothing there is recorded as its own, so
@@ -2678,6 +2693,7 @@ impl Engine<'_> {
                 }
                 let r = &r.read(self.lock.paths())?;
                 for change in &r.changes {
+                    l.available(&change.key.target)?;
                     standing(&change.key.target).check(&change.key.target)?;
                 }
                 // What goes with it is back with its file. A landing whose directory is not there
@@ -2847,6 +2863,10 @@ impl Engine<'_> {
             .collect();
         let back = decides.iter().filter(|_| undo).cloned().collect();
         let mut ways = self.ways(&commit, &head, &wanted, &back, undo, &mut holding)?;
+        // Unknown links may still read the last approved checkout.
+        if !broken.is_empty() {
+            ways.clear();
+        }
         // The orders a decision accepts, with the ones they replace. Any other stays out of it.
         let mut turned: BTreeMap<String, Turned> = BTreeMap::new();
         let mut stay = BTreeSet::new();
@@ -3692,6 +3712,12 @@ impl Engine<'_> {
                         unreachable: paused.then(place).flatten().cloned(),
                     });
                 }
+                held_list.extend(
+                    l.held
+                        .iter()
+                        .filter(|h| broken.contains(&h.key.target))
+                        .cloned(),
+                );
                 next.held = held_list.clone();
                 next.applied = Some(c.clone());
             }
@@ -3912,6 +3938,16 @@ impl Engine<'_> {
             all.any(|h| h.key.target == id && h.class == Class::Pause)
         };
         places.retain(|u| u.reason != TWICE || waits(&u.target));
+        for (id, reason) in l.unavailable() {
+            let at = l.started.as_ref().and_then(|s| s.get(id));
+            places.push(Unreachable {
+                target: id.clone(),
+                agent: at.map(|i| i.agent.clone()).unwrap_or_default(),
+                path: at.map(|i| self.host.shown(&i.home)).unwrap_or_default(),
+                reason: reason.clone(),
+                library: true,
+            });
+        }
         Ok(Planned {
             inverse,
             method,
