@@ -4138,3 +4138,30 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 
 - 命令行：`continuo vendor add 地址` 看有哪些技能，加 `--skill 文件夹[=编号]` 看影响；`continuo vendor add 仓库 --commit OID --skill 文件夹[=编号]… [--set 组合] [--only agent]…` 添加。
 - **用例**：`v2_links`（用本机裸仓当来源），`vendor::{fetch,look}`、`service::link_ops` 的单测；命令行的 `v2_source` 用一个假的 `ssh` 看带出去了什么。
+
+### 12.51 命令型连接选择本机程序（`m1-grant-programs`）
+
+本节更新 §12.7、§12.15、§12.32 的命令放行规则。查找程序不运行它。页面不用引导人编辑本机文件。
+
+**列表**　`secret.list` 的 `uses[]`、`first[]`、`again[]` 和 `alone[]` 每行可带 `program`。网址型、还不能判断的和旧版返回可为 null 或没有。命令型的例子如下。
+
+```json
+{
+  "program": {
+    "command": "npx",
+    "args": ["-y", "@scope/x"],
+    "warnings": ["npx 会下载并运行代码", "第 2 个参数 @scope/x：这段代码不归 Continuo 管，它以后变了不会再问你"],
+    "candidates": ["/opt/homebrew/bin/npx", "/usr/local/bin/npx"],
+    "selected": null,
+    "needs_choice": true,
+    "fixed": false,
+    "error": null
+  }
+}
+```
+
+- `command`、`args` 是命令和按顺序分开的参数。`warnings` 逐行展示，确认框由后端列明程序路径、参数、这些提醒和密钥去向。`error` 为非空文字时放行不了，显示原因。也保留用处的 `why` 和原有状态、操作限制。
+- `fixed` 为 true 时连接已指定程序路径，只展示 `selected`。否则 `candidates` 是去重的绝对路径，先列本机已有选择，再查 /opt/homebrew/bin、/usr/local/bin、/usr/bin、~/.local/bin、~/.cargo/bin、~/.bun/bin 和当前 PATH。已有有效选择或只有一项时 `selected` 是预选路径。没有预选时 `needs_choice` 为 true，多项让人选，零项让人填绝对路径。能选或填的首次放行也列入 `first`，可与网址型一起勾选。
+- **单条和单独重新放行**　`secret.grant` 参数 `{id, target, entry?, program_path?}`。**批量首次和批量重新放行**　`secret.grant_again` 参数 `{items?: [{target, entry, program_path?}]}`。选中或填入的程序按绝对路径原样传回 `program_path`，包括链接本身。已有预选可省略，固定路径和网址型不用传。共用一份配置的同一处只选一次，同一落点同一命令应选同一路径。程序内容变化沿用 `alone` 的 `program` 原因，走单独重新放行。
+- 确认前重新核对程序和去向。命令只写名字时，本机选定的路径与这一处放行在同一事务写入，权限 0600，不同步。链接按最终可执行文件内容绑定。放行仍要机主验证，MCP、网页、后台不能确认。不能放行时可直接显示错误的 `message`。
+- **导入**　`import.batch_preview.items[]` 增加可选的 `grant_warning` 字符串。非空时默认不勾，显示「接管以后会用不了」和原因（也列入 `warnings`，不用重复展示）。仍按原有 `selectable` 决定能否手动选。能在放行时选或填写路径的不属于这一类。
