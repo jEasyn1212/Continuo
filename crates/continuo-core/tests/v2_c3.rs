@@ -517,7 +517,7 @@ fn unsafe_query_and_ambiguous_destinations_are_configuration_only() {
         a.call(&interactive(), json!({"id":"paper","target":"desk"}))
             .unwrap_err()
             .message,
-        "待配置"
+        "落点 desk 的连接「archive」没有放行：网址里有重名的查询参数，请改成不同的名字再放行"
     );
     assert!(!a.file().exists());
     a.change(&[

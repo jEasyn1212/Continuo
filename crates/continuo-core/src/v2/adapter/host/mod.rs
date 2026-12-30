@@ -361,7 +361,7 @@ impl AdapterHost {
                     .any(|k| ledger.leaked_text(k.as_bytes()).is_some())
                     || match &item.content {
                         ImportContent::Mcp { fields } => ledger.in_values(fields),
-                        ImportContent::Note { markdown } => ledger.leaks_into(markdown.as_bytes()),
+                        ImportContent::Note { markdown } => ledger.in_note(markdown),
                         ImportContent::Skill { .. } => false,
                     }
             })

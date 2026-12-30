@@ -941,13 +941,13 @@ fn positional_fields_are_private_and_block_only_their_own_connection() {
         "--max-tokens".into(),
         "4096".into(),
         "--auth".into(),
-        "none".into(),
+        "off".into(),
         "--no-auth".into(),
         "server".into(),
         "--auth".into(),
-        "fold".into(),
+        "yes".into(),
         "--key-file".into(),
-        "certs/a.pem".into(),
+        "./certs/a.pem".into(),
     ];
     let body = format!(
         r#"
