@@ -789,7 +789,7 @@ impl Batch {
         common: &str,
         history: &mut History,
         (path, pointer): At,
-        takers: Vec<Taker>,
+        mut takers: Vec<Taker>,
         (mut others, beside): (BTreeSet<String>, BTreeMap<String, String>),
         owners: Vec<Fragment>,
     ) -> Result<Route> {
@@ -800,23 +800,9 @@ impl Batch {
             bindings.insert(t.target.id.clone(), live);
             all.insert(t.target.id.clone(), how);
         }
+        program::ask_together(&mut takers);
         let live: Vec<&Taker> = takers.iter().filter(|t| t.active).collect();
         if let Some(differs) = differences(&live)? {
-            // A shared file cannot get its command from just one profile.
-            for t in &live {
-                if let Some(info) = t
-                    .asks
-                    .program
-                    .info
-                    .as_ref()
-                    .filter(|p| p.selected.is_none())
-                {
-                    let error =
-                        program::missing(&info.command, "共用此配置的落点还没选程序，请统一选择");
-                    let error = about(error, "program", json!(info));
-                    return Err(about(error, "target", json!(t.target.id)));
-                }
-            }
             return Err(about(reason("readers_differ"), "differs", json!(differs)));
         }
         let active = !live.is_empty();

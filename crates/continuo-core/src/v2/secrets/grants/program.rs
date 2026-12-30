@@ -9,7 +9,7 @@ use crate::v2::{
 use sha2::{Digest, Sha256};
 use std::{fs, path::Component};
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub(super) struct Program {
     local: Option<(PathBuf, String)>,
     files: BTreeMap<String, RepoEntry>,
@@ -27,6 +27,8 @@ pub struct Info {
     needs_choice: bool,
     pub fixed: bool,
     error: Option<String>,
+    #[serde(skip)]
+    missing_target: Option<String>,
 }
 
 pub(super) fn problem(words: &str) -> crate::Error {
@@ -45,13 +47,28 @@ fn executable(guard: &PathGuard, config: &Path, path: &Path) -> Result<PathBuf> 
         return Err(inside());
     }
     guard.refuse(path).map_err(|_| invalid())?;
-    let real = fs::canonicalize(path).map_err(|_| invalid())?;
     let folder = physical_path(config);
-    if real.starts_with(&folder)
-        || path
-            .parent()
-            .is_some_and(|p| physical_path(p).starts_with(&folder))
-    {
+    // Check intermediate links too: an alias outside the config directory
+    // must not route through a link inside it and then back out again.
+    let mut link = path.to_owned();
+    let mut seen = BTreeSet::new();
+    loop {
+        let parent = link.parent().ok_or_else(invalid)?;
+        let here = physical_path(parent).join(link.file_name().ok_or_else(invalid)?);
+        if here.starts_with(&folder) {
+            return Err(inside());
+        }
+        if !seen.insert(here.clone()) {
+            return Err(invalid());
+        }
+        let Ok(next) = fs::read_link(&here) else {
+            break;
+        };
+        link = parent.join(next);
+        guard.refuse(&link).map_err(|_| invalid())?;
+    }
+    let real = fs::canonicalize(path).map_err(|_| invalid())?;
+    if real.starts_with(&folder) {
         return Err(inside());
     }
     guard.verify(&real).map_err(|_| invalid())?;
@@ -152,8 +169,8 @@ fn package(value: &str) -> bool {
 }
 
 fn operand(text: &str) -> (&str, &str) {
-    if text.starts_with('-') {
-        if let Some((key, value)) = text.split_once('=') {
+    if let Some((key, value)) = text.split_once('=') {
+        if !key.contains('/') {
             return (&text[..key.len() + 1], value);
         }
     }
@@ -248,6 +265,7 @@ impl Program {
             selected,
             fixed,
             error: None,
+            missing_target: None,
         };
         let bound = (|| -> Result<()> {
             if let Some(path) = &info.selected {
@@ -331,6 +349,44 @@ impl Program {
     }
 }
 
+/// A newly added profile can share an existing file without yet sharing
+/// the local program mapping. Let the person pick once for that file.
+/// This placeholder is never writable: chosen() rebuilds every landing
+/// with the selected path, and require_program() refuses an empty choice.
+pub(super) fn ask_together(takers: &mut [place::Taker]) {
+    let mut live = takers.iter().filter(|t| t.active);
+    let Some(unset) = live
+        .clone()
+        .find(|t| t.asks.program.info.as_ref().is_some_and(|p| p.needs_choice))
+    else {
+        return;
+    };
+    if !live.any(|t| {
+        t.asks
+            .program
+            .info
+            .as_ref()
+            .is_some_and(|p| p.selected.is_some())
+    }) {
+        return;
+    }
+    let mut proposal = unset.asks.program.clone();
+    let Some(info) = &mut proposal.info else {
+        return;
+    };
+    info.missing_target = Some(unset.target.id.clone());
+    let display = unset.display.clone();
+    let command = info.command.clone();
+    for t in takers
+        .iter_mut()
+        .filter(|t| t.active && t.asks.mcp.fields["command"] == command)
+    {
+        t.asks.program = proposal.clone();
+        t.asks.entry[&t.asks.codec.stdio.command] = json!(command);
+        t.display.clone_from(&display);
+    }
+}
+
 impl Route {
     pub(super) fn require_program(&self) -> Result<()> {
         if let Some(info) = &self.asks.program.info {
@@ -340,14 +396,18 @@ impl Route {
                 } else {
                     "找到了多个可执行程序，请选择其中一个"
                 };
-                return Err(missing(&info.command, words));
+                let error = missing(&info.command, words);
+                return Err(match &info.missing_target {
+                    Some(target) => about(error, "target", json!(target)),
+                    None => error,
+                });
             }
         }
         Ok(())
     }
 }
 
-pub(super) fn missing(command: &str, words: &str) -> crate::Error {
+fn missing(command: &str, words: &str) -> crate::Error {
     Code::Blocked
         .err(format!("命令 {command}：{words}"))
         .details(json!({
@@ -430,7 +490,11 @@ pub(crate) fn import_warning(
     fields: &Value,
 ) -> Option<String> {
     let repo = library.library().root();
-    let command = fields["command"].as_str()?;
+    fields.get("command")?;
+    let command = match destination::stdio(fields, &mut vec![]) {
+        Ok(command) => command,
+        Err(words) => return Some(words),
+    };
     let cwd = fields["cwd"]
         .as_str()
         .map(|p| repo.join(p))
