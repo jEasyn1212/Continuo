@@ -104,7 +104,7 @@ impl Route {
 
     /// Where the secret in `slots` goes. Not every place can hold the name of a variable: each
     /// says what is written there.
-    pub fn placed(&self, slots: &[usize]) -> Vec<String> {
+    pub fn writes(&self, slots: &[usize]) -> Vec<String> {
         let config = self.path.display();
         let mut places: BTreeMap<Option<&String>, Vec<String>> = BTreeMap::new();
         for slot in slots.iter().map(|n| &self.asks.slots[*n]) {
@@ -118,7 +118,12 @@ impl Route {
             };
             format!("放在{}；{how}", places.join("、"))
         });
-        let mut lines: Vec<_> = lines.collect();
+        lines.collect()
+    }
+
+    /// In confirmation, include context that is separate from the write locations in lists.
+    pub fn placed(&self, slots: &[usize]) -> Vec<String> {
+        let mut lines = self.writes(slots);
         if let Some(program) = &self.asks.program.info {
             lines.extend(program.warnings.iter().cloned());
             if !program.fixed && program.selected.is_some() {

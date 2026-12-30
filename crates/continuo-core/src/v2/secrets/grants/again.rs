@@ -91,7 +91,7 @@ impl Shown {
         let slots: Vec<usize> = (0..route.asks.slots.len()).collect();
         Self {
             to: route.display.clone(),
-            writes: route.placed(&slots),
+            writes: route.writes(&slots),
             only_read: only_read(route).into_iter().map(str::to_owned).collect(),
             beside: route.looking_on().collect(),
         }
