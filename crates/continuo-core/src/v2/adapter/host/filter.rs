@@ -453,7 +453,7 @@ const HARMLESS_ENV: &[&str] = &[
 ];
 
 /// Short, fixed allowlist of URL query parameter names that carry non-secret presentation options.
-const HARMLESS_QUERY_PARAMS: &[&str] = &["format", "lang", "locale", "version"];
+const HARMLESS_QUERY_PARAMS: &[&str] = &["format", "lang", "version"];
 
 fn is_harmless_header(key: &str) -> bool {
     HARMLESS_HEADERS.iter().any(|h| key.eq_ignore_ascii_case(h))
@@ -463,7 +463,17 @@ fn is_harmless_env(key: &str) -> bool {
     HARMLESS_ENV.iter().any(|e| key.eq_ignore_ascii_case(e))
 }
 
-fn is_harmless_query_param(key: &str) -> bool {
+fn is_harmless_query_param(key: &str, value: &str) -> bool {
+    // Only exempt conventional locale tags (zh, zh_CN, en-US, zh-Hant-TW).
+    // The same key can also be a credential destination.
+    if key.eq_ignore_ascii_case("locale") {
+        let mut parts = value.split(['-', '_']);
+        let language = parts.next().unwrap_or_default();
+        return matches!(language.len(), 2 | 3)
+            && language.bytes().all(|b| b.is_ascii_alphabetic())
+            && parts
+                .all(|p| matches!(p.len(), 2 | 4) && p.bytes().all(|b| b.is_ascii_alphabetic()));
+    }
     HARMLESS_QUERY_PARAMS
         .iter()
         .any(|q| key.eq_ignore_ascii_case(q))
@@ -647,7 +657,7 @@ fn sanitize_url_string_inner(
             let handle = ledger.issue(file_path, &q_ptr, &k, &v);
             new_pairs.push((k, format!("${{secret:{}}}", handle.0)));
             changed = true;
-        } else if capture_uncertain && !is_harmless_query_param(&k) {
+        } else if capture_uncertain && !is_harmless_query_param(&k, &v) {
             let q_ptr = format!("{pointer}?{k}");
             let handle = ledger.issue_uncertain(file_path, &q_ptr, &k, &v);
             new_pairs.push((k, format!("${{secret:{}}}", handle.0)));

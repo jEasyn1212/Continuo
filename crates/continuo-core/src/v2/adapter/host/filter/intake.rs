@@ -163,7 +163,7 @@ fn address(raw: &str, ptr: &str, file: &Path, ledger: &mut SecretLedger) -> Stri
                 return invalid("网址查询参数名", ledger);
             }
             let known = sensitive_value(&key, &value) || suspect(&value);
-            if is_symbolic_ref(&value) || (!known && is_harmless_query_param(&key)) {
+            if is_symbolic_ref(&value) || (!known && is_harmless_query_param(&key, &value)) {
                 out.push_str(pair);
             } else {
                 out.push_str(name);

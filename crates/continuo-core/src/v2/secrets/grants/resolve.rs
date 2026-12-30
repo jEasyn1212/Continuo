@@ -4,7 +4,10 @@ use super::{
     *,
 };
 use crate::v2::{
-    adapter::host::{filter::filter_structured_file, SecretLedger},
+    adapter::host::{
+        filter::{filter_structured_file, filter_structured_file_with_uncertain},
+        SecretLedger,
+    },
     contract::paths::{not_a_file, InTheWay},
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
@@ -1099,30 +1102,6 @@ impl Batch {
         Ok(installed)
     }
 
-    /// Batch import creates the connection and its newly encrypted values
-    /// atomically. Keep refusing a pre-existing credential redirected into an
-    /// unrecognised slot. A secret's name alone cannot prove how it was added.
-    fn introduced(&self, path: &str) -> Result<Vec<u8>> {
-        let commit = Git::default().run(
-            self.staging.dir(),
-            &[
-                "log",
-                "--format=%H",
-                "-1",
-                "--diff-filter=A",
-                "--no-merges",
-                &self.head,
-                "--",
-                path,
-            ],
-            None,
-        )?;
-        if commit.is_empty() {
-            return Err(pending());
-        }
-        Ok(commit)
-    }
-
     /// `node` with the connection of `route` and the secrets in it, and the digest of that
     /// member.
     pub fn filled(
@@ -1205,20 +1184,26 @@ impl Batch {
                 true => too_common(route),
                 false => in_plain_sight(route, node, &ledger).unwrap_or(e),
             })?;
+            // Batch re-import additionally recognises portable paths and native
+            // interpolation. Both adapter views must hide this exact slot.
+            let mut intake = SecretLedger::new();
+            filter_structured_file_with_uncertain(
+                &route.asks.rule,
+                content,
+                &mut intake,
+                lock.guard().home(),
+            )
+            .map_err(|_| pending())?;
             for (slot, digest) in expected {
                 let pointer = slot.pointer(&route.asks.codec, &route.pointer)?;
-                let Some(record) = ledger
-                    .records()
-                    .iter()
-                    .find(|r| r.pointer == pointer && r.value_sha256 == digest)
-                else {
-                    return Err(if lost { too_common(route) } else { pending() });
-                };
-                if record.uncertain
-                    && self.introduced(&format!("mcp/{}.toml", route.asks.mcp.id))?
-                        != self.introduced(&format!("secrets/{}.age", slot.id))?
-                {
-                    return Err(pending());
+                for view in [&ledger, &intake] {
+                    if !view
+                        .records()
+                        .iter()
+                        .any(|r| r.pointer == pointer && r.value_sha256 == digest)
+                    {
+                        return Err(if lost { too_common(route) } else { pending() });
+                    }
                 }
             }
         }

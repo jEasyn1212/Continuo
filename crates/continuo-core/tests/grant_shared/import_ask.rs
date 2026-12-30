@@ -377,7 +377,7 @@ fn encrypt_all_secrets_leaves_zero_plaintext_in_repo_backups_preview_and_prompts
     // A fresh adapter process sees only handles, even if an adjacent field
     // changed since release and the digest of the installed region no longer matches.
     use continuo_core::v2::contract::{Instance, ReadOnlyView};
-    let check = || {
+    let check = |edited: bool| {
         let host = continuo_core::v2::adapter::host::AdapterHost::new(&desk.d.home);
         let inst = Instance {
             agent: "codex".into(),
@@ -388,31 +388,73 @@ fn encrypt_all_secrets_leaves_zero_plaintext_in_repo_backups_preview_and_prompts
             skills_home: None,
             skills_with: Vec::new(),
         };
-        let view = host.open_read_view(&inst).unwrap();
-        let bytes = view.read(&path).unwrap().unwrap();
-        let text = std::str::from_utf8(&bytes).unwrap();
-        for value in all_secrets {
-            assert!(!text.contains(value));
-        }
-        for slot in ["/http_headers/X-Other", "/env/CUSTOM_VAR", "/url?x"] {
+        let hidden = |text: &str| {
+            for value in all_secrets {
+                assert!(!text.contains(value));
+            }
+        };
+        for view in [
+            host.open_read_view(&inst).unwrap(),
+            host.open_read_view(&inst)
+                .unwrap()
+                .with_uncertain(&desk.d.home),
+        ] {
+            let bytes = view.read(&path).unwrap().unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            hidden(text);
             let ledger = view.ledger();
-            let rec = ledger
-                .records()
-                .iter()
-                .find(|r| r.pointer.ends_with(slot))
-                .unwrap();
-            assert!(text.contains(&format!("${{secret:{}}}", rec.handle.0)));
+            for slot in ["/http_headers/X-Other", "/env/CUSTOM_VAR", "/url?x"] {
+                let rec = ledger
+                    .records()
+                    .iter()
+                    .find(|r| r.pointer.ends_with(slot))
+                    .unwrap();
+                assert!(text.contains(&format!("${{secret:{}}}", rec.handle.0)));
+            }
         }
+
+        // Cover real service responses, including refusals on a hand-edited
+        // release. No raw value may enter a confirmation or a library change.
+        let head = desk.d.head();
+        let before = desk.text(CONFIG);
+        for (method, params) in [
+            ("local.plan", json!({"target":"codex/work"})),
+            ("local.status", json!({})),
+            (
+                "import.batch_preview",
+                json!({"sources":[{"agent":"codex","root":"~/.codex"}]}),
+            ),
+        ] {
+            let result = desk.call(method, params);
+            hidden(&format!("{result:?}"));
+            if edited && method == "local.plan" {
+                assert_eq!(result.unwrap_err().code, "external_change");
+            } else {
+                assert!(result.is_ok(), "{method}: {result:?}");
+            }
+        }
+        for id in ["kept-hdr", "kept-env", "kept-url"] {
+            let params = json!({"target":"codex/work","path":path,"locator":format!("/mcp_servers/{id}"),"action":"reclaim"});
+            for method in ["local.reclaim_preview", "local.reclaim"] {
+                let result = desk.call(method, params.clone());
+                hidden(&format!("{result:?}"));
+                assert!(result.is_err(), "{method} accepted {id}");
+            }
+        }
+        hidden(&format!("{:?}", desk.asked()));
+        assert_eq!(desk.d.head(), head);
+        assert_eq!(desk.text(CONFIG), before);
     };
-    check();
+    check(false);
     fs::write(
         &path,
         desk.text(CONFIG)
             .replace("--quiet", "--stdio")
-            .replace(".invalid/mcp", ".invalid/mcp2"),
+            .replace("hdr.paper.invalid/mcp", "hdr.paper.invalid/mcp2")
+            .replace("url.paper.invalid/mcp", "url.paper.invalid/mcp2"),
     )
     .unwrap();
-    check();
+    check(true);
 }
 
 /// Choosing `"plain"` explicitly confirms with "会明文进库" (still hiding values), stores the
