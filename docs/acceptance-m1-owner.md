@@ -43,7 +43,7 @@
 2. 打包：`cd apps/desktop && npm ci && npm run app:build`；`cargo build --release -p continuo-cli --locked`。
 3. `scripts/m1-owner-day.sh prepare apps/desktop/src-tauri/target/release/bundle/macos/Continuo.app target/release/continuo`。它会核对这个包要的是真的指纹或密码。
 4. 照这 12 步在临时 HOME 里走一遍，把按钮和数字对齐，再交给铲屎官。已对着 `m1-next-2` 36f5c4c3 的程序、de794ec6 的界面从头走过一遍，上面的按钮和说法就是照它写的；打包用的头再变，只重走变了的步。
-   **打好的包**（2026-12-31，`m1-next-2` e3bcc753）：`Continuo.app` 整包 `1835e92e…fa52`（里面的程序 `0423da8a…4edb`），`continuo` `c1d87583…fcae`。完整的校验值和算法在打包那个工作区的 `target/owner-day/`（不进仓库）。放进 `/Users/Shared` 以前再跑一次 `check.sh`，对得上才放。
+   **打好的包**（2026-12-31，`m1-next-2` e3bcc753；最终头 0c46bf9a 只多改了一条用例，产品代码一样）：`Continuo.app` 整包 `1835e92e…fa52`（里面的程序 `0423da8a…4edb`），`continuo` `c1d87583…fcae`。完整的校验值和算法在打包那个工作区的 `target/owner-day/`（不进仓库）。放进 `/Users/Shared` 以前再跑一次 `check.sh`，对得上才放。
    用这份包核对过：App 在虚构 HOME 里能打开、出窗口，没有碰真实目录；12 步的页面从头走过，带着 `npx`、`uvx`、`docker`、`node`、`mcp-remote` 的连接；读和预览都由打好的 `continuo` 回答，按钮、说法和数字跟上面一致，要人确认的那几下由测试替身代答。**没做到的**：没有在打好的 App 窗口里点过（这台电脑没有给自动操作的权限），确认小窗和系统验证也没有弹过。
    第 7 步的「选一个」：这台 Mini 上 `npx` 有两个（`/opt/homebrew/bin/`，和 `~/.local/bin/` 里 Hermes 自带的那个），所以多半会要选；`uvx`、`docker` 各只有一个，会自己选好。同一个 agent 里用同一个命令的，选一次就够。
    停 1 小时是估的，没有真人掐过表：虚构 HOME 里这 12 步机器自己只花了两三分钟，其余是看、按指纹、存口令，和第 8、9 步跟三家各说两次话。负载高时机器那部分会慢几倍。
