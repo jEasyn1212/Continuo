@@ -1,5 +1,64 @@
 use super::{held::Held, *};
 
+impl Candidate {
+    fn reject_secret(&mut self, owner: Option<&str>, ledgers: &[SecretLedger]) {
+        let safe = |s: &str| {
+            redact::suspect(s.as_bytes()).is_none()
+                && !ledgers
+                    .iter()
+                    .any(|l| l.leaked_text(s.as_bytes()).is_some())
+        };
+        if !safe(&self.id) {
+            self.id = format!("hidden-{}", &self.key[..8]);
+        }
+        for loc in &mut self.sources {
+            if loc
+                .source
+                .locator
+                .as_deref()
+                .is_some_and(|s| !safe(s) || s.split('/').any(|part| !safe(part)))
+            {
+                loc.source.locator = None;
+            }
+            if !safe(&loc.source.path.to_string_lossy()) {
+                loc.source.path = PathBuf::from("（路径不显示）");
+            }
+            if loc
+                .source
+                .link
+                .as_ref()
+                .is_some_and(|p| !safe(&p.to_string_lossy()))
+            {
+                loc.source.link = None;
+            }
+        }
+        self.effects = Effects::none();
+        self.secrets.clear();
+        self.fields.clear();
+        self.pins.clear();
+        self.quote = None;
+        self.unreadable = None;
+        self.external = None;
+        self.grant_warning = None;
+        let kind = match self.kind {
+            EntryKind::Mcp => "连接",
+            EntryKind::Skill => "技能",
+            _ => "笔记",
+        };
+        let why = match owner.filter(|s| is_id(s) && safe(s)) {
+            Some(id) => format!("含有连接「{id}」的受保护值"),
+            None => "疑似含有明文密钥".into(),
+        };
+        self.selectable = false;
+        self.column = attention("请移除明文密钥或跳过这一项");
+        self.warnings = vec![format!(
+            "{kind}「{}」{why}，请移除明文密钥后重新扫描，或跳过这一项。",
+            self.id
+        )];
+        self.suggestion = None;
+    }
+}
+
 /// Keep the final cross-file and preview checks even for unselected sources.
 /// Identify the connection owning the protected bytes without quoting a value.
 fn check_overlap(
@@ -60,6 +119,12 @@ fn check_preview(
                 // Closed enums, including the destination selected for a handle.
                 "options" | "kind" | "origin" | "type" | "compared" | "basis" => false,
                 "secrets" if value.is_object() => false,
+                // Source identity is supplied by the caller, not by a native field.
+                "agent" | "profile" | "persona" | "only"
+                    if map.contains_key("source") || map.contains_key("basis") =>
+                {
+                    false
+                }
                 _ => true,
             })
             .try_for_each(|(_, v)| check_preview(v, ledgers, protected)),
@@ -147,15 +212,32 @@ impl Batch<'_> {
         for change in &changes.changes {
             let Some(blob) = &change.after else { continue };
             let bytes = &blob.content;
-            let refuse = || match change
-                .path
-                .strip_prefix("mcp/")
-                .and_then(|p| p.strip_suffix(".toml"))
-            {
-                Some(id) => private::refuse(id),
+            let subject = change.path.split_once('/').and_then(|(dir, file)| {
+                let (kind, id) = match dir {
+                    "notes" => ("笔记", file.strip_suffix(".md")?),
+                    "skills" => ("技能", file.split_once('/')?.0),
+                    "mcp" => ("连接", file.strip_suffix(".toml")?),
+                    _ => return None,
+                };
+                (is_id(id)
+                    && redact::suspect(id.as_bytes()).is_none()
+                    && check_overlap(id.as_bytes(), false, ledgers, encrypted_values).is_ok())
+                .then_some((kind, id))
+            });
+            let refuse = || match subject {
+                Some(("连接", id)) => private::refuse(id),
+                Some((kind, id)) => Code::Blocked.err(format!(
+                    "{kind}「{id}」不适合明文导入。请移除密钥或本机路径，或跳过这一项。"
+                )),
                 None => blocked(),
             };
-            check_overlap(bytes, false, ledgers, encrypted_values)?;
+            check_overlap(bytes, false, ledgers, encrypted_values).map_err(|e| match subject {
+                Some((kind, id)) => Code::Blocked.err(format!(
+                    "{kind}「{id}」不能明文导入，请先跳过这一项。{}",
+                    e.message
+                )),
+                None => e,
+            })?;
             if self.contains_root(bytes) {
                 return Err(refuse());
             }
@@ -204,6 +286,44 @@ impl Batch<'_> {
             } = found;
             if !seen.insert(row.key.clone()) {
                 return Err(invalid());
+            }
+            // Linked files and other agents may have been read before the
+            // connection which supplied a protected value. Check all sources
+            // before comparing with the library or returning any differences.
+            let overlap = inventory.ledgers.iter().find_map(|ledger| match &content {
+                Content::Note(text) => ledger.note_overlap(text.as_bytes()),
+                Content::Package(files) => {
+                    files.values().find_map(|f| ledger.note_overlap(&f.content))
+                }
+                // The adapter only saw handles for ambiguous arguments.
+                // Check the original bytes before TOML escaping can hide a copy.
+                Content::Connection(fields, index) if row.selectable => {
+                    let args = fields.get("args")?;
+                    crate::v2::adapter::transforms::mcp::find_secret_handles(args)
+                        .into_iter()
+                        .find_map(|handle| {
+                            let raw = inventory.ledgers[*index].raw_value(&handle)?;
+                            ledger.fragment_overlap(raw.as_bytes())
+                        })
+                }
+                _ => None,
+            });
+            if let Some(record) = overlap {
+                content = Content::Withheld(record.pointer.split('/').nth(2).map(str::to_owned));
+            }
+            let display = serde_json::to_value(&row).map_err(|_| blocked())?;
+            if !matches!(content, Content::Withheld(_))
+                && check_preview(&display, &inventory.ledgers, &BTreeMap::new()).is_err()
+            {
+                content = Content::Withheld(None);
+            }
+            if let Content::Withheld(owner) = &content {
+                row.reject_secret(owner.as_deref(), &inventory.ledgers);
+                if choices.contains_key(&row.key) {
+                    return Err(Code::Blocked.err(row.warnings.join(" ")));
+                }
+                items.push(row);
+                continue;
             }
             let mut known = held.find(&row, &content, &inventory.ledgers)?;
             if let (None, Some(files)) = (&known, &quoted) {
@@ -383,7 +503,7 @@ impl Batch<'_> {
                             after: Some(RepoBlob::text(text)),
                         });
                     }
-                    Content::Local => return Err(blocked()),
+                    Content::Withheld(_) | Content::Local => return Err(blocked()),
                 }
             }
             items.push(row);

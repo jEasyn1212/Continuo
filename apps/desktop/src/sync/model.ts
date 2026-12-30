@@ -2,6 +2,7 @@ import {
   type Beside,
   countsOf,
   call,
+  type LocalProgram,
   patient,
   type Releasable,
   ServiceError,
@@ -227,6 +228,7 @@ export interface SecretList extends Releasable {
     newcomers?: string[];
     /** What to do about the file before anything can be released into it. */
     why?: string;
+    program?: LocalProgram | null;
   }[];
 }
 

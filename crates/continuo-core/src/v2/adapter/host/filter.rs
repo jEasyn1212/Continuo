@@ -9,6 +9,7 @@
 //!   sensitive query params) AND any remaining value matching `redact::suspect` are replaced with
 //!   opaque `${secret:<handle>}` placeholders before the adapter sees a single byte.
 //! - Raw secret bytes are never included in `Debug`, `Serialize`, errors, or logs.
+pub(crate) mod arguments;
 mod intake;
 
 use crate::v2::compose::home;
@@ -19,7 +20,9 @@ pub(crate) use intake::{
 use crate::{
     v2::{
         adapter::transforms::structured,
-        contract::{error::Code, redact, sha256_hex, FieldRule, SecretHandle},
+        contract::{
+            error::Code, redact, sha256_hex, EntryKind, FieldRule, SecretHandle, SourceRef,
+        },
     },
     Result,
 };
@@ -68,7 +71,22 @@ pub struct SecretLedger {
     records: Vec<SecretRecord>,
     /// Keyed by handle string; never serialized.
     raw: BTreeMap<String, SecretBytes>,
+    /// Import-only literals inside a protected argument. They never get
+    /// their own handles, destinations or visible records.
+    fragments: BTreeMap<String, Vec<SecretBytes>>,
+    /// Import only. Still hide the operand, but do not match a profile name.
+    argument_words: BTreeSet<String>,
     next_id: u64,
+    /// Batch intake only. Keep the location, never the rejected payload.
+    pub(crate) withheld: Vec<Withheld>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Withheld {
+    pub kind: EntryKind,
+    pub id: String,
+    pub source: SourceRef,
+    pub owner: Option<String>,
 }
 
 impl SecretLedger {
@@ -98,23 +116,145 @@ impl SecretLedger {
     }
 
     pub(crate) fn leaked_record(&self, haystack: &[u8]) -> Option<&SecretRecord> {
-        self.records.iter().filter(|r| !r.uncertain).find(|r| {
-            self.raw.get(&r.handle.0).is_some_and(|s| {
-                !s.0.is_empty() && haystack.windows(s.0.len()).any(|w| w == s.0.as_slice())
+        self.fragment_overlap(haystack).or_else(|| {
+            self.recognized()
+                .find_map(|(r, raw)| haystack.windows(raw.len()).any(|w| w == raw).then_some(r))
+        })
+    }
+
+    pub(crate) fn fragment_overlap(&self, bytes: &[u8]) -> Option<&SecretRecord> {
+        if self.fragments.is_empty() {
+            return None;
+        }
+        self.records.iter().find(|r| {
+            self.fragments.get(&r.handle.0).is_some_and(|values| {
+                values.iter().any(|v| {
+                    let raw = v.as_bytes();
+                    bytes.windows(raw.len()).any(|w| w == raw)
+                })
             })
         })
+    }
+
+    fn recognized(&self) -> impl Iterator<Item = (&SecretRecord, &[u8])> {
+        self.records
+            .iter()
+            .filter(|r| !r.uncertain && !self.argument_words.contains(&r.handle.0))
+            .filter_map(|r| {
+                let raw = self.raw_value(&r.handle)?.as_bytes();
+                (!raw.is_empty()).then_some((r, raw))
+            })
     }
 
     /// A short captured value may occur by accident inside unrelated
     /// generated strings. Still detect the complete value in a native field.
     pub(crate) fn leaked_text(&self, text: &[u8]) -> Option<&SecretRecord> {
-        self.records.iter().filter(|r| !r.uncertain).find(|r| {
-            self.raw.get(&r.handle.0).is_some_and(|s| {
-                let raw = s.as_bytes();
-                !raw.is_empty()
-                    && (text == raw || raw.len() >= 8 && text.windows(raw.len()).any(|w| w == raw))
-            })
+        if let Some(r) = self.fragment_overlap(text) {
+            return Some(r);
+        }
+        self.recognized().find_map(|(r, raw)| {
+            (text == raw || raw.len() >= 8 && text.windows(raw.len()).any(|w| w == raw))
+                .then_some(r)
         })
+    }
+
+    // Short rejected options such as "--auth fold" can coincide with
+    // mcp_servers.fold or a word fragment in an unrelated note ("folder").
+    // They can never be released. Keep screening native values and every
+    // byte proposed for storage, including these short operands.
+    fn short_argument(r: &SecretRecord, raw: &[u8]) -> bool {
+        raw.len() < 8
+            && r.pointer
+                .rsplit_once("/args/")
+                .is_some_and(|(_, i)| i.parse::<usize>().is_ok())
+    }
+
+    /// Only a credential format or a protected native field can withhold
+    /// a note during discovery. The final byte scan still uses leaked_record.
+    pub(crate) fn note_overlap(&self, note: &[u8]) -> Option<&SecretRecord> {
+        if let Some(r) = self.fragment_overlap(note) {
+            return Some(r);
+        }
+        self.recognized().find_map(|(r, raw)| {
+            if !note.windows(raw.len()).any(|w| w == raw) {
+                return None;
+            }
+            if r.pointer
+                .rsplit_once("/args/")
+                .is_some_and(|(_, i)| i.parse::<usize>().is_ok())
+                && !std::str::from_utf8(raw).is_ok_and(arguments::matches_format)
+            {
+                return None;
+            }
+            Some(r)
+        })
+    }
+
+    pub(super) fn withhold(
+        &mut self,
+        kind: EntryKind,
+        id: &str,
+        source: SourceRef,
+        owner: Option<String>,
+    ) {
+        self.withheld.push(Withheld {
+            kind,
+            id: id.to_owned(),
+            source,
+            owner,
+        });
+    }
+
+    // Reject individual MCP entries before the adapter sees the document.
+    // A secret may be repeated as a key or in another server's public field.
+    fn screen_servers(&mut self, projected: &mut Value, path: &Path) {
+        let Some(tables) = projected.as_object_mut() else {
+            return;
+        };
+        for (table, value) in tables {
+            let Some(servers) = value.as_object_mut() else {
+                continue;
+            };
+            servers.retain(|id, server| {
+                if !server.is_object() {
+                    return true;
+                }
+                let bytes = server.to_string();
+                // Keep short name-only collisions available for ownership
+                // checks. The preview still screens each unowned row by ID.
+                let hidden =
+                    self.key_overlap(id, server) || redact::suspect(id.as_bytes()).is_some();
+                if !hidden && !self.in_values(server) && redact::suspect(bytes.as_bytes()).is_none()
+                {
+                    return true;
+                }
+                let digest = sha256_hex(format!("{table}/{id}/{bytes}").as_bytes());
+                let label = format!("hidden-{}", &digest[..8]);
+                self.withhold(
+                    EntryKind::Mcp,
+                    if hidden { &label } else { id },
+                    SourceRef {
+                        path: path.to_owned(),
+                        locator: Some(format!("withheld-{}", &digest[..16])),
+                        link: None,
+                        sha256: digest,
+                    },
+                    None,
+                );
+                false
+            });
+        }
+    }
+
+    fn key_overlap(&self, key: &str, value: &Value) -> bool {
+        let server =
+            key.len() < 8 && (value.get("command").is_some() || value.get("url").is_some());
+        if server {
+            self.recognized()
+                .any(|(r, raw)| raw == key.as_bytes() && !Self::short_argument(r, raw))
+        } else {
+            self.leaked_text(key.as_bytes()).is_some()
+        }
     }
 
     pub(super) fn in_values(&self, value: &Value) -> bool {
@@ -122,7 +262,7 @@ impl SecretLedger {
             Value::String(s) => self.leaked_text(s.as_bytes()).is_some(),
             Value::Object(map) => map
                 .iter()
-                .any(|(k, v)| self.leaked_text(k.as_bytes()).is_some() || self.in_values(v)),
+                .any(|(k, v)| self.key_overlap(k, v) || self.in_values(v)),
             Value::Array(list) => list.iter().any(|v| self.in_values(v)),
             _ => false,
         }
@@ -189,6 +329,8 @@ impl SecretLedger {
     pub fn extend(&mut self, other: SecretLedger) {
         self.records.extend(other.records);
         self.raw.extend(other.raw);
+        self.fragments.extend(other.fragments);
+        self.argument_words.extend(other.argument_words);
     }
 }
 
@@ -323,6 +465,7 @@ fn filter_structured_file_inner(
             matches!(capture, Capture::Import(_)),
         );
     }
+    let first = ledger.records.len();
     substitute_by_patterns(
         &mut projected,
         &[],
@@ -335,14 +478,38 @@ fn filter_structured_file_inner(
     // Defense-in-depth sweep: no suspected credential may survive anywhere in the filtered output.
     sweep_suspected(&mut projected, &[], &rule.path, ledger);
 
+    if matches!(capture, Capture::Import(_)) {
+        // A native URL or DATABASE_URL may also have been captured whole.
+        for r in &ledger.records[first..] {
+            if r.uncertain || r.pointer.contains("/args/") {
+                continue;
+            }
+            let Some(raw) = ledger
+                .raw
+                .get(&r.handle.0)
+                .and_then(|s| std::str::from_utf8(s.as_bytes()).ok())
+            else {
+                continue;
+            };
+            arguments::url_values(raw, &mut |s| {
+                ledger
+                    .fragments
+                    .entry(r.handle.0.clone())
+                    .or_default()
+                    .push(SecretBytes(s.as_bytes().to_vec()));
+            });
+        }
+        ledger.screen_servers(&mut projected, &rule.path);
+    }
     let bytes = structured::serialize_document(rule.format, &projected)?;
     let leak = match capture {
         Capture::Import(_) => ledger.in_values(&projected),
         _ => ledger.leaks_into(&bytes),
     };
     if redact::suspect(&bytes).is_some() || leak {
-        return Err(Code::Blocked
-            .err("filtered structured file still matches a credential rule; refused to expose"));
+        return Err(
+            Code::Blocked.err("配置文件中仍有无法定位的疑似密钥，请先移除明文密钥或跳过这个来源。")
+        );
     }
 
     Ok(FilteredFile {
@@ -437,11 +604,7 @@ pub fn is_symbolic_ref(s: &str) -> bool {
         return true;
     }
     // Strip common auth scheme prefixes before checking symbolic ref.
-    let body = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("Basic "))
-        .or_else(|| trimmed.strip_prefix("Token "))
-        .unwrap_or(trimmed);
+    let body = &trimmed[crate::format_v1::credential_prefix(trimmed).len()..];
     is_single_ref(body)
 }
 
@@ -649,14 +812,14 @@ pub fn substitute_string_value(
     key_hint: &str,
     ledger: &mut SecretLedger,
 ) -> String {
-    for scheme in ["Bearer ", "Basic ", "Token "] {
-        if let Some(secret_part) = value.strip_prefix(scheme) {
-            if !secret_part.is_empty() && !is_single_ref(secret_part) {
-                let handle = ledger.issue(file_path, pointer, key_hint, secret_part);
-                return format!("{scheme}${{secret:{}}}", handle.0);
-            }
-            return value.to_string();
+    let scheme = crate::format_v1::credential_prefix(value);
+    if !scheme.is_empty() {
+        let secret_part = &value[scheme.len()..];
+        if !secret_part.is_empty() && !is_single_ref(secret_part) {
+            let handle = ledger.issue(file_path, pointer, key_hint, secret_part);
+            return format!("{scheme}${{secret:{}}}", handle.0);
         }
+        return value.to_string();
     }
     let handle = ledger.issue(file_path, pointer, key_hint, value);
     format!("${{secret:{}}}", handle.0)

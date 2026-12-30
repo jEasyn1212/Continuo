@@ -378,6 +378,30 @@ main > * {
 .release-many label > span {
   min-width: 0;
 }
+/* Below what it belongs to: a path takes the whole width. */
+.release-program {
+  display: grid;
+  flex: 1 1 100%;
+  gap: 5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.release-many label ~ .release-program {
+  margin-left: 23px;
+}
+.release-program label {
+  display: grid;
+  gap: 5px;
+}
+.release-which {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.release-args code + code {
+  margin-left: 5px;
+}
 .release-many,
 .release-all {
   justify-self: stretch;

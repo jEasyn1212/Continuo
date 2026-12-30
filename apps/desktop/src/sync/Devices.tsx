@@ -2,19 +2,24 @@ import { useState, type FormEvent } from "react";
 import {
   ErrorNotice,
   type Loaded,
+  type LocalProgram,
   oneLine,
   Panel,
+  type Programs,
   ReadsAlong,
   type Released,
+  ReleaseProgram,
   releaseItems,
   BeforeReleases,
   ReleaseMany,
   type ReleaseRow,
   Said,
   secretName,
+  settle,
   useAgents,
   useConnection,
   useNames,
+  usePrograms,
   useReleased,
   useTitle,
   visible,
@@ -513,12 +518,14 @@ const sameConnection = (use: Use) => (other: Use) =>
 function Release({
   use,
   all,
+  programs,
   busy,
   grant,
   revoke,
 }: {
   use: Use;
   all: Use[];
+  programs: Programs;
   busy: boolean;
   grant: () => void;
   revoke: () => void;
@@ -530,7 +537,11 @@ function Release({
   const takes = (target: string) => having.some((u) => u.target === target);
   const shared = (use.with ?? []).filter(takes);
   const readers = (use.with ?? []).filter((target) => !takes(target));
+  // Said with the program.
+  const own = !!use.program?.error;
   const { status, manual_steps: steps = [] } = use;
+  const waits = status === "pending" || status === "lapsed";
+  const released = status === "granted" || status === "recorded";
   // The line is only named where the value was found, or it stands as it was written.
   const stands = steps.find((step) =>
     /第 [\d、 ]+ 行(还有|有这个密钥)|密钥还在里面/.test(step),
@@ -547,7 +558,7 @@ function Release({
         {status === "recorded" && (
           <small>还没写进文件，应用或接管这个落点时一起写</small>
         )}
-        <ReadsAlong use={use} />
+        <ReadsAlong use={{ ...use, why: own ? undefined : use.why }} />
         {status === "unknown" && !steps.length && (
           <small>
             这条连接有改动在等决定，或者还没推送。文件里可能还留着以前放行的密钥
@@ -573,17 +584,35 @@ function Release({
           ) : (
             <span className="tag">现在说不准</span>
           ))}
-        {(status === "pending" || status === "lapsed") && (
-          <button type="button" disabled={busy} onClick={grant}>
-            {status === "lapsed" ? "重新放行" : "放行"}
-          </button>
-        )}
+        {(waits || (released && !!programs.edit(use))) &&
+          !programs.barred(use) && (
+            <button
+              type="button"
+              disabled={
+                busy ||
+                !programs.ready(use) ||
+                (released && !programs.changed(use))
+              }
+              onClick={grant}
+            >
+              {status === "pending" ? "放行" : "重新放行"}
+            </button>
+          )}
         {status !== "pending" && can("secret.revoke") === "ready" && (
           <button type="button" disabled={busy} onClick={revoke}>
             {status === "lapsed" ? "现在就收回" : "收回"}
           </button>
         )}
       </span>
+      {(waits || released) && (
+        <ReleaseProgram
+          of={use}
+          name={use.entry ? nameOf("mcp", use.entry) : title(use.target)}
+          programs={programs}
+          busy={busy}
+          released={released}
+        />
+      )}
     </li>
   );
 }
@@ -612,6 +641,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const title = useTitle();
   const nameOf = useNames();
   const released = useReleased();
+  const programs = usePrograms(list.uses);
   const { can } = useConnection();
   const [name, setName] = useState("");
   const [target, setTarget] = useState("");
@@ -636,15 +666,23 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   /** The landings that have the connection, as the answer names them. */
   const users = (use: { target: string }, targets?: string[]) =>
     (targets?.length ? targets : [use.target]).map(title).join("、");
-  const grant = (use: { id: string; target: string; entry?: string }) =>
+  const grant = (use: {
+    id: string;
+    target: string;
+    entry?: string;
+    with?: string[];
+    program?: LocalProgram | null;
+  }) =>
     void change.change(
       () =>
         change.run<Granted | null>("secret.grant", {
           id: use.id,
           target: use.target,
           ...(use.entry && { entry: use.entry }),
+          ...programs.params(use),
         }),
       (done) => {
+        programs.choose(use, null);
         const who = `${users(use, done?.targets)}${use.entry ? ` 的 ${nameOf("mcp", use.entry)} ` : " "}`;
         if (done?.status === "已记下")
           return `记下了，现在没有改文件。应用或接管 ${who.trim()} 时，${named(use.id)} 会一起写进去，那时的确认里会列出来。`;
@@ -655,8 +693,15 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
     );
   const release = (rows: ReleaseRow[], again: boolean) =>
     void change.change(
-      () => change.run<Released>("secret.grant_again", releaseItems(rows)),
-      (done) => released(done, again),
+      () =>
+        change.run<Released>(
+          "secret.grant_again",
+          releaseItems(rows, programs),
+        ),
+      (done) => {
+        settle(rows, done, programs);
+        return released(done, again);
+      },
     );
   const sync = () =>
     void change.change(() => change.run<RunReport>("sync.run"), runText);
@@ -692,6 +737,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
         busy={change.busy}
         release={release}
         alone={grant}
+        programs={programs}
       />
       {list.drafts.length > 0 && (
         <div className="sync-todo">
@@ -784,6 +830,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                               key={`${use.target}:${use.entry}`}
                               use={use}
                               all={list.uses ?? []}
+                              programs={programs}
                               busy={change.busy}
                               grant={() => grant(use)}
                               revoke={() => revoke(use)}

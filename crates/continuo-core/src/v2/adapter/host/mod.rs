@@ -328,7 +328,7 @@ impl AdapterHost {
         };
         let prepared = self.prepare_instance(instance);
         let mut import_set = adapter.import(&prepared, view)?;
-        let ledger = view.ledger();
+        let mut ledger = view.ledger();
         let stripped = view.stripped_keys();
 
         // Attach host-stripped non-portable keys onto matching ImportItems.
@@ -351,29 +351,30 @@ impl AdapterHost {
         }
 
         // Defense-in-depth: guarantee no captured secret value leaked into the ImportSet.
-        let leak = if view.batch_intake() {
-            // The envelope contains fixed tags such as "external" and
-            // "attention" which can coincide with a captured setting.
+        if view.batch_intake() {
             use crate::v2::contract::ImportContent;
-            import_set.items.iter().any(|item| {
-                item.untranslatable
-                    .iter()
-                    .any(|k| ledger.leaked_text(k.as_bytes()).is_some())
-                    || match &item.content {
-                        ImportContent::Mcp { fields } => ledger.in_values(fields),
-                        ImportContent::Note { markdown } => ledger.leaks_into(markdown.as_bytes()),
-                        ImportContent::Skill { .. } => false,
-                    }
-            })
+            import_set.items.retain(|item| {
+                let owner = match &item.content {
+                    ImportContent::Note { markdown } => ledger.note_overlap(markdown.as_bytes()),
+                    _ => None,
+                };
+                if owner.is_none()
+                    && !item.untranslatable.iter().any(|k| ledger.leaked_text(k.as_bytes()).is_some())
+                    && !matches!(&item.content, ImportContent::Mcp { fields } if ledger.in_values(fields)) {
+                    return true;
+                }
+                let owner = owner.and_then(|r| r.pointer.split('/').nth(2)).map(str::to_owned);
+                ledger.withhold(item.kind, &item.id, item.source.clone(), owner);
+                false
+            });
         } else {
             let encoded = serde_json::to_vec(&import_set).map_err(|_| {
                 Code::Internal.err("failed to serialize import result for screening")
             })?;
-            ledger.leaks_into(&encoded)
-        };
-        if leak {
-            return Err(Code::Blocked
-                .err("host safety check caught a secret value in adapter import output"));
+            if ledger.leaks_into(&encoded) {
+                return Err(Code::Blocked
+                    .err("导入内容含有无法定位的受保护值，请先移除重复的明文或跳过这个来源。"));
+            }
         }
 
         Ok(HostImportResult {

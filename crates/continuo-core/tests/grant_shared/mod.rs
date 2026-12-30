@@ -17,6 +17,7 @@ mod known;
 mod left;
 mod mixed;
 mod new_value;
+mod programs;
 mod remains;
 mod renamed;
 mod same_secret;
@@ -89,6 +90,10 @@ impl Desk {
     /// [`Self::new`], where `config` is all the person has in Codex's file, and Claude Code has
     /// no connection.
     fn with(config: Option<&str>) -> Self {
+        Self::configured(|_| config.map(str::to_owned), &["第 1 个参数"])
+    }
+
+    fn configured(config: impl FnOnce(&Device) -> Option<String>, public_args: &[&str]) -> Self {
         let d = Device::new();
         d.publish();
         setup_device(&d);
@@ -118,7 +123,8 @@ impl Desk {
             &format!("# mine\nmodel = \"paper\"\n\n[mcp_servers.fold]\ncommand = \"fold-mcp\"\nargs = [\"--even\"]\n\n[mcp_servers.fold.env]\nPAPER_TOKEN = \"{PRIVATE}\"\n\n[history]\npersistence = \"none\"  # keep\n"),
             0o644,
         );
-        if let Some(config) = config {
+        let config = config(&d);
+        if let Some(config) = config.as_deref() {
             d.put(ACCOUNT, "{\"oauthAccount\": \"paper\"}\n", 0o644);
             d.put(CONFIG, config, 0o600);
         }
@@ -133,7 +139,7 @@ impl Desk {
         };
         desk.original = desk.found();
         desk.map(&[]);
-        desk.import();
+        desk.import(public_args);
         // For `spare`: a changed set would ask for every release again.
         let set = "title = \"Spare\"\n";
         desk.d.reviewed("sets/spare.toml", set);
@@ -166,7 +172,7 @@ impl Desk {
         desk
     }
 
-    fn import(&self) {
+    fn import(&self, public_args: &[&str]) {
         let mut params = json!({"sources": [
             {"agent": "claude-code", "root": "~/.claude", "persona": "work"},
             {"agent": "claude-code", "root": "~/.claude-personal", "persona": "personal"},
@@ -191,7 +197,7 @@ impl Desk {
             for field in row["secrets"].as_array().unwrap() {
                 // The fixture's --even argument is intentionally public.
                 secrets[field["key"].as_str().unwrap()] = if field["uncertain"] == true {
-                    assert_eq!(field["field"], "第 1 个参数");
+                    assert!(public_args.contains(&field["field"].as_str().unwrap()));
                     json!("plain")
                 } else {
                     json!("encrypted")

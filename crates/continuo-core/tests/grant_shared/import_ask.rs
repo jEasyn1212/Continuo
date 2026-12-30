@@ -15,7 +15,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn assert_absent_in_tree(root: &Path, needle: &[u8], label: &str) {
+pub(super) fn assert_absent_in_tree(root: &Path, needle: &[u8], label: &str) {
     if !root.exists() {
         return;
     }
@@ -941,13 +941,13 @@ fn positional_fields_are_private_and_block_only_their_own_connection() {
         "--max-tokens".into(),
         "4096".into(),
         "--auth".into(),
-        "none".into(),
+        "off".into(),
         "--no-auth".into(),
         "server".into(),
         "--auth".into(),
-        "fold".into(),
+        "yes".into(),
         "--key-file".into(),
-        "certs/a.pem".into(),
+        "./certs/a.pem".into(),
     ];
     let body = format!(
         r#"
@@ -2333,5 +2333,368 @@ fn yd_pasted_references_use_the_name_rule_only_at_intake() {
                     .contains(&format!("${{env:{value}}}")));
             }
         }
+    }
+}
+
+#[test]
+fn codex_note_overlap_is_local_to_the_affected_page() {
+    let shaped = format!("ghp_{}", "z".repeat(36));
+    for (args, note, protected, source) in [
+        (
+            vec!["--auth", "none", "--auth-type", "basic"],
+            "If none apply, keep it basic.\n".to_owned(),
+            "",
+            "",
+        ),
+        (
+            vec!["--auth-type", "persistentkey"],
+            "Keep persistentkey notes.\n".into(),
+            "persistentkey",
+            "alpha",
+        ),
+        (
+            vec!["--password", "abc12x"],
+            "A word abc12x here.\n".into(),
+            "abc12x",
+            "alpha",
+        ),
+        (
+            vec!["--password", &shaped],
+            format!("甲{shaped}乙\n"),
+            shaped.as_str(),
+            "shape",
+        ),
+        (
+            vec!["--password", &shaped],
+            format!("left{shaped}right\n"),
+            shaped.as_str(),
+            "shape",
+        ),
+        (
+            vec!["--auth", "none"],
+            format!("before{SECRET_HDR}after\n"),
+            SECRET_HDR,
+            "gamma",
+        ),
+        (
+            vec!["--password", "abc12x"],
+            "密码是abc12x，别外传。\n".into(),
+            "abc12x",
+            "alpha",
+        ),
+        (
+            vec!["--password", "abc12x"],
+            "deskabc12xpaper\n".into(),
+            "abc12x",
+            "alpha",
+        ),
+        (
+            vec!["--auth", "none"],
+            format!("甲{PRIVATE}乙\n"),
+            PRIVATE,
+            "beta",
+        ),
+        (
+            vec!["--auth", "none"],
+            format!("left{PRIVATE}right\n"),
+            PRIVATE,
+            "beta",
+        ),
+    ] {
+        let d = Device::new();
+        d.publish();
+        setup_device(&d);
+        d.put(
+            ".local/lib/node_modules/@openai/codex/package.json",
+            r#"{"name":"@openai/codex","version":"0.177.4"}"#,
+            0o644,
+        );
+        d.put(".codex/AGENTS.md", &note, 0o644);
+        d.put(CONFIG, &format!(
+            "[mcp_servers.alpha]\ncommand=\"npx\"\nargs={}\n\
+             [mcp_servers.beta]\ncommand=\"node\"\nenv={{PAPER_TOKEN={PRIVATE:?}}}\n\
+             [mcp_servers.gamma]\nurl=\"https://paper.invalid/mcp\"\nhttp_headers={{Authorization={SECRET_HDR:?}}}\n",
+            json!(args)),0o600);
+        if protected == "abc12x" {
+            let file = d.home.join(CONFIG);
+            let text = fs::read_to_string(&file).unwrap();
+            fs::write(file, text + "[mcp_servers.abc12x]\ncommand=\"example\"\n").unwrap();
+        }
+        let desk = Desk {
+            d,
+            person: Person::default(),
+            press: String::new(),
+            fold: String::new(),
+            original: vec![],
+            batch: Value::Null,
+        };
+        let mut request = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
+        let preview = desk.ok("import.batch_preview", request.clone());
+        let rows = preview["items"].as_array().unwrap();
+        if protected == "abc12x" {
+            let hidden = rows
+                .iter()
+                .find(|row| row["id"].as_str().is_some_and(|s| s.starts_with("hidden-")))
+                .unwrap();
+            assert_eq!(hidden["selectable"], false);
+            assert!(hidden["warnings"].to_string().contains("跳过"));
+        }
+        let page = rows.iter().find(|r| r["kind"] == "note").unwrap();
+        let deferred = source == "alpha";
+        assert_eq!(page["selectable"], source.is_empty() || deferred, "{page}");
+        if !source.is_empty() && !deferred {
+            let warning = page["warnings"].to_string();
+            assert!(
+                warning.contains("笔记") && warning.contains("跳过"),
+                "{page}"
+            );
+            if source != "shape" {
+                assert!(warning.contains(source), "{page}");
+            }
+        }
+        assert_eq!(
+            find_item(&preview, "alpha")["selectable"],
+            !deferred && source != "shape"
+        );
+        let mut choices = json!({});
+        for row in rows.iter().filter(|r| r["selectable"] == true) {
+            let mut answers = json!({});
+            for field in row["secrets"].as_array().unwrap() {
+                answers[field["key"].as_str().unwrap()] = if field["uncertain"] == true {
+                    json!("plain")
+                } else {
+                    json!("encrypted")
+                };
+            }
+            let id = if row["kind"] == "note" {
+                "guide"
+            } else {
+                row["id"].as_str().unwrap()
+            };
+            choices[row["key"].as_str().unwrap()] =
+                json!({"id":id,"set":"common","secrets":answers});
+        }
+        request["choices"] = choices;
+        if deferred {
+            let err = desk
+                .call("import.batch_preview", request.clone())
+                .unwrap_err();
+            assert!(
+                err.message.contains("alpha")
+                    && err.message.contains("guide")
+                    && !format!("{err:?}").contains(protected),
+                "{err}"
+            );
+            request["choices"]
+                .as_object_mut()
+                .unwrap()
+                .remove(page["key"].as_str().unwrap());
+        }
+        let chosen = desk.ok("import.batch_preview", request.clone());
+        request["preview"] = chosen["digest"].clone();
+        let result = desk.ok("import.batch_commit", request);
+        let output = format!("{preview} {chosen} {result} {:?}", desk.asked());
+        assert!(desk.d.root().join("mcp/beta.toml").is_file());
+        assert!(desk.d.root().join("mcp/gamma.toml").is_file());
+        assert!(!output.contains(PRIVATE) && !output.contains(SECRET_HDR));
+        if source.is_empty() {
+            assert_eq!(
+                fs::read_to_string(desk.d.root().join("notes/guide.md")).unwrap(),
+                note
+            );
+            assert!(desk.d.root().join("mcp/alpha.toml").is_file());
+        } else {
+            assert!(!desk.d.root().join("notes/guide.md").exists());
+            assert!(!output.contains(protected));
+            assert_absent_in_tree(&desk.d.root(), protected.as_bytes(), "library");
+            assert!(!contains_bytes(
+                &git_all_objects(&desk.d.svc.env().paths().staging()),
+                protected.as_bytes()
+            ));
+        }
+    }
+}
+
+#[test]
+fn credentials_inside_arguments_cannot_be_copied_to_other_imports() {
+    let value = "tulip-anchor-771";
+    let encoded = "tulip%2Danchor-771";
+    let user = "desk";
+    let arguments = [
+        json!([format!("--api-key={value}")]),
+        json!(["run", "-e", format!("API_KEY={value}"), "paper-image"]),
+        json!(["--header", format!("Authorization: Bearer {value}")]),
+        json!([
+            "--config",
+            json!({"secret":"other-protected-key", "nested":[{"apiKey":value}]}).to_string()
+        ]),
+        json!([
+            "-c",
+            format!("API_KEY=other-protected-key node tool --password {value}")
+        ]),
+        json!([format!("https://paper.invalid/mcp?api_key={encoded}")]),
+        json!([format!("https://{user}:{encoded}@paper.invalid/mcp")]),
+    ];
+    let sources = arguments.into_iter().map(|args| (format!("command=\"node\"\nargs={args}"), false)).chain([
+        (format!("command=\"node\"\nenv={{DATABASE_URL=\"postgres://{user}:{encoded}@paper.invalid/main\"}}"), true),
+        (format!("url=\"https://paper.invalid/mcp?api_key={encoded}\""), true),
+        (format!("url=\"https://{user}:{encoded}@paper.invalid/mcp\""), false),
+    ]);
+    for (case, (source, encrypt)) in sources.enumerate() {
+        let d = Device::new();
+        d.publish();
+        setup_device(&d);
+        d.put(
+            ".local/lib/node_modules/@openai/codex/package.json",
+            r#"{"name":"@openai/codex","version":"0.177.4"}"#,
+            0o644,
+        );
+        d.put(".codex/AGENTS.md", &format!("甲{value}乙\n"), 0o644);
+        let copied = if source.contains(encoded) {
+            encoded
+        } else {
+            value
+        };
+        d.put(
+            ".codex/skills/duplicate/SKILL.md",
+            &format!("---\nname: duplicate\ndescription: example\n---\nbefore{copied}after\n"),
+            0o644,
+        );
+        d.put(
+            CONFIG,
+            &format!(
+                "[mcp_servers.alpha]\n{source}\n\
+             [mcp_servers.copy]\ncommand=\"node\"\nargs=[\"--label={value}\"]\n\
+             [mcp_servers.pending]\ncommand=\"node\"\nenv={{OTHER=\"{value}\"}}\n\
+             [mcp_servers.clean]\ncommand=\"node\"\n"
+            ),
+            0o600,
+        );
+        let desk = Desk {
+            d,
+            person: Person::default(),
+            press: String::new(),
+            fold: String::new(),
+            original: vec![],
+            batch: Value::Null,
+        };
+        let mut request = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
+        let preview = desk.ok("import.batch_preview", request.clone());
+        let rows = preview["items"].as_array().unwrap();
+        let alpha = find_item(&preview, "alpha");
+        assert_eq!(alpha["selectable"], encrypt, "{alpha}");
+        for row in [
+            rows.iter().find(|r| r["kind"] == "note").unwrap(),
+            rows.iter().find(|r| r["kind"] == "skill").unwrap(),
+            find_item(&preview, "copy"),
+        ] {
+            assert_eq!(row["selectable"], false, "case {case}: {row}");
+            assert!(row["warnings"].to_string().contains("alpha"), "{row}");
+            let mut forced = request.clone();
+            forced["choices"] =
+                json!({row["key"].as_str().unwrap():{"id":"unsafe","set":"common"}});
+            let err = desk.call("import.batch_preview", forced).unwrap_err();
+            assert!(err.message.contains("alpha"));
+            assert!(!format!("{err:?}").contains(value) && !format!("{err:?}").contains(encoded));
+        }
+        // A private setting still has a valid encrypted destination. Only
+        // choosing plain text should trip the final, cross-file byte scan.
+        let pending = find_item(&preview, "pending");
+        assert_eq!(pending["selectable"], true);
+        let mut plain = request.clone();
+        plain["choices"] = json!({pending["key"].as_str().unwrap():{
+            "id":"pending","set":"common","secrets":{pending["secrets"][0]["key"].as_str().unwrap():"plain"}
+        }});
+        let err = desk.call("import.batch_preview", plain).unwrap_err();
+        assert!(
+            err.message.contains("alpha") && err.message.contains("pending"),
+            "{err}"
+        );
+        assert!(!format!("{err:?}").contains(value));
+        let clean = find_item(&preview, "clean");
+        assert_eq!(clean["selectable"], true);
+        request["choices"] = json!({clean["key"].as_str().unwrap():{"id":"clean","set":"common"}});
+        if encrypt {
+            request["choices"][alpha["key"].as_str().unwrap()] =
+                json!({"id":"alpha","set":"common","encrypt_all_secrets":true});
+        }
+        let chosen = desk.ok("import.batch_preview", request.clone());
+        request["preview"] = chosen["digest"].clone();
+        let result = desk.ok("import.batch_commit", request);
+        assert!(desk.d.root().join("mcp/clean.toml").is_file());
+        assert_eq!(desk.d.root().join("mcp/alpha.toml").is_file(), encrypt);
+        let output = format!("{preview} {chosen} {result} {:?}", desk.asked());
+        let objects = git_all_objects(&desk.d.svc.env().paths().staging());
+        for secret in [value, encoded, "other-protected-key"] {
+            assert!(!output.contains(secret));
+            assert_absent_in_tree(&desk.d.root(), secret.as_bytes(), "library");
+            assert!(!contains_bytes(&objects, secret.as_bytes()));
+        }
+    }
+}
+
+#[test]
+fn session_words_do_not_block_importing_codex_profiles() {
+    for name in ["work", "personal", "persistent"] {
+        let d = Device::new();
+        d.publish();
+        setup_device(&d);
+        d.put(
+            ".local/lib/node_modules/@openai/codex/package.json",
+            r#"{"name":"@openai/codex","version":"0.177.4"}"#,
+            0o644,
+        );
+        d.put(
+            &format!(".codex/{name}.config.toml"),
+            "model = \"paper\"\n",
+            0o644,
+        );
+        let note = if name == "persistent" {
+            "Keep persistent notes.\n"
+        } else {
+            "Keep notes.\n"
+        };
+        d.put(".codex/AGENTS.md", note, 0o644);
+        d.put(
+            CONFIG,
+            &format!(
+                "[mcp_servers.alpha]\ncommand=\"node\"\nargs=[\"--session\", {name:?}]\n\
+             [mcp_servers.clean]\ncommand=\"node\"\n"
+            ),
+            0o600,
+        );
+        let desk = Desk {
+            d,
+            person: Person::default(),
+            press: String::new(),
+            fold: String::new(),
+            original: vec![],
+            batch: Value::Null,
+        };
+        let mut request = json!({"sources":[{"agent":"codex","root":"~/.codex"},
+            {"agent":"codex","root":"~/.codex","native_profile":name}]});
+        let preview = desk.ok("import.batch_preview", request.clone());
+        assert_eq!(find_item(&preview, "alpha")["selectable"], false);
+        let clean = find_item(&preview, "clean");
+        let page = preview["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "note")
+            .unwrap();
+        assert_eq!(page["selectable"], true);
+        request["choices"] = json!({
+            page["key"].as_str().unwrap():{"id":"guide","set":"common"},
+            clean["key"].as_str().unwrap():{"id":"clean","set":"common"}
+        });
+        let chosen = desk.ok("import.batch_preview", request.clone());
+        request["preview"] = chosen["digest"].clone();
+        desk.ok("import.batch_commit", request);
+        assert_eq!(
+            fs::read_to_string(desk.d.root().join("notes/guide.md")).unwrap(),
+            note
+        );
+        assert!(desk.d.root().join("mcp/clean.toml").is_file());
+        assert!(!desk.d.root().join("mcp/alpha.toml").exists());
     }
 }

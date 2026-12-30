@@ -184,8 +184,30 @@ pub(super) fn capture(
 ) -> bool {
     match (key, node) {
         ("args", Value::Array(args)) => {
-            for (index, value) in args.iter_mut().enumerate() {
-                let Value::String(arg) = value else { continue };
+            let masks = (0..args.len())
+                .map(|i| {
+                    let mut fragments = vec![];
+                    let label = arguments::inspect(args, i, &mut |value| {
+                        fragments.push(SecretBytes(value.as_bytes().to_vec()));
+                    });
+                    (label, fragments)
+                })
+                .collect::<Vec<_>>();
+            for (index, (hidden, fragments)) in masks.into_iter().enumerate() {
+                let Value::String(arg) = &mut args[index] else {
+                    continue;
+                };
+                if let Some(label) = hidden {
+                    let handle = ledger.issue(file, &format!("{ptr}/{index}"), &label, arg);
+                    if arguments::name_only_word(arg) {
+                        ledger.argument_words.insert(handle.0.clone());
+                    }
+                    if !fragments.is_empty() {
+                        ledger.fragments.insert(handle.0.clone(), fragments);
+                    }
+                    *arg = format!("${{secret:{}}}", handle.0);
+                    continue;
+                }
                 if (is_symbolic_ref(arg) && !literal_ref(arg))
                     || matches!(
                         arg.as_str(),
@@ -199,16 +221,9 @@ pub(super) fn capture(
                 {
                     continue;
                 }
-                // No flag names in the ledger: even the first token can contain the value.
-                let known = suspect(arg)
-                    || arg
-                        .strip_prefix('-')
-                        .and_then(|s| s.get(1..))
-                        .is_some_and(suspect);
-                if !known && home::single_path(arg, home) {
-                    continue;
+                if !home::single_path(arg, home) {
+                    *arg = placeholder(ledger, file, &format!("{ptr}/{index}"), "args", arg, false);
                 }
-                *arg = placeholder(ledger, file, &format!("{ptr}/{index}"), "args", arg, known);
             }
         }
         ("command" | "cwd", Value::String(s)) => {
@@ -288,7 +303,7 @@ fn address(raw: &str, ptr: &str, file: &Path, ledger: &mut SecretLedger) -> Stri
                 continue;
             }
             // Padding on a nameless base64 value is not a key/value separator.
-            let Some((name, _)) = pair
+            let Some((name, encoded)) = pair
                 .split_once('=')
                 .filter(|(_, rest)| !rest.trim_matches('=').is_empty())
             else {
@@ -314,14 +329,18 @@ fn address(raw: &str, ptr: &str, file: &Path, ledger: &mut SecretLedger) -> Stri
             } else {
                 out.push_str(name);
                 out.push('=');
-                out.push_str(&placeholder(
-                    ledger,
-                    file,
-                    &format!("{ptr}?{key}"),
-                    &key,
-                    &value,
-                    known,
-                ));
+                let ptr = format!("{ptr}?{key}");
+                if known && arguments::check_fragment(&value) {
+                    let handle = ledger.issue(file, &ptr, &key, &value);
+                    let mut fragments = vec![SecretBytes(value.as_bytes().to_vec())];
+                    if encoded != value {
+                        fragments.push(SecretBytes(encoded.as_bytes().to_vec()));
+                    }
+                    ledger.fragments.insert(handle.0.clone(), fragments);
+                    out.push_str(&format!("${{secret:{}}}", handle.0));
+                } else {
+                    out.push_str(&placeholder(ledger, file, &ptr, &key, &value, known));
+                }
             }
         }
     }

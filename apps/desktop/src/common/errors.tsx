@@ -143,6 +143,7 @@ const minutes = (seconds: number) =>
 const RELEASES: Record<string, string> = {
   none_together: "没有能一起放行的",
   not_lapsed: "有一条现在不能和别的一起放行，请刷新再看",
+  program_invalid: "要交给的程序或它带的参数不能用",
   secret_too_common: "这个密钥和文件里别的文字分不清，不能放行",
 };
 /** Nobody can tell which of the two it is. */
@@ -627,8 +628,8 @@ export function describeError(
     };
   if (details.reason === "program_not_mapped")
     return {
-      title: `这台电脑还没有写明命令「${String(details.command)}」是哪个程序，没有放行`,
-      next: `在 Continuo 配置目录的 programs.toml 里，给落点 ${String(details.target)} 写上这个命令对应的程序，再放行一次。`,
+      title: `还不知道命令「${String(details.command)}」是这台电脑上的哪个程序，没有放行`,
+      next: `到同步页的「设备与密钥」，给 ${title(String(details.target))} 的这条连接定好交给哪个程序，再放行一次。`,
       detail: detailOf(code, message, details),
     };
   if (IN_FILE.includes(String(details.reason)))

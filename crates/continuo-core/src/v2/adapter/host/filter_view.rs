@@ -73,7 +73,7 @@ fn can_stat(scope: &PathScope, path: &Path) -> bool {
 fn screen_plain(bytes: &[u8]) -> Result<()> {
     match redact::suspect(bytes) {
         Some(s) => Err(Code::Blocked
-            .err("the file looks like it contains a credential; it is not read")
+            .err("文件中疑似有密钥，请移除明文密钥或跳过这个文件。")
             .details(serde_json::json!({"rule": s.rule}))),
         None => Ok(()),
     }
@@ -269,7 +269,29 @@ impl ReadOnlyView for HostView {
             return Ok(Some(self.apply_rule(rule, &raw)?));
         }
 
-        screen_plain(&raw)?;
+        if let Err(e) = screen_plain(&raw) {
+            if self.batch_intake() {
+                use crate::v2::contract::{sha256_hex, EntryKind, SourceRef};
+                let kind = if path.ends_with("SKILL.md") {
+                    EntryKind::Skill
+                } else {
+                    EntryKind::Note
+                };
+                let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+                self.state.lock().unwrap().ledger.withhold(
+                    kind,
+                    id,
+                    SourceRef {
+                        path: path.to_owned(),
+                        locator: None,
+                        link: None,
+                        sha256: sha256_hex(&raw),
+                    },
+                    None,
+                );
+            }
+            return Err(e);
+        }
         Ok(Some(raw))
     }
 

@@ -50,6 +50,7 @@ fn candidate(
         quote: None,
         external: None,
         warnings: vec![],
+        grant_warning: None,
         selectable: true,
         suggestion: None,
     })
@@ -181,7 +182,25 @@ impl Batch<'_> {
                     inventory.evidence.push(digest_json(&(path, stat, digest))?);
                 }
             }
+            for refused in &imported.secrets.withheld {
+                let origin = match refused.kind {
+                    EntryKind::Mcp => Origin::Connection,
+                    EntryKind::Skill => Origin::Package,
+                    _ => Origin::Instructions,
+                };
+                let loc = location(source, refused.source.clone(), origin);
+                inventory.withhold(&refused.id, refused.kind, loc, refused.owner.clone())?;
+            }
             for skip in imported.import.skipped {
+                if skip.reason == SkipReason::NotRead
+                    && imported
+                        .secrets
+                        .withheld
+                        .iter()
+                        .any(|r| r.source.path == skip.path)
+                {
+                    continue;
+                }
                 if skip.reason == SkipReason::OutOfScope {
                     if let Ok(Some(stat)) = view.stat(&skip.path) {
                         if let Some(link) = stat.link {
@@ -312,6 +331,36 @@ impl Batch<'_> {
 }
 
 impl Inventory {
+    fn withhold(
+        &mut self,
+        id: &str,
+        kind: EntryKind,
+        loc: Location,
+        owner: Option<String>,
+    ) -> Result<()> {
+        let real = loc
+            .source
+            .link
+            .clone()
+            .unwrap_or_else(|| loc.source.path.clone());
+        let hash = loc.source.sha256.clone();
+        let mut row = candidate(
+            id,
+            kind,
+            loc,
+            attention("疑似含有明文密钥"),
+            hash,
+            Effects::none(),
+        )?;
+        row.selectable = false;
+        self.found.push(Found {
+            row,
+            real,
+            content: Content::Withheld(owner),
+        });
+        Ok(())
+    }
+
     fn local(
         &mut self,
         batch: &Batch,
@@ -611,16 +660,32 @@ impl Inventory {
                 continue;
             }
             let real = resolve(view, batch.trusted, &path)?;
-            let Some(bytes) = view.read(&real)? else {
-                self.skipped.push(Skip {
-                    path,
-                    reason: SkipReason::NotRead,
-                });
-                continue;
-            };
             let mut imported = loc.clone();
             imported.source.link = Some(real.clone());
             imported.origin = Origin::Reference;
+            let bytes = match view.read(&real) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    self.skipped.push(Skip {
+                        path,
+                        reason: SkipReason::NotRead,
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    let Some(refused) = view
+                        .ledger()
+                        .withheld
+                        .into_iter()
+                        .find(|r| r.source.path == real)
+                    else {
+                        return Err(e);
+                    };
+                    imported.source.sha256 = refused.source.sha256;
+                    self.withhold(&native_id(&real), EntryKind::Note, imported, None)?;
+                    continue;
+                }
+            };
             let mut risk = effects.clone();
             if view.stat(&real)?.is_some_and(|s| s.executable) {
                 risk.push(EffectKind::ExecutableBit, None, "源文件带可执行标记")
@@ -729,7 +794,21 @@ impl Inventory {
             warnings.push("缺少可核验的来源锁和检出，不能作为自有技能导入".into());
             (Content::Local, loc.source.sha256.clone())
         } else {
-            let files = package(view, &root, &mut effects)?;
+            let files = match package(view, &root, &mut effects) {
+                Ok(files) => files,
+                Err(e) => {
+                    let Some(refused) = view
+                        .ledger()
+                        .withheld
+                        .into_iter()
+                        .find(|r| r.source.path.starts_with(&root))
+                    else {
+                        return Err(e);
+                    };
+                    loc.source.sha256 = digest_json(&(&loc.source.sha256, &refused.source))?;
+                    return self.withhold(&item.id, EntryKind::Skill, loc, None);
+                }
+            };
             if files.get("SKILL.md").map(|f| f.entry().sha256).as_ref() != Some(&loc.source.sha256)
             {
                 return Err(stale());

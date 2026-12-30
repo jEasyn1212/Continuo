@@ -29,6 +29,7 @@ export * from "./patient";
 export * from "./plain";
 export * from "./ReadsAlong";
 export * from "./ReleaseMany";
+export * from "./ReleaseProgram";
 export * from "./requests";
 export * from "./saveStates";
 export * from "./settled";

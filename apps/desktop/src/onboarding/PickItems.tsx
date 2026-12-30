@@ -95,7 +95,8 @@ export function pickOf(item: Item, saved: Partial<Pick> | undefined): Pick {
       .map((s) => [s.key, "encrypted" as const]),
   );
   const pick = {
-    on: column === "common" || column === "persona",
+    // What would stop working is for the person to bring in.
+    on: (column === "common" || column === "persona") && !item.grant_warning,
     id: item.id,
     set: item.suggestion?.set ?? set ?? COMMON,
     only: item.suggestion?.only ?? [],
@@ -601,8 +602,13 @@ export function PickItems({
   );
 }
 
-const groupOf = ({ column: { column }, suggestion, unreadable }: Item) =>
-  unreadable
+const groupOf = ({
+  column: { column },
+  suggestion,
+  unreadable,
+  grant_warning,
+}: Item) =>
+  unreadable || (grant_warning && column !== "local")
     ? "attention"
     : column === "common" && suggestion?.basis === "one_agent"
       ? "one"
@@ -748,11 +754,19 @@ function Row({
           </p>
         )}
         {why && <p className="muted">{why}</p>}
-        {item.warnings.map((warning, index) => (
-          <p key={index} className="warn-text">
-            <Said text={warning} />
+        {item.grant_warning && (
+          <p className="warn-text">
+            接管以后会用不了：
+            <Said text={item.grant_warning} />
           </p>
-        ))}
+        )}
+        {item.warnings
+          .filter((warning) => warning !== item.grant_warning)
+          .map((warning, index) => (
+            <p key={index} className="warn-text">
+              <Said text={warning} />
+            </p>
+          ))}
         <ul className="ob-sources" aria-label={`${item.id} 的来源`}>
           {places.map((s, index) => (
             <li key={index}>

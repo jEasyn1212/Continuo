@@ -414,7 +414,12 @@ test("A shared connection that cannot be released says what differs or what is m
 });
 
 test("Why nothing could be released is told in the service's words", () => {
-  for (const reason of ["none_together", "not_lapsed", "secret_too_common"]) {
+  for (const reason of [
+    "none_together",
+    "not_lapsed",
+    "program_invalid",
+    "secret_too_common",
+  ]) {
     const own = "密钥「press」太短，放行以后分不清哪里是它。换一个再放行。";
     const said = describeError(new ServiceError("blocked", own, { reason }));
     expect(said.title).toMatch(/，没有做任何改动$/);

@@ -252,6 +252,14 @@ fn secrets(tree: &Tree) -> Result<Names> {
     Ok(names)
 }
 
+/// Prefix kept outside a credential handle at intake and when filling it.
+pub(crate) fn credential_prefix(value: &str) -> &'static str {
+    ["Bearer ", "Basic ", "Token "]
+        .into_iter()
+        .find(|p| value.starts_with(p))
+        .unwrap_or("")
+}
+
 /// Configuration switches and short counts can have names like MCP_AUTH_ENABLED.
 /// Import still requires an explicit choice before storing one in plaintext.
 pub(crate) fn setting_literal(value: &str) -> bool {
@@ -512,7 +520,11 @@ pub(crate) fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result
             {
                 return Err(wrong(path, &at, "不能换行，名字也不能重复（不分大小写）"));
             }
-            let value = raw.strip_prefix("Bearer ").unwrap_or(raw);
+            let value = if field == "env" {
+                &raw[credential_prefix(raw).len()..]
+            } else {
+                raw.strip_prefix("Bearer ").unwrap_or(raw)
+            };
             if sensitive(key)
                 && !forwarded_env(raw)
                 && !(field == "headers"

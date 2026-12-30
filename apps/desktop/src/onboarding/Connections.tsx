@@ -3,15 +3,20 @@ import {
   ReadsAlong,
   call,
   LandingLabel,
+  type LocalProgram,
+  type Programs,
   Listed,
   BeforeReleases,
   type Releasable,
   type Released,
   releaseItems,
   ReleaseMany,
+  ReleaseProgram,
+  settle,
   type ReleaseRow,
   useLocalAction,
   useNames,
+  usePrograms,
   useReleased,
   useShell,
   useTitle,
@@ -48,6 +53,7 @@ export function Connections({
   const run = useLocalAction();
   const change = useChange();
   const released = useReleased();
+  const programs = usePrograms(secrets.data?.uses);
   const [ended, setEnded] = useState<ReturnType<typeof released>>();
   const waiting = progress.connections.filter(
     (d) => !progress.granted.includes(dependentKey(d)),
@@ -109,8 +115,9 @@ export function Connections({
   const release = (rows: ReleaseRow[], again: boolean) => {
     setEnded(undefined);
     void change.go(
-      () => run<Released>("secret.grant_again", releaseItems(rows)),
+      () => run<Released>("secret.grant_again", releaseItems(rows, programs)),
       (done) => {
+        settle(rows, done, programs);
         setEnded(released(done, again));
         mark(
           done.results
@@ -128,18 +135,34 @@ export function Connections({
       },
     );
   };
-  const one = (use: { id: string; target: string; entry: string }) => {
+  const one = ({
+    program,
+    with: others,
+    ...use
+  }: {
+    id: string;
+    target: string;
+    entry: string;
+    with?: string[];
+    program?: LocalProgram | null;
+  }) => {
     setEnded(undefined);
     void change.go(
-      () => run<{ targets?: string[] }>("secret.grant", use),
-      (done) =>
+      () =>
+        run<{ targets?: string[] }>("secret.grant", {
+          ...use,
+          ...programs.params({ target: use.target, program }),
+        }),
+      (done) => {
+        programs.choose({ ...use, with: others, program }, null);
         mark(
           [use.target, ...(done?.targets ?? [])].map((target) =>
             dependentKey({
               ...{ target, agent: "", connection: use.entry, secret: use.id },
             }),
           ),
-        ),
+        );
+      },
     );
   };
   return (
@@ -161,6 +184,7 @@ export function Connections({
         busy={change.busy}
         release={release}
         alone={one}
+        programs={programs}
       />
       {ended && (
         <div className="notice" role="status">
@@ -185,6 +209,7 @@ export function Connections({
                   use.entry === d.connection &&
                   use.target === d.target,
               )}
+              programs={programs}
               wait={!!(list.sync_first || list.held_back)}
               update={update}
             />
@@ -206,6 +231,7 @@ interface Use {
   beside?: string[];
   newcomers?: string[];
   why?: string;
+  program?: LocalProgram | null;
 }
 
 export const byConnection = (dependents: Dependent[]) => {
@@ -219,6 +245,7 @@ function Release({
   dependent,
   granted,
   use,
+  programs,
   wait,
   update,
 }: {
@@ -228,6 +255,7 @@ function Release({
   wait: boolean;
   /** Its row in `secret.list`. */
   use?: Use;
+  programs: Programs;
   update: Update;
 }) {
   const run = useLocalAction();
@@ -236,6 +264,11 @@ function Release({
   const nameOf = useNames();
   const { target, agent, secret } = dependent;
   const connection = nameOf("mcp", dependent.connection);
+  const place = {
+    ...{ target, entry: dependent.connection },
+    ...{ with: use?.with, program: use?.program },
+  };
+  const barred = programs.barred(place);
   return (
     <li aria-label={`${connection}，${title(target)}`}>
       <div className="ob-head">
@@ -243,14 +276,21 @@ function Release({
           <strong>{connection}</strong>{" "}
           <LandingLabel agent={agent} landing={target} />
         </span>
-        {granted ? (
+        {granted && !programs.edit(place) ? (
           <span className="tag done">
             {use?.status === "recorded" ? "已记下" : "上次在这里放行过"}
           </span>
+        ) : barred ? (
+          <span className="tag warn">放行不了</span>
         ) : (
           <button
             type="button"
-            disabled={change.busy || wait}
+            disabled={
+              change.busy ||
+              wait ||
+              !programs.ready(place) ||
+              (granted && !programs.changed(place))
+            }
             onClick={() =>
               void change.go(
                 () =>
@@ -258,12 +298,14 @@ function Release({
                     id: secret,
                     target,
                     entry: dependent.connection,
+                    ...programs.params(place),
                   }),
                 (done) => {
                   const { targets = [] } = (done ?? {}) as {
                     targets?: string[];
                   };
                   const all = new Set([target, ...targets]);
+                  programs.choose(place, null);
                   update((old) => ({
                     granted: [
                       ...new Set([
@@ -278,7 +320,7 @@ function Release({
               )
             }
           >
-            放行
+            {granted ? "重新放行" : "放行"}
           </button>
         )}
       </div>
@@ -299,7 +341,16 @@ function Release({
           也读得到这个文件，其中用这条连接的会一起放行。
         </p>
       )}
-      <ReadsAlong use={use} />
+      <ReadsAlong
+        use={use?.program?.error ? { ...use, why: undefined } : use}
+      />
+      <ReleaseProgram
+        of={place}
+        name={connection}
+        programs={programs}
+        busy={change.busy}
+        released={granted}
+      />
       <Ended
         change={change}
         now="这个连接还没有显示放行成功，先当作不能用。重新放行一次是安全的。"

@@ -3,6 +3,11 @@ import { useNames, useTitle } from "./agents";
 import { useConnection } from "./connection";
 import { LinksInTheWay, StaysBack } from "./held";
 import { Said, secretName } from "./plain";
+import {
+  type LocalProgram,
+  type Programs,
+  ReleaseProgram,
+} from "./ReleaseProgram";
 import type { LocalStatus } from "./saveStates";
 import { useShell } from "./shell";
 import { oneLine } from "./visible";
@@ -21,6 +26,8 @@ export interface ReleaseRow {
   /** Which program or address the secrets go to, and where they are written. `null`: nobody can
    * tell now. */
   to?: string | null;
+  /** The program it starts; none where it leads to an address. */
+  program?: LocalProgram | null;
   writes?: string[] | null;
   /** Those of `with` who do not have the connection. */
   only_read?: string[] | null;
@@ -29,7 +36,13 @@ export interface ReleaseRow {
 }
 /** The part of `secret.list` this is about. */
 export interface Releasable {
-  uses?: { id: string; entry?: string }[];
+  uses?: {
+    id: string;
+    target: string;
+    entry?: string;
+    with?: string[];
+    program?: LocalProgram | null;
+  }[];
   /** Releases that no longer hold and can be renewed with one confirmation. `new_value`: `null`
    * where nobody compared the values yet; the confirmation does. */
   again?: (ReleaseRow & { new_value: boolean | null })[];
@@ -59,11 +72,32 @@ const placeOf = ({ target, entry }: ReleaseRow) => `${target}\0${entry}`;
 /** Each place as it was last on screen: everything it said, and whether it was ticked. */
 type Looked = ReadonlyMap<string, { said: string; on: boolean }>;
 /** All of the row, so that nothing it says can become another without being ticked again. */
-const saidBy = (row: ReleaseRow) => JSON.stringify(row);
+const saidBy = (row: ReleaseRow, programs: Programs) =>
+  JSON.stringify([row, programs.pathOf(row)]);
 
-export const releaseItems = (rows: ReleaseRow[]) => ({
-  items: rows.map(({ target, entry }) => ({ target, entry })),
+export const releaseItems = (rows: ReleaseRow[], programs: Programs) => ({
+  items: rows.map((row) => ({
+    ...{ target: row.target, entry: row.entry },
+    ...programs.params(row),
+  })),
 });
+
+/** The choices that were made with these rows are what is in use now. */
+export const settle = (
+  rows: ReleaseRow[],
+  { results }: Released,
+  programs: Programs,
+) =>
+  rows
+    .filter((row) =>
+      results.some(
+        (r) =>
+          r.target === row.target &&
+          r.entry === row.entry &&
+          r.status === "已放行",
+      ),
+    )
+    .forEach((row) => programs.choose(row, null));
 
 /** How a batch ended: how many were written, and for each other one why not. */
 export function useReleased() {
@@ -159,11 +193,19 @@ export function ReleaseMany({
   busy,
   release,
   alone: one,
+  programs,
 }: {
   list: Releasable;
   busy: boolean;
+  programs: Programs;
   release: (rows: ReleaseRow[], again: boolean) => void;
-  alone: (use: { id: string; target: string; entry: string }) => void;
+  alone: (use: {
+    id: string;
+    target: string;
+    entry: string;
+    with?: string[];
+    program?: LocalProgram | null;
+  }) => void;
 }) {
   const { again = [], alone = [], first = [] } = list;
   const title = useTitle();
@@ -180,13 +222,18 @@ export function ReleaseMany({
   ];
   // Only the first look at a place ticks it by itself.
   const on = ({ row, tick }: (typeof rows)[number]) => {
+    if (!programs.ready(row)) return false;
     const last = looked.get(placeOf(row));
-    return last ? last.on && last.said === saidBy(row) : tick;
+    return last ? last.on && last.said === saidBy(row, programs) : tick;
   };
   const picked = rows.filter(on);
+  const open = rows.filter(({ row }) => programs.ready(row));
   const renews = picked.every(({ row }) => again.some((a) => a === row));
   const look = (item: (typeof rows)[number], ticked: boolean) =>
-    [placeOf(item.row), { said: saidBy(item.row), on: ticked }] as const;
+    [
+      placeOf(item.row),
+      { said: saidBy(item.row, programs), on: ticked },
+    ] as const;
   const choose = (which: typeof rows, value: boolean) =>
     setLooked(new Map([...looked, ...which.map((item) => look(item, value))]));
   // While it is read again nothing is listed; a place that is gone then is forgotten.
@@ -202,7 +249,7 @@ export function ReleaseMany({
     if (read && !same) setLooked(now);
   });
   const all = useRef<HTMLInputElement>(null);
-  const some = picked.length > 0 && picked.length < rows.length;
+  const some = picked.length > 0 && picked.length < open.length;
   useEffect(() => {
     if (all.current) all.current.indeterminate = some;
   }, [some]);
@@ -218,7 +265,7 @@ export function ReleaseMany({
           密钥：
           {row.ids.map((id) => secretName(id, list.uses, nameOf)).join("、")}
         </small>
-        {row.to && <small>交给：{oneLine(row.to)}</small>}
+        {row.to && !row.program && <small>交给：{oneLine(row.to)}</small>}
         {row.writes?.map((where) => (
           <small key={where}>
             写到：
@@ -241,6 +288,14 @@ export function ReleaseMany({
       </span>
     );
   };
+  const program = (row: ReleaseRow) => (
+    <ReleaseProgram
+      of={row}
+      name={nameOf("mcp", row.entry)}
+      programs={programs}
+      busy={busy}
+    />
+  );
   const lapsed = again.length + alone.length;
   const known = first.filter((row) => row.before).length;
   return (
@@ -260,16 +315,16 @@ export function ReleaseMany({
               ? `逐条核对密钥交给谁、写到哪里，勾上的一次放行，只验证一次。${known > 0 ? "以前放行过、内容没变的已经勾上；" : ""}不勾的不会写。`
               : "核对一遍，勾上的可以一次重新放行。不想再给的，去掉勾就不会写。"}
           </p>
-          {rows.length > 1 && (
+          {open.length > 1 && (
             <label className="release-all">
               <input
                 ref={all}
                 type="checkbox"
-                checked={picked.length === rows.length}
+                checked={picked.length === open.length}
                 disabled={busy}
-                onChange={(event) => choose(rows, event.target.checked)}
+                onChange={(event) => choose(open, event.target.checked)}
               />
-              全选（{rows.length} 条）
+              全选（{open.length} 条）
             </label>
           )}
           <ul className="rows release-many">
@@ -279,11 +334,15 @@ export function ReleaseMany({
                   <input
                     type="checkbox"
                     checked={on(item)}
-                    disabled={busy}
+                    disabled={busy || !programs.ready(item.row)}
                     onChange={(event) => choose([item], event.target.checked)}
                   />
                   {about(item.row)}
                 </label>
+                {program(item.row)}
+                {!programs.ready(item.row) && !programs.barred(item.row) && (
+                  <span className="muted">定好交给哪个程序，才能勾上</span>
+                )}
                 {item.unsure && (
                   <span className="muted">换没换新值还没比过</span>
                 )}
@@ -321,16 +380,18 @@ export function ReleaseMany({
             {alone.map((row) => (
               <li key={placeOf(row)}>
                 {about(row)}
-                {can("secret.grant") === "ready" && (
+                {program(row)}
+                {can("secret.grant") === "ready" && !programs.barred(row) && (
                   <span className="actions">
                     {row.ids.map((id) => (
                       <button
                         key={id}
                         type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          one({ id, target: row.target, entry: row.entry })
-                        }
+                        disabled={busy || !programs.ready(row)}
+                        onClick={() => {
+                          const { target, entry, program } = row;
+                          one({ id, target, entry, with: row.with, program });
+                        }}
                       >
                         {row.ids.length > 1
                           ? `重新放行 ${oneLine(id)}`
