@@ -3,7 +3,7 @@
 use super::*;
 use crate::v2::{
     adapter::{
-        host::filter::{field_label, literal_ref, literal_warning},
+        host::filter::{field_label, literal_ref, literal_warning, pasted_reference, PASTED_NAME},
         transforms::mcp::find_secret_handles,
     },
     compose::home,
@@ -76,6 +76,9 @@ pub(super) fn inspect(
 ) -> Result<()> {
     // Inspect possible plaintext without changing any bytes destined for encryption.
     let mut preview = fields.clone();
+    // Keep the path review on decoded values. Check the storage format on
+    // escaped query values and real reference syntax, never on display labels.
+    let mut proposed = fields.clone();
     let location = &row.sources[0].source;
     let parent = location.locator.as_deref().ok_or_else(invalid)?;
     let mut fingerprints = vec![];
@@ -158,6 +161,12 @@ pub(super) fn inspect(
             "（密钥）"
         };
         substitute(&mut preview, &token, Some(shown))?;
+        let stored = if record.uncertain {
+            plain_value(&field, raw)
+        } else {
+            format!("${{secret:{key}}}")
+        };
+        substitute(&mut proposed, &token, Some(&stored))?;
         let literal = command || tail == "/url" || tail.starts_with("/url/");
         let options = match (record.uncertain, literal) {
             (false, false) => vec![
@@ -204,6 +213,14 @@ pub(super) fn inspect(
         });
     }
     for (key, value) in preview.as_object_mut().ok_or_else(invalid)? {
+        if pasted_reference(key, value, None) {
+            row.selectable = false;
+            row.warnings.push(format!(
+                "连接「{}」的 {key} 无法导入。{PASTED_NAME}，或跳过这条连接。",
+                row.id
+            ));
+            continue;
+        }
         if home::FIELDS.contains(&key.as_str()) {
             match home::fold(&row.id, key, value, batch.guard.home()) {
                 Ok(notices) => row.warnings.extend(notices),
@@ -237,6 +254,12 @@ pub(super) fn inspect(
                 "连接「{}」的{field}含有受保护的值或保留引用，请移除后再导入。",
                 row.id
             ));
+        }
+    }
+    if row.selectable {
+        if let Err(e) = encode(row, &row.id, proposed, batch.guard.home()) {
+            row.selectable = false;
+            row.warnings.push(e.message);
         }
     }
     if !row.secrets.is_empty() || !row.selectable {
@@ -417,16 +440,27 @@ pub(super) fn connection(
             )));
         }
         let text_val = std::str::from_utf8(value.as_bytes()).map_err(|_| rejected())?;
-        let replacement = if field.field.starts_with("/url?") {
-            encode_query_value(text_val)
-        } else {
-            text_val.to_owned()
-        };
+        let replacement = plain_value(&field.field, text_val);
         substitute(&mut fields, &token, Some(replacement.as_str()))?;
     }
+    Ok((encode(row, &choice.id, fields, home)?, protected_values))
+}
+
+fn plain_value(field: &str, raw: &str) -> String {
+    if field.starts_with("/url?") {
+        encode_query_value(raw)
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Discovery checks the most literal permitted choices. Check the exact
+/// selected bytes too, before the batch can be confirmed.
+fn encode(row: &Candidate, id: &str, mut fields: Value, home: &Path) -> Result<String> {
+    let rejected = || refuse(id);
     for key in home::FIELDS {
         if let Some(value) = fields.get_mut(key) {
-            home::fold(&choice.id, key, value, home)?;
+            home::fold(id, key, value, home)?;
         }
     }
     if let Some(x) = fields.as_object_mut().ok_or_else(invalid)?.remove("x") {
@@ -436,5 +470,9 @@ pub(super) fn connection(
     if text.contains("host-secret-") {
         return Err(rejected());
     }
-    Ok((text, protected_values))
+    let path = format!("连接「{id}」");
+    let table = crate::format_v1::parse(&path, &text)?;
+    let names = row.secrets.iter().map(|s| s.key.clone()).collect();
+    crate::format_v1::check_mcp(&path, table, &names)?;
+    Ok(text)
 }

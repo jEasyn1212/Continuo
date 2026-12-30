@@ -398,7 +398,7 @@ const MCP_FIELDS: [&str; 10] = [
     "x",
 ];
 
-fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
+pub(crate) fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
     if mcp.keys().any(|k| !MCP_FIELDS.contains(&k.as_str())) {
         return Err(invalid(
             path,
@@ -524,6 +524,16 @@ fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
                     .and_then(|v| v.strip_suffix('}'))
                     .is_some_and(id)
             {
+                if let Some(prefix) = ["Basic", "Token"]
+                    .into_iter()
+                    .find(|p| raw.strip_prefix(p).is_some_and(|s| s.starts_with(" ${")))
+                {
+                    return Err(wrong(
+                        path,
+                        &at,
+                        &format!("知识库不支持带 {prefix} 前缀的引用。请核对服务支持的认证方式"),
+                    ));
+                }
                 return Err(wrong(
                     path,
                     &at,

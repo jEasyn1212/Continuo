@@ -12,7 +12,9 @@
 mod intake;
 
 use crate::v2::compose::home;
-pub(crate) use intake::{field_label, literal_ref, literal_warning, review_edit};
+pub(crate) use intake::{
+    field_label, literal_ref, literal_warning, pasted_reference, review_edit, PASTED_NAME,
+};
 
 use crate::{
     v2::{

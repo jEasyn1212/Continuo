@@ -188,6 +188,7 @@ struct Snapshot {
     /// What the library's text of a copied skill file does ([`skills::written`]).
     written: Effects,
     candidate: Option<Candidate>,
+    reclaim_warning: Option<String>,
 }
 
 enum Candidate {
@@ -475,6 +476,7 @@ impl Drift<'_> {
             effects: Effects::none(),
             written: Effects::none(),
             candidate: None,
+            reclaim_warning: None,
         };
         // Fail closed per fragment. A malformed or credential-bearing file does
         // not hide other targets, and adapter errors never carry native text out.
@@ -576,9 +578,15 @@ impl Drift<'_> {
         } else if let Some(edit) = reclaim::identify(fragment, &op, target, owned, &change) {
             row.candidates.retain(|s| s.id == edit.id);
             Some(Candidate::Note(edit))
-        } else if let Some(edit) =
-            connection::identify(fragment, &op, target, owned, &adapter, &rendered.instance)
-        {
+        } else if let Some(edit) = connection::identify(
+            fragment,
+            &op,
+            target,
+            owned,
+            &adapter,
+            &rendered.instance,
+            &mut snapshot.reclaim_warning,
+        ) {
             Some(Candidate::Connection(edit))
         } else {
             skills::copy_change(&plan, fragment, target, &change).map(Candidate::Copy)
@@ -802,6 +810,9 @@ impl Drift<'_> {
             return Err(stale());
         }
         if !review.actions.contains(&action) {
+            if let (Action::Reclaim, Some(warning)) = (action, snapshot.reclaim_warning) {
+                return Err(Code::Blocked.err(warning));
+            }
             return Err(Code::Blocked.err("this action is unavailable for this fragment"));
         }
         let mut change = snapshot.change.ok_or_else(stale)?;
