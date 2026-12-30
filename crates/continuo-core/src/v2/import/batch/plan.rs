@@ -295,6 +295,17 @@ impl Batch<'_> {
                 Content::Package(files) => {
                     files.values().find_map(|f| ledger.note_overlap(&f.content))
                 }
+                // The adapter only saw handles for ambiguous arguments.
+                // Check the original bytes before TOML escaping can hide a copy.
+                Content::Connection(fields, index) if row.selectable => {
+                    let args = fields.get("args")?;
+                    crate::v2::adapter::transforms::mcp::find_secret_handles(args)
+                        .into_iter()
+                        .find_map(|handle| {
+                            let raw = inventory.ledgers[*index].raw_value(&handle)?;
+                            ledger.fragment_overlap(raw.as_bytes())
+                        })
+                }
                 _ => None,
             });
             if let Some(record) = overlap {

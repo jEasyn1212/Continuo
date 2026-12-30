@@ -71,6 +71,11 @@ pub struct SecretLedger {
     records: Vec<SecretRecord>,
     /// Keyed by handle string; never serialized.
     raw: BTreeMap<String, SecretBytes>,
+    /// Import-only literals inside a protected argument. They never get
+    /// their own handles, destinations or visible records.
+    fragments: BTreeMap<String, Vec<SecretBytes>>,
+    /// Import only. Still hide the operand, but do not match a profile name.
+    argument_words: BTreeSet<String>,
     next_id: u64,
     /// Batch intake only. Keep the location, never the rejected payload.
     pub(crate) withheld: Vec<Withheld>,
@@ -111,14 +116,30 @@ impl SecretLedger {
     }
 
     pub(crate) fn leaked_record(&self, haystack: &[u8]) -> Option<&SecretRecord> {
-        self.recognized()
-            .find_map(|(r, raw)| haystack.windows(raw.len()).any(|w| w == raw).then_some(r))
+        self.fragment_overlap(haystack).or_else(|| {
+            self.recognized()
+                .find_map(|(r, raw)| haystack.windows(raw.len()).any(|w| w == raw).then_some(r))
+        })
+    }
+
+    pub(crate) fn fragment_overlap(&self, bytes: &[u8]) -> Option<&SecretRecord> {
+        if self.fragments.is_empty() {
+            return None;
+        }
+        self.records.iter().find(|r| {
+            self.fragments.get(&r.handle.0).is_some_and(|values| {
+                values.iter().any(|v| {
+                    let raw = v.as_bytes();
+                    bytes.windows(raw.len()).any(|w| w == raw)
+                })
+            })
+        })
     }
 
     fn recognized(&self) -> impl Iterator<Item = (&SecretRecord, &[u8])> {
         self.records
             .iter()
-            .filter(|r| !r.uncertain)
+            .filter(|r| !r.uncertain && !self.argument_words.contains(&r.handle.0))
             .filter_map(|r| {
                 let raw = self.raw_value(&r.handle)?.as_bytes();
                 (!raw.is_empty()).then_some((r, raw))
@@ -128,6 +149,9 @@ impl SecretLedger {
     /// A short captured value may occur by accident inside unrelated
     /// generated strings. Still detect the complete value in a native field.
     pub(crate) fn leaked_text(&self, text: &[u8]) -> Option<&SecretRecord> {
+        if let Some(r) = self.fragment_overlap(text) {
+            return Some(r);
+        }
         self.recognized().find_map(|(r, raw)| {
             (text == raw || raw.len() >= 8 && text.windows(raw.len()).any(|w| w == raw))
                 .then_some(r)
@@ -148,6 +172,9 @@ impl SecretLedger {
     /// Only a credential format or a protected native field can withhold
     /// a note during discovery. The final byte scan still uses leaked_record.
     pub(crate) fn note_overlap(&self, note: &[u8]) -> Option<&SecretRecord> {
+        if let Some(r) = self.fragment_overlap(note) {
+            return Some(r);
+        }
         self.recognized().find_map(|(r, raw)| {
             if !note.windows(raw.len()).any(|w| w == raw) {
                 return None;
@@ -302,6 +329,8 @@ impl SecretLedger {
     pub fn extend(&mut self, other: SecretLedger) {
         self.records.extend(other.records);
         self.raw.extend(other.raw);
+        self.fragments.extend(other.fragments);
+        self.argument_words.extend(other.argument_words);
     }
 }
 
@@ -436,6 +465,7 @@ fn filter_structured_file_inner(
             matches!(capture, Capture::Import(_)),
         );
     }
+    let first = ledger.records.len();
     substitute_by_patterns(
         &mut projected,
         &[],
@@ -449,6 +479,26 @@ fn filter_structured_file_inner(
     sweep_suspected(&mut projected, &[], &rule.path, ledger);
 
     if matches!(capture, Capture::Import(_)) {
+        // A native URL or DATABASE_URL may also have been captured whole.
+        for r in &ledger.records[first..] {
+            if r.uncertain || r.pointer.contains("/args/") {
+                continue;
+            }
+            let Some(raw) = ledger
+                .raw
+                .get(&r.handle.0)
+                .and_then(|s| std::str::from_utf8(s.as_bytes()).ok())
+            else {
+                continue;
+            };
+            arguments::url_values(raw, &mut |s| {
+                ledger
+                    .fragments
+                    .entry(r.handle.0.clone())
+                    .or_default()
+                    .push(SecretBytes(s.as_bytes().to_vec()));
+            });
+        }
         ledger.screen_servers(&mut projected, &rule.path);
     }
     let bytes = structured::serialize_document(rule.format, &projected)?;

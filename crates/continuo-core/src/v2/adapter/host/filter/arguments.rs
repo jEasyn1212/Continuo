@@ -16,12 +16,25 @@ fn auth_scheme(value: &str) -> bool {
         .any(|s| value.eq_ignore_ascii_case(s))
 }
 
-fn references(mut value: &str) -> bool {
-    if let Some((scheme, rest)) = value.split_once(char::is_whitespace) {
-        if auth_scheme(scheme) {
-            value = rest.trim_start();
-        }
-    }
+fn without_scheme(value: &str) -> &str {
+    value
+        .split_once(char::is_whitespace)
+        .filter(|(scheme, _)| auth_scheme(scheme))
+        .map_or(value, |(_, rest)| rest.trim_start())
+}
+
+// A name-only guess such as "--session personal" still hides the
+// argument, but cannot veto a profile with the same ordinary name.
+pub(super) fn name_only_word(s: &str) -> bool {
+    s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphabetic()) && !matches_format(s)
+}
+
+pub(super) fn check_fragment(s: &str) -> bool {
+    s.chars().nth(7).is_some() && !ordinary(s) && !references(s)
+}
+
+fn references(value: &str) -> bool {
+    let mut value = without_scheme(value);
     while let Some((one, rest)) = value.split_once('}') {
         if !is_single_ref(&value[..=one.len()]) {
             return false;
@@ -34,6 +47,26 @@ fn references(mut value: &str) -> bool {
     false
 }
 
+fn ordinary(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "true"
+            | "false"
+            | "on"
+            | "off"
+            | "yes"
+            | "no"
+            | "none"
+            | "null"
+            | "basic"
+            | "bearer"
+            | "token"
+            | "oauth"
+            | "default"
+            | "auto"
+    )
+}
+
 fn protected(key: &str, value: &str) -> bool {
     let value = value.trim();
     if suspect(value) {
@@ -42,38 +75,94 @@ fn protected(key: &str, value: &str) -> bool {
     let key = key.to_ascii_lowercase();
     (is_sensitive_key_name(&key) || key.contains("signature") || key.contains("session"))
         && !value.is_empty()
-        && !matches!(
-            value.to_ascii_lowercase().as_str(),
-            "true"
-                | "false"
-                | "on"
-                | "off"
-                | "yes"
-                | "no"
-                | "none"
-                | "null"
-                | "basic"
-                | "bearer"
-                | "token"
-                | "oauth"
-                | "default"
-                | "auto"
-        )
+        && !ordinary(value)
         && !(value.len() <= 8 && value.bytes().all(|c| c.is_ascii_digit()))
         && !path(value)
         && !references(value)
 }
 
-fn json_secret(key: &str, value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map
-            .iter()
-            .any(|(name, v)| suspect(name) || json_secret(name, v)),
-        Value::Array(items) => items.iter().any(|v| json_secret(key, v)),
-        Value::String(s) => protected(key, s),
-        Value::Null => false,
-        other => protected(key, &other.to_string()),
+// Report values to import only. This never changes the decision or label.
+// A repeated literal can be shorter than its wrapper (a header, JSON, etc).
+type Report<'a> = &'a mut dyn FnMut(&str);
+
+fn field(key: &str, value: &str, report: Report<'_>) -> bool {
+    let secret = protected(key, value);
+    if secret && !name_only_word(value.trim()) {
+        report(without_scheme(value.trim()));
     }
+    secret
+}
+
+fn json_secret(key: &str, value: &Value, report: Report<'_>) -> bool {
+    let mut found = false;
+    match value {
+        Value::Object(map) => {
+            for (name, child) in map {
+                found |= suspect(name);
+                found |= json_secret(name, child, report);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                found |= json_secret(key, child, report);
+            }
+        }
+        Value::String(s) => {
+            url_values(s, report);
+            found = field(key, s, report);
+        }
+        Value::Null => (),
+        other => found = field(key, &other.to_string(), report),
+    }
+    found
+}
+
+// Keep the original spelling too. '+' is literal in userinfo, but means
+// space in a form query. Do not feed a password back through URL rendering.
+pub(super) fn url_values(text: &str, report: Report<'_>) -> bool {
+    let Some((_, rest)) = text.split_once("://") else {
+        return false;
+    };
+    let mut pair = |raw: &str, decoded: &str| {
+        // Percent escapes can make a very short value look long.
+        if check_fragment(decoded) {
+            report(decoded);
+            if raw != decoded {
+                report(raw);
+            }
+        }
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if let Some((_, password)) = authority
+        .rsplit_once('@')
+        .and_then(|(user, _)| user.split_once(':'))
+    {
+        if !references(password) {
+            let encoded = format!("p={}", password.replace('+', "%2B").replace('&', "%26"));
+            if let Some((_, decoded)) = url::form_urlencoded::parse(encoded.as_bytes()).next() {
+                pair(password, &decoded);
+            }
+        }
+    }
+    let Some((_, query)) = rest.split_once('?') else {
+        return false;
+    };
+    let mut found = false;
+    for part in query.split('&') {
+        let Some((key, raw)) = part.split_once('=') else {
+            continue;
+        };
+        // Preserve the existing decision on the unmodified argument.
+        let sensitive = protected(key, raw);
+        found |= sensitive;
+        let encoded = part.split('#').next().unwrap_or_default();
+        if let Some((name, decoded)) = url::form_urlencoded::parse(encoded.as_bytes()).next() {
+            if sensitive || protected(&name, &decoded) {
+                pair(raw.split('#').next().unwrap_or_default(), &decoded);
+            }
+        }
+    }
+    found
 }
 
 // Split words for inspection only. Nothing is executed or expanded.
@@ -109,21 +198,29 @@ pub(super) fn matches_format(arg: &str) -> bool {
             .is_some_and(suspect)
 }
 
-fn operand(previous: &str, arg: &str) -> Option<String> {
+fn operand(previous: &str, arg: &str, report: Report<'_>) -> Option<String> {
+    // A format match wins for display, but must not short-circuit extraction.
+    let label = slot(previous, arg, report);
     if matches_format(arg) {
-        return Some(HIDDEN.into());
+        Some(HIDDEN.into())
+    } else {
+        label
     }
+}
+
+fn slot(previous: &str, arg: &str, report: Report<'_>) -> Option<String> {
     if arg.trim_start().starts_with(['{', '[']) {
         if let Ok(json) = serde_json::from_str::<Value>(arg) {
-            return json_secret(previous.strip_prefix("--").unwrap_or(""), &json)
+            return json_secret(previous.strip_prefix("--").unwrap_or(""), &json, report)
                 .then(|| HIDDEN.into());
         }
     }
+    let query_secret = url_values(arg, report);
     if previous.starts_with('-')
         && !previous.contains('=')
         && previous != "--no-auth"
         && !arg.starts_with('-')
-        && protected(previous, arg)
+        && field(previous, arg, report)
     {
         return Some(HIDDEN.into());
     }
@@ -132,14 +229,15 @@ fn operand(previous: &str, arg: &str) -> Option<String> {
         .find_map(|p| arg.strip_prefix(p).map(|v| (p, v)))
         .unwrap_or(("", arg));
     let header = matches!(previous, "--header" | "-H") || matches!(prefix, "--header=" | "-H=");
-    if let Some((_, query)) = rest.split_once('?').filter(|(s, _)| {
-        s.split_once("://")
-            .is_some_and(|(scheme, _)| !scheme.contains('='))
-    }) {
-        return query
-            .split('&')
-            .any(|part| part.split_once('=').is_some_and(|(k, v)| protected(k, v)))
-            .then(|| HIDDEN.into());
+    if rest
+        .split_once('?')
+        .filter(|(s, _)| {
+            s.split_once("://")
+                .is_some_and(|(scheme, _)| !scheme.contains('='))
+        })
+        .is_some()
+    {
+        return query_secret.then(|| HIDDEN.into());
     }
     let (name, value, sep) = if header && rest.contains(':') {
         let (name, value) = rest.split_once(':')?;
@@ -153,10 +251,10 @@ fn operand(previous: &str, arg: &str) -> Option<String> {
     }
     if value.trim_start().starts_with(['{', '[']) {
         if let Ok(json) = serde_json::from_str::<Value>(value) {
-            return json_secret(name, &json).then(|| HIDDEN.into());
+            return json_secret(name, &json, report).then(|| HIDDEN.into());
         }
     }
-    if !protected(name, value) {
+    if !field(name, value, report) {
         return None;
     }
     if !name
@@ -169,13 +267,12 @@ fn operand(previous: &str, arg: &str) -> Option<String> {
     Some(format!("{prefix}{name}{sep}{HIDDEN}"))
 }
 
-fn compound(command: &str) -> bool {
+fn compound(command: &str, report: Report<'_>) -> bool {
+    let mut found = false;
     let parts = words(command);
     let mut previous = "";
     for (i, part) in parts.iter().enumerate() {
-        if operand(previous, part).is_some() {
-            return true;
-        }
+        found |= operand(previous, part, report).is_some();
         // In an unquoted shell header the scheme alone is public. Check
         // the following credential with the scheme before deciding.
         if matches!(previous, "--header" | "-H")
@@ -199,24 +296,30 @@ fn compound(command: &str) -> bool {
                         header.push_str(next);
                     }
                 }
-                if operand(previous, &header).is_some() {
-                    return true;
-                }
+                found |= operand(previous, &header, report).is_some();
             }
         }
         previous = part;
     }
-    false
+    found
 }
 
 /// None means that the argument need not block import or release.
 pub(crate) fn mask(args: &[Value], i: usize) -> Option<String> {
+    inspect(args, i, &mut |_| {})
+}
+
+pub(super) fn inspect(args: &[Value], i: usize, report: Report<'_>) -> Option<String> {
     let arg = args[i].as_str()?;
+    let mut fragment = |s: &str| {
+        if s != arg && check_fragment(s) {
+            report(s);
+        }
+    };
     let previous = i
         .checked_sub(1)
         .and_then(|n| args[n].as_str())
         .unwrap_or("");
-    let direct = operand(previous, arg);
     if arg.trim_start().starts_with(['{', '['])
         || arg
             .strip_prefix("--env=")
@@ -228,12 +331,14 @@ pub(crate) fn mask(args: &[Value], i: usize) -> Option<String> {
         || arg.starts_with("--header=")
         || arg.starts_with("-H=")
     {
-        return direct;
+        return operand(previous, arg, &mut fragment);
     }
-    if (arg.contains(char::is_whitespace) || previous == "-c") && compound(arg) {
+    // In "API_KEY=... tool --password ..." the rest of the shell command
+    // is not part of the first assignment.
+    if (arg.contains(char::is_whitespace) || previous == "-c") && compound(arg, &mut fragment) {
         return Some(HIDDEN.into());
     }
-    direct
+    operand(previous, arg, &mut fragment)
 }
 
 // A last display precaution, never used to decide what to store, bind or release.
@@ -409,6 +514,34 @@ mod tests {
         ] {
             let data = json!({"args":["-c",arg]});
             assert_eq!(display(&data)["args"][1], HIDDEN, "{arg}");
+        }
+    }
+
+    #[test]
+    fn extracts_each_wrapped_value_without_changing_its_mask() {
+        let user = "desk";
+        for (args, expected) in [
+            (json!(["--config",r#"{"apiKey":"first-key","extra":[{"token":"second-key","public":"normal-text"}]}"#]), vec!["first-key","second-key"]),
+            (json!(["-c","API_KEY=first-key node --auth-token second-key -H 'Authorization: Basic third-key'"]), vec!["first-key","second-key","third-key"]),
+            (json!(["-c","curl --header=Authorization: Token first-key --password=second-key"]), vec!["first-key","second-key"]),
+            (json!(["--env=API_KEY=1234567a"]), vec!["1234567a"]),
+            (json!(["--header", "Authorization: ToKeN first-key"]), vec!["first-key"]),
+            (json!([format!("https://{user}:desk+pass%2Fword@paper.invalid/mcp?api_key=first%2Dkey&token=second%2Dkey&locale=normal")]),
+                vec!["desk+pass%2Fword","desk+pass/word","first%2Dkey","first-key","second%2Dkey","second-key"]),
+            (json!(["--auth=short77"]), vec![]),
+            (json!(["--session=ABCDEFGHIJKL"]), vec![]),
+            (json!(["--session=ABCDEFGHIJKLM"]), vec!["ABCDEFGHIJKLM"]),
+            (json!(["https://paper.invalid/mcp?api_key=%61%62%63%64"]), vec![]),
+            (json!(["-H", "Authorization: Bearer short77"]), vec![]),
+            (json!(["--auth=none"]), vec![]),
+            (json!(["--header", "Authorization: Bearer ${TEAM_TOKEN}"]), vec![]),
+        ] {
+            let args = args.as_array().unwrap();
+            let mut values = std::collections::BTreeSet::new();
+            let last = args.len()-1;
+            let label = inspect(args, last, &mut |v| { values.insert(v.to_owned()); });
+            assert_eq!(label, mask(args,last));
+            assert_eq!(values, expected.into_iter().map(str::to_owned).collect());
         }
     }
 
