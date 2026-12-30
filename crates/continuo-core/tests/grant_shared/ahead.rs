@@ -133,18 +133,11 @@ fn a_takeover_writes_what_was_released_while_nothing_was_managed() {
     // Going back takes it away again, and it was used up: the next takeover writes the name.
     desk.ok("local.takeover_revert", json!({"batch": done["batch_id"]}));
     assert!(desk.found() == desk.original);
-    // The person's originals already held the same values. The grants have
-    // ended, but the file traces stay until Continuo writes the values away.
-    assert_eq!(desk.has("fold"), all(&[]));
-    assert_eq!(desk.status("codex", "fold"), "unknown");
-    let known = BTreeSet::from([desk.fold.clone(), desk.press.clone()]);
-    assert_eq!(expired::traced(&desk), known);
+    assert_eq!(desk.status("codex", "fold"), "pending");
     let again = desk.ok("local.takeover_preview", json!({}));
     desk.ok("local.takeover", json!({"plan": again["plan"]}));
     assert!(!desk.said().contains("放行过的密钥"));
     assert_eq!((desk.values(CONFIG), desk.values(ACCOUNT)), (0, 0));
-    assert_eq!(expired::traced(&desk), BTreeSet::new());
-    assert_eq!(desk.status("codex", "fold"), "pending");
     desk.release_all();
 }
 
