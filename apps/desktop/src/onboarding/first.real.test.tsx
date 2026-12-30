@@ -28,6 +28,7 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
 
 /** Fictional, and never on a page or in an answer to one. */
 const TOKEN = "fictional-heron-pencil-4";
+const SECOND = "fictional-stork-eraser-5";
 const FOLD = "---\nname: fold\ndescription: Folds paper.\n---\nFold once.\n";
 
 const OWN = "Said on this machine only.\n";
@@ -65,6 +66,27 @@ const confirmed = async (name: string | RegExp, hidden = false) => {
   await answer("去确认");
 };
 
+/** Both connections, with one answer, once the person ticked them. */
+async function releases() {
+  const waiting = await region("要放行的连接");
+  expect(waiting.textContent).toContain("有 2 条连接还没有放行");
+  for (const name of ["press", "crane"])
+    expect(waiting.textContent).toMatch(
+      new RegExp(
+        `交给：https://${name}\\.paper\\.invalid/mcp写到：[^：]*\\.claude\\.json`,
+      ),
+    );
+  const boxes = within(waiting).getAllByRole<HTMLInputElement>("checkbox");
+  expect(boxes.map((box) => box.checked)).toEqual([false, false, false]);
+  await act(async () => fireEvent.click(boxes[0]));
+  await confirmed("放行这 2 条");
+  await says(/放行了 2 条，已经写进配置文件/);
+  await waitFor(() => {
+    expect(screen.getAllByText("上次在这里放行过")).toHaveLength(2);
+    expect(screen.queryByRole("region", { name: "要放行的连接" })).toBeNull();
+  }, LONG);
+}
+
 // Connecting the private repository is the device owner's to confirm.
 test.runIf(ownerDouble())(
   "What the first machine imports is restored on a second one",
@@ -96,6 +118,11 @@ test.runIf(ownerDouble())(
             url: "https://press.paper.invalid/mcp",
             headers: { Authorization: `Bearer ${TOKEN}` },
           },
+          crane: {
+            type: "http",
+            url: "https://crane.paper.invalid/mcp",
+            headers: { Authorization: `Bearer ${SECOND}` },
+          },
         },
       }),
     );
@@ -115,13 +142,15 @@ test.runIf(ownerDouble())(
     await type("私有仓地址", desk.remote);
     await confirmed("核对并连接");
     await step("挑选并导入内容");
-    await choose("checkbox", /^press/);
-    await act(async () =>
-      fireEvent.change(
-        screen.getByLabelText("press 的密钥 /headers/Authorization"),
-        { target: { value: "encrypted" } },
-      ),
-    );
+    for (const name of ["press", "crane"]) {
+      await choose("checkbox", new RegExp(`^${name}`));
+      await act(async () =>
+        fireEvent.change(
+          screen.getByLabelText(`${name} 的密钥 /headers/Authorization`),
+          { target: { value: "encrypted" } },
+        ),
+      );
+    }
     await press("核对要导入的内容");
     await says("先创建恢复口令");
     // Never the keychain of whoever runs this. The button is behind a question.
@@ -131,11 +160,11 @@ test.runIf(ownerDouble())(
     await step("接管这台电脑上的 agent");
     await confirmed("按这份计划接管");
     await step("收尾");
-    await confirmed("放行");
-    await says("上次在这里放行过");
+    await releases();
     await press("完成，打开知识库");
     await screen.findByRole("heading", { level: 1, name: "知识库" }, LONG);
-    expect(desk.read(".claude.json")).toContain(TOKEN);
+    for (const token of [TOKEN, SECOND])
+      expect(desk.read(".claude.json")).toContain(token);
 
     sit(travel);
     await press(/从私有仓恢复/);
@@ -166,8 +195,7 @@ test.runIf(ownerDouble())(
     }
     await press("下一步");
     await step("收尾");
-    await confirmed("放行");
-    await says("上次在这里放行过");
+    await releases();
     await press("完成，打开知识库");
     await screen.findByRole("heading", { level: 1, name: "知识库" }, LONG);
 
@@ -176,12 +204,14 @@ test.runIf(ownerDouble())(
       expect(travel.read(file), file).toBe(OWN + desk.read(file));
     const fold = ".claude/skills/fold/SKILL.md";
     expect([desk.read(fold), travel.read(fold)]).toEqual([FOLD, FOLD]);
-    const connection = (lab: Lab) =>
-      JSON.parse(lab.read(".claude.json")).mcpServers.press;
-    expect(connection(travel)).toEqual(connection(desk));
-    expect(connection(travel).headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    const connections = (lab: Lab) =>
+      JSON.parse(lab.read(".claude.json")).mcpServers;
+    expect(connections(travel)).toEqual(connections(desk));
+    const { press: one, crane } = connections(travel);
+    expect(one.headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    expect(crane.headers.Authorization).toBe(`Bearer ${SECOND}`);
     const paper = readFileSync(desk.paper, "utf8");
-    for (const secret of [TOKEN, paper])
+    for (const secret of [TOKEN, SECOND, paper])
       expect(heard.filter((said) => said.includes(secret))).toEqual([]);
   },
 );

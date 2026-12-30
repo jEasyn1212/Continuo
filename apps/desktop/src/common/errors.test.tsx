@@ -328,6 +328,69 @@ test("Why a landing is not written has its own words, and what to do", () => {
   }
 });
 
+test("A write whose backup is lost says that the others still go back", () => {
+  const state = read("crates/continuo-core/src/v2/writer/state.rs");
+  expect(state).toContain('"backup_lost"');
+  const { title, next } = describeError(
+    new ServiceError("io_error", "raw words", { reason: "backup_lost" }),
+  );
+  expect(title).toContain("备份丢了或者不完整");
+  expect(next).toContain("别的写入照常能退");
+  expect(next).toContain("重新应用");
+});
+
+test("A write that cannot go back because the library moved on says what to do there", () => {
+  const ledger = read("crates/continuo-core/src/v2/secrets/grants/ledger.rs");
+  expect(ledger).toContain('"source_changed"');
+  const { title, next } = describeError(
+    new ServiceError("blocked", "raw words", {
+      reason: "source_changed",
+      path: "~/.codex/config.toml",
+    }),
+  );
+  expect(title).toContain("没有撤回");
+  expect(next).toContain("改回当时的内容");
+  expect(next).toContain("重新应用");
+});
+
+test("What has to be taken back first is named with its time, its entries and where", () => {
+  const named = (landing: string) => ({ codex: "Codex" })[landing] ?? landing;
+  const said = (first: object[]) =>
+    describeError(
+      new ServiceError("blocked", "raw", {
+        // What it says besides is in the details for troubleshooting.
+        holding: [{ item: "codex:mcp:press", reason: "raw" }],
+        targets: ["codex"],
+        first,
+      }),
+      named,
+    );
+  const at = new Date(2026, 11, 24, 10, 35).getTime() / 1000;
+  const round = {
+    kind: "round",
+    record: "r",
+    at,
+    items: ["codex:always:house", "claude-desk:always:house"],
+  };
+  const one = said([round]);
+  expect(one.title).toBe("后来还有 1 次写入要先撤回，没有做任何改动");
+  expect(one.next).toBe(
+    "2026年12月24日 10:35 的同步后写入（Codex 的 house、claude-desk 的 house），到「同步」页「最近的应用记录」里撤回。然后再来撤回这一次。",
+  );
+  const two = said([
+    { kind: "takeover", batch: "b", at, items: ["codex:skill:fold"] },
+    { kind: "apply", receipt: "a", items: ["codex:always:house"] },
+  ]);
+  expect(two.title).toContain("还有 2 次写入");
+  expect(two.next).toMatch(/^从最近的一次开始：2026年12月24日 10:35 的接管/);
+  const many = said(Array.from({ length: 5 }, () => round));
+  expect(many.title).toContain("还有 5 次写入");
+  expect(many.next.split("同步后写入")).toHaveLength(4);
+  expect(many.next).toContain("；再往前还有 2 次，");
+  // No time is known for this one.
+  expect(two.next).toContain("整批退回；写入（Codex 的 house），");
+});
+
 test("A shared connection that cannot be released says what differs or what is missing", () => {
   const said = (details: object) =>
     describeError(new ServiceError("blocked", "raw", { ...details }));
@@ -485,6 +548,34 @@ test("Why macOS did not verify the owner is told apart", () => {
   );
   expect(new Set(titles).size).toBe(3);
   for (const title of titles) expect(title).toContain("没有做任何改动");
+});
+
+test("A linked directory is named, with what to do about it", () => {
+  const { title, next, detail } = describeError(
+    new ServiceError("out_of_scope", "raw words", {
+      path: "~/.claude/skills",
+      reason: "它是一个链接，不顺着它读写",
+      next: "put a real directory in its place",
+    }),
+  );
+  expect(title).toContain("~/.claude/skills");
+  expect(title).toContain("链接");
+  expect(next).toContain("普通目录");
+  expect(detail).toContain("put a real directory in its place");
+  const twice = describeError(
+    new ServiceError("out_of_scope", "raw words", {
+      path: "~/.claude/CLAUDE.md",
+      reason:
+        "这个文件在别处还有一个硬链接；把它另存一份，再放回原处，就能继续",
+    }),
+  );
+  expect(twice.title).toContain(
+    "~/.claude/CLAUDE.md：这个文件在别处还有一个硬链接",
+  );
+  expect(twice.next).toBe("把它另存一份，再放回原处，就能继续。");
+  expect(describeError(new ServiceError("out_of_scope", "")).title).toBe(
+    ERRORS.out_of_scope[0],
+  );
 });
 
 test("An operation whose push was interrupted is named, with the one step that helps", () => {

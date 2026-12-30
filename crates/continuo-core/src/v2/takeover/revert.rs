@@ -18,8 +18,8 @@ use crate::v2::{
         host::{self, stuck},
         onlookers::alters,
     },
-    effective::held,
-    secrets::sealed::Confidential,
+    effective::{held, Loaded},
+    secrets::{grants, sealed::Confidential},
     sync::graded,
     writer::{refused_node, Found},
 };
@@ -654,12 +654,34 @@ impl Takeover<'_> {
         let from = self.staging.worktree_head(self.worktree)?;
         let mut to = from.clone();
         if receipt.is_some() {
-            let now = Ledger::load(self.paths, self.writer)?.node;
-            if node_sha256(&now) != backup.ledger_before {
+            let Loaded { ledger, node: now } = Ledger::load(self.paths, self.writer)?;
+            let mut after = self.earlier_ledger(backup)?;
+            // What was released since stays on record, but for what this writes away itself.
+            let mut then = Ledger::parse(&after)?;
+            let was = then.released_secrets.clone();
+            grants::carry(&mut then, &ledger);
+            let written = Changeset {
+                changes: changes.clone(),
+                reverts: None,
+                links: Vec::new(),
+            };
+            grants::settle(
+                &mut then,
+                self.host,
+                self.paths,
+                self.staging.env(),
+                &written,
+            );
+            if then.released_secrets.iter().flatten().next().is_some()
+                && then.released_secrets != was
+            {
+                after = Some(then.node()?);
+            }
+            if node_sha256(&now) != node_sha256(&after) {
                 changes.push(FileChange {
                     path: Ledger::path(self.paths),
                     before: now,
-                    after: self.earlier_ledger(backup)?,
+                    after,
                     fragments: Vec::new(),
                 });
             }

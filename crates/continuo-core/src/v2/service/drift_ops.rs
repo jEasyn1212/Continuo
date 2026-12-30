@@ -229,7 +229,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let ledger = effective_ops::ledger(ctx.env)?;
     let behind = left::left(&ledger, &*inputs.ownership()?, &inputs.host);
     let takeover = load_state(ctx.env.paths())?;
-    let releases = match ledger.released.is_empty() {
+    let releases = match ledger.nothing_released() {
         true => None,
         false => Some(Releases::load(ctx.env, &ledger)?),
     };

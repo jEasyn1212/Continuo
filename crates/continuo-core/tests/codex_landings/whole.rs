@@ -230,6 +230,13 @@ fn what_came_later_keeps_the_new_code() {
         details["holding"][0]["item"], "claude-trip:mcp:boat",
         "{details:#}"
     );
+    let row = &details["first"][0];
+    let boat = json!(["claude-trip:mcp:boat"]);
+    assert_eq!(
+        (&row["kind"], &row["record"], &row["items"]),
+        (&json!("round"), &later, &boat),
+        "{details:#}"
+    );
     assert!(details["next"]
         .as_str()
         .unwrap()

@@ -2,7 +2,7 @@ import { Said } from "../common";
 
 /** What core says of an entry the library had before, word for word. */
 const STILL =
-  "历史里的明文仍然看得到，这台电脑和私有仓的 Git 历史里都有。Continuo 的备份里也还有，不会自动删；本机清单里记着正在用的和能撤回的版本。这两处只有这个账户能读。agent 的文件里照旧是明文，它们要读。";
+  "历史里的明文仍然看得到，这台电脑和私有仓的 Git 历史里都有。Continuo 的备份里也还有，满 30 天清掉，接管时留的备份不会自动删；本机清单里记着正在用的和能撤回的版本。这两处只有这个账户能读。agent 的文件里照旧是明文，它们要读。";
 const CLEARED = "库工作目录里的原文和等你决定的那份，加密成功后马上清掉";
 const NOT_CLEARED =
   /^库工作目录里的原文或者等你决定的那份，这次没清掉（(.+)），下一次同步成功后才没有$/s;
@@ -38,7 +38,7 @@ export function StillPlain({ text, done }: { text: string; done?: boolean }) {
           </li>
           <li>
             <strong>Continuo 的备份</strong>
-            ：不会自动删，只有你的账户能读。
+            ：满 30 天清掉，接管时留的不会自动删；只有你的账户能读。
           </li>
           <li>
             <strong>本机清单</strong>

@@ -16,7 +16,6 @@ use crate::{
     },
     Result,
 };
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -40,6 +39,9 @@ pub(super) struct Releases {
     /// See [`edited`].
     edited: Option<String>,
     lapsed: Vec<grants::again::Lapsed>,
+    sync_first: bool,
+    /// See [`grants::State::behind`].
+    library_behind: bool,
 }
 
 /// What a person does about a write that was cut off.
@@ -136,6 +138,14 @@ impl Releases {
                     (targets, There::Leaves(words))
                 }
                 Found::Standing(targets) => {
+                    let node = node.as_ref().ok().and_then(Option::as_ref);
+                    if let Some(words) = node.and_then(|node| released.left_behind(&path, &f, node))
+                    {
+                        for target in &targets {
+                            let key = (target.clone(), entry.clone());
+                            behind.entry(key).or_default().insert(words.clone());
+                        }
+                    }
                     // The person may have written the next value somewhere else meanwhile.
                     let lapsed = targets.iter().any(|t| {
                         let mut all = uses.iter().flat_map(|uses| &uses.by);
@@ -144,7 +154,7 @@ impl Releases {
                         })
                     });
                     let beside = match (&node, lapsed || uses.is_none()) {
-                        (Ok(node), true) => released.beside(&path, &f, node.as_ref()),
+                        (Some(_), true) => released.beside(&path, &f, node),
                         _ => Vec::new(),
                     };
                     let beside: Vec<String> = beside.iter().map(usize::to_string).collect();
@@ -197,6 +207,8 @@ impl Releases {
             unfinished,
             edited,
             lapsed: state.lapsed,
+            sync_first: state.sync_first,
+            library_behind: state.behind,
         })
     }
 
@@ -263,12 +275,22 @@ impl Releases {
         (status, words)
     }
 
-    /// What can be released again together, and what only alone.
-    pub fn lapsed(&self) -> (Vec<Value>, Vec<Value>) {
+    /// What can be released again together, what only alone, and what has no release yet.
+    pub fn lapsed(&self) -> grants::again::Rows {
         match self.unfinished {
             Some(_) => Default::default(),
             None => grants::again::rows(&self.lapsed),
         }
+    }
+
+    /// Nothing can be told before the next sync, and nothing else is in the way.
+    pub fn sync_first(&self) -> bool {
+        self.sync_first && self.unfinished.is_none()
+    }
+
+    /// Nothing can be told before the folder of the library is at the published version.
+    pub fn library_behind(&self) -> bool {
+        self.library_behind && self.unfinished.is_none()
     }
 
     /// What was released for a landing that left or gave the connection up, until it is gone.

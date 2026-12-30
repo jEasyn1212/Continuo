@@ -13,10 +13,12 @@ use super::{
     handlers,
     import_ops::check_scope,
     installs::{self, Shared},
+    later::{self, Back},
     leaving::{self, Applying},
     onlookers, own_places,
     releases::Releases,
     repo_ops::{downcast, text},
+    retention,
     shared::{self, Kept, Settled},
     state::{active, trusted_staging},
     takeover_ops, targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -40,8 +42,8 @@ use crate::{
             node_sha256,
             paths::physical_path,
             Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange,
-            Instance, NodeState, Ownership, Plan, Receipt, ReceiptEntry, Recovery, ResolvedSkill,
-            ResolvedTarget, ScopedView, SkillInstall, TxLock,
+            Instance, LocalPaths, NodeState, Ownership, Plan, Receipt, ReceiptEntry, Recovery,
+            ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, TxLock,
         },
         diff::{format_of, Differ},
         drift::{left, Drift},
@@ -66,14 +68,14 @@ use crate::{
             store::{load_state, TakeoverState},
             verify,
         },
-        writer::{check_permissions, SwitchReceipt, Writer},
+        writer::{check_permissions, past, Side, SwitchReceipt, Writer},
     },
     Result,
 };
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// The plan of the selected layout's only target, as `local.plan` shows it and `local.apply`
@@ -331,6 +333,8 @@ fn recorded(
             }
         }
     }
+    grants::follow(&mut next, &loaded.ledger, &host);
+    grants::settle(&mut next, &host, paths, Some(ctx.env), &m.changes);
     // Something of a landing that leaves or moves with this may stay where it was.
     let moves = |id: &String, l: &effective::Landing| {
         replaced.contains(id) || id == &resolved.target.id && l.moved_to(&resolved.instance)
@@ -1279,7 +1283,7 @@ pub(super) fn plan(ctx: &Ctx, params: &Value) -> Result<Value> {
     let planned = native_plan(ctx, params)?;
     let mut preview = planned.preview;
     let ledger = effective_ops::ledger(ctx.env)?;
-    if !ledger.released.is_empty() {
+    if !ledger.nothing_released() {
         let releases = Releases::load(ctx.env, &ledger)?;
         let target = &planned.resolved.target.id;
         let steps = releases.steps(&ledger, target);
@@ -1472,7 +1476,7 @@ pub(super) fn apply_commit(
 
 /// The effective ledger as receipt `receipts[at]` left it: what the next write of the ledger
 /// backed up, or the one there is now.
-fn ledger_after(
+pub(super) fn ledger_after(
     writer: &Writer,
     receipts: &[Receipt],
     at: usize,
@@ -1484,6 +1488,65 @@ fn ledger_after(
         Some(next) => writer.backed_up(&next.id, path),
         None => Ok(now.clone()),
     }
+}
+
+/// Continuo's own records that a rollback takes back only in part. What a write left in one is
+/// read from the backup of the next write of it ([`ledger_after`], and the same for the grants).
+pub(super) fn records(paths: &LocalPaths) -> [PathBuf; 2] {
+    [effective::ledger_path(paths), grants::record_path(paths)]
+}
+
+/// Whether what undoing `receipt` reads is still stored.
+pub(super) fn undoable(
+    writer: &Writer,
+    receipts: &[Receipt],
+    receipt: &Receipt,
+    records: &[PathBuf],
+) -> bool {
+    missing(writer, receipts, receipt, records).is_empty()
+}
+
+/// The receipts whose copies undoing `receipt` reads and that are not stored any more: its own
+/// and, for each of the [`records`] it wrote, the one of the next write of that record.
+fn missing<'a>(
+    writer: &Writer,
+    receipts: &'a [Receipt],
+    receipt: &'a Receipt,
+    records: &[PathBuf],
+) -> BTreeSet<&'a str> {
+    let mut out = BTreeSet::new();
+    if !writer.restorable(receipt) {
+        out.insert(receipt.id.as_str());
+    }
+    for record in records {
+        // This receipt's own entry first, when it has one, then the next one.
+        let mut writes = receipts
+            .iter()
+            .skip_while(|r| r.id != receipt.id)
+            .filter_map(|r| {
+                let mut entries = r.entries.iter();
+                Some((r, entries.find(|e| e.written && e.path == *record)?))
+            });
+        if writes.next().is_some_and(|(r, _)| r.id == receipt.id) {
+            let next = writes.next().filter(|(_, e)| !writer.has_backup(e));
+            out.extend(next.map(|(r, _)| r.id.as_str()));
+        }
+    }
+    out
+}
+
+/// Whether a copy that undoing `receipt` reads was cleared after its time, `stored` being when
+/// each receipt was. One that is missing before that is lost: the write stays among those that
+/// can be taken back, to say so.
+pub(super) fn cleared(
+    writer: &Writer,
+    receipts: &[Receipt],
+    receipt: &Receipt,
+    records: &[PathBuf],
+    stored: &BTreeMap<String, u64>,
+) -> bool {
+    (missing(writer, receipts, receipt, records).iter())
+        .any(|id| stored.get(*id).is_some_and(|at| past(*at)))
 }
 
 /// When receipt `id` recorded landings in the effective ledger and a later write rewrote the
@@ -1637,7 +1700,8 @@ pub(super) fn live_record(ledger: &Ledger, record: &str, target: Option<&str>) -
     })
 }
 
-/// The write `local.rollback` takes back when no receipt is named.
+/// The write `local.rollback` takes back when no receipt is named. One whose copies `cleared`
+/// says are gone after their time is passed over.
 pub(super) fn newest(
     receipts: &[Receipt],
     switches: &[SwitchReceipt],
@@ -1645,6 +1709,7 @@ pub(super) fn newest(
     target: Option<&str>,
     repo: &Path,
     config: &Path,
+    cleared: &dyn Fn(&Receipt) -> bool,
 ) -> Option<Chosen> {
     candidates(receipts, repo, config).find_map(|r| {
         let receipt = r.id.clone();
@@ -1655,11 +1720,38 @@ pub(super) fn newest(
             Some(SwitchOwner::Round(record)) => {
                 live_record(ledger, &record, target).then_some(Chosen::Round { receipt, record })
             }
-            None => target
-                .is_none_or(|t| reads(r, t))
+            None => (target.is_none_or(|t| reads(r, t)) && !cleared(r))
                 .then_some(Chosen::Receipt(receipt)),
         }
     })
+}
+
+/// What `r` replaced was cleared after its time (`retention`), and what can be done instead.
+fn expired(ctx: &Ctx, writer: &Writer, receipts: &[Receipt], r: &Receipt) -> crate::Error {
+    let released = retention::released(receipts, &grants::record_path(ctx.env.paths()));
+    let mut entries = r.entries.iter().enumerate();
+    let secret = entries.any(|(index, e)| {
+        !writer.has_backup(e) && released.contains(&(r.id.as_str(), index, Side::Before))
+    });
+    let again = "重新应用这个落点（命令行是 local.apply）";
+    let (why, next) = match secret {
+        true => (
+            format!(
+                "那次写的文件里放行过密钥，这样的备份只留 30 天。要把密钥从文件里拿掉，收回放行\
+                 （命令行是 secret.revoke）；要让文件回到知识库里的内容，{again}"
+            ),
+            "take the release back with secret.revoke, or write the landing with local.apply",
+        ),
+        false => (
+            format!("要让文件回到知识库里的内容，{again}"),
+            "write the landing with local.apply",
+        ),
+    };
+    Code::NotFound
+        .err(format!(
+            "那次写入的备份已经到期，不能逐字节退回，什么都没改。{why}"
+        ))
+        .details(json!({"reason": "backup_expired", "receipt": r.id, "next": next}))
 }
 
 fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
@@ -1667,11 +1759,28 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
     let config = ctx.env.paths().config_dir().to_path_buf();
     let target = text(params, "target");
     let receipts = writer.receipts()?;
+    let records = records(ctx.env.paths());
+    let stored = writer.stored_at()?;
+    let cleared = |r: &Receipt| cleared(writer, &receipts, r, &records, &stored);
     let Some(id) = text(params, "receipt") else {
         let ledger = effective_ops::ledger(ctx.env)?;
         let switches = writer.switch_receipts()?;
-        return newest(&receipts, &switches, &ledger, target, &repo, &config)
-            .ok_or_else(|| Code::NotFound.err("没有可以退回的写入"));
+        let (repo, config) = (&repo, &config);
+        let chosen = newest(
+            &receipts, &switches, &ledger, target, repo, config, &cleared,
+        );
+        return chosen.ok_or_else(|| {
+            let mut all = candidates(&receipts, repo, config);
+            // Those of rounds and takeovers are not taken back from their copies.
+            let own = |r: &&Receipt| {
+                effective_ops::switch_owner(&switches, &r.changeset).is_none()
+                    && target.is_none_or(|t| reads(r, t))
+            };
+            match all.find(own) {
+                Some(r) => expired(ctx, writer, &receipts, r),
+                None => Code::NotFound.err("没有可以退回的写入"),
+            }
+        });
     };
     // A named receipt must belong wholly to the named target.
     let named = receipts.iter().find(|r| r.id == id);
@@ -1713,6 +1822,9 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
         if !owned {
             return Err(Code::NotFound.err("那次写入不全是这个落点的"));
         }
+    }
+    if let Some(r) = named.filter(|r| cleared(r)) {
+        return Err(expired(ctx, writer, &receipts, r));
     }
     Ok(Chosen::Receipt(id.to_owned()))
 }
@@ -1796,7 +1908,7 @@ pub(super) fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
         Ok(Some(receipt)) if Code::OutOfScope.is(&e) || Code::ExternalChange.is(&e) => {
             changed_since(ctx, targets::veiled(ctx.env, &receipt, e))
         }
-        _ => e,
+        _ => super::at_home(ctx.env.home(), e),
     };
     let changes = match rebased_ledger(ctx, writer, id)? {
         None => grants::rollback_plan_except(ctx.env, id, &|p| p.starts_with(&copies))
@@ -1858,6 +1970,9 @@ pub(super) fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
         .collect();
     let mut next = after.clone();
     code_as_it_is(&mut next, &now.ledger);
+    grants::carry(&mut next, &now.ledger);
+    let (env, written) = (Some(ctx.env), &settled.changes);
+    grants::settle(&mut next, &host, ctx.env.paths(), env, written);
     let recorded = left::after(&owned, &settled.changes);
     left::keep(&mut next, gone, &recorded, &ctx.env.adapters());
     let left = (settled.changes.changes.iter())
@@ -2123,7 +2238,8 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let writer = writer(ctx);
     let prepared = match choose(ctx, &writer, params)? {
         Chosen::Round { record, .. } => undo_round(ctx, &record)?,
-        Chosen::Receipt(id) => receipt_rollback(ctx, &writer, &id, asked(params))?,
+        Chosen::Receipt(id) => receipt_rollback(ctx, &writer, &id, asked(params))
+            .map_err(|e| later::named(ctx, Back::Receipt(&id), e))?,
     };
     let binding = prepared.binding.digest()?;
     if text(params, "plan").is_some_and(|p| p != binding) {
@@ -2145,7 +2261,8 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             let owned = writer.ownership()?;
             let undo = effective_ops::undo_previews(ctx, std::slice::from_ref(record))?
                 .pop()
-                .ok_or_else(|| Code::Internal.err("one undo preview"))??;
+                .ok_or_else(|| Code::Internal.err("one undo preview"))?
+                .map_err(|e| later::named(ctx, Back::Record(record), e))?;
             let files = native_files(ctx, &undo.native, &owned, confidential(ctx)?);
             let steps = undo.manual_steps;
             let ledger = effective_ops::ledger(ctx.env)?;
@@ -2163,7 +2280,8 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             )
         }
         Chosen::Receipt(id) => {
-            let prepared = receipt_rollback(ctx, &writer, id, asked(params))?;
+            let prepared = receipt_rollback(ctx, &writer, id, asked(params))
+                .map_err(|e| later::named(ctx, Back::Receipt(id), e))?;
             let binding = prepared.binding.digest()?;
             let effects = prepared.effects.clone();
             let plan: WritePlan = downcast(prepared)?;

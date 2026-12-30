@@ -27,12 +27,13 @@ use crate::{
     v2::{
         adapter::{host::AdapterHost, onlookers::Told, transforms},
         contract::{
-            digest_json, limits, paths::physical_path, plan::file_sha256, Code, Effects,
+            digest_json, limits, paths::physical_path, plan::file_sha256, Code, Effects, EntryKind,
             FileChange, Instance, LocalPaths, NodeState, Ownership, Receipt, ResolvedMcp,
             ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
         },
         drift::left,
         effects::{Class, EntryKey, Reason, Slot},
+        secrets::grants::Traces,
         writer::Writer,
     },
     Error, Result,
@@ -493,6 +494,10 @@ pub struct Ledger {
     /// to release a value. C3 still requires a fresh destination grant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub released: BTreeMap<String, String>,
+    /// The secrets that were released into each file and not seen gone since, by name alone
+    /// (`secrets::grants::traces`). Missing only from a ledger older than this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_secrets: Option<Traces>,
     #[serde(default)]
     pub held: Vec<Held>,
     #[serde(default)]
@@ -710,6 +715,7 @@ impl Ledger {
             None => Ledger {
                 format: FORMAT,
                 started: Some(BTreeMap::new()),
+                released_secrets: Some(Traces::new()),
                 ..Ledger::default()
             },
         })
@@ -745,6 +751,11 @@ impl Ledger {
         }
     }
 
+    /// Nothing was released, or all of it is gone again.
+    pub fn nothing_released(&self) -> bool {
+        self.released.is_empty() && self.released_secrets.iter().flatten().next().is_none()
+    }
+
     pub fn node(&self) -> Result<NodeState> {
         Ok(NodeState::file_mode(serde_json::to_vec(self)?, 0o600))
     }
@@ -760,6 +771,21 @@ impl Ledger {
         };
         limits::LEDGER.change(&change)?;
         Ok(change)
+    }
+
+    /// Entries whose words this ledger carries: notes it has the text of, approved or moved by
+    /// a record, and whatever the effects of a waiting entry may quote.
+    pub fn quotes(&self) -> BTreeSet<(EntryKind, &str)> {
+        let notes = self.landings.values().flat_map(|l| {
+            let always = l.target.always.iter().map(|n| n.id.as_str());
+            always.chain(l.target.on_demand.iter().map(|n| n.id.as_str()))
+        });
+        let moved = self.records.iter().flat_map(|r| &r.changes);
+        (notes.map(|id| (EntryKind::Note, id)))
+            .chain(moved.map(|c| (c.key.slot.kind(), c.key.id.as_str())))
+            .filter(|(kind, _)| *kind == EntryKind::Note)
+            .chain((self.held.iter()).map(|h| (h.key.slot.kind(), h.key.id.as_str())))
+            .collect()
     }
 
     /// Whether the person has the landing `target` at `instance` written on this machine. The

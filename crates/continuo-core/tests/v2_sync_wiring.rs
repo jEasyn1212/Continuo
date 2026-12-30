@@ -5,6 +5,7 @@ mod grades;
 mod grant_inputs;
 mod grant_shared;
 mod history_slip;
+mod stored;
 mod takeover_skills;
 use age::secrecy::SecretString;
 use continuo_core::{

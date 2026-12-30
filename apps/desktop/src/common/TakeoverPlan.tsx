@@ -402,7 +402,7 @@ export function TakeoverPlan({
         <>
           <p className="warn-text">
             接管后，{waiting.join("、")}{" "}
-            会先断开：这些文件里先不写密钥，要逐个放行才能再用。
+            会先断开：这些文件里先不写密钥，接管以后放行了才能再用。
           </p>
           <ul className="files">
             {without.map((path) => (
