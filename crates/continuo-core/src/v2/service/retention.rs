@@ -55,11 +55,40 @@ pub(super) fn after(env: &ServiceEnv, caller: &Caller, writes: bool) {
     }
 }
 
+/// Publishing a text precedes publishing its receipt. A crash may leave
+/// the only old file here, including after the last manifest was discarded.
+fn old_objects(env: &ServiceEnv, now: u64) -> Result<bool> {
+    for name in ["texts", "applies"] {
+        let dir = env.paths().state().join(name);
+        env.guard().verify(&dir)?;
+        let files = match std::fs::read_dir(dir) {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for file in files {
+            let file = file?;
+            if !file.file_type()?.is_file() {
+                continue;
+            }
+            let at = file
+                .metadata()?
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            if now.saturating_sub(at.as_secs()) >= effective::KEEP_SECS {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Remove up to `limit` expired copies. Nothing is locked or read until one is old enough.
 fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
     let paths = env.paths();
     let writer = Writer::new(paths);
-    if !paths.writer_state().exists() || !writer.any_aged(now)? {
+    if !writer.any_aged(now)? && !old_objects(env, now)? {
         return Ok(0);
     }
     let Some(library) = RepoState::load(env)? else {
@@ -75,6 +104,16 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
     }
     writer.settled()?;
     let mut receipts = writer.receipts()?;
+    let aged = writer.aged(now)?;
+    let mut batches = Vec::new();
+    for batch in takeovers.batches.iter().filter(|b| b.revertible()) {
+        let at = |id: &String| receipts.iter().position(|r| &r.id == id);
+        match batch.receipt_id.as_ref().and_then(at) {
+            Some(at) => batches.push(at),
+            None => return Ok(0),
+        }
+    }
+    let switches = writer.switch_receipts()?;
     let confidential = Confidential::load(&trusted_staging(env, &library));
     let mut current = Ledger::load_among(paths, &writer, &receipts)?;
     if current.ledger.unavailable().next().is_some() {
@@ -95,16 +134,6 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
             receipts.push(r);
         }
     }
-    let aged = writer.aged(now)?;
-    let mut batches = Vec::new();
-    for batch in takeovers.batches.iter().filter(|b| b.revertible()) {
-        let at = |id: &String| receipts.iter().position(|r| &r.id == id);
-        match batch.receipt_id.as_ref().and_then(at) {
-            Some(at) => batches.push(at),
-            None => return Ok(0),
-        }
-    }
-    let switches = writer.switch_receipts()?;
     let left = writer.discard_leftovers(&lock, now, limit)?;
     let records = records(paths);
     let ordinary: BTreeSet<&str> = candidates(&receipts, &library.repo, paths.config_dir())

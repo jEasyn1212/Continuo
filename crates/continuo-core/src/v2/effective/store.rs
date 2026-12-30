@@ -703,6 +703,7 @@ mod tests {
         let applies = desk.paths.state().join("applies");
         desk.lock.guard().create_dir_all(&applies).unwrap();
         let record = applies.join(format!("{}.json", uuid::Uuid::new_v4()));
+        let batch = applies.join(format!("t123-{}.json", uuid::Uuid::new_v4()));
         let unrelated = applies.join("notes.json");
         fs::write(&unrelated, b"mine").unwrap();
         let orphan = texts::put(&desk.lock, &[(b"unused body", Kept::Shared)])
@@ -716,7 +717,11 @@ mod tests {
                 "sync" => |phase, step| phase == "collect" && step == "sync",
                 _ => |phase, step| phase == "collect" && step == "texts",
             });
+            if stop == "sync" {
+                fs::write(&batch, orphan.as_str()).unwrap();
+            }
             assert!(run(&failure).is_err());
+            assert!(!batch.exists());
             assert!(!record.exists());
             assert!(unrelated.exists());
             assert_eq!(orphan.path(&desk.paths).exists(), stop != "texts");

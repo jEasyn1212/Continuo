@@ -146,20 +146,6 @@ impl Writer {
             cache.include(name.clone(), was, &receipt);
             read.insert(at, receipt);
         }
-        if let Some(lock) = lock {
-            let mut switches: Vec<_> = super::nodes::names(&self.dir)?
-                .into_iter()
-                .filter_map(|n| n.into_string().ok())
-                .filter(|s| s.starts_with("switch-receipt-"))
-                .collect();
-            switches.sort();
-            if start != files.len() || cache.switches != switches {
-                cache.switches = switches;
-                if cache.rounds(self, lock).is_ok() {
-                    let _ = self.save_over("directory", NAME, &cache);
-                }
-            }
-        }
         let mut out = vec![];
         for at in cache.current(only) {
             let r = match read.remove(&at) {
@@ -189,6 +175,22 @@ impl Writer {
                     && r.entries.iter().any(|e| e.path == *path)
             }) {
                 return self.all_stored();
+            }
+        }
+        if let Some(lock) = lock {
+            let mut switches: Vec<_> = super::nodes::names(&self.dir)?
+                .into_iter()
+                .filter_map(|n| n.into_string().ok())
+                .filter(|s| s.starts_with("switch-receipt-"))
+                .collect();
+            switches.sort();
+            if start != files.len() || cache.switches != switches {
+                // Even a cache refresh waits for the receipt-backed ledger.
+                crate::v2::effective::Ledger::load_among(lock.paths(), self, &out)?;
+                cache.switches = switches;
+                if cache.rounds(self, lock).is_ok() {
+                    let _ = self.save_over("directory", NAME, &cache);
+                }
             }
         }
         Ok(out)

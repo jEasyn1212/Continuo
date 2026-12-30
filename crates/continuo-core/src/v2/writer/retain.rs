@@ -49,7 +49,11 @@ impl Writer {
     /// Receipts stored at least 30 days before `now`.
     pub fn aged(&self, now: u64) -> Result<BTreeSet<String>> {
         let mut aged = BTreeSet::new();
-        for (_, name) in self.receipt_files()? {
+        for (at, (seq, name)) in self.receipt_files()?.into_iter().enumerate() {
+            // Receipts are never pruned. A gap makes later copies unsafe to classify.
+            if seq != at as u64 + 1 {
+                return Err(super::state::corrupt());
+            }
             if self.old(&name, now)? {
                 aged.extend(receipt_id(&name).map(str::to_owned));
             }

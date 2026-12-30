@@ -989,8 +989,11 @@ fn missing_text_returns_only_from_the_approved_commit_damage_stops_only_its_land
         fs::write(path, bytes).unwrap();
         lab.ok("sync.run", json!({}));
     }
+    fs::remove_file(lab.paths().writer_state().join("directory.json")).unwrap();
     fs::write(effective::ledger_path(lab.paths()), b"broken").unwrap();
     let original = snapshot(lab.paths().config_dir());
+    assert!(lab.svc.call(&cli(), "local.status", json!({})).is_err());
+    assert_eq!(snapshot(lab.paths().config_dir()), original);
     assert!(lab
         .svc
         .call(&cli(), "local.apply", json!({"target":"claude-work"}))
@@ -1068,4 +1071,35 @@ fn encrypted_undo_expires_and_only_the_current_version_survives() {
     assert!(!file.exists());
     assert_eq!(stored::containing(paths, marker), Default::default());
     assert!(!stored::containing(paths, "current-version-search-bytes").is_empty());
+}
+
+#[test]
+fn a_stranded_text_is_discarded_only_after_receipts_are_readable() {
+    let lab = Lab::new();
+    lab.ok("local.apply", json!({"target":"claude-code"}));
+    let paths = lab.paths();
+    let guard = PathGuard::new(lab.home.clone(), LegacyDirs::new(&lab.home, None)).unwrap();
+    let file = {
+        let lock = TxLock::acquire(&guard, paths).unwrap();
+        texts::put(&lock, &[(b"never published", texts::Kept::Apart)]).unwrap()[0].path(paths)
+    };
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let mut receipts = fs::read_dir(paths.writer_state())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("receipt-"))
+        .map(|e| e.path())
+        .collect::<Vec<_>>();
+    receipts.sort();
+    let receipt = &receipts[0];
+    let original = fs::read(receipt).unwrap();
+    fs::write(receipt, b"incomplete").unwrap();
+    let _ = lab.svc.call(&cli(), "sync.run", json!({}));
+    assert!(file.exists());
+    fs::write(receipt, original).unwrap();
+    lab.ok("sync.run", json!({}));
+    assert!(!file.exists());
 }

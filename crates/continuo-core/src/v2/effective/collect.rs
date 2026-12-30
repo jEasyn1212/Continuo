@@ -18,6 +18,16 @@ struct Live {
     landings: BTreeSet<TextId>,
 }
 
+/// An apply has the UUID of its sync round, or its takeover batch's
+/// t<time>-<UUID>. Other JSON files in this directory do not belong to us.
+fn apply_name(name: &str) -> bool {
+    let id = match name.strip_prefix('t').and_then(|s| s.split_once('-')) {
+        Some((at, id)) if at.parse::<u64>().is_ok_and(|n| n.to_string() == at) => id,
+        _ => name,
+    };
+    uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id)
+}
+
 fn uncertain() -> crate::Error {
     Code::Io.err("不能核对本机保存的记录，暂不清理正文")
 }
@@ -89,7 +99,7 @@ impl Live {
                 continue;
             };
             // Keep even a file of ours when the name is unexpected.
-            if !uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id)
+            if !apply_name(id)
                 || !entry.file_type()?.is_file()
                 || self.records.contains(&entry.path())
             {
