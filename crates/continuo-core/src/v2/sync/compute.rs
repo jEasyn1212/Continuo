@@ -2685,6 +2685,7 @@ impl Engine<'_> {
                 let r = l
                     .record(record)
                     .ok_or_else(|| Code::NotFound.err("找不到这次应用的记录"))?;
+                r.check_time(self.now, &confidential)?;
                 if r.kind == RecordKind::Undo {
                     return Err(Code::Blocked.err("撤销不能再撤销，要恢复就把这一条重新应用一次"));
                 }
@@ -3789,6 +3790,7 @@ impl Engine<'_> {
                 next.close(id);
             }
         }
+        next.expire(self.now, &confidential);
         next.prune(self.now);
 
         // Binding: everything the confirmation is about, without timestamps or record IDs.

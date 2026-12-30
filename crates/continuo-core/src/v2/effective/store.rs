@@ -670,4 +670,80 @@ mod tests {
         let after = Ledger::load(&desk.paths, &desk.writer).unwrap();
         assert_eq!(after.ledger, next);
     }
+
+    #[test]
+    fn interrupted_cleanup_leaves_both_the_current_and_the_backed_up_ledger_readable() {
+        use crate::v2::effective::collect;
+        let conf = Confidential::default();
+        let desk = Desk::new();
+        let first = landing(
+            &desk.home,
+            "codex",
+            "codex",
+            "Only in the old ledger.",
+            None,
+        );
+        let ledger = Ledger {
+            format: FORMAT,
+            landings: BTreeMap::from([("codex".into(), first)]),
+            ..Default::default()
+        };
+        desk.write_ledger(&ledger, &None, &conf);
+        let old = Ledger::load(&desk.paths, &desk.writer).unwrap();
+        desk.write_ledger(
+            &Ledger {
+                format: FORMAT,
+                ..Default::default()
+            },
+            &old.node,
+            &conf,
+        );
+        let current = Ledger::load(&desk.paths, &desk.writer).unwrap();
+        let receipts = desk.writer.receipts().unwrap();
+        let applies = desk.paths.state().join("applies");
+        desk.lock.guard().create_dir_all(&applies).unwrap();
+        let record = applies.join(format!("{}.json", uuid::Uuid::new_v4()));
+        let unrelated = applies.join("notes.json");
+        fs::write(&unrelated, b"mine").unwrap();
+        let orphan = texts::put(&desk.lock, &[(b"unused body", Kept::Shared)])
+            .unwrap()
+            .remove(0);
+        fs::write(&record, orphan.as_str()).unwrap();
+        let run = |w: &Writer| collect(&desk.lock, w, &receipts, current.node.as_ref(), 1, &conf);
+        for stop in ["record", "sync", "texts"] {
+            let failure = Writer::new(&desk.paths).with_fault(match stop {
+                "record" => |phase, step| phase == "collect" && step == "record",
+                "sync" => |phase, step| phase == "collect" && step == "sync",
+                _ => |phase, step| phase == "collect" && step == "texts",
+            });
+            assert!(run(&failure).is_err());
+            assert!(!record.exists());
+            assert!(unrelated.exists());
+            assert_eq!(orphan.path(&desk.paths).exists(), stop != "texts");
+            assert_eq!(Ledger::parse(&desk.paths, &old.node).unwrap(), old.ledger);
+            assert_eq!(
+                Ledger::load(&desk.paths, &desk.writer).unwrap().ledger,
+                current.ledger
+            );
+        }
+        run(&desk.writer).unwrap();
+        // Only when both copies are gone may the first landing disappear.
+        use crate::v2::writer::Side;
+        desk.writer
+            .discard(
+                &desk.lock,
+                [
+                    (&receipts[0], 0, Side::After),
+                    (&receipts[1], 0, Side::Before),
+                ],
+                2,
+            )
+            .unwrap();
+        run(&desk.writer).unwrap();
+        assert!(Ledger::parse(&desk.paths, &old.node).is_err());
+        assert_eq!(
+            Ledger::load(&desk.paths, &desk.writer).unwrap().ledger,
+            current.ledger
+        );
+    }
 }

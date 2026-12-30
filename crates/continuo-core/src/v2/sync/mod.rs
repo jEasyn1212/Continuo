@@ -414,7 +414,16 @@ impl Engine<'_> {
 
     /// Apply records, oldest first.
     pub fn records(&self) -> Result<Vec<RecordIndex>> {
-        Ok(Ledger::load(self.lock.paths(), self.writer)?.ledger.records)
+        let mut ledger = Ledger::load(self.lock.paths(), self.writer)?.ledger;
+        // Listing can precede the first cleanup after the deadline.
+        if ledger
+            .records
+            .iter()
+            .any(|r| !r.expired && self.now.saturating_sub(r.at) >= crate::v2::effective::KEEP_SECS)
+        {
+            ledger.expire(self.now, &Confidential::load(self.staging));
+        }
+        Ok(ledger.records)
     }
 
     pub fn pins(&self) -> Result<Vec<Pin>> {

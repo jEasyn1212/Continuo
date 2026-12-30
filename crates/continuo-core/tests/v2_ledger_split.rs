@@ -997,3 +997,75 @@ fn missing_text_returns_only_from_the_approved_commit_damage_stops_only_its_land
         .is_err());
     assert_eq!(snapshot(lab.paths().config_dir()), original);
 }
+
+#[test]
+fn encrypted_undo_expires_and_only_the_current_version_survives() {
+    let lab = Lab::new();
+    lab.ok("local.apply", json!({"target":"claude-code"}));
+    lab.ok("sync.run", json!({}));
+    lab.ok("device.setup", json!({"backend": "file"}));
+    lab.ok("recovery.create", json!({}));
+    lab.ok("sync.run", json!({}));
+    lab.ok(
+        "library.encrypt",
+        json!({"kind":"note", "id":"claude-note"}),
+    );
+    let paths = lab.paths();
+    let marker = "hidden-before-search-bytes";
+    for body in [marker, "current-version-search-bytes"] {
+        lab.push_encrypted_note(
+            "claude-note",
+            &format!("---\ntitle: Claude\n---\n{body}.\n"),
+        );
+        lab.ok("sync.run", json!({}));
+        assert!(fs::read_to_string(lab.home.join(".claude/CLAUDE.md"))
+            .unwrap()
+            .contains(body));
+    }
+    let writer = Writer::new(paths);
+    let mut current = Ledger::load(paths, &writer).unwrap();
+    let row = current.ledger.records.last().unwrap();
+    assert!(row.confidential);
+    let id = row.id.clone();
+    let file = paths.state().join("applies").join(format!("{id}.json"));
+    stored::age(paths, 29);
+    lab.ok("sync.run", json!({}));
+    let files = stored::containing(paths, marker);
+    assert!(!files.is_empty());
+    for f in files {
+        assert_eq!(f.parent(), Some(texts::dir(paths).as_path()));
+        assert!(
+            f.file_name().unwrap().to_str().unwrap().contains('.'),
+            "{f:?}"
+        );
+    }
+    assert!(file.exists());
+    // Advance both clocks, including the apply dates inside the authenticated ledger.
+    {
+        let guard = PathGuard::new(lab.home.clone(), LegacyDirs::new(&lab.home, None)).unwrap();
+        let lock = TxLock::acquire(&guard, paths).unwrap();
+        for row in &mut current.ledger.records {
+            row.at = 1;
+        }
+        let change = current.ledger.change(&lock, &current.node).unwrap();
+        writer
+            .apply(
+                &lock,
+                &continuo_core::v2::contract::Changeset {
+                    changes: vec![change],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    stored::age(paths, 30);
+    lab.ok("sync.run", json!({}));
+    let e = lab
+        .svc
+        .call(&cli(), "sync.undo_apply", json!({"record":id}))
+        .unwrap_err();
+    assert!(e.message.contains("已到期"), "{e}");
+    assert!(!file.exists());
+    assert_eq!(stored::containing(paths, marker), Default::default());
+    assert!(!stored::containing(paths, "current-version-search-bytes").is_empty());
+}

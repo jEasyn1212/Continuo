@@ -2005,6 +2005,7 @@ impl Takeover<'_> {
             }
             .into(),
         );
+        next_ledger.expire(self.now, &confidential);
         next_ledger.prune(self.now);
         // Said before anything is paused or backed up.
         next_ledger.stage(self.paths, &loaded_ledger.node, &confidential)?;

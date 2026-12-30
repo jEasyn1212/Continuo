@@ -19,7 +19,9 @@
 //! notices) under `state/effective/`; `exec`: execution entries (`${skill_dir:}` in MCP
 //! commands and merge drivers) and the reader inventory used before freezing;
 //! `texts`: whole texts under `state/texts/`, each kept once, for records that name them.
+mod collect;
 pub mod exec;
+pub(crate) use collect::collect;
 mod records;
 mod repair;
 pub use records::Index as RecordIndex;
@@ -1099,6 +1101,24 @@ impl Ledger {
         } else {
             State::NotInstalled
         }
+    }
+
+    /// Forget the versions and the apply file, retaining enough to explain why undo stopped.
+    /// A pin names an entry in the current landing and needs no old text.
+    pub(crate) fn expire(&mut self, now: u64, confidential: &Confidential) -> bool {
+        let mut changed = false;
+        for row in &mut self.records {
+            if !row.expired && row.due(now, confidential) {
+                row.expired = true;
+                row.sha256.clear();
+                for m in &mut row.changes {
+                    m.from = None;
+                    m.to = None;
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Keep the 50 newest records and every record younger than 30 days, plus anything a pin

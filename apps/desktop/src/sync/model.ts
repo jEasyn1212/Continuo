@@ -57,6 +57,7 @@ export interface ApplyRecord {
   entries: string[];
   /** For an undo the record it undid, otherwise the undo that undid this one. */
   undo?: string | null;
+  expired?: boolean;
   /** The takeover that wrote it: given back as a whole, never undone by itself. */
   batch?: string;
   changes?: FileChange[];

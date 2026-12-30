@@ -22,7 +22,8 @@ use super::{
 use crate::{
     v2::{
         contract::{
-            receipt::tightened, Caller, Fragment, FragmentSource, LocalPaths, Origin, Receipt,
+            receipt::tightened, Caller, Changeset, Fragment, FragmentSource, LocalPaths, Origin,
+            Receipt,
         },
         effective::{self, held, Ledger, KEEP_RECORDS},
         secrets::{grants, sealed::Confidential},
@@ -72,18 +73,39 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
     if takeovers.pending.is_some() {
         return Ok(0);
     }
-    let left = writer.discard_leftovers(&lock, now, limit)?;
+    writer.settled()?;
+    let mut receipts = writer.receipts()?;
+    let confidential = Confidential::load(&trusted_staging(env, &library));
+    let mut current = Ledger::load_among(paths, &writer, &receipts)?;
+    if current.ledger.unavailable().next().is_some() {
+        return Ok(0);
+    }
+    if current.ledger.expire(now, &confidential) {
+        let change = current
+            .ledger
+            .change_with(&lock, &current.node, &confidential)?;
+        current.node.clone_from(&change.after);
+        if let Some(r) = writer.apply(
+            &lock,
+            &Changeset {
+                changes: vec![change],
+                ..Default::default()
+            },
+        )? {
+            receipts.push(r);
+        }
+    }
     let aged = writer.aged(now)?;
-    let receipts = writer.receipts()?;
     let mut batches = Vec::new();
     for batch in takeovers.batches.iter().filter(|b| b.revertible()) {
         let at = |id: &String| receipts.iter().position(|r| &r.id == id);
         match batch.receipt_id.as_ref().and_then(at) {
             Some(at) => batches.push(at),
-            None => return Ok(left),
+            None => return Ok(0),
         }
     }
     let switches = writer.switch_receipts()?;
+    let left = writer.discard_leftovers(&lock, now, limit)?;
     let records = records(paths);
     let ordinary: BTreeSet<&str> = candidates(&receipts, &library.repo, paths.config_dir())
         .filter(|r| switch_owner(&switches, &r.changeset).is_none())
@@ -105,7 +127,6 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
         let released = released(&receipts, &grants::record_path(paths));
         let (mut first, old): (Vec<_>, Vec<_>) = (old.into_iter())
             .partition(|(r, index, side)| released.contains(&(r.id.as_str(), *index, *side)));
-        let confidential = Confidential::load(&trusted_staging(env, &library));
         // Not known now: the next operation asks again.
         if !confidential.unknown() {
             first.extend(history.encrypted(&writer, old, &confidential));
@@ -113,7 +134,16 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
         first.append(&mut out);
         out = first;
     }
-    Ok(left + writer.discard(&lock, out, limit - left)?)
+    let gone = left + writer.discard(&lock, out, limit - left)?;
+    effective::collect(
+        &lock,
+        &writer,
+        &receipts,
+        current.node.as_ref(),
+        now,
+        &confidential,
+    )?;
+    Ok(gone)
 }
 
 /// Apply the same classification as retention before a copy gets a name.
@@ -370,8 +400,8 @@ impl<'a> History<'a> {
                     let node = writer.copy(r, *index, *side);
                     node.is_some_and(|n| match Ledger::parse(self.paths, &Some(n)) {
                         Ok(l) => l.quotes().iter().any(|(k, id)| confidential.holds(*k, id)),
-                        // Of no use to anyone, and nobody can tell what is in it.
-                        Err(_) => true,
+                        // Keep an unreadable ledger until it can be checked.
+                        Err(_) => false,
                     })
                 };
                 return *ledgers

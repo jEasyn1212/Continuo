@@ -1315,3 +1315,27 @@ fn recovery_uses_the_journal_even_when_the_text_store_disappeared() {
         assert_eq!(fs::read(h.root.join("note-0")).unwrap(), b"old");
     }
 }
+
+#[test]
+fn three_hundred_writes_reuse_the_two_file_bodies() {
+    let h = Home::new();
+    let path = h.root.join("note");
+    let mut before = None;
+    let text = ["a".repeat(64 * 1024), "b".repeat(64 * 1024)];
+    for n in 0..300 {
+        let after = file(&text[n % 2]);
+        h.apply(&batch_of(vec![change(path.clone(), before, after.clone())]));
+        before = after;
+    }
+    let dir = h.paths.state().join("texts");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    let size = |dir: &Path| {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum::<u64>()
+    };
+    let total = size(&dir) + size(h.writer.dir());
+    eprintln!("300 writes, texts and writer files: {total} bytes");
+    assert!(total < 1024 * 1024);
+}

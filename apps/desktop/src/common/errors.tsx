@@ -1,5 +1,5 @@
 import { desktopAvailable, ServiceError } from "../api";
-import { OPERATIONS, shellQuote } from "../operations";
+import { OPERATIONS } from "../operations";
 import type { Part } from "./shell";
 import { useTitle } from "./agents";
 import { plainText } from "./plain";
@@ -217,21 +217,19 @@ function otherText({ target, state, wants }: Other, title: Title) {
 }
 
 /** A file an unfinished write cannot go on over, and what it was before (`details.before`).
- * `backup` holds that as JSON. */
+ * `backup` points to the original file bytes or a link descriptor. */
 interface Before {
   path: string;
   was: "nothing" | "file" | "link" | "directory";
   backup?: string;
   mode?: string;
 }
-/** A path under `~` stays one for a shell. */
-const word = (path: string) =>
-  path.startsWith("~/") ? `~/${shellQuote(path.slice(2))}` : shellQuote(path);
 function backText({ path, was, backup, mode }: Before): string {
   if (was === "nothing") return `${path} 那时还没有，把现在的移走`;
-  if (!backup) return `${path} 那时是一个文件夹，把它放回去`;
+  if (was === "directory") return `${path} 那时是一个文件夹，把它放回去`;
+  if (!backup) return `${path} 的备份无法核对，请保留现场`;
   return was === "file"
-    ? `${path}（权限 ${mode}）用终端放回：plutil -extract data.content raw -o - ${word(backup)} | base64 -D > ${word(path)}`
+    ? `${path} 的原文在 ${backup}，复制回去后将权限恢复为 ${mode}`
     : `${path} 那时是一个链接，指向哪里写在 ${backup} 的 data.target`;
 }
 

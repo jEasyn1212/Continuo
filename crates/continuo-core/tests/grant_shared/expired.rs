@@ -480,7 +480,7 @@ fn unnamed(desk: &Desk) {
 }
 
 /// Every secret on record, whatever file it is in.
-fn traced(desk: &Desk) -> BTreeSet<String> {
+pub(super) fn traced(desk: &Desk) -> BTreeSet<String> {
     let paths = desk.d.svc.env().paths();
     let now = Ledger::load(paths, &Writer::new(paths)).unwrap().ledger;
     let all = now.released_secrets.expect("there is a record");
@@ -960,4 +960,30 @@ fn a_directory_made_anew_does_not_stand_for_the_one_it_was_written_into() {
             comes().unwrap();
         }
     }
+}
+
+#[test]
+fn revoked_text_leaves_no_plaintext_in_the_entire_data_directory() {
+    let desk = solo();
+    renew(&desk, "press", NEW);
+    desk.release(TARGET, "press");
+    desk.ok("secret.revoke", json!({"target": TARGET, "id": desk.press}));
+    let paths = desk.d.svc.env().paths();
+    desk.after(29);
+    let files = stored::containing(paths, NEW);
+    assert!(!files.is_empty());
+    for file in files {
+        assert_eq!(file.parent(), Some(paths.state().join("texts").as_path()));
+        assert!(
+            file.file_name().unwrap().to_str().unwrap().contains('.'),
+            "{file:?}"
+        );
+    }
+    assert!(!format!(
+        "{:?}",
+        desk.asked().iter().map(|a| &a.summary).collect::<Vec<_>>()
+    )
+    .contains(NEW));
+    desk.after(30);
+    assert_eq!(stored::containing(paths, NEW), BTreeSet::new());
 }

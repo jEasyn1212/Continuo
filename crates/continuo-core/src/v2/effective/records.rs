@@ -140,6 +140,18 @@ impl Version {
     }
 }
 
+pub(super) fn dependencies(paths: &LocalPaths, id: &TextId) -> Result<Vec<TextId>> {
+    let v = Version::load(paths, id)?;
+    let mut out: Vec<_> = v.bound.into_iter().map(|b| b.skill.files).collect();
+    match v.item {
+        StoredItem::Always(n) => out.push(n.body),
+        StoredItem::OnDemand(n) => out.push(n.body),
+        StoredItem::Skill(s) => out.push(s.files),
+        StoredItem::Mcp(_) => {}
+    }
+    Ok(out)
+}
+
 impl Move {
     pub(crate) fn resolve(&self, paths: &LocalPaths) -> Result<Change> {
         let side = |id: &Option<TextId>| -> Result<_> {
@@ -185,6 +197,24 @@ impl From<Record> for Index {
 }
 
 impl Index {
+    pub(super) fn due(&self, now: u64, conf: &Confidential) -> bool {
+        self.expired
+            || (now.saturating_sub(self.at) >= super::KEEP_SECS
+                && (self.confidential
+                    || (!conf.unknown()
+                        && self
+                            .changes
+                            .iter()
+                            .any(|c| conf.holds(c.key.slot.kind(), &c.key.id)))))
+    }
+
+    pub(crate) fn check_time(&self, now: u64, conf: &Confidential) -> Result<()> {
+        if self.due(now, conf) {
+            return Err(expired());
+        }
+        Ok(())
+    }
+
     pub(super) fn stage(
         &self,
         paths: &LocalPaths,

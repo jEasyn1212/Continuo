@@ -751,6 +751,7 @@ fn record_view(r: &Record, changes: Option<Vec<FileView>>) -> Value {
         "files": r.files,
         "changes": changes,
         "undo": r.undo,
+        "expired": r.expired,
     })
 }
 
@@ -820,6 +821,10 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
                 files.push(known(moved.and_then(|m| history.differs(&m)))?);
             }
             for r in records.iter().take(RECORDS_WITH_CHANGES) {
+                if r.expired {
+                    files.push(None);
+                    continue;
+                }
                 // Several targets move the same file: named once.
                 let mut all = history
                     .of_record(ctx.env.paths(), r)?

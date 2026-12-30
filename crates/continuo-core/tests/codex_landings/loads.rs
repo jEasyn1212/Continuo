@@ -50,7 +50,7 @@ fn loading() -> (Lab, String) {
 
 /// The commit this machine approved the connection of `target` at.
 fn approved(lab: &Lab, target: &str) -> String {
-    let ledger: Value = serde_json::from_str(&text(lab, LEDGER)).unwrap();
+    let ledger = super::one_code::ledger(lab);
     let commit = &ledger["landings"][target]["commits"]["mcp:crane"];
     commit
         .as_str()

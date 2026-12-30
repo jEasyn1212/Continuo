@@ -114,7 +114,7 @@ impl Writer {
         self
     }
 
-    fn checkpoint(&self, phase: &str, step: &str) -> Result<()> {
+    pub(crate) fn checkpoint(&self, phase: &str, step: &str) -> Result<()> {
         if self.fault.is_some_and(|inject| inject(phase, step)) {
             return Err(Code::Io
                 .err(INTERRUPTED)

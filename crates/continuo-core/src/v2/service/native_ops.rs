@@ -1714,7 +1714,8 @@ impl Chosen {
 /// An apply record that `local.rollback` may still undo for `target`.
 pub(super) fn live_record(ledger: &Ledger, record: &str, target: Option<&str>) -> bool {
     ledger.record(record).is_some_and(|rec| {
-        rec.kind != RecordKind::Undo
+        !rec.expired
+            && rec.kind != RecordKind::Undo
             && rec.undo.is_none()
             && target.is_none_or(|t| rec.changes.iter().any(|c| c.key.target == t))
     })

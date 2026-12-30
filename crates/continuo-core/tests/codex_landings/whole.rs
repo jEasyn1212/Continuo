@@ -452,17 +452,16 @@ fn nothing_brings_other_code_in_undecided() {
         fs::create_dir_all(wave.join("scripts")).unwrap();
         fs::write(wave.join("SKILL.md"), FOLD.replace("fold", "wave")).unwrap();
         fs::write(wave.join("scripts/run.sh"), "#!/bin/sh\necho wave\n").unwrap();
-        let (old, was) = (checkout(&lab), text(&lab, LEDGER));
+        let (old, was) = (checkout(&lab), ledger(&lab));
         act(&lab);
         assert_ne!(lab.head(), old, "{way}");
         assert_eq!(checkout(&lab), old, "{way}");
         assert!(!lab.library().join("skills/wave").exists(), "{way}");
-        let commits = |ledger: &str| {
-            let ledger: Value = serde_json::from_str(ledger).unwrap();
+        let commits = |ledger: &Value| {
             let of = |t: &&str| ledger["landings"][*t]["commits"]["mcp:crane"].clone();
             TRIO.iter().map(of).collect::<Vec<_>>()
         };
-        assert_eq!(commits(&text(&lab, LEDGER)), commits(&was), "{way}");
+        assert_eq!(commits(&ledger(&lab)), commits(&was), "{way}");
         round(&lab);
         right(&lab);
         assert_eq!(checkout(&lab), old, "{way}");

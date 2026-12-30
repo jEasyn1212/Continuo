@@ -85,3 +85,27 @@ pub fn compared(paths: &LocalPaths) -> BTreeSet<String> {
     }
     newest.into_values().flatten().collect()
 }
+
+/// Every regular file, including orphaned texts and journals. Skip native links.
+#[allow(dead_code)]
+pub fn containing(paths: &LocalPaths, text: &str) -> BTreeSet<std::path::PathBuf> {
+    fn visit(dir: &Path, text: &[u8], out: &mut BTreeSet<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            if ty.is_dir() {
+                visit(&entry.path(), text, out);
+            } else if ty.is_file()
+                && fs::read(entry.path())
+                    .unwrap()
+                    .windows(text.len())
+                    .any(|w| w == text)
+            {
+                out.insert(entry.path());
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    visit(paths.config_dir(), text.as_bytes(), &mut found);
+    found
+}

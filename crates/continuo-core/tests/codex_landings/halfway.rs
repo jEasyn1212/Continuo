@@ -5,7 +5,6 @@ use super::{
     install::{folded, install},
     *,
 };
-use continuo_core::v2::contract::NodeState;
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
@@ -376,14 +375,10 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
         .unwrap()
         .strip_prefix("~/")
         .unwrap();
-    let backup: Value = serde_json::from_str(&text(&lab, backup)).unwrap();
-    assert!(!details
-        .to_string()
-        .contains(backup["data"]["content"].as_str().unwrap()));
-    let kept: NodeState = serde_json::from_value(backup["data"].clone()).unwrap();
-    let NodeState::File { content, .. } = kept else {
-        panic!("{backup:#}");
-    };
+    assert!(backup.starts_with(".config/continuo/state/texts/"));
+    let content = text(&lab, backup);
+    assert_eq!(content.as_bytes(), was[&copy.join("SKILL.md")].1);
+    assert!(!details.to_string().contains(content.trim()));
     fs::write(copy.join("SKILL.md"), content).unwrap();
     // It is taken back before the round, for which the new version waits like any other.
     round(&lab);

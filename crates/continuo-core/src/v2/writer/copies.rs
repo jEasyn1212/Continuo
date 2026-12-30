@@ -52,6 +52,13 @@ impl Writer {
         self.load::<Copy>(name)?.map(|c| c.node(self)).transpose()
     }
 
+    pub(crate) fn retained_text(&self, name: &str) -> Result<Option<TextId>> {
+        Ok(match self.load::<Copy>(name)?.ok_or_else(corrupt)? {
+            Copy::File { text, .. } => Some(text),
+            _ => None,
+        })
+    }
+
     /// Resolve the human-facing backup only after checking the receipt.
     pub(crate) fn original(&self, e: &ReceiptEntry) -> Option<PathBuf> {
         let name = e.backup.as_ref()?;

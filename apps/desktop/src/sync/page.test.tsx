@@ -1969,6 +1969,25 @@ test("A pinned entry follows again after confirming", async () => {
   expect(panel()).toContain("恢复跟随了");
 });
 
+test("An expired encrypted apply explains why undo is unavailable", async () => {
+  answers["sync.held"] = lists({
+    records: [
+      {
+        id: "expired",
+        kind: "auto",
+        at: 1_797_000_000,
+        commit: null,
+        entries: [HELD.item],
+        expired: true,
+      },
+    ],
+  });
+  await open();
+  await tab(/^记录/);
+  expect(panel()).toContain("满 30 天后不能再撤回");
+  expect(panel()).not.toContain("撤回…");
+});
+
 test("Undoing in the repository too is a choice of its own", async () => {
   answers["sync.held"] = lists({
     records: [
