@@ -190,7 +190,8 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // One that left, or gave the connection up, may have left the value behind.
     let had = |path: &Path, f: &Fragment, server: &str| {
         let has = || released.evidence(target, server).is_some() || released.bears(path, f);
-        entry == Some(server) && !takes(server) && has()
+        let paused = live.available(target).is_err() && released.secrets(path, f).contains(id);
+        (entry == Some(server) || paused) && !takes(server) && has()
     };
     let mine = |path: &Path, f: &Fragment| {
         let name = connection(f).filter(|_| f.readers.iter().any(|r| r == target))?;
@@ -552,6 +553,12 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         let change = next.change(&tx.lock, &effective.node)?;
         writes.0.changes.push(change);
     }
+    // This confirmed transaction can only withdraw the identified credential
+    // from the reviewed file. The opaque landing reference stays untouched.
+    let paused = users
+        .iter()
+        .any(|id| effective.ledger.available(id).is_err());
+    let _by_hand = paused.then(|| tx.lock.by_hand());
     let receipt = match ledger {
         Some(mut ledger) => {
             ledger.forget(&path, &pointer)?;

@@ -2137,7 +2137,13 @@ impl Engine<'_> {
         } = Ledger::load(paths, self.writer)?;
         let status = Status::load(paths)?;
         let head = self.staging.worktree_head(self.worktree)?;
-        let mut owned = self.writer.ownership()?;
+        let receipts = self.writer.current_receipts(None, None)?;
+        let damaged = self.writer.damaged_baselines(
+            &receipts,
+            self.lock.guard(),
+            (write && matches!(request, Request::Round { .. })).then_some(self.lock),
+        );
+        let mut owned = crate::v2::writer::Writer::owned(receipts);
         if let (Request::Round { .. }, Some(head)) = (request, &head) {
             self.as_it_runs(&mut l, head)?;
         }
@@ -2155,11 +2161,18 @@ impl Engine<'_> {
             }
             Request::Undo { .. } => (None, Vec::new()),
         };
-        let broken: BTreeSet<String> = l.unavailable().map(|(id, _)| id.clone()).collect();
+        let broken: BTreeSet<String> = l
+            .unavailable()
+            .map(|(id, _)| id.clone())
+            .chain(damaged.keys().cloned())
+            .collect();
         pairs.retain(|(_, t)| !broken.contains(&t.id));
         if let Request::Decide { keys } = request {
             for k in keys {
                 l.available(&k.target)?;
+                if let Some(why) = damaged.get(&k.target) {
+                    return Err(Code::Blocked.err(why.clone()));
+                }
             }
         }
         // Landings this decision writes, also at a place they left before.
@@ -3940,7 +3953,11 @@ impl Engine<'_> {
             all.any(|h| h.key.target == id && h.class == Class::Pause)
         };
         places.retain(|u| u.reason != TWICE || waits(&u.target));
-        for (id, reason) in l.unavailable() {
+        for (id, reason) in l
+            .unavailable()
+            .filter(|(id, _)| !damaged.contains_key(*id))
+            .chain(&damaged)
+        {
             let at = l.started.as_ref().and_then(|s| s.get(id));
             places.push(Unreachable {
                 target: id.clone(),

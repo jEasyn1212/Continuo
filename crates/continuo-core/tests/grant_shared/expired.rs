@@ -1026,3 +1026,225 @@ fn revoked_text_leaves_no_plaintext_in_the_entire_data_directory() {
     desk.after(30);
     assert_eq!(stored::containing(paths, NEW), BTreeSet::new());
 }
+
+mod damaged_retention {
+    //! A single damaged record must not keep unrelated credentials on disk.
+    use super::*;
+    use serde_json::Value;
+    use std::path::PathBuf;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Harm {
+        None,
+        LostOldLedger,
+        ChangedOldLedger,
+        LostLandingOfOldLedger,
+        LostVersionOfRecord,
+        LostCurrentLanding,
+    }
+
+    fn json_of(path: &std::path::Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn names(v: &Value) -> BTreeSet<String> {
+        let all = v["landings"].as_object().unwrap().values();
+        all.map(|v| v.as_str().unwrap().to_owned()).collect()
+    }
+
+    /// The text to harm: never one with the released value, never what is in use now unless said.
+    fn victim(desk: &Desk, harm: Harm) -> Option<PathBuf> {
+        let paths = desk.d.svc.env().paths();
+        let ledger = continuo_core::v2::effective::ledger_path(paths);
+        let now = json_of(&ledger);
+        let texts = paths.state().join("texts");
+        let current = continuo_core::v2::contract::sha256_hex(&fs::read(&ledger).unwrap());
+        let mut old: Vec<String> = Vec::new();
+        for e in Writer::new(paths)
+            .receipts()
+            .unwrap()
+            .into_iter()
+            .flat_map(|r| r.entries)
+        {
+            if e.path != ledger {
+                continue;
+            }
+            for name in [e.backup, e.baseline].into_iter().flatten() {
+                let id = json_of(&paths.writer_state().join(name))["data"]["text"].clone();
+                let id = id.as_str().unwrap().to_owned();
+                if id != current && !old.contains(&id) {
+                    old.push(id);
+                }
+            }
+        }
+        // Not the first one: the takeover needs that.
+        let mid = old[old.len() / 2].clone();
+        let id = match harm {
+            Harm::None => return None,
+            Harm::LostOldLedger | Harm::ChangedOldLedger => mid,
+            Harm::LostLandingOfOldLedger => {
+                let used = names(&now);
+                let mut all = old
+                    .iter()
+                    .rev()
+                    .flat_map(|id| names(&json_of(&texts.join(id))));
+                all.find(|id| !used.contains(id)).unwrap()
+            }
+            Harm::LostVersionOfRecord => {
+                let used = names(&now);
+                let mut all = (now["records"].as_array().unwrap().iter())
+                    .flat_map(|r| r["changes"].as_array().unwrap())
+                    .filter_map(|c| c["to"].as_str().or(c["from"].as_str()));
+                all.find(|id| !used.contains(*id)).unwrap().to_owned()
+            }
+            Harm::LostCurrentLanding => {
+                now["landings"]["claude-code-work"].as_str().unwrap().into()
+            }
+        };
+        Some(texts.join(id))
+    }
+
+    fn run(harm: Harm) {
+        let desk = solo();
+        renew(&desk, "press", NEW);
+        desk.release(TARGET, "press");
+        desk.ok("secret.revoke", json!({"target": TARGET, "id": desk.press}));
+        let paths = desk.d.svc.env().paths();
+        assert!(!stored::containing(paths, NEW).is_empty());
+        if let Some(file) = victim(&desk, harm) {
+            assert!(!fs::read_to_string(&file).unwrap().contains(NEW));
+            match harm {
+                Harm::ChangedOldLedger => fs::write(&file, b"changed").unwrap(),
+                _ => fs::remove_file(&file).unwrap(),
+            }
+        }
+        desk.after(30);
+        assert!(
+            stored::containing(paths, NEW).is_empty(),
+            "{harm:?} at 30 days"
+        );
+        let status = desk.ok("sync.status", json!({}));
+        if harm != Harm::None {
+            assert!(
+                status["cleanup"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("清理")),
+                "{harm:?}"
+            );
+        }
+        assert!(!status.to_string().contains(NEW));
+        stored::applies(paths, &desk.d.home, 60);
+        desk.after(400);
+        assert!(
+            stored::containing(paths, NEW).is_empty(),
+            "{harm:?} at 400 days"
+        );
+    }
+
+    #[test]
+    fn nothing_harmed() {
+        run(Harm::None);
+    }
+    #[test]
+    fn an_old_ledger_lost() {
+        run(Harm::LostOldLedger);
+    }
+    #[test]
+    fn an_old_ledger_changed() {
+        run(Harm::ChangedOldLedger);
+    }
+    #[test]
+    fn a_landing_of_an_old_ledger_lost() {
+        run(Harm::LostLandingOfOldLedger);
+    }
+    #[test]
+    fn a_version_of_a_record_lost() {
+        run(Harm::LostVersionOfRecord);
+    }
+    #[test]
+    fn a_current_landing_lost() {
+        run(Harm::LostCurrentLanding);
+    }
+
+    /// What `secret.list` says to do takes the value out of the file, whatever became of the
+    /// stored text of the landing.
+    fn taken_back(harm: &str) {
+        let desk = solo();
+        desk.release(TARGET, "press");
+        let paths = desk.d.svc.env().paths();
+        let ledger = continuo_core::v2::effective::ledger_path(paths);
+        assert!(desk.text(CONFIG).contains(PRIVATE));
+        let id = json_of(&ledger)["landings"][TARGET]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let file = paths.state().join("texts").join(id);
+        match harm {
+            "changed" => fs::write(&file, b"changed").unwrap(),
+            "lost" => fs::remove_file(&file).unwrap(),
+            _ => {}
+        }
+        if harm != "nothing" {
+            let list = desk.ok("secret.list", json!({}));
+            assert!(!list.to_string().contains("已经没有落点用它"));
+            assert!(!list.to_string().contains("想连这一条一起拿掉"));
+            assert!(list.to_string().contains("secret.revoke"));
+            assert!(!list.to_string().contains(PRIVATE));
+        }
+        let mut params = json!({"target": TARGET, "id": desk.press});
+        if harm != "lost" {
+            params["entry"] = json!("press");
+        }
+        desk.ok("secret.revoke", params);
+        assert!(!desk.text(CONFIG).contains(PRIVATE), "{harm}");
+        assert!(!json_of(&ledger)["released"].to_string().contains("press"));
+        assert!(!traced(&desk).contains(&desk.press));
+        if harm == "lost" {
+            assert!(!file.exists());
+        } else if harm == "changed" {
+            assert_eq!(fs::read(&file).unwrap(), b"changed");
+        }
+    }
+    #[test]
+    fn a_release_is_taken_back() {
+        taken_back("nothing");
+    }
+    #[test]
+    fn a_release_is_taken_back_where_the_landing_is_lost() {
+        taken_back("lost");
+    }
+    #[test]
+    fn a_release_is_taken_back_where_the_landing_was_changed() {
+        taken_back("changed");
+    }
+
+    /// The landing cannot be read for a while: what was released to it stays on record.
+    #[test]
+    fn a_release_outlives_a_landing_that_could_not_be_read() {
+        let desk = solo();
+        desk.release(TARGET, "press");
+        let paths = desk.d.svc.env().paths();
+        let ledger = continuo_core::v2::effective::ledger_path(paths);
+        let on_record = || {
+            let now = json_of(&ledger);
+            (now["released"].clone(), now["released_secrets"].clone())
+        };
+        let was = on_record();
+        let text = desk.text(CONFIG);
+        let id = json_of(&ledger)["landings"][TARGET]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let file = paths.state().join("texts").join(id);
+        let bytes = fs::read(&file).unwrap();
+        fs::write(&file, b"changed").unwrap();
+        desk.d.timed().unwrap();
+        assert_eq!(on_record(), was);
+        assert_eq!(desk.text(CONFIG), text);
+        fs::write(&file, bytes).unwrap();
+        desk.d.timed().unwrap();
+        assert_eq!(on_record(), was);
+        assert_eq!(row(&desk, TARGET, "press").0, "granted");
+        assert_eq!(desk.text(CONFIG), text);
+    }
+}

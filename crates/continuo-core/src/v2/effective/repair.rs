@@ -1,9 +1,9 @@
 //! A lookup failure does not turn an approved entry into a new one. Recreate only
-//! missing objects, from the exact revision the receipt-backed landing approved.
+//! missing or damaged objects, from the exact revision the receipt-backed landing approved.
 use super::{
     slot_key,
     store::{StoredLanding, StoredSkill},
-    texts::{self, Lost, TextId},
+    texts::{self, TextId},
     Ledger, Slot,
 };
 use crate::{
@@ -38,7 +38,7 @@ impl Ledger {
                 .map(|n| (Slot::Always, &n.id, &n.body))
                 .chain(t.on_demand.iter().map(|n| (Slot::OnDemand, &n.id, &n.body)));
             for (slot, id, body) in notes {
-                if texts::read(paths, body) != Err(Lost::Gone) {
+                if texts::read(paths, body).is_ok() {
                     continue;
                 }
                 let Some(commit) = landing.commits.get(&slot_key(slot, id)) else {
@@ -55,7 +55,7 @@ impl Ledger {
                 }
             }
             let skill = |s: &StoredSkill, commit: &str| -> Result<()> {
-                if texts::read(paths, &s.files) != Err(Lost::Gone) {
+                if texts::read(paths, &s.files).is_ok() {
                     return Ok(());
                 }
                 let Ok(pairs) = hooks.landings(commit) else {

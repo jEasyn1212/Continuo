@@ -618,6 +618,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "last_error": status.last_error,
         "disagreeing": super::beside::status(ctx, &ledger),
     });
+    if let Some(warning) = super::retention::warning(ctx.env) {
+        out["cleanup"] = json!(warning);
+    }
     super::interrupted::overview(ctx.env, &mut out);
     Ok(out)
 }

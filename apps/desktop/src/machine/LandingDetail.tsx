@@ -117,6 +117,7 @@ export function LandingDetail({
   const row = status?.targets.find((t) => t.target === id);
   const change = useChange(reread, status && [row, held, exposed]);
   const unavailable = status?.unavailable.find((u) => u.target === id);
+  const repair = unavailable?.error.details?.reapply === true;
   const steps =
     status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
   const stuck = unfinished(status);
@@ -125,10 +126,10 @@ export function LandingDetail({
     status &&
     !stuck &&
     landing.status.state === "ready" &&
-    !unavailable &&
+    (!unavailable || repair) &&
     !stopped &&
     !edits.length &&
-    (fresh || !held.length);
+    (repair || fresh || !held.length);
 
   return (
     <>
@@ -231,8 +232,9 @@ export function LandingDetail({
         {writable && (
           <WritePlan
             target={id}
-            back={back}
+            back={back || repair}
             settled={
+              !repair &&
               !back &&
               !fresh &&
               regions.every((r) => ["clean", "kept"].includes(r.status))

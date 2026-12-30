@@ -1339,3 +1339,63 @@ fn three_hundred_writes_reuse_the_two_file_bodies() {
     eprintln!("300 writes, texts and writer files: {total} bytes");
     assert!(total < 1024 * 1024);
 }
+
+#[test]
+fn damage_old_body_is_saved_and_the_journal_finishes() {
+    let h = Home::new();
+    let path = h.root.join("note");
+    h.apply(&batch_of(vec![change(path.clone(), None, file("one"))]));
+    h.apply(&batch_of(vec![change(
+        path.clone(),
+        file("one"),
+        file("two"),
+    )]));
+    let dir = h.paths.state().join("texts");
+    let body = dir.join(sha256_hex(b"one"));
+    fs::write(&body, b"on").unwrap();
+    let receipt = h.apply(&batch_of(vec![change(
+        path.clone(),
+        file("two"),
+        file("one"),
+    )]));
+    assert!(!h.journal().exists());
+    assert_eq!(fs::read(&body).unwrap(), b"one");
+    assert!(fs::read_dir(&dir).unwrap().any(|e| {
+        let saved = e.unwrap().path().join(body.file_name().unwrap());
+        fs::read(saved).is_ok_and(|b| b == b"on")
+    }));
+    let again = Writer::new(&h.paths);
+    again.recover(&h.lock).unwrap();
+    assert_eq!(again.baseline(&receipt.id, &path).unwrap(), file("one"));
+    h.apply(&batch_of(vec![change(
+        h.root.join("other"),
+        None,
+        file("x"),
+    )]));
+    h.rollback(&receipt.id).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"two");
+}
+
+#[test]
+fn damage_interrupted_write_repairs_copies_only_from_its_journal() {
+    let h = Home::new();
+    let work = h.batch(1);
+    interrupt(&h, "receipt", "rename", 1)
+        .apply(&h.lock, &work)
+        .unwrap_err();
+    let dir = h.paths.state().join("texts");
+    for word in ["old", "new"] {
+        let name = dir.join(sha256_hex(word.as_bytes()));
+        assert!(name.is_file());
+        fs::write(name, "damaged").unwrap();
+    }
+    let again = Writer::new(&h.paths);
+    again.recover(&h.lock).unwrap();
+    again.settled().unwrap();
+    let r = again.receipts().unwrap().pop().unwrap();
+    let path = h.root.join("note-0");
+    assert_eq!(again.backed_up(&r.id, &path).unwrap(), file("old"));
+    assert_eq!(again.baseline(&r.id, &path).unwrap(), file("new"));
+    h.rollback(&r.id).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+}

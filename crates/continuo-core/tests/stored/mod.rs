@@ -89,7 +89,18 @@ pub fn compared(paths: &LocalPaths) -> BTreeSet<String> {
 /// Every regular file, including orphaned texts and journals. Skip native links.
 #[allow(dead_code)]
 pub fn containing(paths: &LocalPaths, text: &str) -> BTreeSet<std::path::PathBuf> {
-    fn visit(dir: &Path, text: &[u8], out: &mut BTreeSet<std::path::PathBuf>) {
+    // Look for base64 too, at each possible alignment.
+    use base64::Engine;
+    let mut all: Vec<Vec<u8>> = vec![text.into()];
+    for n in 0..3 {
+        let coded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{}{text}", "x".repeat(n)));
+        let start = if n == 0 { 0 } else { 4 };
+        if coded.len() > start + 4 {
+            all.push(coded[start..coded.len() - 4].into());
+        }
+    }
+    fn visit(dir: &Path, text: &[Vec<u8>], out: &mut BTreeSet<std::path::PathBuf>) {
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let ty = entry.file_type().unwrap();
@@ -97,15 +108,17 @@ pub fn containing(paths: &LocalPaths, text: &str) -> BTreeSet<std::path::PathBuf
                 visit(&entry.path(), text, out);
             } else if ty.is_file()
                 && fs::read(entry.path())
+                    .map(|b| {
+                        text.iter()
+                            .any(|t| b.windows(t.len()).any(|w| w == t.as_slice()))
+                    })
                     .unwrap()
-                    .windows(text.len())
-                    .any(|w| w == text)
             {
                 out.insert(entry.path());
             }
         }
     }
     let mut found = BTreeSet::new();
-    visit(paths.config_dir(), text.as_bytes(), &mut found);
+    visit(paths.config_dir(), &all, &mut found);
     found
 }

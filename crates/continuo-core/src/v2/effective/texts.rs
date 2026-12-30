@@ -30,6 +30,7 @@ use std::{
 };
 
 const UNFINISHED: &str = ".text-";
+const DAMAGED: &str = ".damaged-";
 /// Letters or digits after the digest of a text that is kept apart.
 const APART: usize = 12;
 
@@ -165,7 +166,7 @@ impl Pending {
     }
 
     /// Write every planned text to `state/texts/` and sync the directory. Already-valid private
-    /// copies are kept as they are; a changed copy is never overwritten.
+    /// copies stay as they are. Preserve a damaged copy beside the repaired one.
     pub fn write(&self, lock: &TxLock) -> Result<()> {
         self.write_with_fault(lock, &mut |_| false)
     }
@@ -184,17 +185,8 @@ impl Pending {
         let dir = dir(paths);
         guard.create_dir_all(&dir)?;
         for (id, text) in &self.entries {
-            match get(guard, paths, id) {
-                Ok(_) => continue,
-                Err(Lost::Gone) => {
-                    let file = id.file(paths);
-                    guard.verify_node(&file)?;
-                    paths::write_file(&file, text, UNFINISHED)?;
-                    if fault("text") {
-                        return Err(Code::Io.err("injected text store interruption"));
-                    }
-                }
-                Err(_) => return Err(Code::Io.err("本机保存的正文已经改变或不可读，未覆盖原文件")),
+            if ensure(lock, id, text)? && fault("text") {
+                return Err(Code::Io.err("injected text store interruption"));
             }
         }
         if fault("sync") {
@@ -206,7 +198,7 @@ impl Pending {
 }
 
 /// Keep every one of `texts`, and return their names in the same order. Once it returns they
-/// outlast a power cut, also those that were there already. A damaged one stops the write. When
+/// outlast a power cut, also those that were there already. When
 /// one is too large nothing is written at all.
 pub fn put(lock: &TxLock, texts: &[(&[u8], Kept)]) -> Result<Vec<TextId>> {
     let mut pending = Pending::default();
@@ -301,14 +293,46 @@ pub fn get(
     read_checked(&file, id.sha256())
 }
 
-/// Never replace an unexpected object during recovery.
-pub(crate) fn restore(lock: &TxLock, id: &TextId, content: &[u8]) -> Result<()> {
-    let path = id.file(lock.paths());
-    TEXT.room(&path, content.len())?;
+/// Only the exact bytes named by this reference may fill its place. Keep a damaged
+/// file under a fresh private directory that neither sweep nor a later repair reuses.
+fn ensure(lock: &TxLock, id: &TextId, content: &[u8]) -> Result<bool> {
+    let paths = lock.paths();
+    let path = id.file(paths);
     lock.guard().verify_node(&path)?;
-    if matches!(fs::symlink_metadata(&path),Err(e) if e.kind()==ErrorKind::NotFound) {
-        paths::write_file(&path, content, UNFINISHED)?;
-        fs::File::open(dir(lock.paths()))?.sync_all()?;
+    let lost = match read(paths, id) {
+        Ok(_) => return Ok(false),
+        Err(lost) => lost,
+    };
+    if crate::v2::contract::sha256_hex(content) != id.sha256() {
+        return Err(Code::Io.err("补回的正文和记录的摘要不同"));
+    }
+    if lost != Lost::Gone {
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() && !meta.is_symlink() {
+            return Err(Code::Io.err("本机保存的正文位置不是文件"));
+        }
+        let dir = dir(paths);
+        let mut saved = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            saved.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let saved = saved.prefix(DAMAGED).rand_bytes(6).tempdir_in(&dir)?.keep();
+        fs::rename(&path, saved.join(id.as_str()))?;
+        fs::File::open(saved)?.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
+    }
+    paths::write_file(&path, content, UNFINISHED)?;
+    Ok(true)
+}
+
+pub(crate) fn restore(lock: &TxLock, id: &TextId, content: &[u8]) -> Result<()> {
+    TEXT.room(&id.file(lock.paths()), content.len())?;
+    let dir = dir(lock.paths());
+    lock.guard().create_dir_all(&dir)?;
+    if ensure(lock, id, content)? {
+        fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -319,6 +343,16 @@ pub(crate) fn restore(lock: &TxLock, id: &TextId, content: &[u8]) -> Result<()> 
 /// this. Returns how many went; one that does not go stays for the next time. What has no name of
 /// ours is not touched.
 pub fn sweep(lock: &TxLock, referred: &BTreeSet<TextId>) -> Result<usize> {
+    sweep_unused(lock, referred, |_| true)
+}
+
+/// Incomplete references keep shared texts. Private copies have independent
+/// lifetimes, so one unreadable record need not protect unrelated credentials.
+pub(super) fn sweep_unused(
+    lock: &TxLock,
+    referred: &BTreeSet<TextId>,
+    eligible: impl Fn(&TextId) -> bool,
+) -> Result<usize> {
     let paths = lock.paths();
     Writer::new(paths).settled()?;
     let dir = dir(paths);
@@ -334,7 +368,7 @@ pub fn sweep(lock: &TxLock, referred: &BTreeSet<TextId>) -> Result<usize> {
         let entry = entry?;
         let id = entry.file_name().into_string().ok();
         let id = id.and_then(|name| TextId::try_from(name).ok());
-        let unused = id.is_some_and(|id| !referred.contains(&id));
+        let unused = id.is_some_and(|id| !referred.contains(&id) && eligible(&id));
         if unused && entry.file_type()?.is_file() && fs::remove_file(entry.path()).is_ok() {
             gone += 1;
         }
@@ -343,6 +377,61 @@ pub fn sweep(lock: &TxLock, referred: &BTreeSet<TextId>) -> Result<usize> {
         fs::File::open(dir)?.sync_all()?;
     }
     Ok(gone)
+}
+
+/// A damaged copy set aside for inspection may itself contain an old
+/// credential. Keep ordinary evidence. Private evidence follows the same
+/// deadline as its original, or thirty days from damage if now orphaned.
+pub(super) fn expire_saved(lock: &TxLock, now: u64, retiring: &BTreeSet<TextId>) -> Result<()> {
+    let parent = dir(lock.paths());
+    lock.guard().verify(&parent)?;
+    let dirs = match fs::read_dir(&parent) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in dirs {
+        let entry = entry?;
+        let ours = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix(DAMAGED))
+            .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if !ours || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let saved = entry.path();
+        lock.guard().verify(&saved)?;
+        for file in fs::read_dir(&saved)? {
+            let file = file?;
+            let Some(id) = file
+                .file_name()
+                .into_string()
+                .ok()
+                .and_then(|n| TextId::try_from(n).ok())
+            else {
+                continue;
+            };
+            if !file.file_type()?.is_file() {
+                continue;
+            }
+            let at = file
+                .metadata()?
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            if retiring.contains(&id)
+                || (id.is_apart() && now.saturating_sub(at.as_secs()) >= super::KEEP_SECS)
+            {
+                fs::remove_file(file.path())?;
+                fs::File::open(&saved)?.sync_all()?;
+            }
+        }
+        if fs::remove_dir(&saved).is_ok() {
+            fs::File::open(&parent)?.sync_all()?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -427,9 +516,9 @@ mod tests {
         assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), before);
     }
 
-    /// One that is not what was written is told from the others, and never replaced.
+    /// Preserve evidence of damage without ever writing through a link.
     #[test]
-    fn a_damaged_text_is_lost_alone_and_never_overwritten() {
+    fn a_damaged_text_is_preserved_and_repaired_only_from_matching_bytes() {
         let desk = Desk::new();
         let (id, other) = (desk.put("fold", Shared), desk.put("crane", Shared));
         let file = id.file(&desk.paths);
@@ -458,12 +547,21 @@ mod tests {
             damage();
             assert_eq!(desk.get(&id).err(), lost);
             assert_eq!(desk.get(&other).unwrap(), "crane");
-            if lost != Some(Lost::Gone) {
-                assert!(put(&desk.lock, &[(b"fold", Shared)]).is_err());
-                assert_eq!(desk.get(&id).err(), lost);
-                fs::remove_file(&file).unwrap();
-            }
+            assert!(restore(&desk.lock, &id, b"different").is_err());
+            assert_eq!(desk.get(&id).err(), lost);
+            let before = desk.names();
             assert_eq!(desk.put("fold", Shared), id);
+            if lost != Some(Lost::Gone) {
+                let saved = desk
+                    .names()
+                    .into_iter()
+                    .find(|n| !before.contains(n))
+                    .unwrap();
+                assert!(saved.starts_with(".damaged-"));
+                assert!(
+                    fs::symlink_metadata(dir(&desk.paths).join(saved).join(id.as_str())).is_ok()
+                );
+            }
             assert_eq!(desk.get(&id).unwrap(), "fold");
             assert_eq!(desk.mode(&id), 0o600);
         }
@@ -473,6 +571,27 @@ mod tests {
             desk.get(&id),
             Err(Lost::Unread(ErrorKind::PermissionDenied))
         );
+    }
+
+    #[test]
+    fn damaged_private_evidence_expires_without_touching_ordinary_evidence() {
+        let desk = Desk::new();
+        let private = desk.put("private", Apart);
+        let shared = desk.put("ordinary", Shared);
+        for (id, text) in [(&private, "private"), (&shared, "ordinary")] {
+            fs::write(id.file(&desk.paths), "damaged").unwrap();
+            restore(&desk.lock, id, text.as_bytes()).unwrap();
+        }
+        let saved = |id: &TextId| {
+            desk.names()
+                .iter()
+                .any(|name| dir(&desk.paths).join(name).join(id.as_str()).is_file())
+        };
+        expire_saved(&desk.lock, 1, &BTreeSet::new()).unwrap();
+        assert!(saved(&private) && saved(&shared));
+        expire_saved(&desk.lock, u64::MAX, &BTreeSet::new()).unwrap();
+        assert!(!saved(&private) && saved(&shared));
+        assert_eq!(desk.get(&private).unwrap(), "private");
     }
 
     #[test]

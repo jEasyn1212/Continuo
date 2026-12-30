@@ -68,7 +68,10 @@ fn old_objects(env: &ServiceEnv, now: u64) -> Result<bool> {
         };
         for file in files {
             let file = file?;
-            if !file.file_type()?.is_file() {
+            let ty = file.file_type()?;
+            let archive =
+                ty.is_dir() && file.file_name().to_string_lossy().starts_with(".damaged-");
+            if !ty.is_file() && !archive {
                 continue;
             }
             let at = file
@@ -116,9 +119,6 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
     let switches = writer.switch_receipts()?;
     let confidential = Confidential::load(&trusted_staging(env, &library));
     let mut current = Ledger::load_among(paths, &writer, &receipts)?;
-    if current.ledger.unavailable().next().is_some() {
-        return Ok(0);
-    }
     if current.ledger.expire(now, &confidential) {
         let change = current
             .ledger
@@ -152,27 +152,45 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
         records: &records,
     };
     let (mut out, old) = history.unneeded(&ordinary, &batches);
-    if !old.is_empty() {
-        let released = released(&receipts, &grants::record_path(paths));
-        let (mut first, old): (Vec<_>, Vec<_>) = (old.into_iter())
-            .partition(|(r, index, side)| released.contains(&(r.id.as_str(), *index, *side)));
-        // Not known now: the next operation asks again.
-        if !confidential.unknown() {
-            first.extend(history.encrypted(&writer, old, &confidential));
-        }
-        first.append(&mut out);
-        out = first;
+    // Classify both groups: even ordinary-age files may contain text
+    // encrypted after they were written.
+    let released = released(&receipts, &grants::record_path(paths));
+    let (mut first, old): (Vec<_>, Vec<_>) = (old.into_iter())
+        .partition(|(r, index, side)| released.contains(&(r.id.as_str(), *index, *side)));
+    let mut retiring = BTreeSet::new();
+    if !confidential.unknown() {
+        first.extend(history.encrypted(&writer, old, &confidential));
+        let mut sensitive = history.encrypted(&writer, out.clone(), &confidential);
+        sensitive.extend(first.iter().copied());
+        retiring = effective::retiring(paths, &writer, &sensitive, &confidential);
     }
+    first.append(&mut out);
+    let out = first;
     let gone = left + writer.discard(&lock, out, limit - left)?;
-    effective::collect(
+    let warning = effective::collect(
         &lock,
         &writer,
         &receipts,
         current.node.as_ref(),
         now,
         &confidential,
+        &retiring,
     )?;
+    let path = paths.state().join("cleanup.txt");
+    let prior = super::state::read_state(env, &path)?;
+    if prior != warning {
+        match warning {
+            Some(message) => super::state::write_private(env, &path, &message)?,
+            None => std::fs::remove_file(&path)?,
+        }
+    }
     Ok(gone)
+}
+
+pub(super) fn warning(env: &ServiceEnv) -> Option<String> {
+    super::state::read_state(env, &env.paths().state().join("cleanup.txt"))
+        .ok()
+        .flatten()
 }
 
 /// Apply the same classification as retention before a copy gets a name.
@@ -427,8 +445,11 @@ impl<'a> History<'a> {
             if e.path == self.ledger {
                 let quotes = || {
                     let node = writer.copy(r, *index, *side);
-                    node.is_some_and(|n| match Ledger::parse(self.paths, &Some(n)) {
-                        Ok(l) => l.quotes().iter().any(|(k, id)| confidential.holds(*k, id)),
+                    node.is_some_and(|n| match Ledger::current(self.paths, &Some(n)) {
+                        Ok(l) => {
+                            l.unavailable_private()
+                                || l.quotes().iter().any(|(k, id)| confidential.holds(*k, id))
+                        }
                         // Keep an unreadable ledger until it can be checked.
                         Err(_) => false,
                     })

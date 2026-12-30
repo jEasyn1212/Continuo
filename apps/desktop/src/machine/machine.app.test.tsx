@@ -351,6 +351,35 @@ test("A note that cannot be read is named with its day, and the landing can stil
   await screen.findByRole("button", { name: "写入到这个 agent" });
 });
 
+test("A damaged record offers a confirmed reapply even when file bytes already match", async () => {
+  status.targets = [];
+  status.unavailable = [
+    {
+      target: "claude-code",
+      error: {
+        code: "blocked",
+        message: "落点记录损坏",
+        details: { reapply: true },
+      },
+    },
+  ];
+  answers["local.plan"] = () =>
+    ok(
+      plan([], {
+        tier: "confirm",
+        effects: [{ kind: "takeover", detail: "先备份现有文件" }],
+      }),
+    );
+  answers["local.apply"] = () => needs("local.apply");
+  await open();
+  await screen.findByRole("button", { name: "重新应用到这个 agent" });
+  expect(text()).toContain("先备份现有文件");
+  expect(calls("local.apply")).toHaveLength(0);
+  await click("重新应用到这个 agent");
+  await click("取消", await screen.findByRole("dialog"));
+  expect(calls("local.apply", "api_confirm")).toHaveLength(0);
+});
+
 test("What stays the agent's own is named where the library's can be put there", async () => {
   const why = ".claude/skills/crane 由 agent 自己管，没有动它";
   const place = {

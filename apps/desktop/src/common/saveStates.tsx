@@ -140,6 +140,8 @@ export interface LocalStatus {
         path?: string;
         reason?: string;
         missing_directory?: string;
+        /** A damaged local record can be rebuilt with a confirmed local.apply. */
+        reapply?: boolean;
       } | null;
     };
   }[];

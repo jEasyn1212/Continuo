@@ -117,7 +117,8 @@ impl Writer {
     }
 
     /// Remove up to `limit` of `copies` that are still stored; the count says how many went.
-    /// A copy that is not what its receipt recorded, or that is no plain file, is left alone.
+    /// An expired, intact manifest can go even when its text is gone or damaged.
+    /// A malformed descriptor or an unexpected node is left alone.
     pub fn discard<'a>(
         &self,
         lock: &TxLock,
@@ -136,8 +137,16 @@ impl Writer {
                 Side::Before => backup_name(&receipt.id, index),
                 Side::After => baseline_name(&receipt.id, index),
             };
-            if !stored.contains(OsStr::new(&name)) || self.copy(receipt, index, side).is_none() {
+            if !stored.contains(OsStr::new(&name)) {
                 continue;
+            }
+            if self.copy(receipt, index, side).is_none() {
+                let Ok(Some(id)) = self.retained_text(&name) else {
+                    continue;
+                };
+                if crate::v2::effective::texts::read(&self.paths, &id).is_ok() {
+                    continue;
+                }
             }
             if nodes::remove(&self.dir.join(&name)).is_ok() {
                 removed += 1;

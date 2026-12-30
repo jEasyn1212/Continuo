@@ -127,6 +127,8 @@ enum How {
     Unmanaged,
     /// The landing that had it here left, went to another directory or gave it up, and it stayed.
     Left,
+    /// Its record is damaged, so we cannot say the landing has left.
+    Paused,
     /// The file cannot be read now.
     Unread,
     /// Its directory is not there.
@@ -246,6 +248,7 @@ impl Unsure {
         let how = match self.how {
             How::Edited => "被手工改过",
             How::Unmanaged => "已经不归 Continuo 管",
+            How::Paused => "落点记录读不了，连接的放行记录还在",
             How::Left if self.gone => "已经没有落点用它，这一条也拿掉了，但文件里另有一份",
             How::Left => "已经没有落点用它，但还留在文件里",
             How::Unread => {
@@ -300,10 +303,13 @@ impl Unsure {
             (true, false) => "把这一条改回原样，或者删掉这几行里的密钥".to_owned(),
             _ => "删掉这几行里的密钥".to_owned(),
         };
-        let first = match (self.named.is_some(), self.how == How::Left) {
+        let first = match (
+            self.named.is_some(),
+            matches!(self.how, How::Left | How::Paused),
+        ) {
             (true, true) => {
-                // Nobody sees this landing in the layout any more: it is named here.
-                let all = match self.whole {
+                // Reapplying a paused landing would bring the connection back.
+                let all = match self.whole && self.how == How::Left {
                     true => format!(
                         "想连这一条一起拿掉，就对落点 {} 再写入一次（命令行是 local.apply）；",
                         self.target
@@ -456,6 +462,9 @@ impl Released<'_> {
             whole: false,
             changed: false,
             how: match (&op, &f.sha256) {
+                (None, _) if target.is_some_and(|id| self.live.available(id).is_err()) => {
+                    How::Paused
+                }
                 (None, _) => How::Left,
                 (_, None) => How::Unmanaged,
                 _ => How::Edited,

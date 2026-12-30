@@ -248,12 +248,21 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let records = Records::read(&writer, lock)?;
     let ledger = Ledger::load_among(ctx.env.paths(), &writer, &records.receipts)?.ledger;
     let mut inputs = Inputs::load_among(ctx, Some((&records, &ledger)))?;
+    let damaged = writer.damaged_baselines(&records.receipts, lock.guard(), None);
     inputs.records = Some(records);
-    for (id, reason) in ledger.unavailable() {
+    for (id, reason) in ledger
+        .unavailable()
+        .filter(|(id, _)| !damaged.contains_key(*id))
+        .chain(&damaged)
+    {
         inputs.pairs.retain(|(_, t)| &t.id != id);
-        inputs
-            .unavailable
-            .push((id.clone(), Code::Blocked.err(reason.clone())));
+        inputs.unavailable.retain(|(target, _)| target != id);
+        inputs.unavailable.push((
+            id.clone(),
+            Code::Blocked
+                .err(reason.clone())
+                .details(json!({"reapply":true})),
+        ));
     }
     let behind = left::left(&ledger, &*inputs.ownership()?, &inputs.host);
     let takeover = load_state(ctx.env.paths())?;
@@ -689,7 +698,7 @@ fn requested<T>(
                 "items": items,
                 "next": format!(
                     "先恢复（local.reclaim 的 restore），{then}。恢复会换掉你手改的内容，想留着先自己另存一份；恢复以前的整个文件会备份在 {}",
-                    super::below_home(ctx.env.home(), &ctx.env.paths().writer_state())
+                    super::below_home(ctx.env.home(), &crate::v2::effective::texts::dir(ctx.env.paths()))
                 ),
             })));
     }
@@ -839,8 +848,8 @@ pub(super) fn reclaim_commit(
     let mut written = resolution.receipt.iter().flat_map(|r| &r.entries);
     let backup = written
         .find(|e| e.path == region.path)
-        .and_then(|e| e.backup.as_ref())
-        .map(|name| super::below_home(ctx.env.home(), &ctx.env.paths().writer_state().join(name)));
+        .and_then(|e| inputs.writer.original(e))
+        .map(|path| super::below_home(ctx.env.home(), &path));
     let mut out = json!({
         "action": plan.action,
         "target": region.target,

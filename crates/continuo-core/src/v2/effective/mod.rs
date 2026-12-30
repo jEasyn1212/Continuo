@@ -21,7 +21,7 @@
 //! `texts`: whole texts under `state/texts/`, each kept once, for records that name them.
 mod collect;
 pub mod exec;
-pub(crate) use collect::collect;
+pub(crate) use collect::{collect, retiring};
 mod records;
 mod repair;
 pub use records::Index as RecordIndex;
@@ -481,6 +481,7 @@ pub const KEEP_SECS: u64 = 30 * 24 * 3600;
 pub(crate) struct Kept {
     landings: BTreeMap<String, (Landing, texts::TextId)>,
     unavailable: BTreeMap<String, (texts::TextId, String)>,
+    private_texts: BTreeMap<texts::TextId, Vec<texts::TextId>>,
 }
 
 impl PartialEq for Kept {
@@ -767,9 +768,32 @@ impl Ledger {
         self.kept.unavailable.iter().map(|(id, (_, e))| (id, e))
     }
 
+    pub(crate) fn unavailable_private(&self) -> bool {
+        self.kept.unavailable.values().any(|(id, _)| id.is_apart())
+    }
+
     pub(crate) fn available(&self, id: &str) -> Result<()> {
         if let Some((_, why)) = self.kept.unavailable.get(id) {
-            return Err(Code::Blocked.err(format!("落点 {id} 暂停，{why}。恢复这份记录后再同步")));
+            return Err(Code::Blocked.err(format!(
+                "落点 {id} 暂停，{why}。请在本机预览并重新应用这个落点"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The unavailable reference stays on disk until the owner confirms the
+    /// replacement. Only the draft for that landing may forget it.
+    pub(crate) fn rebuilding(&mut self, target: &str) {
+        self.kept.unavailable.remove(target);
+    }
+
+    /// An inverse may carry an opaque reference unchanged, never replace, add
+    /// or drop one when we cannot tell what it would restore.
+    pub(crate) fn check_unavailable(&self, other: &Self) -> Result<()> {
+        if self.kept.unavailable != other.kept.unavailable {
+            return Err(
+                Code::Blocked.err("这次退回涉及丢失或损坏的落点记录，请先在本机重新应用该落点")
+            );
         }
         Ok(())
     }
@@ -793,7 +817,10 @@ impl Ledger {
                 let wire: store::WireLedger =
                     serde_json::from_value(value).map_err(|_| untrusted())?;
                 let mut landings = BTreeMap::new();
-                let mut kept = Kept::default();
+                let mut kept = Kept {
+                    private_texts: wire.private_texts,
+                    ..Default::default()
+                };
                 for (id, text_id) in wire.landings {
                     let landing = match store::load_landing(paths, &text_id) {
                         Ok(l) => l,
@@ -852,6 +879,11 @@ impl Ledger {
     pub(crate) fn keep_landing_from(&mut self, id: &str, other: &Ledger) {
         if let Some(entry) = other.kept.landings.get(id) {
             self.kept.landings.insert(id.to_owned(), entry.clone());
+            if let Some(children) = other.kept.private_texts.get(&entry.1) {
+                self.kept
+                    .private_texts
+                    .insert(entry.1.clone(), children.clone());
+            }
         } else {
             self.kept.landings.remove(id);
         }
@@ -932,6 +964,7 @@ impl Ledger {
         confidential: &Confidential,
     ) -> Result<Staged> {
         let mut pending = texts::Pending::default();
+        let mut private_texts = BTreeMap::new();
         let mut landing_ids: BTreeMap<_, _> = self
             .kept
             .unavailable
@@ -949,7 +982,9 @@ impl Ledger {
                 .map(|(_, text_id)| text_id.clone());
             let text_id = match reused {
                 Some(text_id) => text_id,
-                None => store::stage_landing(landing, &mut pending, confidential)?,
+                None => {
+                    store::stage_landing(landing, &mut private_texts, &mut pending, confidential)?
+                }
             };
             landing_ids.insert(id.clone(), text_id);
         }
@@ -959,11 +994,17 @@ impl Ledger {
             .map(|r| r.stage(paths, &mut pending, confidential))
             .collect::<Result<_>>()?;
         pending.check(paths)?;
+        for name in landing_ids.values() {
+            if let Some(deps) = self.kept.private_texts.get(name) {
+                private_texts.insert(name.clone(), deps.clone());
+            }
+        }
         let wire = store::WireLedger {
             format: FORMAT,
             applied: self.applied.clone(),
             checkout: self.checkout.clone(),
             landings: landing_ids,
+            private_texts,
             started: self.started.clone(),
             resumed: self.resumed.clone(),
             released: self.released.clone(),

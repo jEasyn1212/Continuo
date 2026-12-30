@@ -81,6 +81,7 @@ use std::{
 /// The plan of the selected layout's only target, as `local.plan` shows it and `local.apply`
 /// recomputes it.
 struct NativePlan {
+    repairing: bool,
     preview: PlanPreview,
     binding: ConfirmationBinding,
     changes: Changeset,
@@ -139,8 +140,45 @@ pub(super) fn check_nodes(ctx: &Ctx, changes: &Changeset) -> Result<()> {
 
 /// The addressed target of the selected layout, from reviewed library bytes only and checked
 /// against this machine's choices (see `targets`).
-fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<Source> {
+fn reviewed_target(
+    ctx: &Ctx,
+    params: &Value,
+    damaged: &BTreeMap<String, String>,
+) -> Result<Source> {
     if let Some(live) = targets::Live::load(ctx.env)? {
+        // A broken landing has no approved rendering to replay. Resolve just its
+        // replacement from the same verified staging commit used by sync.
+        if let Some(id) = text(params, "target")
+            .filter(|id| live.back.ledger.available(id).is_err() || damaged.contains_key(*id))
+        {
+            let own;
+            let lock = match ctx.lock {
+                Some(lock) => lock,
+                None => {
+                    own = ctx.env.lock()?;
+                    &own
+                }
+            };
+            let landed = targets::landed_at(
+                ctx.env,
+                lock,
+                &live.active.state,
+                &live.active.choice()?.selection,
+                &live.back.head,
+            )?;
+            let resolved = landed
+                .ready
+                .into_iter()
+                .find(|r| r.target.id == id)
+                .ok_or_else(|| live.back.refusal(ctx.env))?;
+            return Ok(Source {
+                resolved,
+                head: live.back.head,
+                expansion: None,
+                live: None,
+                waits: Vec::new(),
+            });
+        }
         return held_back_target(ctx.env, live, params);
     }
     let approved = targets::Approved::load(ctx.env)?;
@@ -293,6 +331,8 @@ fn approved_landing(ledger: &Ledger, resolved: &targets::Resolved) -> Result<boo
 /// `owned` is what is on record then.
 fn recorded(
     ctx: &Ctx,
+    loaded: &effective::Loaded,
+    pinned: bool,
     resolved: &targets::Resolved,
     head: &str,
     bound: &BTreeMap<String, Vec<effective::Bound>>,
@@ -300,7 +340,6 @@ fn recorded(
     told: impl IntoIterator<Item = Told>,
 ) -> Result<Option<(Ledger, effective::Staged)>> {
     let paths = ctx.env.paths();
-    let loaded = Ledger::load(paths, &writer(ctx))?;
     let replaced = &m.replaced;
     let owned = &left::after(&m.owned, &m.changes);
     let mut next = loaded.ledger.clone();
@@ -359,7 +398,10 @@ fn recorded(
         },
     );
     next.applied = Some(head.to_owned());
-    next.checkout = Some(head.to_owned());
+    next.rebuilding(&resolved.target.id);
+    if !pinned {
+        next.checkout = Some(head.to_owned());
+    }
     left::keep(&mut next, gone, owned, &host);
     if next == loaded.ledger {
         return Ok(None);
@@ -375,6 +417,7 @@ fn serve_copies(
     ctx: &Ctx,
     resolved: &mut targets::Resolved,
     head: &str,
+    pinned: bool,
 ) -> Result<Vec<FileChange>> {
     let targets::Resolved { target, kept, .. } = resolved;
     let paths = ctx.env.paths();
@@ -384,7 +427,7 @@ fn serve_copies(
     let mut changes = Vec::new();
     for skill in &mut target.skills {
         let older = kept.get(&(fx::Slot::Skill, skill.id.clone()));
-        if skill.install == SkillInstall::Copy || older.is_some() {
+        if pinned || skill.install == SkillInstall::Copy || older.is_some() {
             let commit = older.map_or(head, String::as_str);
             let copy = held::skill(paths, &staging, commit, skill)?;
             skill.source = copy.path;
@@ -393,7 +436,7 @@ fn serve_copies(
     }
     for note in &mut target.on_demand {
         let older = kept.get(&(fx::Slot::OnDemand, note.id.clone()));
-        if note.path.starts_with(&root) || older.is_some() {
+        if pinned || note.path.starts_with(&root) || older.is_some() {
             let commit = older.map_or(head, String::as_str);
             let copy = held::note(paths, &staging, commit, note)?;
             note.path = copy.path;
@@ -655,6 +698,7 @@ fn materialize(
     ledger: &Ledger,
     expansion: Option<&Expansion>,
     clears: bool,
+    repairing: bool,
     confidential: Confidential,
 ) -> Result<Materialized> {
     let env = ctx.env;
@@ -763,7 +807,26 @@ fn materialize(
     // machine is never overwritten.
     let guard = env.guard();
     let read = |path: &Path| verify::read_node(guard, path);
-    transforms::check_owned(&plan, &changes, &owned).map_err(|e| {
+    // Rebuilding takes explicit owner approval of the current bytes. Only
+    // fragments solely owned by this landing can be reclaimed this way.
+    let mut checked = std::borrow::Cow::Borrowed(&owned);
+    if repairing {
+        for op in &plan.ops {
+            let path = op.op.path();
+            let Some(change) = changes.changes.iter().find(|c| c.path == path) else {
+                continue;
+            };
+            let fragments = checked.to_mut().get_mut(path).into_iter().flatten();
+            for f in fragments.filter(|f| {
+                f.locator == op.op.locator()
+                    && f.sha256.is_some()
+                    && f.readers == [target.id.as_str()]
+            }) {
+                f.sha256 = transforms::fragment_sha256(&op.op, change.before.as_ref())?;
+            }
+        }
+    }
+    transforms::check_owned(&plan, &changes, &checked).map_err(|e| {
         let e = ledger.renamed(&host, &owned, [(&target.id, &resolved.instance)], e);
         grants::Released::new(ledger, &host, env.paths(), Some(env)).edited(&owned, &read, e)
     })?;
@@ -917,6 +980,7 @@ pub(super) fn impact(
         ledger,
         expansion,
         false,
+        false,
         confidential,
     )?;
     let before = approved.into_iter().flat_map(|(i, t)| reported(ctx, i, t));
@@ -1060,15 +1124,22 @@ fn entries(ctx: &Ctx, now: &Ledger, then: &Ledger) -> Result<Effects> {
 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let env = ctx.env;
-    let source = reviewed_target(ctx, params).map_err(|e| effective_ops::named(ctx, e))?;
+    let writer = writer(ctx);
+    let receipts = writer.current_receipts(None, None)?;
+    let damaged = writer.damaged_baselines(&receipts, env.guard(), None);
+    let source =
+        reviewed_target(ctx, params, &damaged).map_err(|e| effective_ops::named(ctx, e))?;
     let (mut resolved, head) = (source.resolved, source.head);
-    let ledger = effective_ops::ledger(env)?;
-    ledger.available(&resolved.target.id)?;
+    let loaded = Ledger::load_among(env.paths(), &writer, &receipts)?;
+    let ledger = &loaded.ledger;
+    let repairing =
+        ledger.available(&resolved.target.id).is_err() || damaged.contains_key(&resolved.target.id);
+    let pinned = source.expansion.is_none();
     let held_back = source.live.is_some();
     // Applying is how the person has a landing they gave back written again. What the ledger
     // records of it is from before the takeover, so it is not applied while the worktree waits.
     let standing = Standing::of(
-        &ledger,
+        ledger,
         &load_state(env.paths())?,
         &resolved.target.id,
         &resolved.instance,
@@ -1080,7 +1151,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     // Where an earlier tool writes again nothing is written by itself; the person may.
     let open = matches!(standing, Standing::Open | Standing::WrittenBack);
     let started = ledger.started(&resolved.target.id, &resolved.instance);
-    resolved.keep(&ledger, given_back);
+    resolved.keep(ledger, given_back);
     if held_back && !open {
         let waiting = targets::Live::load(env)?.map(|live| live.back.refusal(env));
         return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("情况变了，请重新预览")));
@@ -1092,8 +1163,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     }
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
     // render from `main` would overwrite them.
-    if !held_back && open {
-        refuse_waiting(ctx, &ledger, &resolved.target.id)?;
+    if !held_back && open && !repairing {
+        refuse_waiting(ctx, ledger, &resolved.target.id)?;
     }
     if let Some(why) = resolved.incomplete() {
         let target = &resolved.target.id;
@@ -1102,7 +1173,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let (shown, bound, copies) = match source.live {
         Some((shown, bound)) => (shown, bound, Vec::new()),
         None => {
-            let mut copies = serve_copies(ctx, &mut resolved, &head)?;
+            let mut copies = serve_copies(ctx, &mut resolved, &head, pinned)?;
             let (shown, bound, more) = bind_skill_dirs(ctx, &resolved, &head)?;
             // The same version may be installed as a copy and run by a connection.
             copies.extend(more);
@@ -1116,21 +1187,22 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         &resolved,
         &shown,
         &copies,
-        &ledger,
+        ledger,
         source.expansion.as_ref(),
         !held_back,
+        repairing,
         confidential(ctx)?,
     )?;
     // Held back: the landing is the ledger's own, and the checkout stays where the round left it.
-    let looking = looking(ctx, &resolved, &ledger, source.expansion.as_ref(), &m)?;
+    let looking = looking(ctx, &resolved, ledger, source.expansion.as_ref(), &m)?;
     let (next, record) = match held_back {
         true => (None, None),
         false => {
             let told = looking.iter().filter_map(|(_, told)| told.clone());
-            recorded(ctx, &resolved, &head, &bound, &m, told)?.unzip()
+            recorded(ctx, &loaded, pinned, &resolved, &head, &bound, &m, told)?.unzip()
         }
     };
-    let mut effects = arriving(ctx, &ledger, next.as_ref(), &resolved.target.id, &m)?;
+    let mut effects = arriving(ctx, ledger, next.as_ref(), &resolved.target.id, &m)?;
     let (new, along): (Vec<_>, Vec<_>) = looking.into_iter().partition(|(_, told)| told.is_some());
     effects.0.extend(new.into_iter().map(|(effect, _)| effect));
     let Materialized {
@@ -1169,11 +1241,21 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         ctx,
         &target.id,
         &installs,
-        &ledger,
+        ledger,
         source.expansion.as_ref(),
     )?;
-    beside::check(ctx, &ledger, &resolved, &plan, &changes, &owned, &replaced)?;
-    if started && !approved_landing(&ledger, &resolved)? {
+    beside::check(ctx, ledger, &resolved, &plan, &changes, &owned, &replaced)?;
+    if repairing {
+        effects.push(
+            EffectKind::Takeover,
+            Some(target.home.display().to_string()),
+            format!(
+                "落点 {} 的记录损坏或丢失，先备份现有文件，再按当前知识库重新应用",
+                target.id
+            ),
+        );
+    }
+    if started && !approved_landing(ledger, &resolved)? {
         effects.push(
             EffectKind::LayoutChange,
             Some(target.home.display().to_string()),
@@ -1230,6 +1312,12 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     manual_steps.extend(retired_steps(&retired));
     manual_steps.extend(source.waits);
     let mut scope: Vec<String> = vec![target.id.clone()];
+    if repairing {
+        scope.push(format!(
+            "reapply:{head}:{}",
+            digest_json(&node_sha256(&loaded.node))?
+        ));
+    }
     scope.extend(replaced.iter().map(|id| format!("replaces:{id}")));
     manual_steps.extend(replaced.iter().map(|id| {
         format!(
@@ -1261,6 +1349,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         files: Differ::new(env.home(), confidential).files(&changes, &owned),
     };
     Ok(NativePlan {
+        repairing,
         linked,
         tightened,
         connections: retired.connections(),
@@ -1392,6 +1481,12 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         &format!("把知识库的内容写进落点 {target}"),
         &planned.preview.files,
     );
+    if planned.repairing {
+        summary.insert(
+            0,
+            "落点记录损坏或丢失。先备份现有文件，再按知识库当前内容重建。".to_owned(),
+        );
+    }
     let mut details = Vec::new();
     summary.extend(planned.connections);
     summary.extend(planned.linked);
@@ -1590,8 +1685,9 @@ fn rebased_ledger(
     if wrote.as_ref().map(NodeState::sha256) != entry.after {
         return Err(Code::ExternalChange.err("这台电脑的生效记录和那次应用对不上，什么都没退回"));
     }
-    let before = Ledger::parse(paths, &writer.backed_up(id, &path)?)?;
-    let after = Ledger::parse(paths, &wrote)?;
+    let before = Ledger::current(paths, &writer.backed_up(id, &path)?)?;
+    let after = Ledger::current(paths, &wrote)?;
+    before.check_unavailable(&after)?;
     let mut rebased = loaded.ledger.clone();
     let targets: BTreeSet<&String> = before
         .landings
@@ -1602,6 +1698,7 @@ fn rebased_ledger(
         if before.landings.get(t) == after.landings.get(t) {
             continue;
         }
+        rebased.available(t)?;
         match before.landings.get(t) {
             Some(landing) => {
                 rebased.landings.insert(t.clone(), landing.clone());
@@ -1864,11 +1961,12 @@ pub(super) fn applied(
     if !receipts[at].entries.iter().any(wrote) {
         return Ok(None);
     }
-    let before = Ledger::parse(ctx.env.paths(), &writer.backed_up(&receipts[at].id, &path)?)?;
-    let after = Ledger::parse(
+    let before = Ledger::current(ctx.env.paths(), &writer.backed_up(&receipts[at].id, &path)?)?;
+    let after = Ledger::current(
         ctx.env.paths(),
         &ledger_after(writer, receipts, at, &path, now)?,
     )?;
+    before.check_unavailable(&after)?;
     let of = standing::touched(&before, &after)?;
     Ok((!of.is_empty()).then_some(of))
 }
@@ -1971,10 +2069,11 @@ pub(super) fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     let after = match rebased_after {
         Some(after) => after,
         None => match changes.changes.iter().find(|c| c.path == path) {
-            Some(change) => Ledger::parse(ctx.env.paths(), &change.after)?,
+            Some(change) => Ledger::current(ctx.env.paths(), &change.after)?,
             None => now.ledger.clone(),
         },
     };
+    now.ledger.check_unavailable(&after)?;
     let mut settled = shared::settle(
         ctx,
         &receipts[at],
@@ -1983,7 +2082,7 @@ pub(super) fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
         &now.ledger,
         &after,
         || {
-            Ledger::parse(
+            Ledger::current(
                 ctx.env.paths(),
                 &ledger_after(writer, &receipts, at, &path, &now.node)?,
             )

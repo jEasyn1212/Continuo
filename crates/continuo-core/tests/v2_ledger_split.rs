@@ -10,10 +10,10 @@ use continuo_core::{
     v2::{
         adapter::host::AdapterHost,
         contract::{
-            owner::testing::approve, sha256_hex, Caller, ConfirmationRequest, Decision, Instance,
-            Layer, LegacyDirs, LocalConfirmer, LocalInput, LocalPaths, PathGuard, Policy, RepoBlob,
-            RepoChangeset, RepoFileChange, ResolvedNote, ResolvedTarget, Secret, SkillInstall,
-            TxLock,
+            owner::testing::approve, sha256_hex, Assurance, Caller, ConfirmationRequest, Decision,
+            Instance, Layer, LegacyDirs, LocalConfirmer, LocalInput, LocalPaths, PathGuard, Policy,
+            RepoBlob, RepoChangeset, RepoFileChange, ResolvedNote, ResolvedTarget, Secret,
+            SkillInstall, TxLock,
         },
         effective::{self, standing::Standing, texts, Ledger},
         effects::AutoApply,
@@ -953,7 +953,7 @@ fn note_file(lab: &Lab, id: &str) -> PathBuf {
 }
 
 #[test]
-fn missing_text_returns_only_from_the_approved_commit_damage_stops_only_its_landing() {
+fn missing_and_changed_notes_return_from_the_approved_commit_but_an_untrusted_ledger_stops() {
     let lab = Lab::new();
     for id in ["claude-code", "claude-work"] {
         lab.ok("local.apply", json!({"target":id}));
@@ -964,31 +964,17 @@ fn missing_text_returns_only_from_the_approved_commit_damage_stops_only_its_land
     fs::remove_file(&body).unwrap();
     lab.ok("sync.run", json!({}));
     assert_eq!(fs::read(&body).unwrap(), approved);
-    let damaged = landing_file(&lab, "claude-code");
-    for (index, path) in [&body, &damaged].into_iter().enumerate() {
-        let bytes = fs::read(path).unwrap();
-        fs::write(path, b"tampered").unwrap();
-        let next = format!("Other landing {index}.");
-        lab.update_note("work-note", &format!("---\ntitle: Work\n---\n{next}\n"));
-        lab.ok("sync.run", json!({}));
-        assert_eq!(fs::read(path).unwrap(), b"tampered");
-        assert_eq!(
-            fs::read(lab.home.join(".claude/CLAUDE.md")).unwrap(),
-            before
-        );
-        assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
-            .unwrap()
-            .contains(&next));
-        assert!(lab.ok("local.status", json!({}))["unavailable"]
-            .to_string()
-            .contains("claude-code"));
-        assert!(lab
-            .svc
-            .call(&cli(), "local.apply", json!({"target":"claude-code"}))
-            .is_err());
-        fs::write(path, bytes).unwrap();
-        lab.ok("sync.run", json!({}));
-    }
+    fs::write(&body, b"tampered").unwrap();
+    lab.ok("sync.run", json!({}));
+    assert_eq!(fs::read(&body).unwrap(), approved);
+    assert_eq!(
+        fs::read(lab.home.join(".claude/CLAUDE.md")).unwrap(),
+        before
+    );
+    assert!(lab.ok("local.status", json!({}))["unavailable"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     fs::remove_file(lab.paths().writer_state().join("directory.json")).unwrap();
     fs::write(effective::ledger_path(lab.paths()), b"broken").unwrap();
     let original = snapshot(lab.paths().config_dir());
@@ -1003,6 +989,15 @@ fn missing_text_returns_only_from_the_approved_commit_damage_stops_only_its_land
 
 #[test]
 fn encrypted_undo_expires_and_only_the_current_version_survives() {
+    encrypted_expiry(false);
+}
+
+#[test]
+fn damaged_retention_an_encrypted_landing_keeps_only_its_live_private_copy() {
+    encrypted_expiry(true);
+}
+
+fn encrypted_expiry(damaged: bool) {
     let lab = Lab::new();
     lab.ok("local.apply", json!({"target":"claude-code"}));
     lab.ok("sync.run", json!({}));
@@ -1061,6 +1056,10 @@ fn encrypted_undo_expires_and_only_the_current_version_survives() {
             )
             .unwrap();
     }
+    let kept = note_file(&lab, "claude-code");
+    if damaged {
+        fs::remove_file(landing_file(&lab, "claude-code")).unwrap();
+    }
     stored::age(paths, 30);
     lab.ok("sync.run", json!({}));
     let e = lab
@@ -1071,6 +1070,23 @@ fn encrypted_undo_expires_and_only_the_current_version_survives() {
     assert!(!file.exists());
     assert_eq!(stored::containing(paths, marker), Default::default());
     assert!(!stored::containing(paths, "current-version-search-bytes").is_empty());
+    assert!(kept.is_file());
+    if damaged {
+        let warning = lab.ok("sync.status", json!({}))["cleanup"].to_string();
+        for word in ["claude-code", "敏感内容", "重新应用"] {
+            assert!(warning.contains(word), "{warning}");
+        }
+        lab.ok("local.apply", json!({"target":"claude-code"}));
+        stored::age(paths, 31);
+        lab.ok("sync.run", json!({}));
+        assert!(!kept.exists());
+        assert!(!lab.ok("sync.status", json!({}))["cleanup"]
+            .to_string()
+            .contains("敏感内容"));
+        assert!(fs::read_to_string(note_file(&lab, "claude-code"))
+            .unwrap()
+            .contains("current-version-search-bytes"));
+    }
 }
 
 #[test]
@@ -1102,4 +1118,318 @@ fn a_stranded_text_is_discarded_only_after_receipts_are_readable() {
     fs::write(receipt, original).unwrap();
     lab.ok("sync.run", json!({}));
     assert!(!file.exists());
+}
+
+impl Lab {
+    /// Saved the way a person does.
+    fn save(&self, kind: &str, id: &str, path: Option<&str>, text: &str) {
+        let old = self
+            .svc
+            .call(&cli(), "library.read", json!({"kind": kind, "id": id}));
+        let mut edit = json!({"kind": kind, "id": id, "content": text});
+        if let Ok(old) = old {
+            edit["expected"] = old["version"].clone();
+        }
+        if let Some(path) = path {
+            edit["path"] = json!(path);
+            edit["executable"] = json!(path.ends_with(".sh"));
+        }
+        self.ok("library.write", edit);
+    }
+    fn command(&self) -> PathBuf {
+        let native = fs::read_to_string(self.home.join(".claude.json")).unwrap();
+        let native: Value = serde_json::from_str(&native).unwrap();
+        PathBuf::from(native["mcpServers"]["fold"]["command"].as_str().unwrap())
+    }
+}
+
+const SKILL: &str = "---\nname: fold\ndescription: Folds paper along a line.\n---\n\nFold once.\n";
+const RUN: &str = "#!/bin/sh\necho fold\n";
+const FOLD: &str = "transport = \"stdio\"\ncommand = \"${skill_dir:fold}/run.sh\"\n";
+
+#[test]
+fn damage_keeps_the_files_a_paused_agent_starts() {
+    for damage in ["none", "gone", "changed"] {
+        let lab = Lab::new();
+        lab.save("skill", "fold", None, SKILL);
+        lab.save("skill", "fold", Some("run.sh"), RUN);
+        lab.save("mcp", "fold", None, FOLD);
+        lab.save(
+            "set",
+            "claude-only",
+            None,
+            "always = [\"claude-note\"]\nskills = [\"fold\"]\nmcp = [\"fold\"]\n",
+        );
+        lab.ok("sync.run", json!({}));
+        for id in ["claude-code", "claude-work"] {
+            lab.ok("local.apply", json!({"target": id}));
+        }
+        let script = lab.command();
+        assert!(script.exists());
+        let landing = landing_file(&lab, "claude-code");
+        match damage {
+            "gone" => fs::remove_file(&landing).unwrap(),
+            "changed" => fs::write(&landing, "x").unwrap(),
+            _ => {}
+        }
+        lab.update_note("work-note", "---\ntitle: Work\n---\nOther words.\n");
+        lab.ok("sync.run", json!({}));
+        assert_eq!(lab.command(), script);
+        assert_eq!(fs::read_to_string(&script).unwrap(), RUN);
+        assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
+            .unwrap()
+            .contains("Other words."));
+        if damage != "none" {
+            assert!(lab.ok("local.status", json!({}))["unavailable"]
+                .to_string()
+                .contains("claude-code"));
+        }
+    }
+}
+
+fn applied_pair() -> Lab {
+    let lab = Lab::new();
+    for id in ["claude-code", "claude-work"] {
+        lab.ok("local.apply", json!({"target": id}));
+    }
+    lab.ok("sync.run", json!({}));
+    lab
+}
+
+#[test]
+fn damage_an_old_note_or_file_can_be_written_again() {
+    let lab = applied_pair();
+    let native = lab.home.join(".claude/CLAUDE.md");
+    let old = fs::read(&native).unwrap();
+    let body = note_file(&lab, "claude-code");
+    let copy = texts::dir(lab.paths()).join(sha256_hex(&old));
+    assert!(copy.exists() && body.exists());
+    lab.update_note("claude-note", "---\ntitle: Claude\n---\nClaude rules v2.\n");
+    lab.ok("sync.run", json!({}));
+    fs::write(&body, "x").unwrap();
+    fs::write(&copy, "y").unwrap();
+    lab.update_note("claude-note", "---\ntitle: Claude\n---\nClaude rules v1.\n");
+    lab.update_note("work-note", "---\ntitle: Work\n---\nWork rules v2.\n");
+    lab.ok("sync.run", json!({}));
+    assert_eq!(fs::read(&native).unwrap(), old);
+    assert_eq!(fs::read(&copy).unwrap(), old);
+    assert!(fs::read_to_string(&body)
+        .unwrap()
+        .contains("Claude rules v1."));
+    assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
+        .unwrap()
+        .contains("Work rules v2."));
+    assert!(!lab.paths().writer_state().join("journal.json").exists());
+    lab.ok("sync.run", json!({}));
+    lab.ok("local.status", json!({}));
+}
+
+#[test]
+fn damage_current_copies_are_repaired_from_the_verified_files() {
+    let lab = applied_pair();
+    let native = lab.home.join(".claude/CLAUDE.md");
+    let copies = [native.clone(), effective::ledger_path(lab.paths())].map(|file| {
+        let bytes = fs::read(file).unwrap();
+        let copy = texts::dir(lab.paths()).join(sha256_hex(&bytes));
+        assert!(copy.exists());
+        fs::write(&copy, "x").unwrap();
+        (copy, bytes)
+    });
+    lab.update_note("claude-note", "---\ntitle: Claude\n---\nClaude rules v2.\n");
+    lab.update_note("work-note", "---\ntitle: Work\n---\nWork rules v2.\n");
+    lab.ok("sync.run", json!({}));
+    for (copy, bytes) in copies {
+        assert_eq!(fs::read(copy).unwrap(), bytes);
+    }
+    assert!(fs::read_to_string(native)
+        .unwrap()
+        .contains("Claude rules v2."));
+    assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
+        .unwrap()
+        .contains("Work rules v2."));
+    assert!(lab.ok("local.status", json!({}))["unavailable"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn damage_without_verified_bytes_pauses_only_the_affected_landing() {
+    let lab = applied_pair();
+    let path = lab.home.join(".claude/CLAUDE.md");
+    let words = fs::read_to_string(&path).unwrap();
+    let copy = texts::dir(lab.paths()).join(sha256_hex(words.as_bytes()));
+    fs::write(&copy, "damaged").unwrap();
+    let mine = words.replace("Claude rules v1.", "My edit.");
+    assert_ne!(mine, words);
+    fs::write(&path, &mine).unwrap();
+    lab.update_note("work-note", "---\ntitle: Work\n---\nWork rules v2.\n");
+    lab.ok("sync.run", json!({}));
+    let status = lab.ok("local.status", json!({}));
+    assert_eq!(status["unavailable"].as_array().unwrap().len(), 1);
+    assert_eq!(status["unavailable"][0]["target"], "claude-code");
+    assert_eq!(
+        status["unavailable"][0]["error"]["details"]["reapply"],
+        true
+    );
+    assert!(status["unavailable"][0]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("CLAUDE.md"));
+    assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))
+        .unwrap()
+        .contains("Work rules v2."));
+    assert_eq!(fs::read_to_string(&path).unwrap(), mine);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "damaged");
+    confirmed_repair(&lab, &path, "Claude rules v1.");
+}
+
+struct DeclineRepair(Arc<AtomicBool>);
+impl LocalConfirmer for DeclineRepair {
+    fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+        assert_eq!(request.method, "local.apply");
+        assert_eq!(request.assurance, Assurance::Owner);
+        let summary = request.summary.join(" ");
+        assert!(
+            summary.contains("备份") && summary.contains("CLAUDE.md"),
+            "{summary}"
+        );
+        self.0.store(true, Ordering::SeqCst);
+        Decision::Decline
+    }
+}
+
+fn confirmed_repair(lab: &Lab, native: &Path, expected: &str) {
+    let before = fs::read(native).unwrap();
+    let plan = lab.ok("local.plan", json!({"target": "claude-code"}));
+    assert!(plan["effects"].to_string().contains("takeover"));
+    let params = json!({"target":"claude-code", "plan":plan["binding"]});
+    for caller in [Caller::cli_batch(Policy::FULL), Caller::mcp(Policy::FULL)] {
+        let err = lab
+            .svc
+            .call(&caller, "local.apply", params.clone())
+            .unwrap_err();
+        assert_eq!(err.code, "needs_local_confirmation");
+    }
+    let asked = Arc::new(AtomicBool::new(false));
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(DeclineRepair(asked.clone())));
+    assert!(lab
+        .svc
+        .call(&caller, "local.apply", params.clone())
+        .is_err());
+    assert!(asked.load(Ordering::SeqCst));
+    assert_eq!(fs::read(native).unwrap(), before);
+    assert_eq!(
+        lab.ok("local.status", json!({}))["unavailable"][0]["target"],
+        "claude-code"
+    );
+    let applied = lab.ok("local.apply", params);
+    let receipt = applied["receipt"].as_str().unwrap();
+    let backup = Writer::new(lab.paths()).backed_up(receipt, native).unwrap();
+    assert!(
+        matches!(backup, Some(continuo_core::v2::contract::NodeState::File { content, .. }) if content == before)
+    );
+    assert!(fs::read_to_string(native).unwrap().contains(expected));
+    lab.ok("sync.run", json!({}));
+    assert!(lab.ok("local.status", json!({}))["unavailable"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        lab.ok("local.apply", json!({"target":"claude-code"}))["writes"],
+        0
+    );
+}
+
+#[test]
+fn damage_a_paused_landing_allows_other_rollbacks_then_recovers_with_confirmation() {
+    for missing in [true, false] {
+        let lab = if missing {
+            applied_pair()
+        } else {
+            // A later write for the damaged target requires rebasing the healthy inverse.
+            let lab = Lab::new();
+            for id in ["claude-work", "claude-code"] {
+                lab.ok("local.apply", json!({"target":id}));
+            }
+            lab.ok("sync.run", json!({}));
+            lab
+        };
+        let native = lab.home.join(".claude/CLAUDE.md");
+        let landing = landing_file(&lab, "claude-code");
+        if missing {
+            fs::remove_file(&landing).unwrap();
+        } else {
+            fs::write(&landing, "x").unwrap();
+        }
+        lab.ok("sync.run", json!({}));
+        let preview = lab.ok("local.rollback_preview", json!({"target":"claude-work"}));
+        lab.ok(
+            "local.rollback",
+            json!({"target":"claude-work", "plan":preview["binding"]}),
+        );
+        assert!(!lab.home.join(".claude-work/CLAUDE.md").exists());
+        assert!(fs::read_to_string(&native)
+            .unwrap()
+            .contains("Claude rules v1."));
+        assert_eq!(
+            lab.ok("local.status", json!({}))["unavailable"][0]["target"],
+            "claude-code"
+        );
+        lab.update_note("claude-note", "---\ntitle: Claude\n---\nClaude rules v2.\n");
+        lab.ok("sync.run", json!({}));
+        assert!(fs::read_to_string(&native)
+            .unwrap()
+            .contains("Claude rules v1."));
+        confirmed_repair(&lab, &native, "Claude rules v2.");
+        lab.update_note("claude-note", "---\ntitle: Claude\n---\nClaude rules v3.\n");
+        lab.ok("sync.run", json!({}));
+        assert!(fs::read_to_string(native)
+            .unwrap()
+            .contains("Claude rules v3."));
+    }
+}
+
+#[test]
+fn damage_rebuilding_only_the_record_still_requires_the_owner() {
+    let lab = applied_pair();
+    let path = landing_file(&lab, "claude-code");
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, b"broken").unwrap();
+    let before = snapshot(lab.paths().config_dir());
+    let plan = lab.ok("local.plan", json!({"target":"claude-code"}));
+    let params = json!({"target":"claude-code","plan":plan["binding"]});
+    let batch = Caller::cli_batch(Policy::FULL);
+    let e = lab
+        .svc
+        .call(&batch, "local.apply", params.clone())
+        .unwrap_err();
+    assert_eq!(e.code, "needs_local_confirmation");
+    assert_eq!(snapshot(lab.paths().config_dir()), before);
+    assert_eq!(lab.ok("local.apply", params)["writes"], 0);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(lab.ok("local.status", json!({}))["unavailable"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn damaged_retention_reclaim_opens_the_entire_original_file() {
+    let lab = Lab::new();
+    lab.ok("local.apply", json!({"target": "claude-code"}));
+    let file = lab.home.join(".claude/CLAUDE.md");
+    let text = fs::read_to_string(&file).unwrap();
+    let mine = text.replace("Claude rules v1.", "Words only I have.");
+    assert_ne!(mine, text);
+    fs::write(&file, &mine).unwrap();
+    let done = lab.ok(
+        "local.reclaim",
+        json!({"target": "claude-code", "path": "~/.claude/CLAUDE.md", "action": "restore"}),
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    let shown = done["backup"].as_str().unwrap();
+    let path = lab.home.join(shown.strip_prefix("~/").unwrap_or(shown));
+    assert!(path.starts_with(texts::dir(lab.paths())));
+    assert_eq!(fs::read_to_string(path).unwrap(), mine);
 }

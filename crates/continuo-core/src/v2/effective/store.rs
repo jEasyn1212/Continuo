@@ -106,6 +106,10 @@ pub(crate) struct WireLedger {
     pub checkout: Option<String>,
     #[serde(default)]
     pub landings: BTreeMap<String, TextId>,
+    /// Private children are not shared. If one landing disappears, its exact
+    /// children must stay without keeping every other expired private copy.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub private_texts: BTreeMap<TextId, Vec<TextId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<BTreeMap<String, Instance>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -227,8 +231,21 @@ pub(super) fn load_on_demand(paths: &LocalPaths, n: StoredOnDemand) -> Result<Re
     })
 }
 
+impl StoredLanding {
+    pub(super) fn dependencies(&self) -> impl Iterator<Item = &TextId> {
+        self.target
+            .always
+            .iter()
+            .map(|n| &n.body)
+            .chain(self.target.on_demand.iter().map(|n| &n.body))
+            .chain(self.target.skills.iter().map(|s| &s.files))
+            .chain(self.bound.values().flatten().map(|b| &b.skill.files))
+    }
+}
+
 pub(crate) fn stage_landing(
     landing: &Landing,
+    private_texts: &mut BTreeMap<TextId, Vec<TextId>>,
     pending: &mut Pending,
     confidential: &Confidential,
 ) -> Result<TextId> {
@@ -285,7 +302,16 @@ pub(crate) fn stage_landing(
         true => Kept::Apart,
         false => Kept::Shared,
     };
-    Ok(pending.add(serde_json::to_vec(&stored)?, kept))
+    let id = pending.add(serde_json::to_vec(&stored)?, kept);
+    if id.is_apart() {
+        let private = stored
+            .dependencies()
+            .filter(|t| t.is_apart())
+            .cloned()
+            .collect();
+        private_texts.insert(id.clone(), private);
+    }
+    Ok(id)
 }
 
 fn lost_err(what: &str, id: &TextId, lost: Lost) -> crate::Error {
@@ -710,7 +736,17 @@ mod tests {
             .unwrap()
             .remove(0);
         fs::write(&record, orphan.as_str()).unwrap();
-        let run = |w: &Writer| collect(&desk.lock, w, &receipts, current.node.as_ref(), 1, &conf);
+        let run = |w: &Writer| {
+            collect(
+                &desk.lock,
+                w,
+                &receipts,
+                current.node.as_ref(),
+                1,
+                &conf,
+                &BTreeSet::new(),
+            )
+        };
         for stop in ["record", "sync", "texts"] {
             let failure = Writer::new(&desk.paths).with_fault(match stop {
                 "record" => |phase, step| phase == "collect" && step == "record",

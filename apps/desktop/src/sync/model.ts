@@ -126,6 +126,7 @@ export interface Unfinished {
   stop: "built_on" | "taken_back" | "replaced" | null;
 }
 export type Status = SyncStatus & {
+  cleanup?: string;
   path_backups?: { commit: string; name: string; remove: string }[];
   source?: { stamp?: unknown; drafts?: string[] } | null;
   repair?: { action: RepairAction } | null;

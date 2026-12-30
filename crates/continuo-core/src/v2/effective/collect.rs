@@ -16,6 +16,11 @@ struct Live {
     expired: BTreeSet<String>,
     versions: BTreeSet<TextId>,
     landings: BTreeSet<TextId>,
+    // An unreadable ledger may hide ordinary apply files as well as shared texts.
+    unknown_ledger: bool,
+    unknown_shared: bool,
+    paused: BTreeSet<String>,
+    issues: BTreeSet<String>,
 }
 
 /// An apply has the UUID of its sync round, or its takeover batch's
@@ -39,6 +44,7 @@ impl Live {
         node: &NodeState,
         now: u64,
         conf: &Confidential,
+        current: bool,
     ) -> Result<()> {
         let NodeState::File { content, .. } = node else {
             return Err(uncertain());
@@ -47,21 +53,35 @@ impl Live {
         if wire.format != FORMAT {
             return Err(uncertain());
         }
-        for id in wire.landings.into_values() {
+        for (target, id) in wire.landings {
             if !self.landings.insert(id.clone()) {
                 continue;
             }
-            let bytes = texts::read(paths, &id).map_err(|_| uncertain())?;
-            let l: StoredLanding = serde_json::from_slice(&bytes).map_err(|_| uncertain())?;
-            self.texts.insert(id);
-            self.texts
-                .extend(l.target.always.into_iter().map(|n| n.body));
-            self.texts
-                .extend(l.target.on_demand.into_iter().map(|n| n.body));
-            self.texts
-                .extend(l.target.skills.into_iter().map(|s| s.files));
-            self.texts
-                .extend(l.bound.into_values().flatten().map(|b| b.skill.files));
+            self.texts.insert(id.clone());
+            let landing = texts::read(paths, &id)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<StoredLanding>(&b).ok());
+            if let Some(landing) = landing {
+                self.texts.extend(landing.dependencies().cloned());
+                continue;
+            }
+            self.unknown_shared = true;
+            if current {
+                let kept = match wire.private_texts.get(&id) {
+                    Some(children) => {
+                        self.texts.extend(children.iter().cloned());
+                        "，仍保留它可能使用的敏感内容"
+                    }
+                    None => "",
+                };
+                self.paused.insert(format!(
+                    "落点 {target} 的记录丢失或损坏{kept}。请在本机预览并重新应用该落点，再同步。"
+                ));
+            } else {
+                self.issues.insert(format!(
+                    "旧账本中的落点 {target} 读不了，依赖它的退回不可用。"
+                ));
+            }
         }
         for row in wire.records {
             if row.due(now, conf) || self.expired.contains(&row.id) {
@@ -75,7 +95,16 @@ impl Live {
                 .flat_map(|m| m.from.into_iter().chain(m.to))
             {
                 if self.versions.insert(id.clone()) {
-                    self.texts.extend(records::dependencies(paths, &id)?);
+                    match records::dependencies(paths, &id) {
+                        Ok(deps) => self.texts.extend(deps),
+                        Err(_) => {
+                            self.unknown_shared = true;
+                            self.issues.insert(format!(
+                                "应用 {} 的版本丢失或损坏，无法撤回这次应用。",
+                                row.id
+                            ));
+                        }
+                    }
                     self.texts.insert(id);
                 }
             }
@@ -100,6 +129,7 @@ impl Live {
             };
             // Keep even a file of ours when the name is unexpected.
             if !apply_name(id)
+                || (self.unknown_ledger && !self.expired.contains(id))
                 || !entry.file_type()?.is_file()
                 || self.records.contains(&entry.path())
             {
@@ -113,6 +143,78 @@ impl Live {
     }
 }
 
+/// Before removing an encrypted entry's old manifests, identify any texts
+/// that were shared before it was encrypted. A still-live reference wins.
+pub(crate) fn retiring(
+    paths: &LocalPaths,
+    writer: &Writer,
+    retired: &[(&Receipt, usize, Side)],
+    conf: &Confidential,
+) -> BTreeSet<TextId> {
+    use crate::v2::contract::EntryKind;
+    let ledger = ledger_path(paths);
+    let mut seen = BTreeSet::new();
+    let mut sensitive = BTreeSet::new();
+    for &(receipt, i, side) in retired {
+        let e = &receipt.entries[i];
+        let name = match side {
+            Side::Before => &e.backup,
+            Side::After => &e.baseline,
+        };
+        let Some(id) = name
+            .as_ref()
+            .and_then(|n| writer.retained_text(n).ok().flatten())
+        else {
+            continue;
+        };
+        if e.path != ledger {
+            sensitive.insert(id);
+            continue;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(NodeState::File { content, .. }) = writer.copy(receipt, i, side) else {
+            continue;
+        };
+        let Ok(wire) = serde_json::from_slice::<WireLedger>(&content) else {
+            continue;
+        };
+        for id in wire.landings.into_values().filter(|t| !t.is_apart()) {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let Ok(raw) = texts::read(paths, &id) else {
+                continue;
+            };
+            let Ok(l) = serde_json::from_slice::<StoredLanding>(&raw) else {
+                continue;
+            };
+            let notes = l
+                .target
+                .always
+                .into_iter()
+                .map(|n| (n.id, n.body))
+                .chain(l.target.on_demand.into_iter().map(|n| (n.id, n.body)));
+            sensitive.extend(
+                notes
+                    .filter(|(id, _)| conf.holds(EntryKind::Note, id))
+                    .map(|(_, body)| body),
+            );
+        }
+        for m in wire.records.into_iter().flat_map(|r| r.changes) {
+            if conf.holds(m.key.slot.kind(), &m.key.id) {
+                for id in m.from.into_iter().chain(m.to) {
+                    if sensitive.insert(id.clone()) {
+                        sensitive.extend(records::dependencies(paths, &id).unwrap_or_default());
+                    }
+                }
+            }
+        }
+    }
+    sensitive
+}
+
 pub(crate) fn collect(
     lock: &TxLock,
     writer: &Writer,
@@ -120,12 +222,13 @@ pub(crate) fn collect(
     current: Option<&NodeState>,
     now: u64,
     conf: &Confidential,
-) -> Result<()> {
+    retiring: &BTreeSet<TextId>,
+) -> Result<Option<String>> {
     writer.settled()?;
     let paths = lock.paths();
     let mut live = Live::default();
     if let Some(node) = current {
-        live.ledger(paths, node, now, conf)?;
+        live.ledger(paths, node, now, conf, true)?;
     }
     let mut copies = std::collections::BTreeMap::new();
     for name in writer.copies()? {
@@ -151,13 +254,49 @@ pub(crate) fn collect(
                     continue;
                 };
                 if seen.insert(id) {
-                    let node = writer.copy(receipt, i, side).ok_or_else(uncertain)?;
-                    live.ledger(paths, &node, now, conf)?;
+                    let node = writer.copy(receipt, i, side);
+                    if !node.is_some_and(|n| live.ledger(paths, &n, now, conf, false).is_ok()) {
+                        live.unknown_ledger = true;
+                        live.unknown_shared = true;
+                        live.issues.insert(format!(
+                            "旧账本 {} 丢失或损坏，依赖它的退回不可用。",
+                            id.as_str()
+                        ));
+                    }
                 }
             }
         }
     }
+    // Leaf damage cannot hide other references. Name it without preventing
+    // cleanup of unrelated leaves or disclosing the contents.
+    for id in &live.texts {
+        if !live.landings.contains(id)
+            && !live.versions.contains(id)
+            && !seen.contains(id)
+            && texts::read(paths, id).is_err()
+        {
+            live.issues.insert(format!(
+                "原文 {} 丢失或损坏，依赖它的留底无法使用。",
+                id.as_str()
+            ));
+        }
+    }
     live.remove_applies(lock, writer)?;
-    texts::sweep(lock, &live.texts)?;
-    writer.checkpoint("collect", "texts")
+    texts::sweep_unused(lock, &live.texts, |id| {
+        !live.unknown_shared || id.is_apart() || retiring.contains(id)
+    })?;
+    texts::expire_saved(lock, now, retiring)?;
+    writer.checkpoint("collect", "texts")?;
+    if live.paused.is_empty() && live.issues.is_empty() {
+        return Ok(None);
+    }
+    // Never bury the recovery instructions under a long list of old records.
+    let details: String = live
+        .paused
+        .into_iter()
+        .chain(live.issues.into_iter().take(6))
+        .collect();
+    Ok(Some(format!(
+        "清理时发现本机记录不完整，引用不明的普通原文已保留。{details}"
+    )))
 }

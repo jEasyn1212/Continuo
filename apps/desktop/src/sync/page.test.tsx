@@ -1867,6 +1867,15 @@ test("Conflicts nobody can see yet cannot be chosen blindly", async () => {
   expect(screen.queryByRole("button", { name: "按选好的合并" })).toBeNull();
 });
 
+test("Cleanup warns about a damaged landing and points to the local repair", async () => {
+  const warning =
+    "清理时发现落点 work 的记录读不了，仍保留它可能使用的敏感内容。";
+  answers["sync.status"] = status({ cleanup: warning });
+  await open();
+  expect(panel()).toContain(warning);
+  expect(screen.getByRole("button", { name: "去本机应用" })).toBeTruthy();
+});
+
 test("Summary, notices and disclosure stay until they are acknowledged", async () => {
   const full = status({
     summary: {

@@ -200,9 +200,10 @@ impl<'a> Writes<'a> {
         if !r.entries.iter().any(|e| e.written && e.path == path) {
             return Ok(BTreeMap::new());
         }
-        let before = Ledger::parse(self.ctx.env.paths(), &self.writer.backed_up(&r.id, &path)?)?;
+        let before = Ledger::current(self.ctx.env.paths(), &self.writer.backed_up(&r.id, &path)?)?;
         let after = ledger_after(&self.writer, &self.receipts, i, &path, &self.node)?;
-        let after = Ledger::parse(self.ctx.env.paths(), &after)?;
+        let after = Ledger::current(self.ctx.env.paths(), &after)?;
+        before.check_unavailable(&after)?;
         let has = |l: &Ledger, key: &EntryKey| {
             let landing = l.landings.get(&key.target)?;
             // The library code a connection runs is approved with it.
