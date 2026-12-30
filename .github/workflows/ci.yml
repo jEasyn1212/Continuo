@@ -8,7 +8,7 @@ jobs:
       # Every failure of a push is seen at once, whichever system or test program has it.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +22,45 @@ jobs:
         if: always()
         with:
           name: acceptance-${{ matrix.os }}
+          path: target/acceptance
+  # `cargo test --workspace` on macOS, in three parts side by side: the longest test program, the
+  # next ones, and everything that is in neither of them. A new test program is in the last part.
+  core-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [longest, long, rest]
+    runs-on: macos-latest
+    env:
+      LONGEST: v2_sync_wiring
+      LONG: v2_library_ops v2_import_layout m1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - name: cargo test --workspace, part ${{ matrix.part }}
+        shell: bash
+        run: |
+          case ${{ matrix.part }} in
+            longest) which=; tests=$LONGEST ;;
+            long) which=; tests=$LONG ;;
+            rest)
+              which="--lib --bins --examples"
+              tests=$(cargo metadata --no-deps --locked --format-version 1 | jq -r --arg taken "$LONGEST $LONG" \
+                '[.packages[].targets[] | select(.kind == ["test"]) | .name] | unique - ($taken | split(" ")) | .[]')
+              test -n "$tests" ;;
+          esac
+          for name in $tests; do which="$which --test $name"; done
+          echo "$which"
+          cargo test --workspace --locked --no-fail-fast $which
+      - if: ${{ !cancelled() && matrix.part == 'rest' }}
+        run: cargo test --workspace --locked --no-fail-fast --doc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-macos-latest-${{ matrix.part }}
           path: target/acceptance
   desktop-renderer:
     runs-on: ubuntu-latest
