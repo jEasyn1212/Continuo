@@ -22,6 +22,7 @@ mod renamed;
 mod same_secret;
 mod sets;
 mod taken_back;
+mod with_refs;
 use super::*;
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 
