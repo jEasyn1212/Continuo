@@ -130,6 +130,7 @@ impl Fixture {
             lock: &self.lock,
             targets: &self.targets,
             staging: &self.staging,
+            records: None,
         }
     }
 
@@ -545,6 +546,16 @@ fn same_file_servers(mut f: Fixture) {
     let mut plan = f.host.render(i, t).unwrap().plan;
     f.drift().exclude_unmanaged(&mut plan, &mut []).unwrap();
     assert_eq!(plan.ops.iter().filter(|p| p.op.path() == path).count(), 1);
+
+    // Read once for all landings, the receipts say the same.
+    let read = Records::read(&f.writer, &f.lock).unwrap();
+    assert_eq!(read.owned, f.writer.ownership().unwrap());
+    let once = Drift {
+        records: Some(&read),
+        ..f.drift()
+    };
+    let rows = |d: &Drift<'_>| serde_json::to_value(d.inspect("desk").unwrap()).unwrap();
+    assert_eq!(rows(&once), rows(&f.drift()));
 }
 
 fn on_demand(f: &Fixture, layer: Layer) -> ResolvedOnDemand {

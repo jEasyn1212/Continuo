@@ -89,6 +89,7 @@ const STDERR_KEEP: usize = 64 * 1024;
 pub struct Git {
     timeout: Duration,
     output_limit: usize,
+    largest_file: Option<u64>,
 }
 
 impl Default for Git {
@@ -96,6 +97,7 @@ impl Default for Git {
         Self {
             timeout: Duration::from_secs(60),
             output_limit: 8 * 1024 * 1024,
+            largest_file: None,
         }
     }
 }
@@ -114,6 +116,16 @@ impl Git {
         Self {
             timeout,
             output_limit,
+            largest_file: None,
+        }
+    }
+
+    /// No file that Git writes becomes larger than this: a download ends there, not where the
+    /// disk is full.
+    pub(crate) fn with_largest_file(self, bytes: u64) -> Self {
+        Self {
+            largest_file: Some(bytes),
+            ..self
         }
     }
 
@@ -148,15 +160,15 @@ impl Git {
     pub(crate) fn brief(&self) -> Self {
         Self {
             timeout: self.timeout / 3,
-            output_limit: self.output_limit,
+            ..self.clone()
         }
     }
 
     /// Same timeout, different stdout cap (reading one large approved blob).
     pub(crate) fn with_output_limit(&self, output_limit: usize) -> Self {
         Self {
-            timeout: self.timeout,
             output_limit,
+            ..self.clone()
         }
     }
 
@@ -217,6 +229,9 @@ impl Git {
         for (key, value) in env {
             cmd.env(key, value);
         }
+        if let Some(bytes) = self.largest_file {
+            capped(&mut cmd, bytes);
+        }
         let bounds = Bounds {
             timeout,
             stdout: self.output_limit,
@@ -225,6 +240,30 @@ impl Git {
         };
         bounded(&mut cmd, stdin, &bounds)
             .map_err(|stopped| stopped.error(args, timeout, self.output_limit))
+    }
+}
+
+/// A write that would make a file larger than `bytes` fails, and Git says so.
+#[cfg(unix)]
+fn capped(cmd: &mut Command, bytes: u64) {
+    use std::os::unix::process::CommandExt;
+    // Between fork and exec: async-signal-safe calls only.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = limit.rlim_max.min(bytes as libc::rlim_t);
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            Ok(())
+        });
     }
 }
 

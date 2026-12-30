@@ -21,6 +21,9 @@ pub(super) fn read(_: &Path) -> Result<Option<NodeState>> {
 pub(super) fn unfinished(_: &Path, _: usize) -> Result<bool> {
     unsupported()
 }
+pub(super) fn read_in(_: &Path, _: &[&str]) -> Result<Vec<Option<NodeState>>> {
+    unsupported()
+}
 pub(super) fn detached(_: &BTreeSet<&Path>, _: &Path) -> bool {
     false
 }
@@ -31,6 +34,9 @@ pub(super) fn dir_id(_: &Path) -> Result<Option<DirId>> {
     unsupported()
 }
 pub(super) fn names(_: &Path) -> Result<Vec<OsString>> {
+    unsupported()
+}
+pub(super) fn remove(_: &Path) -> Result<()> {
     unsupported()
 }
 pub(super) fn append(_: &Path, _: bool, _: &str) -> Result<()> {
@@ -47,7 +53,7 @@ pub(super) fn displaced(_: &Path) -> crate::Error {
 }
 
 impl Writer {
-    pub(super) fn discard(&self, _: &Path, _: usize, _: &Places) -> Result<()> {
+    pub(super) fn drop_unfinished(&self, _: &Path, _: usize, _: &Places) -> Result<()> {
         unsupported()
     }
 

@@ -1,18 +1,23 @@
 //! Resolve one target from an approved library. No writes or adapter calls.
 //! Project mode checks inherited references but returns only project additions.
+pub(crate) mod home;
 use crate::{
-    format_v1::{is_id, Set, SkillMetadata},
+    format_v1::{is_id, BadNote, Set, SkillMetadata},
     v2::{
         contract::{
             redact, Budget, Code, EntryKind, FragmentSource, Layer, LoadMode, ResolvedMcp,
             ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget, SkillFile,
         },
+        effects::Slot,
         library::{head::BadHead, Reviewed},
     },
     Result,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 #[derive(Debug)]
 pub struct Origin {
@@ -29,23 +34,52 @@ pub struct Composition {
     /// Project-relative globs to preserve or degrade to hints during rendering.
     pub on_demand_paths: BTreeMap<String, Vec<String>>,
     pub budget: Budget,
-    /// Skills left out of `target`, which would have them: their `SKILL.md` cannot be read.
+    /// Entries left out of `target`, which would have them: their head cannot be read.
     pub unreadable: Unreadable,
 }
 
-/// By skill ID. Only these wait; what this machine installed of them stays.
-pub type Unreadable = BTreeMap<String, UnreadableSkill>;
+/// Skills and notes. Only these wait; what this machine installed of them stays.
+pub type Unreadable = BTreeMap<(Slot, String), Unread>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnreadableSkill {
-    pub why: BadHead,
+pub struct Unread {
+    pub why: Why,
     /// Version of the entry this is about.
     pub sha256: String,
 }
 
-impl UnreadableSkill {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    Skill(BadHead),
+    Note(BadNote),
+}
+
+/// Why the text of a landing is not written where it would replace what is there: `unread`, one
+/// of its notes, would be missing.
+pub(crate) fn lacking(unread: &str) -> String {
+    format!("{unread}。少了这一篇就把说明文件写进去，agent 里原来的文字会少一段，所以先不写。改好这一篇再试")
+}
+
+impl Unread {
     pub fn words(&self, id: &str) -> String {
-        format!("技能「{id}」先不写进 agent：{}", self.why.words())
+        match &self.why {
+            Why::Skill(bad) => format!("技能「{id}」先不写进 agent：{}", bad.words()),
+            Why::Note(bad) => format!("笔记「{id}」这一版先不写进 agent：{}", bad.words()),
+        }
+    }
+
+    pub fn line(&self) -> Option<usize> {
+        match &self.why {
+            Why::Skill(bad) => bad.line,
+            Why::Note(bad) => bad.line,
+        }
+    }
+
+    pub fn kind(&self) -> EntryKind {
+        match &self.why {
+            Why::Skill(_) => EntryKind::Skill,
+            Why::Note(_) => EntryKind::Note,
+        }
     }
 }
 
@@ -81,9 +115,19 @@ pub fn budget(target: &ResolvedTarget) -> Budget {
 /// With a project set, pass the project destination; inherited items are not emitted.
 pub fn resolve(
     view: &Reviewed<'_>,
+    target: ResolvedTarget,
+    project: Option<&str>,
+    vars: &BTreeMap<String, String>,
+) -> Result<Composition> {
+    resolve_at(view, target, project, vars, None)
+}
+
+pub(crate) fn resolve_at(
+    view: &Reviewed<'_>,
     mut target: ResolvedTarget,
     project: Option<&str>,
     vars: &BTreeMap<String, String>,
+    home: Option<&Path>,
 ) -> Result<Composition> {
     if !view.library().root().is_absolute() || !is_id(&target.agent) {
         return Err(Code::InvalidFormat.err("invalid composition root or agent"));
@@ -149,7 +193,28 @@ pub fn resolve(
             .chain(set.manual.iter().map(|id| (id, LoadMode::Manual, None)))
             .filter(|(id, ..)| allowed(EntryKind::Note, id))
         {
-            let (meta, body, sha256) = view.note(id)?;
+            let (meta, body, sha256) = match view.read_note(id)? {
+                Ok(note) => note,
+                Err((bad, sha256)) => {
+                    let slot = match mode {
+                        LoadMode::Always => Slot::Always,
+                        LoadMode::OnDemand => Slot::OnDemand,
+                        LoadMode::Manual => {
+                            // Nothing of it is written, only its name is listed.
+                            if scope.emit && !target.manual.contains(id) {
+                                target.manual.push(id.clone());
+                            }
+                            continue;
+                        }
+                    };
+                    if scope.emit {
+                        let why = Why::Note(bad);
+                        let one = Unread { why, sha256 };
+                        state.unreadable.insert((slot, id.clone()), one);
+                    }
+                    continue;
+                }
+            };
             let when = if mode == LoadMode::OnDemand {
                 Some(
                     trigger
@@ -212,7 +277,7 @@ pub fn resolve(
             state.skill(view, &scope, &mut target, id.clone())?;
         }
         for id in set.mcp.iter().filter(|id| allowed(EntryKind::Mcp, id)) {
-            state.connection(view, &scope, &mut target, id, vars)?;
+            state.connection(view, &scope, &mut target, id, vars, home)?;
         }
     }
     view.recheck()?;
@@ -333,8 +398,9 @@ impl State {
                         Ok((name, _)) => name,
                         Err(why) => {
                             if scope.emit {
-                                let one = UnreadableSkill { why, sha256 };
-                                self.unreadable.insert(id, one);
+                                let why = Why::Skill(why);
+                                let one = Unread { why, sha256 };
+                                self.unreadable.insert((Slot::Skill, id), one);
                             }
                             continue;
                         }
@@ -370,6 +436,7 @@ impl State {
         target: &mut ResolvedTarget,
         id: &str,
         vars: &BTreeMap<String, String>,
+        home: Option<&Path>,
     ) -> Result<()> {
         let path = format!("mcp/{id}.toml");
         let mut fields: Value = view.parse(&path)?;
@@ -400,6 +467,9 @@ impl State {
                     }
                     e
                 })?;
+                if let Some(home) = home {
+                    home::expand(key, v, home);
+                }
             }
         }
         let (service, accounts) = account_key(&transport, &fields)?;

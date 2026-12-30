@@ -108,7 +108,9 @@ export function Receipts({
                   ` · ${theirs ? "写的是" : "同时写了"} ${others.map(title).join("、")}`}
               </small>
             </span>
-            {receipt.kind === "takeover" ? (
+            {receipt.unavailable ? (
+              <span className="notice">{receipt.unavailable}</span>
+            ) : receipt.kind === "takeover" ? (
               <span className="muted">要整批退回，见下方「接管」</span>
             ) : (
               <button
@@ -119,7 +121,7 @@ export function Receipts({
                 {open === receipt.id ? "收起" : "预览退回"}
               </button>
             )}
-            {open === receipt.id && (
+            {!receipt.unavailable && open === receipt.id && (
               <Rollback
                 receipt={receipt.id}
                 removed={removed}

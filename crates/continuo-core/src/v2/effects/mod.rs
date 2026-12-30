@@ -149,7 +149,8 @@ impl std::fmt::Display for EntryKey {
 }
 
 impl EntryKey {
-    fn name(&self) -> String {
+    /// The entry alone: `技能「tidy」`.
+    pub fn name(&self) -> String {
         let slot = match self.slot {
             Slot::Always => "常驻文字",
             Slot::OnDemand => "按需文字",
@@ -226,9 +227,13 @@ pub enum Reason {
     /// The person gave the landing back with a takeover: only they write there. A preview says
     /// so; a round passes the landing over and holds nothing.
     GivenBack,
+    /// An abandoned landing must be taken over before it can be written again.
+    Abandoned,
     /// Nobody applied the landing or took it over on this machine yet. The same as above.
     NotStarted,
-    /// The `SKILL.md` of the library's version has no head that can be read: only this skill
+    /// A tool the landing was taken over from writes there again. The same as above.
+    WrittenBack,
+    /// The library's version of this skill or note has no head that can be read: only this entry
     /// waits, until the library's is corrected.
     Unreadable,
     /// The takeover record is gone, so nobody knows which landings were given back.
@@ -270,8 +275,10 @@ impl Reason {
             | Reason::Asking
             | Reason::VersionUnknown
             | Reason::VersionUnsupported
+            | Reason::Abandoned
             | Reason::GivenBack
             | Reason::NotStarted
+            | Reason::WrittenBack
             | Reason::Unreadable
             | Reason::TakeoverLost
             | Reason::Unisolated => Class::Pause,

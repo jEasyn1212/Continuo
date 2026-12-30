@@ -107,3 +107,44 @@ test("The App hears how many drafts there are, and nothing about them", async ()
   await act(async () => unmount());
   expect(told().at(-1)).toEqual(["drafts", { count: 0 }]);
 });
+
+test("An editor can ask about its own draft and leave the others alone", async () => {
+  function Own({ id }: { id: string }) {
+    const [text, setText] = useState("");
+    const ask = useDraft(text !== "", `「${id}」`);
+    return (
+      <>
+        <input
+          aria-label={id}
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+        />
+        <button onClick={() => void ask().then((go) => go && setText(""))}>
+          放下{id}
+        </button>
+      </>
+    );
+  }
+  render(
+    <DraftGuard>
+      <Own id="说明" />
+      <Own id="脚本" />
+    </DraftGuard>,
+  );
+  const value = (label: string) =>
+    screen.getByLabelText<HTMLInputElement>(label).value;
+  type("说明", "一");
+  await click("放下脚本");
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  type("脚本", "二");
+  await click("放下脚本");
+  const asked = screen.getByRole("alertdialog").textContent;
+  expect(asked).toContain("「脚本」");
+  expect(asked).not.toContain("「说明」");
+  await click("继续编辑");
+  expect([value("说明"), value("脚本")]).toEqual(["一", "二"]);
+  await click("放下脚本");
+  await click("放弃修改");
+  expect([value("说明"), value("脚本")]).toEqual(["一", ""]);
+  expect(closing()).toBe(true);
+});

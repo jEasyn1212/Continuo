@@ -32,6 +32,7 @@ use crate::Result;
 pub(crate) use connection::digest as connection_digest;
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -136,6 +137,45 @@ pub struct Drift<'a> {
     pub staging: &'a Staging,
     pub targets: &'a [(Instance, ResolvedTarget)],
     pub lock: &'a TxLock,
+    /// What was read of the receipts already, by somebody who only looks at several landings
+    /// under this one lock. Whoever writes leaves it out: then each question reads them again.
+    pub records: Option<&'a Records>,
+}
+
+/// Receipts needed to reconstruct current ownership and detachments.
+pub struct Records {
+    pub receipts: Vec<Receipt>,
+    pub owned: Ownership,
+    latest: BTreeMap<PathBuf, Receipt>,
+}
+
+impl Records {
+    pub fn read(writer: &Writer, lock: &TxLock) -> Result<Self> {
+        let receipts = writer.current_receipts(Some(lock), None)?;
+        Ok(Self {
+            owned: Writer::owned(receipts.iter().cloned()),
+            latest: latest(receipts.iter().cloned()),
+            receipts,
+        })
+    }
+}
+
+// Same order and path replacement semantics as Writer::ownership, including
+// ownership-only and rollback receipts. Never resurrect an older fragment.
+fn latest(receipts: impl IntoIterator<Item = Receipt>) -> BTreeMap<PathBuf, Receipt> {
+    let mut latest = BTreeMap::new();
+    for mut receipt in receipts {
+        for entry in std::mem::take(&mut receipt.entries) {
+            latest.insert(
+                entry.path.clone(),
+                Receipt {
+                    entries: vec![entry],
+                    ..receipt.clone()
+                },
+            );
+        }
+    }
+    latest
 }
 
 // These internal values can contain unfiltered bytes. No Debug or Serialize.
@@ -240,29 +280,33 @@ impl Drift<'_> {
         Ok(pair)
     }
 
-    // Same order and path replacement semantics as Writer::ownership, including
-    // ownership-only and rollback receipts. Never resurrect an older fragment.
-    fn latest(&self) -> Result<BTreeMap<PathBuf, Receipt>> {
-        let mut latest = BTreeMap::new();
-        for mut receipt in self.writer.receipts()? {
-            for entry in std::mem::take(&mut receipt.entries) {
-                latest.insert(
-                    entry.path.clone(),
-                    Receipt {
-                        entries: vec![entry],
-                        ..receipt.clone()
-                    },
-                );
-            }
-        }
-        Ok(latest)
+    /// All receipts, oldest first.
+    pub fn receipts(&self) -> Result<Cow<'_, [Receipt]>> {
+        Ok(match self.records {
+            Some(read) => Cow::Borrowed(&read.receipts[..]),
+            None => Cow::Owned(self.writer.receipts()?),
+        })
+    }
+
+    pub fn ownership(&self) -> Result<Cow<'_, Ownership>> {
+        Ok(match self.records {
+            Some(read) => Cow::Borrowed(&read.owned),
+            None => Cow::Owned(self.writer.ownership()?),
+        })
+    }
+
+    fn latest(&self) -> Result<Cow<'_, BTreeMap<PathBuf, Receipt>>> {
+        Ok(match self.records {
+            Some(read) => Cow::Borrowed(&read.latest),
+            None => Cow::Owned(latest(self.writer.receipts()?)),
+        })
     }
 
     /// D1 calls this before handing a freshly rendered plan to the planner.
     /// A zero-write removal of ownership is an explicit local opt-out. It survives
     /// even a missing native file, until rollback or a new approved takeover.
     pub fn exclude_unmanaged(&self, plan: &mut Plan, copies: &mut [ResolvedSkill]) -> Result<()> {
-        let detached = unmanaged(&self.writer.receipts()?);
+        let detached = unmanaged(&self.receipts()?);
         let detached: BTreeSet<_> = detached.into_keys().collect();
         // The planner expands copy directories after render, using its own
         // copy of the approved file list. Filter those child operations too.
@@ -287,12 +331,19 @@ impl Drift<'_> {
     }
 
     pub fn inspect(&self, target: &str) -> Result<Vec<Review>> {
-        self.target(target)?;
+        let (instance, _) = self.target(target)?;
         let latest = self.latest()?;
+        let now = self.host.scope(instance).map(|s| s.write);
+        let now = now.unwrap_or_default();
+        let owned = || (latest.iter()).map(|(p, r)| (p, r.entries[0].fragments.as_slice()));
         let mut rows = Vec::new();
-        for (path, receipt) in &latest {
+        for (path, receipt) in latest.iter() {
             for fragment in &receipt.entries[0].fragments {
                 if fragment.sha256.is_none() || !fragment.readers.iter().any(|r| r == target) {
+                    continue;
+                }
+                // The file is judged under the name it has now.
+                if left::respelled(owned(), &now, path).is_some() {
                     continue;
                 }
                 let region = Region {
@@ -320,7 +371,7 @@ impl Drift<'_> {
         let (instance, _) = self.target(target)?;
         let scope = self.host.scope(instance)?;
         let view = HostView::open_each(&scope.write, &scope.fields)?;
-        let owned = self.writer.ownership()?;
+        let owned = self.ownership()?;
         let mut out = Vec::new();
         for r in reviews.iter().filter(|r| leaves(r)) {
             let Some(f) = whole(&owned, &r.region.path) else {
@@ -348,7 +399,7 @@ impl Drift<'_> {
         if review.status != Status::Blocked {
             return Ok(None);
         }
-        Ok(self.snapshot(&review.region, &self.latest()?)?.obstacle)
+        Ok(self.snapshot(&review.region, &*self.latest()?)?.obstacle)
     }
 
     /// No other of `readers` renders this region any more.
@@ -453,8 +504,8 @@ impl Drift<'_> {
         {
             return Err(stale());
         }
-        let state = adapter.read_owned(&rendered.instance, &view, receipt)?;
-        let [owned] = state.regions.as_slice() else {
+        let mut state = adapter.read_owned(&rendered.instance, &view, receipt)?;
+        let [owned] = state.regions.as_mut_slice() else {
             return Err(stale());
         };
         if owned.path != region.path
@@ -471,7 +522,7 @@ impl Drift<'_> {
         let fragment = &receipt.entries[0].fragments[0];
         let op = skills::operation(&plan, target, region, self.lock.guard())?;
         let Some(op) = op else {
-            return self.compare_retired(plan, &rendered.scope, receipt, snapshot);
+            return self.compare_retired(plan, &rendered.scope, receipt, snapshot, owned);
         };
         if skills::pending(&op, target, self.lock.guard()) {
             row.status = Status::PendingReview;
@@ -501,6 +552,14 @@ impl Drift<'_> {
                 row.status = Status::Clean;
                 return Ok(());
             }
+        }
+        // Compare masked settings and screened variable names privately,
+        // retaining the projection and credential checks.
+        if actual != row.current
+            && view.needs_private_comparison(&region.path, region.locator.as_deref())
+        {
+            self.compare_connection(&op.op, fragment, &rendered.scope, &change, owned)?;
+            row.current = owned.current.clone();
         }
         // A filtered value can omit credentials or native-only fields. Never
         // replace such a subtree with a projection or write handles as plaintext.
@@ -565,11 +624,11 @@ impl Drift<'_> {
         scope: &InstanceScope,
         receipt: &Receipt,
         snapshot: &mut Snapshot,
+        owned: &mut OwnedRegion,
     ) -> Result<()> {
         let row = &mut snapshot.review;
         let region = &row.region;
-        let intact = row.current.is_none() || row.current == row.base;
-        if row.current.is_none() || intact && region.locator.is_none() {
+        if row.current.is_none() || row.current == row.base && region.locator.is_none() {
             row.status = Status::Remove;
             return Ok(());
         }
@@ -594,7 +653,11 @@ impl Drift<'_> {
             }
             Err(e) => return Err(e),
         };
-        if intact {
+        if row.current != row.base && crate::v2::secrets::grants::server(fragment).is_some() {
+            self.compare_connection(&op, fragment, scope, &change, owned)?;
+            row.current = owned.current.clone();
+        }
+        if row.current == row.base {
             row.status = if removes {
                 Status::Remove
             } else {

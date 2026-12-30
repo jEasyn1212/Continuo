@@ -1664,6 +1664,28 @@ fn the_library_page_never_shows_what_is_encrypted() {
         assert_eq!(refused.code, "blocked");
         edit.as_object_mut().unwrap().remove("action");
         assert_eq!(call("library.write", edit).unwrap_err().code, "blocked");
+        if kind != "skill" {
+            continue;
+        }
+        // One file of it cannot be edited here either.
+        for (action, more) in [
+            ("write", json!({"path": "run.sh", "content": "x\n"})),
+            (
+                "write",
+                json!({"from": "a.md", "path": "b.md", "content": "x\n"}),
+            ),
+            ("delete", json!({"path": "a.md"})),
+        ] {
+            let mut edit = more;
+            edit["kind"] = json!(kind);
+            edit["id"] = json!("paper");
+            edit["expected"] = read["version"].clone();
+            let method = format!("library.{action}");
+            assert_eq!(call(&method, edit.clone()).unwrap_err().code, "blocked");
+            edit["action"] = json!(action);
+            let refused = call("library.preview", edit).unwrap_err();
+            assert_eq!(refused.code, "blocked");
+        }
     }
     assert_eq!(a.head(), head);
 }

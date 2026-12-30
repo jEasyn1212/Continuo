@@ -10,6 +10,7 @@ import {
   Panel,
   PathText,
   patient,
+  Said,
   ServiceError,
   useConnection,
   useLoad,
@@ -25,6 +26,7 @@ import { unfinished } from "./states";
 import type {
   LeftBehind,
   MachineStatus,
+  Plan,
   Receipt,
   Reclaimed,
   ReclaimPreview,
@@ -73,11 +75,23 @@ export function Left({
       files.some((f) => f.change !== "unchanged") &&
       !files.some((f) => f.change === "create"),
   );
-  if (!rows.length && !removed.length && !change.busy && !change.result)
+  const damaged =
+    status?.unavailable.filter((u) => u.error.details?.abandon) ?? [];
+  if (
+    !rows.length &&
+    !damaged.length &&
+    !removed.length &&
+    !change.busy &&
+    !change.result
+  )
     return null;
   return (
     <Panel title="离开布局后留下的内容">
       <Outcome change={change} />
+      {!stuck &&
+        damaged.map(({ target }) => (
+          <Abandon key={target} target={target} change={change} round={round} />
+        ))}
       {rows.length > 0 && (
         <p className="muted">
           这些内容是 Continuo
@@ -138,6 +152,53 @@ export function Left({
         </section>
       )}
     </Panel>
+  );
+}
+
+function Abandon({
+  target,
+  change,
+  round,
+}: {
+  target: string;
+  change: ReturnType<typeof useChange>;
+  round: number;
+}) {
+  const { can } = useConnection();
+  const args = { target, action: "abandon" };
+  const { data, error, reload } = useLoad(
+    can("local.plan") === "ready" ? `abandon:${target}#${round}` : null,
+    () => patient(() => call<Plan>("local.plan", args)),
+  );
+  return (
+    <section className="inset">
+      <h3>{target} 已移出布局，落点记录丢失或损坏</h3>
+      {!!error && <ErrorNotice error={error} retry={reload} />}
+      {data && <Listed title="放弃记录后的影响" items={data.manual_steps} />}
+      {can("local.apply") === "ready" ? (
+        <button
+          type="button"
+          disabled={!data || change.busy}
+          onClick={() =>
+            data &&
+            void change.run(
+              "local.apply",
+              { ...args, plan: data.binding },
+              () => (
+                <p>
+                  已放弃 {target}{" "}
+                  的损坏记录，文件和放行记录都保留了。请再同步一次。
+                </p>
+              ),
+            )
+          }
+        >
+          放弃损坏记录
+        </button>
+      ) : (
+        <WritesOff />
+      )}
+    </section>
   );
 }
 
@@ -313,8 +374,11 @@ function Place({
   const listed = (row.error ? unseen.some(settles) : unseen.length > 0)
     ? tops(unseen)
     : [];
+  // Always said: a secret stays in a file, and what is offered here does not name it.
+  const released = row.manual_steps.filter((s) => s.includes("secret.revoke"));
   const steps = row.manual_steps.filter(
     (step) =>
+      !released.includes(step) &&
       !step.includes("local.apply") &&
       !shown.some((path) => step.includes(path)) &&
       !listed.some((r) => about(r)(step)),
@@ -387,6 +451,22 @@ function Place({
           />
         ))}
       <KeptPackages items={kept} />
+      {released.length > 0 && (
+        <div className="notice">
+          <strong>文件里可能还有放行过的密钥</strong>
+          <ul className="bullets">
+            {released.map((step) => (
+              <li key={step}>
+                <Said text={step} />
+              </li>
+            ))}
+          </ul>
+          <p>收回要到同步页的「设备与密钥」里点「收回」。</p>
+          <button type="button" onClick={() => openPage("sync")}>
+            去同步页
+          </button>
+        </div>
+      )}
       <Listed title="还要你自己做" items={steps} />
       {row.state === "left" && kept.length + steps.length > 0 && (
         <p className="muted">

@@ -27,7 +27,13 @@ fn a_change_that_was_kept_out_points_to_following_again() {
     assert!(waiting(&lab).contains_key(RULES));
     let plan = || lab.fail("local.plan", json!({"target": TARGET}), "blocked");
     let list = || lab.ok("layout.list", json!({}))["held_back"].clone();
-    let says = |text: &str| (text.contains("sync.decide"), text.contains("sync.unpin"));
+    let follow = ["sync.unpin", "continuo unpin --item"];
+    let says = |text: &str| {
+        (
+            text.contains("sync.decide"),
+            follow.iter().any(|w| text.contains(w)),
+        )
+    };
     assert_eq!(says(next(&plan().details.unwrap())), (true, false));
 
     done(decide(&lab, RULES, "revoke"));

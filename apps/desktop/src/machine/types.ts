@@ -28,6 +28,7 @@ export interface Plan {
 }
 /** `local.apply`. No receipt: nothing changed, so nothing can be rolled back. */
 export interface Applied {
+  backups?: Record<string, string>;
   receipt: string | null;
   writes: number;
   files: FileSummary[];
@@ -39,6 +40,7 @@ export interface Applied {
 /** `local.receipts`: the newest first, only those that can still be rolled back. */
 export interface Receipt {
   id: string;
+  unavailable?: string;
   /** Whose apply it was. One listed for another landing wrote a file that one reads too. */
   targets: string[];
   files: { path: string; change: FileSummary["change"] }[];
@@ -97,6 +99,9 @@ export interface Alert {
   path: string;
   targets: string[];
   marker: string;
+  /** Which one wrote it, and how to stop that. */
+  tool?: string;
+  stop?: string;
 }
 export interface TakeoverStatus {
   alerts: Alert[];
@@ -176,6 +181,8 @@ export interface RevertPreview {
   ready: boolean;
   /** Changed by something else since the takeover; overwritten only when chosen. */
   external_conflicts: string[];
+  /** Those of them that cannot be written now, and what helps. */
+  unwritable?: { path: string; reason: string }[];
   /** Those of them that can go back to what they were before it. */
   restorable?: string[];
   /** Written by an attempt that stopped: put back first, as before that write. */

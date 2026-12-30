@@ -1,8 +1,11 @@
 //! Real local service and two isolated homes. No system identity or keychain.
 #![cfg(unix)]
+mod bad_note;
 mod grades;
 mod grant_inputs;
 mod grant_shared;
+mod history_slip;
+mod stored;
 mod takeover_skills;
 use age::secrecy::SecretString;
 use continuo_core::{
@@ -372,6 +375,36 @@ fn quarantine_then_rebuild_from_trusted_base_without_replaying_unselected_files(
         a.call("sync.rebuild", json!({})).unwrap()
     });
     assert_eq!(a.head(), base);
+}
+
+/// It stopped after its commit, and more came on top: the person wants none of it.
+#[test]
+fn a_large_import_that_stopped_is_given_up() {
+    let a = Device::new();
+    a.publish();
+    let base = a.head();
+    let id = a.call("sync.status", json!({})).unwrap()["repo_id"].clone();
+    let commit = raw(a.s.dir(), "notes/ok.md", b"imported\n", "100644");
+    raw(a.s.dir(), "notes/more.md", b"later\n", "100644");
+    let mut record = format!(
+        "repo_id = {id}\nparent = '{base}'\ncommit = '{commit}'\npreview = 'fixture'\nagent = 'codex'\nroot = '~/fixture'\n"
+    );
+    for n in 0..1000 {
+        let sha = "0".repeat(64);
+        record += &format!(
+            "\n[[files]]\npath = 'skills/fold/page-{n}.md'\nsha256 = '{sha}'\nexecutable = false\n"
+        );
+    }
+    assert!(record.len() > 64 * 1024);
+    let dir = a.svc.env().paths().import_state();
+    let pending = dir.join("pending.toml");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&pending, record).unwrap();
+    a.call("sync.repair", json!({"action": "abandon"})).unwrap();
+    assert_eq!(a.head(), base);
+    assert!(!pending.exists());
+    a.call("sync.run", json!({})).unwrap();
+    assert_eq!(a.repair(), Value::Null);
 }
 
 fn private_batch(d: &Device) -> Value {
@@ -1189,7 +1222,7 @@ fn a_reclaimed_hand_edit_syncs_without_repair_or_holds() {
 fn reclaimed_connection(a: &Device) -> (PathBuf, String, String) {
     a.reviewed(
         SERVER,
-        "transport = \"http\"\nurl = \"https://desk.invalid/old\"\n",
+        "transport = \"http\"\nurl = \"https://desk.invalid/mcp\"\n",
     );
     a.reviewed(
         "sets/common.toml",
@@ -1202,7 +1235,9 @@ fn reclaimed_connection(a: &Device) -> (PathBuf, String, String) {
 
     let file = a.home.join(".claude.json");
     let old = fs::read_to_string(&file).unwrap();
-    let mine = old.replace("invalid/old", "invalid/new");
+    // A change of endpoint with no unreviewed path values.
+    let mine = old.replace("desk.invalid/mcp", "desk.invalid/sse");
+    assert_ne!(old, mine);
     fs::write(&file, &mine).unwrap();
     a.call("local.reclaim", a.edited("reclaim")).unwrap();
     a.reviewed(PAPER, UPDATED);

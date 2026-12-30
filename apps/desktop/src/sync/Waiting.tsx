@@ -11,6 +11,8 @@ import {
   byWaiting,
   decisions,
   ServiceError,
+  RightAgain,
+  rightNow,
   SyncAgain,
   type CodeChange,
   declinedText,
@@ -24,6 +26,7 @@ import {
   useNames,
   useShell,
   useTitle,
+  Versions,
   visible,
   waitsForAgent,
   type Sorted,
@@ -32,6 +35,7 @@ import {
 import { Can, Outcome, Unseen, useChange } from "./change";
 import {
   duration,
+  mayBeRead,
   useEntryName,
   readHeld,
   reasonText,
@@ -178,13 +182,21 @@ const moved = <T,>(outcome: LocalOutcome<T>): LocalOutcome<T> =>
     : outcome;
 
 /** `target:slot:id` on screen: what it is, and which agent it goes to. */
-export function ItemLabel({ item }: { item: string }) {
+export function ItemLabel({
+  item,
+  also = [],
+}: {
+  item: string;
+  /** Other landings it is the same for. */
+  also?: string[];
+}) {
   const { name, slot, target } = useItemName()(item);
   return (
     <span className="sync-item">
       <strong>{name}</strong>
       <span className="tag">{slot}</span>
-      {target && <LandingName id={target} />}
+      {target &&
+        [target, ...also].map((id) => <LandingName key={id} id={id} />)}
     </span>
   );
 }
@@ -669,7 +681,11 @@ function HeldPanel({
         </span>
       }
     >
-      <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
+      <p>
+        {mayBeRead(entries)
+          ? "你决定之前，Continuo 不写这些改动。可能有 agent 自己就读得到，是不是已经读到，写在那一项的「具体影响」里。"
+          : "本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。"}
+      </p>
       <Can method="sync.decide" />
       <Outcome of={change} />
       {groups.map(({ change: group, parked }) => (
@@ -707,14 +723,24 @@ function HeldPanel({
     </Panel>
   );
 }
-/** Entries without a decision: one card for a change of code that holds several, one for others. */
-function StillCards({
-  rows,
-  changes,
-}: {
-  rows: Sorted<Held>[];
-  changes?: CodeChange[];
-}) {
+/** The same change that stands still for the same reason, whichever landing it is for. */
+const alike = (h: Held, right: boolean) =>
+  JSON.stringify([
+    [h.key.slot, h.key.id, h.base === null, h.candidate === null, right],
+    [isLayout(h), isSameText(h)],
+    // The card says one or the other.
+    h.unreachable
+      ? [h.unreachable.path, h.unreachable.reason]
+      : h.reasons.map(reasonText),
+    // Its digest is another one for each landing; without the text it is all there is.
+    [h.changes ?? h.candidate, h.kept_packages],
+  ]);
+/**
+ * Entries without a decision: one card for a change of code that holds several, and one for each
+ * other change, with every landing it stands still for.
+ */
+function StillCards({ rows, list }: { rows: Sorted<Held>[]; list?: HeldList }) {
+  const { code_changes: changes, stopped } = list ?? {};
   const groups = changesOf(
     changes,
     rows.filter((h) => h.tied).map((h) => h.item),
@@ -727,16 +753,31 @@ function StillCards({
   const of = (group: CodeChange) =>
     rows.filter((h) => group.items.some((i) => i.item === h.item));
   const grouped = new Set(groups.flatMap(of));
+  const cards = new Map<string, Held[]>();
+  for (const h of rows.filter((h) => !grouped.has(h))) {
+    const key = alike(h, rightNow(h.item, stopped));
+    cards.set(key, [...(cards.get(key) ?? []), h]);
+  }
   return (
     <>
       {groups.map((group) => (
-        <StillCode key={group.items[0].item} change={group} rows={of(group)} />
+        <StillCode
+          key={group.items[0].item}
+          change={group}
+          rows={of(group)}
+          stopped={stopped}
+        />
       ))}
-      {rows
-        .filter((h) => !grouped.has(h))
-        .map((item) => (
-          <HeldCard key={item.item} item={item} others={[]} busy />
-        ))}
+      {[...cards.values()].map(([item, ...also]) => (
+        <HeldCard
+          key={item.item}
+          item={item}
+          also={also}
+          right={rightNow(item.item, stopped)}
+          others={[]}
+          busy
+        />
+      ))}
     </>
   );
 }
@@ -749,7 +790,7 @@ function ParkedPanel({ held: list }: { held?: HeldList }) {
       title="先停着"
       aside={<span className="muted">{parked.length} 项，不用你确认</span>}
     >
-      <StillCards rows={parked} changes={list?.code_changes} />
+      <StillCards rows={parked} list={list} />
     </Panel>
   );
 }
@@ -760,6 +801,14 @@ function VersionPanel({ held: list }: { held?: HeldList }) {
     (s) => version.length > 0 || s.reason !== "asking",
   );
   if (!version.length && !stopped?.length) return null;
+  const right = [
+    ...new Set(
+      version
+        .map((h) => (h.tied ?? h).item)
+        .filter((item) => rightNow(item, list?.stopped))
+        .map((item) => item.split(":")[0]),
+    ),
+  ];
   return (
     <Panel
       title="因为版本，先不写"
@@ -770,12 +819,16 @@ function VersionPanel({ held: list }: { held?: HeldList }) {
       }
     >
       <AgentStops items={stopped} />
-      <StillCards rows={version} changes={list?.code_changes} />
-      {version.length > 0 && (
-        <div className="actions">
-          <SyncAgain />
-        </div>
+      {right.length > 0 ? (
+        <RightAgain targets={right} />
+      ) : (
+        version.length > 0 && (
+          <div className="actions">
+            <SyncAgain />
+          </div>
+        )
       )}
+      <StillCards rows={version} list={list} />
     </Panel>
   );
 }
@@ -797,7 +850,9 @@ const leaves = (h: Held) => h.candidate === null && isLayout(h);
 /** What accepting does to the files here, in one sentence or two. */
 function outcome(item: Held): string {
   if (isUnreadable(item))
-    return "只有它先停着。agent 里现有的那份不动，也不会删。";
+    return item.base === null
+      ? "只有它先停着，还没有写进 agent。其他内容照常。"
+      : "只有它先停着。agent 里现有的那份不动，也不会删。";
   const stays = !!item.kept_packages?.length;
   if (isMove(item))
     return [
@@ -857,11 +912,17 @@ const brief = (names: string[]) =>
 
 function HeldCard({
   item,
+  also = [],
+  right,
   others,
   busy,
   decide,
 }: {
   item: Held;
+  /** The same for other landings, where there is nothing to decide. */
+  also?: Held[];
+  /** It waited for the version of its agent, which is right by now. */
+  right?: boolean;
   /** The other items that accepting this one accepts. */
   others: string[];
   busy: boolean;
@@ -869,13 +930,23 @@ function HeldCard({
   decide?: (decision: Decision) => void;
 }) {
   const { openPage } = useShell();
-  const card = useOpenedFor([item.item]);
+  const all = [item, ...also];
+  const card = useOpenedFor(all.map((h) => h.item));
   const unreadable = isUnreadable(item);
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
   // Nothing is wrong with the entry, so there is nothing to turn down or to put off either.
   const { unreachable: barred } = item;
   const waits = !!barred || waitsForAgent(item);
+  const sharers = all
+    .map((h) => h.key.target)
+    .filter((target) => target !== barred?.target);
+  // Each landing says it for its own files; what is the same is said once.
+  const effects = [
+    ...new Map(
+      all.flatMap((h) => h.effects).map((e) => [JSON.stringify(e), e]),
+    ).values(),
+  ];
   const title = useTitle();
   const itemName = useItemName();
   const { name } = itemName(item.item);
@@ -887,19 +958,21 @@ function HeldCard({
   return (
     <article ref={card} tabIndex={-1} className="sync-card" aria-label={name}>
       <header>
-        <ItemLabel item={item.item} />
-        <span className="muted">{time(item.since)} 起</span>
+        <ItemLabel item={item.item} also={also.map((h) => h.key.target)} />
+        <span className="muted">
+          {time(Math.min(...all.map((h) => h.since)))} 起
+        </span>
       </header>
       <p>
         <strong>
           {barred
             ? "先停着，现在不用你决定。"
             : waits
-              ? agentText(item)
+              ? agentText(item, right)
               : outcome(item)}
         </strong>
       </p>
-      {!waits && others.length > 0 && (
+      {!waits && !unreadable && others.length > 0 && (
         <div className="inset">
           <strong>接受这一项，会一起接受另外 {others.length} 项</strong>
           <ul className="sync-items">
@@ -921,8 +994,8 @@ function HeldCard({
         <ul className="sync-lines">
           {barred ? (
             <li>
-              {barred.target !== item.key.target &&
-                `和 ${title(barred.target)} 用同一个位置，一起停着：`}
+              {sharers.length > 0 &&
+                `${also.length ? `${sharers.map(title).join("、")} ` : ""}和 ${title(barred.target)} 用同一个位置，一起停着：`}
               <PathText path={barred.path} /> {visible(barred.reason)}。
             </li>
           ) : unreadable ? (
@@ -937,12 +1010,20 @@ function HeldCard({
           )}
         </ul>
         {barred && <p>{GOES_ON}</p>}
+        {unreadable && (
+          <Versions
+            kind={item.key.slot === "skill" ? "skill" : "note"}
+            id={item.key.id}
+            broken={item.broken}
+            kept={item.kept}
+          />
+        )}
       </div>
-      {!barred && !unreadable && item.effects.length > 0 && (
+      {!barred && !unreadable && effects.length > 0 && (
         <details open={isStuck(item)}>
-          <summary>具体影响 {item.effects.length} 处</summary>
+          <summary>具体影响 {effects.length} 处</summary>
           <ul className="sync-lines">
-            {item.effects.map((effect, index) => (
+            {effects.map((effect, index) => (
               <li key={index}>
                 <Said text={effect.detail} />
                 {(effect.path || effect.entry) && (

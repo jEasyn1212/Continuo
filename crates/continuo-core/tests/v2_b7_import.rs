@@ -371,11 +371,34 @@ fn credential_routes_are_explicit_private_and_bound_to_the_source() {
     let all = b.preview(&Selection::new()).unwrap();
     let row = &all.items[0];
     assert_eq!(row.encryption_prompt, Some(encrypt::preview(true)));
-    assert_eq!(row.secrets.len(), 1);
-    let field = &row.secrets[0];
+    assert_eq!(row.secrets.len(), 2);
+    let field = row.secrets.iter().find(|f| !f.uncertain).unwrap();
+    let site = row.secrets.iter().find(|f| f.uncertain).unwrap();
+    assert_eq!(site.field, "/headers/X-Site");
+    assert!(site.options.contains(&Destination::Plain));
+    assert!(!field.options.contains(&Destination::Plain));
     let mut choices = choose(row, "tour", "work");
     assert!(b.preview(&choices).is_err());
-    for route in field.options {
+    // Choosing only Authorization leaves X-Site undecided and must still be refused.
+    choices
+        .get_mut(&row.key)
+        .unwrap()
+        .secrets
+        .insert(field.key.clone(), Destination::Encrypted);
+    assert!(b.preview(&choices).is_err());
+    // Recognized secret cannot choose Plain.
+    choices
+        .get_mut(&row.key)
+        .unwrap()
+        .secrets
+        .insert(site.key.clone(), Destination::Plain);
+    choices
+        .get_mut(&row.key)
+        .unwrap()
+        .secrets
+        .insert(field.key.clone(), Destination::Plain);
+    assert!(b.preview(&choices).is_err());
+    for &route in &field.options {
         choices
             .get_mut(&row.key)
             .unwrap()
@@ -395,6 +418,7 @@ fn credential_routes_are_explicit_private_and_bound_to_the_source() {
                     .unwrap();
                 let text = std::str::from_utf8(&file.after.as_ref().unwrap().content).unwrap();
                 assert!(!text.contains(&credential) && !text.contains("hidden-account"));
+                assert!(text.contains("hidden-value"));
                 if route == Destination::Discard {
                     assert!(private.is_empty() && !text.contains("Authorization"));
                 } else {
@@ -686,12 +710,21 @@ fn stdio_and_http_servers_from_three_agents_hide_values_and_preserve_native_file
     let mut choices = Selection::new();
     for r in &all.items {
         assert!(matches!(r.column, Column::Attention { .. }));
+        assert!(!r.secrets.is_empty() && r.secrets.iter().all(|f| f.uncertain));
         let id = if r.sources.len() == 2 {
             "gallery-cli"
         } else {
             "gallery-http"
         };
-        choices.extend(choose(r, id, "common"));
+        let mut choice = choose(r, id, "common");
+        for f in &r.secrets {
+            choice
+                .get_mut(&r.key)
+                .unwrap()
+                .secrets
+                .insert(f.key.clone(), Destination::Plain);
+        }
+        choices.extend(choice);
     }
     let p = b.preview(&choices).unwrap();
     assert!(m.commit(&b, &choices, &p).published);
@@ -706,6 +739,71 @@ fn stdio_and_http_servers_from_three_agents_hide_values_and_preserve_native_file
     for (name, text) in files {
         assert_eq!(fs::read_to_string(m.home.join(name)).unwrap(), text);
     }
+}
+
+/// The same host rules apply before a JSON, TOML or YAML adapter sees the native file.
+#[test]
+fn positional_import_decisions_stay_private_across_all_three_formats() {
+    let mut m = Museum::new();
+    m.source("codex", "cx", None, None);
+    m.source("hermes", "hm", None, None);
+    let values = [
+        "3f9a1c7be2d04586a7c1e9b2d4f60813",
+        "7d1f0a52-93bc-4e18-b6a4-20c9e5d7f381",
+        "tulip-anchor-ninety",
+    ];
+    for (index, value) in values.iter().enumerate() {
+        let url = format!("https://museum.invalid/api/v1/{value}/mcp?{value}");
+        let arg = format!("-p{value}");
+        let command = format!("list --pin {value}");
+        let native = serde_json::json!({
+            "tour": {"url": url},
+            "book": {"command": command, "args": [arg]},
+            "refused": {"command": "list", "args": ["${secret:unsupported}"]},
+        });
+        let doc = serde_json::json!({"mcp_servers": native});
+        match index {
+            0 => m.write(
+                "desk/.claude.json",
+                &serde_json::json!({"mcpServers": native}).to_string(),
+            ),
+            1 => m.write("cx/config.toml", &toml_edit::ser::to_string(&doc).unwrap()),
+            _ => m.write("hm/config.yaml", &serde_yaml::to_string(&doc).unwrap()),
+        }
+    }
+    let view = m.checked();
+    let batch = m.batch(&view);
+    let preview = batch.preview(&Selection::new()).unwrap();
+    let shown = serde_json::to_string(&preview).unwrap();
+    assert!(!shown.contains("unsupported") && values.iter().all(|v| !shown.contains(v)));
+    let mut selected = Selection::new();
+    for (n, row) in preview.items.iter().enumerate() {
+        if row.id == "refused" {
+            assert!(!row.selectable);
+            assert!(row.warnings.join(" ").contains("第 1 个参数"));
+            continue;
+        }
+        assert!(row.selectable);
+        let id = format!("{}-{n}", row.id);
+        let mut choices = choose(row, &id, "common");
+        assert_eq!(row.secrets.len(), 2);
+        for field in &row.secrets {
+            assert_eq!(field.options, [Destination::Plain]);
+            let error = batch.preview(&choices).unwrap_err();
+            assert!(error.message.contains(&field.field));
+            assert!(values.iter().all(|v| !error.message.contains(v)));
+            choices
+                .get_mut(&row.key)
+                .unwrap()
+                .secrets
+                .insert(field.key.clone(), Destination::Plain);
+        }
+        selected.extend(choices);
+    }
+    assert_eq!(selected.len(), 6);
+    assert_eq!(m.staging.head().unwrap(), Some(m.parent.clone()));
+    let ready = batch.preview(&selected).unwrap();
+    assert!(m.commit(&batch, &selected, &ready).published);
 }
 
 #[test]

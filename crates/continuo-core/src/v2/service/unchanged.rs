@@ -371,10 +371,15 @@ mod tests {
     #[test]
     fn the_number_of_the_rules_follows_the_code_alone() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let features: Vec<String> = (cfg!(feature = "test-owner-auth"))
-            .then(|| "TEST_OWNER_AUTH".to_owned())
-            .into_iter()
-            .collect();
+        // As `build.rs` has them: sorted.
+        let features: Vec<String> = [
+            ("TEST_HALFWAY", cfg!(feature = "test-halfway")),
+            ("TEST_MIRROR", cfg!(feature = "test-mirror")),
+            ("TEST_OWNER_AUTH", cfg!(feature = "test-owner-auth")),
+        ]
+        .into_iter()
+        .filter_map(|(name, on)| on.then(|| name.to_owned()))
+        .collect();
         let here = number::number(&root, &features).unwrap();
         assert_eq!(super::rules(), Some(&*format!("continuo-rules:{here}")));
 

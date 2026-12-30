@@ -2,8 +2,9 @@
 //! that writes agents' files asks for, and the one the writer asks for itself.
 //!
 //! A landing is written once the person applied it or took it over here, and until they give it
-//! back. `Ledger::started` keeps the first and is set by nothing but an apply or a takeover that
-//! succeeded; the takeover state keeps the second, and `Ledger::resumed` its end. `Writer::apply` holds every change set
+//! back; and not while a tool it was taken over from writes there again. `Ledger::started` keeps
+//! the first and is set by nothing but an apply or a takeover that succeeded; the takeover state
+//! keeps the second, and `Ledger::resumed` its end. `Writer::apply` holds every change set
 //! written under the service's lock against both, so an operation that forgot to ask is refused
 //! as well. What only goes on record (the effective ledger, who a place belongs to) is asked for
 //! like a file: a later round writes from it. Only a write the person confirmed for the landing itself is let through
@@ -30,8 +31,13 @@ pub enum Standing {
     Open,
     /// The person gave it back with a takeover and did not apply it since.
     GivenBack,
+    /// The person abandoned a damaged record. The old files were left in place.
+    Abandoned,
     /// Nobody applied it or took it over here yet.
     NotStarted,
+    /// A tool it was taken over from wrote there again, and what it wrote is still there
+    /// ([`TakeoverState::paused_targets`]). It is open again once that is gone.
+    WrittenBack,
     /// The takeover record is gone ([`TakeoverState::lost`]), and with it which landings were
     /// given back: it may be any of them.
     Lost,
@@ -54,7 +60,7 @@ fn given_back<'a>(
 /// first file goes back.
 impl Ledger {
     /// The person applied or took over the landing: whatever it was, it is open from now on, and
-    /// what it waited for was confirmed with it. A skill nobody can read was not: it still waits.
+    /// what it waited for was confirmed with it. An entry nobody can read was not: it still waits.
     pub fn open(&mut self, target: &str, at: &Instance, takeover: &TakeoverState) {
         self.held
             .retain(|h| h.key.target != target || h.unreadable());
@@ -71,7 +77,9 @@ impl Ledger {
     pub fn open_by_name(&self, target: &str, takeover: &TakeoverState) -> bool {
         let mut starts = self.started.iter().flatten();
         let mut back = takeover.given_back.iter();
-        starts.any(|(id, _)| id == target) && !back.any(|g| g.target == target && self.gave_back(g))
+        !self.abandoned.contains(target)
+            && starts.any(|(id, _)| id == target)
+            && !back.any(|g| g.target == target && self.gave_back(g))
     }
 
     /// Whether what `record` says was given back was not written again since.
@@ -115,13 +123,19 @@ impl Ledger {
 }
 
 impl Standing {
+    pub(crate) const ABANDONED: &str = "这个落点已放弃过，要重新接管才会继续写。";
+
     pub fn of(ledger: &Ledger, takeover: &TakeoverState, target: &str, at: &Instance) -> Self {
         if takeover.lost {
             Self::Lost
+        } else if ledger.abandoned.contains(target) {
+            Self::Abandoned
         } else if given_back(ledger, takeover, target, at).is_some() {
             Self::GivenBack
         } else if !ledger.started(target, at) {
             Self::NotStarted
+        } else if takeover.is_target_paused(target) {
+            Self::WrittenBack
         } else {
             Self::Open
         }
@@ -131,11 +145,15 @@ impl Standing {
     pub fn check(self, target: &str) -> Result<()> {
         let why = match self {
             Self::Open => return Ok(()),
+            Self::Abandoned => Self::ABANDONED,
             Self::GivenBack => {
                 "你退回了这个落点的接管，这里先不自动写；要恢复，请对它重新应用或者重新接管"
             }
             Self::NotStarted => {
                 "还没有写进这个 agent；先应用到这个落点，或者接管，以后才会自动更新"
+            }
+            Self::WrittenBack => {
+                "旧工具又写了这个落点的文件，这里先不写，免得和它来回覆盖；停掉旧工具，删掉它写的内容，就会自己恢复"
             }
             Self::Lost => {
                 "这台电脑接管过，但接管记录不见了，分不清哪些落点已经退回，所以先不写任何落点；从备份放回这个文件，或者重新接管"
@@ -144,11 +162,17 @@ impl Standing {
         let reason = match self {
             Self::Open => return Ok(()),
             Self::GivenBack => "given_back",
+            Self::Abandoned => "abandoned",
             Self::NotStarted => "not_started",
+            Self::WrittenBack => "written_back",
             Self::Lost => "takeover_lost",
         };
         let next = match self {
+            Self::Abandoned => "local.takeover_preview, then local.takeover",
             Self::Lost => "put state/takeover/state.json back from a backup, or local.takeover",
+            Self::WrittenBack => {
+                "stop the earlier tool and take out what it wrote (takeover.alerts in local.status names both), then sync.run; or local.apply for this target"
+            }
             _ => "local.apply for this target, or local.takeover",
         };
         Err(Code::Blocked.err(why).details(serde_json::json!({
@@ -240,11 +264,19 @@ fn versions(landing: &Landing) -> Result<BTreeSet<(String, String)>> {
 fn recorded(now: &Ledger, next: &Ledger) -> Result<BTreeSet<String>> {
     let starts = |l: &Ledger, id: &String| {
         let at = l.started.iter().flatten().find(|(t, _)| *t == id);
-        (at.map(|(_, i)| i.clone()), l.resumed.get(id).cloned())
+        (
+            at.map(|(_, i)| i.clone()),
+            l.resumed.get(id).cloned(),
+            l.abandoned.contains(id),
+        )
     };
     let all = [now, next].into_iter().flat_map(|l| {
         let started = l.started.iter().flatten().map(|(id, _)| id);
-        l.landings.keys().chain(started).chain(l.resumed.keys())
+        l.landings
+            .keys()
+            .chain(started)
+            .chain(l.resumed.keys())
+            .chain(l.abandoned.iter())
     });
     let mut out = BTreeSet::new();
     for id in all.collect::<BTreeSet<_>>() {
@@ -307,6 +339,17 @@ pub(in crate::v2) fn guard(lock: &TxLock, writer: &Writer, changes: &Changeset) 
 /// as such; the person confirms both. So are changes that only go on record: who a place belongs
 /// to, and what the ledger says of a landing.
 pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result<()> {
+    check_with(paths, writer, changes, None)
+}
+
+/// [`check`] with the planned next ledger already in memory, so a preview checks it without
+/// writing new landing texts to disk first.
+pub(crate) fn check_with(
+    paths: &LocalPaths,
+    writer: &Writer,
+    changes: &Changeset,
+    planned: Option<&Ledger>,
+) -> Result<()> {
     let config = paths.config_dir();
     let copies = held::root(paths);
     let native: Vec<&FileChange> = (changes.changes.iter())
@@ -316,7 +359,8 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
     if native.is_empty() && record.is_none_or(FileChange::is_noop) {
         return Ok(());
     }
-    let owned = writer.ownership()?;
+    let receipts = writer.receipts()?;
+    let owned = Writer::owned(receipts.iter().cloned());
     let regions: BTreeSet<(BTreeSet<&str>, bool)> = native
         .iter()
         .flat_map(|c| {
@@ -330,14 +374,24 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
     if regions.is_empty() && record.is_none_or(FileChange::is_noop) {
         return Ok(());
     }
-    let ledger = Ledger::load(paths, writer)?.ledger;
+    let ledger = Ledger::load_among(paths, writer, &receipts)?.ledger;
     let takeover = load_state(paths)?;
     // Where a landing is that this write brings along under a new name.
     let (next, stays) = match record {
         Some(change) => {
-            let next = Ledger::parse(&change.after)?;
-            keeps_closed(&ledger, &next, &takeover)?;
-            (next.landings, next.left)
+            let parsed;
+            let next = match planned {
+                Some(next) => next,
+                None => {
+                    parsed = Ledger::current(paths, &change.after)?;
+                    if parsed.kept.unavailable != ledger.kept.unavailable {
+                        return Err(Code::Blocked.err("落点需要的记录或正文丢失、损坏，什么都没写"));
+                    }
+                    &parsed
+                }
+            };
+            keeps_closed(&ledger, next, &takeover)?;
+            (next.landings.clone(), next.left.clone())
         }
         None => (BTreeMap::new(), ledger.left.clone()),
     };
@@ -353,6 +407,9 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
         !takeover.lost && (gone && has(&ledger.left) || !known && has(&stays))
     };
     for (readers, gone) in regions {
+        for id in &readers {
+            ledger.available(id)?;
+        }
         if readers.iter().any(|t| standing(t) == Standing::Open) {
             continue;
         }

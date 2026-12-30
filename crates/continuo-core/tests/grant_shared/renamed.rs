@@ -105,12 +105,94 @@ fn linked(from: &Path, to: &Path) {
     std::os::unix::fs::symlink(to, from).unwrap();
 }
 
+/// The agent made its directory again under the old name, and has nothing of Continuo's there.
+/// What was there is gone like something the person deleted: both ways on are said.
+#[test]
+fn a_directory_whose_old_name_was_made_again_is_told_and_goes_back() {
+    let [target, old, new, file] = CLAUDE;
+    let desk = renamed(CLAUDE, |from, _| {
+        fs::create_dir(from).unwrap();
+        fs::write(from.join(file), "{\"numStartups\": 1}\n").unwrap();
+    });
+    let [from, to] = [old, new].map(|dir| desk.d.home.join(dir));
+    let whole = fs::read_to_string(to.join(file)).unwrap();
+    let held = desk.ok("sync.held", json!({}))["held"].clone();
+    let mut mine = held.as_array().unwrap().iter();
+    let mine = mine.find(|h| h["key"]["target"] == target).unwrap();
+    let accept = json!({"item": mine["item"], "decision": "accept"});
+    let e = desk.call("sync.decide", accept).unwrap_err();
+    assert_eq!(e.code, "external_change", "{e} {:?}", e.details);
+    let way = [
+        &format!("原来的目录 ~/{old} 里已经没有 Continuo 写的内容"),
+        &format!("~/{new}"),
+        &format!("先把现在的 ~/{old} 挪开，再把目录和布局都改回 ~/{old} 就能继续"),
+        "手改",
+    ];
+    says(&e.message, &way);
+    let next = e.details.as_ref().unwrap()["next"].to_string();
+    says(&next, &["local.reclaim"]);
+    assert_eq!(fs::read_to_string(to.join(file)).unwrap(), whole);
+
+    fs::rename(&from, desk.d.home.join("made-again")).unwrap();
+    fs::rename(&to, &from).unwrap();
+    point(&desk, new, old);
+    assert_eq!(desk.ok("sync.held", json!({}))["held"], json!([]));
+    assert_eq!(row(&desk, target, "press").0, "lapsed");
+    desk.release(target, "press");
+    desk.settled(beside(target));
+    assert_eq!(fs::read_to_string(from.join(file)).unwrap(), whole);
+}
+
 /// Only the case is another one.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_directory_under_another_spelling_waits_and_goes_back() {
     let [target, old, _, file] = CLAUDE;
     way_back([target, old, ".Claude-Personal", file], |_, _| (), true);
+}
+
+/// The old spelling finds the same files, so what is on record under it is what the landing has
+/// now. Nothing was left behind there, and nothing there is offered or taken away.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_directory_under_another_spelling_leaves_nothing_behind() {
+    let [target, old, _, file] = CLAUDE;
+    let new = ".Claude-Personal";
+    let desk = renamed([target, old, new, file], |_, _| ());
+    let text = || fs::read_to_string(desk.d.home.join(new).join(file)).unwrap();
+    let left = || desk.ok("local.status", json!({}))["left"].clone();
+    let remove = |entry: &str| {
+        let (path, locator) = (format!("~/{old}/{file}"), format!("/mcpServers/{entry}"));
+        let at = json!({"target": target, "path": path, "locator": locator, "action": "restore"});
+        desk.call("local.reclaim", at)
+    };
+    desk.accept_all();
+    // The value it had is not in the file, and that is no hand edit at the old spelling.
+    assert_eq!(left(), json!([]));
+    desk.release(target, "press");
+    let whole = text();
+    assert!(whole.contains(PRIVATE));
+    assert_eq!(left(), json!([]));
+    for entry in ["press", "fold"] {
+        let done = remove(entry).map_err(|e| e.code);
+        assert_eq!(text(), whole, "{entry}: {done:?}");
+        assert_eq!(done, Err("not_found".into()), "{entry}");
+    }
+    desk.settled(beside(target));
+    assert_eq!(text(), whole);
+
+    // What the library drops goes, and is not looked for under the old spelling.
+    let common = fs::read_to_string(desk.d.root().join("sets/common.toml")).unwrap();
+    let mut common: toml_edit::DocumentMut = common.parse().unwrap();
+    let mcp = common["mcp"].as_array_mut().unwrap();
+    mcp.retain(|id| id.as_str() != Some("fold"));
+    desk.d.reviewed("sets/common.toml", &common.to_string());
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    assert!(!text().contains("fold"), "{}", text());
+    assert!(text().contains(PRIVATE));
+    assert_eq!(left(), json!([]));
+    desk.settled(beside(target));
 }
 
 /// The way on with the new name: what stands there is accepted, the value is released once

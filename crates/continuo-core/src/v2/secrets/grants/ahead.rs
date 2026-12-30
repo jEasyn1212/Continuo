@@ -228,7 +228,10 @@ impl Due {
         let (mut live, node) = match changes.iter().position(|c| c.path == at) {
             Some(n) => {
                 let change = changes.remove(n);
-                (effective::Ledger::parse(&change.after)?, change.before)
+                (
+                    effective::Ledger::parse(paths, &change.after)?,
+                    change.before,
+                )
             }
             None => {
                 let now = effective::Ledger::load(paths, &Writer::new(paths))?;
@@ -237,7 +240,7 @@ impl Due {
         };
         for (n, readers) in &self.found {
             let route = batch.ahead.get(*n).ok_or_else(pending)?;
-            batch.check_release(&self.env, route).map_err(changed)?;
+            batch.check_release(&self.env, [route]).map_err(changed)?;
             let mut files = changes.iter_mut();
             let c = files.find(|c| c.path == route.path).ok_or_else(pending)?;
             let mut members = c.fragments.iter_mut();
@@ -248,15 +251,19 @@ impl Due {
             f.sha256 = sha256;
             let installed = digest_json(&f.sha256)?;
             c.after = Some(after);
+            let basis = batch.basis(route)?;
+            let (opening, asleep) = (&self.opening, &batch.asleep);
             self.ledger
-                .written(route, readers, &self.opening, &batch.asleep, &installed)?;
+                .written(route, readers, opening, asleep, &installed, basis)?;
             let evidence = digest_json(&(&route.asks.op, &installed))?;
             for reader in readers {
                 let key = EntryKey::new(reader, EntrySlot::Mcp, &route.server);
                 live.released.insert(key.to_string(), evidence.clone());
             }
+            let secrets = route.asks.slots.iter().map(|s| s.id.clone());
+            traces::note(&mut live, paths, &route.path, secrets)?;
         }
-        changes.push(live.change(paths, &node)?);
+        changes.push(live.change(lock, &node)?);
         changes.extend(self.ledger.change()?);
         Ok(())
     }

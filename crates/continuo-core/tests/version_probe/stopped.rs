@@ -4,17 +4,17 @@
 use super::*;
 use std::os::unix::fs::symlink;
 
-struct Installed {
-    agent: &'static str,
-    name: &'static str,
+pub(super) struct Installed {
+    pub(super) agent: &'static str,
+    pub(super) name: &'static str,
     program: &'static str,
     /// The file that says its version, and one Continuo does not write for.
-    says: &'static str,
+    pub(super) says: &'static str,
     other: &'static str,
-    native: usize,
+    pub(super) native: usize,
 }
 
-const CLAUDE: Installed = Installed {
+pub(super) const CLAUDE: Installed = Installed {
     agent: "claude-code",
     name: "Claude Code",
     program: "claude",
@@ -22,7 +22,7 @@ const CLAUDE: Installed = Installed {
     other: r#"{"name":"@anthropic-ai/claude-code","version":"3.5.0"}"#,
     native: 0,
 };
-const CODEX: Installed = Installed {
+pub(super) const CODEX: Installed = Installed {
     agent: "codex",
     name: "Codex",
     program: "codex",
@@ -30,7 +30,7 @@ const CODEX: Installed = Installed {
     other: r#"{"name":"@openai/codex","version":"3.5.0"}"#,
     native: 1,
 };
-const HERMES: Installed = Installed {
+pub(super) const HERMES: Installed = Installed {
     agent: "hermes",
     name: "Hermes",
     program: "hermes",
@@ -50,7 +50,7 @@ fn text(v: &Value) -> &str {
 }
 
 /// The row of `target` in a list of landings.
-fn row(list: &Value, target: &str) -> Value {
+pub(super) fn row(list: &Value, target: &str) -> Value {
     let mut all = list.as_array().unwrap().iter();
     let found = all.find(|r| r["target"] == target);
     found.unwrap_or_else(|| panic!("{target}: {list}")).clone()
@@ -236,7 +236,7 @@ fn a_landing_recorded_with_a_version_of_old_goes_on_in_one_round() {
             landing.instance.version = version.map(str::to_owned);
             landing.instance.read_only = true;
         }
-        let change = loaded.ledger.change(env.paths(), &loaded.node).unwrap();
+        let change = loaded.ledger.change(&lock, &loaded.node).unwrap();
         let changes = Changeset {
             changes: vec![change],
             reverts: None,

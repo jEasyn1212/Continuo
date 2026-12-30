@@ -12,7 +12,7 @@ use crate::{
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::json;
-const MAX: usize = 50 * 1024 * 1024;
+pub(crate) const MAX: usize = 50 * 1024 * 1024;
 const LIST: &str = "secrets/recipients.toml";
 const MANIFEST: &str = "secrets/manifest.toml";
 const WRAP: &str = "secrets/recovery-key.age";

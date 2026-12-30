@@ -916,6 +916,7 @@ fn round_trip_on_disk_keeps_outside_bytes_and_reapply_writes_nothing() {
             },
         ],
         reverts: None,
+        rebuilt: None,
         tightens: false,
     };
     let block = "<!-- continuo:note tone -->\nBe brief.\n";
@@ -1041,6 +1042,7 @@ fn read_owned_ignores_entries_it_does_not_own() {
             entry(path.clone(), Some(marked::START)),
         ],
         reverts: None,
+        rebuilt: None,
         tightens: false,
     };
     // File gone: the region is reported as missing.

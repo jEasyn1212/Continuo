@@ -8,9 +8,12 @@ id   = "hermes"
 name = "Hermes"
 api  = 1
 
-# Only the version whose file layout was checked is written to. Anything else, and a version
-# nobody could determine, pauses writes: the adapter still imports and reports read only.
-supported_versions = ">=0.22.5, <0.23.0"
+# Written for from the version whose file layout was checked up to the next major one. Anything
+# else, and a version nobody could determine, pauses writes: the adapter still imports and
+# reports read only. `tried_version` is the newest one that was checked; a newer one is written
+# for, and the page says so.
+supported_versions = ">=0.22.5, <1.0"
+tried_version      = "0.22.5"
 require_version    = true
 
 # Automatic memory, sessions and credentials are never read or written (core model 2: the

@@ -41,3 +41,16 @@ test("What is typed at that moment is not replaced by what was read", () => {
   );
   screen.getByText(/^mine/);
 });
+
+test("A file of Windows lines keeps them, whatever the text area makes of them", () => {
+  render(<Page read={version("one\r\ntwo\r\n")} />);
+  act(() => draft.edit("one\ntwo\nthree\n"));
+  expect(draft.text).toBe("one\r\ntwo\r\nthree\r\n");
+  act(() => draft.edit("one\ntwo\n"));
+  expect(draft.dirty).toBe(false);
+  cleanup();
+  // Mixed ones are the person's own.
+  render(<Page read={version("one\r\ntwo\n")} />);
+  act(() => draft.edit("one\ntwo\nthree\n"));
+  expect(draft.text).toBe("one\ntwo\nthree\n");
+});

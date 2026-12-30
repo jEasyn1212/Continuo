@@ -1,13 +1,17 @@
 import { useState, type FormEvent } from "react";
 import {
+  Damaged,
   type Beside,
   besideStep,
   besideText,
+  byWaiting,
   call,
   countsOf,
+  cutShort,
   describeError,
   ErrorNotice,
   mergedText,
+  oneLine,
   outcomeUnknown,
   Unknown,
   NotYet,
@@ -15,6 +19,7 @@ import {
   PathText,
   Said,
   patient,
+  rightNow,
   SaveStates,
   StillOld,
   saveStates,
@@ -25,11 +30,13 @@ import {
   visible,
   type LastCheck,
   type LocalStatus,
+  LinksInTheWay,
   UnreachedLandings,
 } from "../common";
 import { Can, Outcome, useChange, type Change } from "./change";
 import {
   duration,
+  mayBeRead,
   useEntryName,
   findingsOf,
   ruleText,
@@ -44,6 +51,7 @@ import {
   type Unfinished,
   waitingCounts,
 } from "./model";
+import { NotSkipped, Slips } from "./history";
 import { runText, settledText } from "./runText";
 
 export type TabId = "overview" | "waiting" | "records" | "devices";
@@ -125,6 +133,7 @@ export function Overview({
       />
       <StillOld changes={status.declined} />
       <UnreachedLandings items={status.last_error?.landings} held={waits} />
+      <LinksInTheWay status={local} />
       {whole && <WholeRound error={whole} />}
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
@@ -171,6 +180,7 @@ export function Overview({
       <Repair
         status={status}
         failure={failure}
+        unattended={sync.result ? null : last?.error}
         reread={() => {
           sync.clear();
           reread();
@@ -256,7 +266,7 @@ function After({
           text={
             takeover.error
               ? "没能检查旧的配置工具有没有又写回文件"
-              : "旧的配置工具又写回了文件，相关的落点已经暂停自动写入"
+              : "旧工具又写了 agent 的文件，那几个落点先不自动写"
           }
           action="去本机应用"
           onClick={() => openPage("machine")}
@@ -313,7 +323,21 @@ function Todos({
   const counts = waitingCounts(status, held);
   const { times = 0, decide = 0, version = 0 } = counts ?? {};
   const { can } = useConnection();
+  const { openPage } = useShell();
   const rows: [text: string, action: string, go?: () => void][] = [];
+  // Every other write waits for it.
+  if (status.interrupted) {
+    const { method, changed } = status.interrupted;
+    rows.push([
+      `${cutShort(method)}，${
+        changed
+          ? `有 ${changed} 个文件后来又被改过，要你看过再决定`
+          : "下次同步会先把它收好，也可以现在就处理"
+      }`,
+      "去本机应用",
+      () => openPage("machine"),
+    ]);
+  }
   if (status.conflicts.length)
     rows.push([
       `${status.conflicts.length} 项两边都改了，选完才能继续同步`,
@@ -326,11 +350,12 @@ function Todos({
       "去看汇总",
       () => openTab("waiting"),
     ]);
+  const old = mayBeRead(held?.held ?? []) ? "" : "，本机还在用原来的版本";
   if (decide)
     rows.push([
       times < decide
-        ? `有 ${times} 处改动等你决定（共 ${decide} 项），本机还在用原来的版本`
-        : `${decide} 项改动等你确认，本机还在用原来的版本`,
+        ? `有 ${times} 处改动等你决定（共 ${decide} 项）${old}`
+        : `${decide} 项改动等你确认${old}`,
       "去确认",
       () => openTab("waiting"),
     ]);
@@ -340,10 +365,17 @@ function Todos({
       "去看看",
       () => openTab("waiting"),
     ]);
+  const right =
+    !!held &&
+    byWaiting(held.held, held.code_changes).version.every((h) =>
+      rightNow((h.tied ?? h).item, held.stopped),
+    );
   if (version)
     rows.push([
-      `${version} 项改动因为 agent 的版本先不写，不用你确认`,
-      "看怎么处理",
+      right
+        ? `${version} 项改动还没写：agent 的版本已经可以用了，再同步一次就会接着写或者来问你`
+        : `${version} 项改动因为 agent 的版本先不写，不用你确认`,
+      right ? "去看看" : "看怎么处理",
       () => openTab("waiting"),
     ]);
   if (devices?.review)
@@ -358,6 +390,8 @@ function Todos({
       "去核对",
       () => openTab("devices"),
     ]);
+  if (status.cleanup)
+    rows.push([status.cleanup, "去本机应用", () => openPage("machine")]);
   if (status.notices.length)
     rows.push([
       `自动应用了 ${status.notices.length} 次改动，你还没看过`,
@@ -377,9 +411,17 @@ function Todos({
     ]);
   }
   const apart = status.disagreeing ?? [];
-  if (!rows.length && !status.external_changes && !apart.length) return null;
+  const { damaged } = status;
+  if (!damaged && !rows.length && !status.external_changes && !apart.length)
+    return null;
   return (
     <Panel title="等你处理">
+      {/* As a write that stopped halfway: every other write waits for it. */}
+      {damaged && (
+        <div role="group" aria-label="读不了的记录">
+          <Damaged damaged={damaged} />
+        </div>
+      )}
       {rows.map(([text, action, go]) => (
         <Todo key={text} text={text} action={action} onClick={go} />
       ))}
@@ -465,7 +507,7 @@ function Facts({ status, noRemote }: { status: Status; noRemote: boolean }) {
         : "时间读不出来",
     ]);
   facts.push(["上次取回私有仓的改动", time(status.fetched_at)]);
-  if (status.paused) facts.push(["自动应用", "已暂停", true]);
+  if (status.paused) facts.push(["自动应用", oneLine(status.paused), true]);
   return (
     <dl className="facts">
       {facts.map(([name, value, warn]) => (
@@ -661,19 +703,10 @@ function Reason({ error, openTab }: Stop) {
   const details = error instanceof ServiceError ? error.details : {};
   const code = error instanceof ServiceError ? error.code : "";
   const findings = findingsOf(error);
-  if (details.reason === "note_head" && details.from === "remote")
-    return (
-      <div className="notice error" role="alert">
-        <strong>取回来的改动里有一篇笔记读不了，没有合进来</strong>
-        <p>
-          <Said text={(error as Error).message} />。
-        </p>
-        <p>
-          它是在别的电脑上直接用 Git
-          推上去的。历史里的每次提交都要检查，所以在那边改好再推，这里还是会停下，这一版还没有办法跳过那一次。这台电脑上的内容没有变，照常能用。
-        </p>
-      </div>
-    );
+  if (Array.isArray(details.slips))
+    return <Slips error={error as ServiceError} />;
+  if (Array.isArray(details.refused))
+    return <NotSkipped error={error as ServiceError} />;
   if (findings.length)
     return (
       <div className="notice error" role="alert">
@@ -837,7 +870,7 @@ function Findings({ findings }: { findings: Finding[] }) {
 }
 
 const REPAIRS: Record<
-  "review_main" | "resume_import" | "normalize_paths",
+  "review_main" | "resume_import" | "normalize_paths" | "skip_history",
   { title: string; what: string; button: string; done: string }
 > = {
   review_main: {
@@ -858,7 +891,17 @@ const REPAIRS: Record<
     button: "统一文件名",
     done: "文件名改好了。再点一次「立即同步」。",
   },
+  skip_history: {
+    title: "历史里有写坏过、已经改好的内容",
+    what: "确认以后，这台电脑同步时跳过列出来的那几处，别的照样检查。不改写仓库的历史，本机的内容也不变。以后又出现新的，或者有人改写了仓库的历史，会重新问你。别的电脑要各自确认一次。",
+    button: "跳过这几处",
+    done: "记下了。再点一次「立即同步」。",
+  },
 };
+
+/** Repairs that throw nothing of this machine away: there is nothing to give up instead. */
+const GIVES_UP = (action: RepairAction | null) =>
+  action !== "normalize_paths" && action !== "skip_history";
 
 /** What a person can do about an operation whose push was interrupted, by why it waits. */
 const UNFINISHED: Record<
@@ -985,18 +1028,24 @@ function Record({ change }: { change: Change }) {
 function Repair({
   status,
   failure,
+  unattended,
   reread,
 }: {
   status: Status;
   failure: unknown;
+  /** Why the last look the App took by itself stopped. */
+  unattended: unknown;
   reread: () => void;
 }) {
   const { openEntry } = useShell();
-  const action = repairOf(status, failure);
+  const asked = repairOf(status, failure ?? unattended);
   const stuck = findingsOf(failure).filter((finding) => finding.commit);
   const backups = status.path_backups ?? [];
   const unfinished = status.publication;
-  const change = useChange(reread, [action, unfinished, stuck, backups]);
+  const change = useChange(reread, [asked, unfinished, stuck, backups]);
+  // That a look stopped stays known until the next one.
+  const over = change.result?.kind === "done" && !status.repair && !failure;
+  const action = over ? null : asked;
   if (!action && !unfinished && !stuck.length && !backups.length)
     return change.result ? <Outcome of={change} /> : null;
   const repair =
@@ -1017,14 +1066,14 @@ function Repair({
                 <p>{repair.what}</p>
               </>
             )}
-            {action !== "normalize_paths" && (
+            {GIVES_UP(action) && (
               <p>
                 {repair ? "不想要这些内容，可以放弃" : "可以放弃这些内容"}
                 ：它们会移到本机的隔离区，不再使用也不推送；已经推到私有仓的内容不受影响。
               </p>
             )}
             <div className="actions">
-              {action !== "normalize_paths" && (
+              {GIVES_UP(action) && (
                 <button
                   type="button"
                   className="danger"

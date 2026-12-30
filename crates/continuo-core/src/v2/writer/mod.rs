@@ -20,8 +20,11 @@
 //! state of that path recovery knows and undoes. While the path is a link, what the change set
 //! lists below it does not exist and is never looked up through the link.
 //! Transaction order and recovery extracted from K/native.rs @ fb30d4a.
+mod copies;
+pub(crate) use copies::Rebuild;
 #[cfg(feature = "test-halfway")]
 mod halfway;
+mod index;
 #[cfg(unix)]
 mod nodes;
 #[cfg(not(unix))]
@@ -30,18 +33,21 @@ mod nodes;
 mod places;
 mod progress;
 mod recovery;
+mod retain;
 mod state;
 mod switch;
 
 pub(in crate::v2) use recovery::begun;
 pub use recovery::{Found, Unfinished};
+pub use retain::Side;
 pub use state::Earlier;
+pub use state::{is_lost, past};
 pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
     v2::contract::{
-        plan::Fragment, receipt::tightened, Changeset, Code, DirLink, FileChange, LocalPaths,
-        NodeState, Ownership, PathGuard, Receipt, ReceiptEntry, TxLock,
+        limits, plan::Fragment, receipt::tightened, Changeset, Code, DirLink, FileChange,
+        LocalPaths, NodeState, Ownership, PathGuard, Receipt, ReceiptEntry, TxLock,
     },
     Result,
 };
@@ -79,8 +85,10 @@ struct Step<'a> {
 
 #[derive(Debug, Clone)]
 pub struct Writer {
+    paths: LocalPaths,
     dir: PathBuf,
     fault: Option<fn(&str, &str) -> bool>,
+    rebuild: Option<Rebuild>,
 }
 
 impl Writer {
@@ -88,6 +96,8 @@ impl Writer {
     pub fn new(paths: &LocalPaths) -> Self {
         Self {
             dir: paths.writer_state(),
+            paths: paths.clone(),
+            rebuild: None,
             #[cfg(not(feature = "test-halfway"))]
             fault: None,
             #[cfg(feature = "test-halfway")]
@@ -107,7 +117,7 @@ impl Writer {
         self
     }
 
-    fn checkpoint(&self, phase: &str, step: &str) -> Result<()> {
+    pub(crate) fn checkpoint(&self, phase: &str, step: &str) -> Result<()> {
         if self.fault.is_some_and(|inject| inject(phase, step)) {
             return Err(Code::Io
                 .err(INTERRUPTED)
@@ -192,6 +202,15 @@ impl Writer {
                 return Err(Code::Blocked.err("这里现在是一个目录，不能换成文件"));
             }
             check_permissions(c)?;
+            // What goes back was there, and nothing may be left halfway.
+            if changes.reverts.is_none() {
+                limits::check(lock.paths(), c)?;
+                for node in [&c.before, &c.after] {
+                    if let Some(NodeState::File { content, .. }) = node {
+                        limits::TEXT.room(&c.path, content.len())?;
+                    }
+                }
+            }
         }
         validate_tree(changes)?;
         crate::v2::effective::standing::guard(lock, self, changes)?;
@@ -205,11 +224,13 @@ impl Writer {
                 make_receipt(Uuid::new_v4().to_string(), changes, changes.reverts.clone())?;
             let seq = self.next_seq()?;
             nodes::private_dir(&self.dir)?;
-            self.save_baselines(&receipt, changes)?;
+            self.save_baselines(lock, &receipt, changes)?;
             self.save("receipt", &receipt_name(seq, &receipt.id), &receipt)?;
             return Ok(Some(receipt));
         }
-        let receipt = make_receipt(Uuid::new_v4().to_string(), changes, changes.reverts.clone())?;
+        let mut receipt =
+            make_receipt(Uuid::new_v4().to_string(), changes, changes.reverts.clone())?;
+        receipt.rebuilt = self.rebuild.as_ref().map(|r| r.target.clone());
         let seq = self.next_seq()?;
         nodes::private_dir(&self.dir)?;
         let places = Places::of(&self.dir, changes)?;
@@ -219,7 +240,7 @@ impl Writer {
             changes: changes.clone(),
             places: None,
         };
-        self.prepare(&j, &places)?;
+        self.prepare(lock, &j, &places)?;
         let order = execution_order(changes);
         // The directories to be made or kept come first.
         let dirs = order.partition_point(|&i| is_dir(&changes.changes[i].after));
@@ -244,7 +265,7 @@ impl Writer {
         }
         verify(changes, false, &[])?;
         self.checkpoint("apply", "readback")?;
-        self.finish(&j, true)?;
+        self.finish(lock, &j, true)?;
         Ok(Some(j.receipt))
     }
 
@@ -416,24 +437,28 @@ impl Writer {
         Ok(())
     }
 
-    /// When each receipt was stored, by its ID, in seconds since the epoch; for display only.
+    /// When each receipt was stored, by its ID, in seconds since the epoch.
     pub fn stored_at(&self) -> Result<BTreeMap<String, u64>> {
         let mut out = BTreeMap::new();
         for (_, name) in self.receipt_files()? {
-            let written = std::fs::symlink_metadata(self.dir.join(&name))?.modified();
-            let at = written
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
             // `receipt-<20 digits>-<id>.json`, checked by `receipt_files`.
             let id = name
                 .splitn(3, '-')
                 .nth(2)
                 .and_then(|n| n.strip_suffix(".json"));
-            if let (Some(id), Some(at)) = (id, at) {
-                out.insert(id.to_owned(), at.as_secs());
+            if let (Some(id), Some(at)) = (id, self.written_at(&name)?) {
+                out.insert(id.to_owned(), at);
             }
         }
         Ok(out)
+    }
+
+    fn written_at(&self, name: &str) -> Result<Option<u64>> {
+        let written = std::fs::symlink_metadata(self.dir.join(name))?.modified();
+        Ok(written
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()))
     }
 
     /// The node receipt `id` left at `path`, as stored when it was written: what a later hand
@@ -451,16 +476,20 @@ impl Writer {
 
     /// Current ownership: for each path, the fragments of the newest receipt that lists it.
     pub fn ownership(&self) -> Result<Ownership> {
-        self.ownership_until(None)
+        Ok(Self::owned(self.current_receipts(None, None)?))
     }
 
     /// Ownership from receipts older than `stop` (all receipts when `None`).
     fn ownership_until(&self, stop: Option<&str>) -> Result<Ownership> {
+        let receipts = self.receipts()?;
+        let before = receipts.into_iter().take_while(|r| stop != Some(&r.id));
+        Ok(Self::owned(before))
+    }
+
+    /// Ownership from these receipts, oldest first.
+    pub fn owned(receipts: impl IntoIterator<Item = Receipt>) -> Ownership {
         let mut owned = Ownership::new();
-        for receipt in self.receipts()? {
-            if stop == Some(receipt.id.as_str()) {
-                break;
-            }
+        for receipt in receipts {
             for mut entry in receipt.entries {
                 // What a hand edit made of a directory is not its record: only a write, or the
                 // first record of it, says what its permissions are.
@@ -475,7 +504,7 @@ impl Writer {
                 owned.insert(entry.path, entry.fragments);
             }
         }
-        Ok(owned)
+        owned
     }
 
     /// One stored receipt. An untrusted ID is never used as a path.
@@ -493,10 +522,7 @@ impl Writer {
 
     /// All stored receipts, oldest first.
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
-        self.receipt_files()?
-            .into_iter()
-            .map(|(_, name)| self.stored(&name))
-            .collect()
+        self.all_stored()
     }
 }
 
@@ -505,12 +531,15 @@ fn one_place(e: &crate::Error) -> bool {
     Code::Io.is(e) || Code::OutOfScope.is(e)
 }
 
-/// `e` with the node it is about.
-fn at_node(path: &Path, e: crate::Error) -> crate::Error {
-    if !one_place(&e) || e.details.is_some() {
-        return e;
+/// `e` with the node it is about, next to what it says about it already.
+fn at_node(path: &Path, mut e: crate::Error) -> crate::Error {
+    if one_place(&e) {
+        let details = e.details.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(said) = details.as_object_mut() {
+            said.entry("node").or_insert(serde_json::json!(path));
+        }
     }
-    e.details(serde_json::json!({ "node": path }))
+    e
 }
 
 /// The node [`Writer::apply`] could not read or write, when it was just that one.

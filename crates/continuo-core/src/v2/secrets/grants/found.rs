@@ -64,6 +64,11 @@ pub(super) struct Rest {
     /// Those of the lines that have a longer value the value is a part of, by the connection
     /// that was released with it: that one goes first.
     pub longer: BTreeMap<String, BTreeSet<usize>>,
+    /// Those of the lines that only have what a new value nobody published says as well
+    /// ([`Token::vague`]).
+    pub vague: BTreeSet<usize>,
+    /// Those of the lines that may be the person's own ([`Token::back`]).
+    pub back: BTreeSet<usize>,
     /// There is yet another value and nobody here can open it ([`Known::closed`]): it may be there.
     pub closed: bool,
     pub apart: Apart,
@@ -94,11 +99,17 @@ pub(crate) struct Unsure {
     gone: bool,
     /// As [`Rest::longer`].
     longer: BTreeMap<String, BTreeSet<usize>>,
+    /// As [`Rest::vague`], when nobody can tell which of them is the value.
+    vague: BTreeSet<usize>,
+    /// As [`Rest::back`].
+    back: BTreeSet<usize>,
     /// Nothing on this machine says what the value was.
     unknown: bool,
     /// As [`Rest::closed`].
     closed: bool,
-    /// The connection is as it was written but for its value: it can be released as it stands.
+    /// The connection is as it was written but for its value.
+    kept: bool,
+    /// That, and it can be released as it stands.
     again: bool,
     /// It stands outside the connection, and nothing on this machine says whether it was there
     /// before the release.
@@ -120,8 +131,12 @@ enum How {
     Unmanaged,
     /// The landing that had it here left, went to another directory or gave it up, and it stayed.
     Left,
+    /// Its record is damaged, so we cannot say the landing has left.
+    Paused,
     /// The file cannot be read now.
     Unread,
+    /// Its directory is not there.
+    Away,
 }
 
 impl Unsure {
@@ -152,7 +167,7 @@ impl Unsure {
 
     /// What a person is told of the rest of the connection when only the value goes.
     pub fn others(&self) -> &'static str {
-        match (self.gone, self.changed) {
+        match (self.gone, self.changed && !self.kept) {
             (true, _) => "文件的其他内容都留着",
             (false, true) => "这一条的其他内容不是 Continuo 写的，都留着",
             // What the person let go of has no record to compare it with.
@@ -185,8 +200,22 @@ impl Unsure {
         }
     }
 
-    /// Only the person can say that the value is gone: what they are asked then.
+    /// The lines that may be the person's own, when there is nothing else in the file.
+    pub fn back(&self) -> Option<&BTreeSet<usize>> {
+        let all = self.lines.iter().all(|line| self.back.contains(line));
+        Some(&self.back).filter(|back| !back.is_empty() && all)
+    }
+
+    /// Only the person can say that the value is gone, or that it is their own: what they are
+    /// asked then.
     pub fn asks(&self) -> Option<String> {
+        if let Some(back) = self.back() {
+            return Some(format!(
+                "{} {}。确认是你自己的，就只取消放行记录，不改文件，以后不再提醒，别的落点也可以读它。不是你的就先别确认，打开这个文件把那几行里的密钥删掉，再收回一次",
+                self.path.display(),
+                perhaps(back)
+            ));
+        }
         self.unknown.then(|| {
             format!(
                 "本机查不了 {} 里还有没有密钥：{}。请自己打开这个文件，确认已经删干净。确认以后只取消放行记录，不改文件",
@@ -204,7 +233,10 @@ impl Unsure {
         };
         let place = format!("连接「{}」{was}写在 {}", self.server, self.path.display());
         let theirs: BTreeSet<usize> = self.longer.values().flatten().copied().collect();
-        let mine = self.lines.iter().filter(|line| !theirs.contains(line));
+        let mine = self.lines.iter();
+        let mine = mine.filter(|line| {
+            !theirs.contains(line) && !self.vague.contains(line) && !self.back.contains(line)
+        });
         let (draft, mine): (BTreeSet<usize>, BTreeSet<usize>) =
             mine.partition(|line| self.draft.contains(line));
         let (ahead, old): (BTreeSet<usize>, BTreeSet<usize>) =
@@ -222,6 +254,8 @@ impl Unsure {
             there.push(format!("第 {at} 行有这个密钥存好、还没发布的新值"));
         }
         there.extend(longer(&self.longer));
+        there.extend(vague(&self.vague));
+        there.extend((!self.back.is_empty()).then(|| perhaps(&self.back)));
         if there.is_empty() {
             there.push(match self.closed {
                 true => "可能还有这个密钥".to_owned(),
@@ -235,10 +269,17 @@ impl Unsure {
         let how = match self.how {
             How::Edited => "被手工改过",
             How::Unmanaged => "已经不归 Continuo 管",
+            How::Paused => "落点记录读不了，连接的放行记录还在",
             How::Left if self.gone => "已经没有落点用它，这一条也拿掉了，但文件里另有一份",
             How::Left => "已经没有落点用它，但还留在文件里",
             How::Unread => {
                 return format!("{place}，现在读不到这个文件，里面{there}。等能读到了再试一次");
+            }
+            How::Away => {
+                return format!(
+                    "{place}，它的目录现在不在，现在读不到这个文件，里面{there}。目录放回来以后再试一次；不会再回来了，就收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {}），由你确认里面的密钥已经处理掉",
+                    self.target, self.server
+                );
             }
         };
         if self.unknown {
@@ -253,13 +294,23 @@ impl Unsure {
                 self.server
             );
         }
-        let perhaps = match self.guessed {
+        let guessed = match self.guessed {
             true => "（放行时留的副本不在了，分不清是不是你原来就有的）",
             false => "",
         };
-        let place = format!("{place}，{how}，{there}{perhaps}");
+        let place = format!("{place}，{how}，{there}{guessed}");
+        if !self.back.is_empty() {
+            let first = match self.back() {
+                Some(_) => "",
+                None => "先处理别的几行，",
+            };
+            return format!(
+                "{place}。{first}{}（命令行是 secret.revoke，target 填 {}，entry 填 {}）",
+                WHOSE, self.target, self.server
+            );
+        }
         let new = !ahead.is_empty() || !draft.is_empty();
-        if old.is_empty() && !new && !theirs.is_empty() {
+        if old.is_empty() && !new && !(theirs.is_empty() && self.vague.is_empty()) {
             return format!("{place}，再处理这一条");
         }
         // A release writes what the library has.
@@ -283,10 +334,13 @@ impl Unsure {
             (true, false) => "把这一条改回原样，或者删掉这几行里的密钥".to_owned(),
             _ => "删掉这几行里的密钥".to_owned(),
         };
-        let first = match (self.named.is_some(), self.how == How::Left) {
+        let first = match (
+            self.named.is_some(),
+            matches!(self.how, How::Left | How::Paused),
+        ) {
             (true, true) => {
-                // Nobody sees this landing in the layout any more: it is named here.
-                let all = match self.whole {
+                // Reapplying a paused landing would bring the connection back.
+                let all = match self.whole && self.how == How::Left {
                     true => format!(
                         "想连这一条一起拿掉，就对落点 {} 再写入一次（命令行是 local.apply）；",
                         self.target
@@ -311,7 +365,7 @@ impl Unsure {
     pub fn refuses(&self, mut details: Value) -> crate::Error {
         details["entry"] = json!(self.server);
         details["lines"] = json!(self.lines);
-        let revoke = self.named.is_some() || self.unknown;
+        let revoke = self.named.is_some() || self.asks().is_some();
         details["next"] = json!(revoke.then_some("secret.revoke"));
         Code::ExternalChange.err(self.words()).details(details)
     }
@@ -342,6 +396,28 @@ pub(super) fn longer(all: &BTreeMap<String, BTreeSet<usize>>) -> Vec<String> {
     });
     each.collect()
 }
+
+/// The same about lines that have what a new value says that is like other text ([`Token::vague`]).
+pub(super) fn vague(lines: &BTreeSet<usize>) -> Option<String> {
+    (!lines.is_empty()).then(|| {
+        format!(
+            "第 {} 行和这个密钥还没发布的新值有同样的内容，新值太短或太常见，分不清是不是它：换一个长一点的新值就行（命令行是 secret.set）；真是你手写进去的，就把那一份删掉",
+            numbers(lines)
+        )
+    })
+}
+
+/// The same about lines that may be the person's own ([`Token::back`]).
+pub(super) fn perhaps(lines: &BTreeSet<usize>) -> String {
+    format!(
+        "第 {} 行和放行过的密钥一样，退回以后文件里就是这样，可能是你自己原来写的",
+        numbers(lines)
+    )
+}
+
+/// What to do about them.
+pub(super) const WHOSE: &str =
+    "是你自己的就不用删，收回放行确认一次，不改文件；不是你的，先打开这个文件把那几行里的密钥删掉，再收回放行";
 
 pub(super) fn numbers(lines: &BTreeSet<usize>) -> String {
     let all: Vec<String> = lines.iter().map(usize::to_string).collect();
@@ -377,7 +453,7 @@ fn written(op: &FileOp, node: Option<&NodeState>) -> private::Pairs {
     }
 }
 
-fn text(node: Option<&NodeState>) -> Option<Zeroizing<String>> {
+pub(super) fn text(node: Option<&NodeState>) -> Option<Zeroizing<String>> {
     let Some(NodeState::File { content, .. }) = node else {
         return None;
     };
@@ -390,6 +466,10 @@ struct Seen {
     /// Which value, and where: what a release answers for.
     rest: Vec<(usize, Spot)>,
     longer: BTreeMap<String, BTreeSet<usize>>,
+    /// The lines with nothing else than a [`Token::vague`] one.
+    vague: BTreeSet<usize>,
+    /// The lines with nothing else than what may be the person's own ([`Token::back`]).
+    back: BTreeSet<usize>,
     apart: Apart,
 }
 
@@ -409,12 +489,16 @@ impl Seen {
 impl Released<'_> {
     /// What of `f`, a connection on record in `path`, is in the file now.
     pub fn found(&self, path: &Path, f: &Fragment, node: &Result<Option<NodeState>>) -> Found {
-        let Some(server) = connection(f).filter(|_| self.has(f)) else {
+        let Some(server) = connection(f).filter(|_| self.has(path, f)) else {
             return Found::Nothing(Apart::default());
         };
         let op = self.op(path, f);
         let mut all = f.readers.iter();
         let target = all.find(|r| self.evidence(r, &server).is_some());
+        let mut here = f.readers.iter();
+        let target = target
+            .or_else(|| here.find(|r| self.live.landings.contains_key(*r)))
+            .or(f.readers.first());
         let mut unsure = Unsure {
             path: path.to_owned(),
             target: target.cloned().unwrap_or_default(),
@@ -423,6 +507,9 @@ impl Released<'_> {
             whole: false,
             changed: false,
             how: match (&op, &f.sha256) {
+                (None, _) if target.is_some_and(|id| self.live.available(id).is_err()) => {
+                    How::Paused
+                }
                 (None, _) => How::Left,
                 (_, None) => How::Unmanaged,
                 _ => How::Edited,
@@ -433,8 +520,11 @@ impl Released<'_> {
             beside: BTreeSet::new(),
             gone: false,
             longer: BTreeMap::new(),
+            vague: BTreeSet::new(),
+            back: BTreeSet::new(),
             unknown: false,
             closed: false,
+            kept: false,
             again: false,
             guessed: false,
             error: None,
@@ -447,7 +537,11 @@ impl Released<'_> {
                 return Found::Nothing(Apart::default())
             }
             // Of a directory that is not there nobody can say what is in it.
-            _ => {
+            Ok(None) => {
+                unsure.how = How::Away;
+                return Found::Unsure(unsure);
+            }
+            Err(_) => {
                 unsure.how = How::Unread;
                 return Found::Unsure(unsure);
             }
@@ -548,12 +642,18 @@ impl Released<'_> {
         let outside = unsure.lines.iter().filter(|line| !inside.contains(line));
         unsure.beside = outside.copied().collect();
         unsure.longer = seen.longer;
+        if known.sure && !known.closed && unsure.longer.is_empty() {
+            unsure.back = seen.back;
+        }
         let now = member(format, &at, Some(node));
         unsure.gone = unsure.error.is_none() && now.is_none();
         let same = now.map(|(_, sha256)| sha256) == f.sha256;
         unsure.whole = f.sha256.is_some() && same;
         unsure.changed = f.sha256.is_some() && !same;
-        let known_ones = known.sure && !unsure.guessed && unsure.longer.is_empty();
+        // Elsewhere in the file such a value is hardly the one the person wrote.
+        let clear = seen.vague.is_disjoint(&unsure.beside);
+        let known_ones = known.sure && !unsure.guessed && unsure.longer.is_empty() && clear;
+        let known_ones = known_ones && unsure.back.is_empty();
         if unsure.error.is_none() && known_ones {
             let after = names(format, node, &text, &known, seen.rest);
             unsure.named = after.map(|after| {
@@ -570,11 +670,14 @@ impl Released<'_> {
                 (after, sha256)
             });
         }
-        unsure.again = unsure.how == How::Edited
-            && (unsure.named.as_ref()).is_some_and(|(named, _)| {
-                let member = member(format, &at, Some(named));
-                member.is_some_and(|(member, _)| written_as(&member.0, &known, f.sha256.as_ref()))
-            });
+        if unsure.named.is_none() {
+            unsure.vague = seen.vague;
+        }
+        unsure.kept = unsure.named.as_ref().is_some_and(|(named, _)| {
+            let member = member(format, &at, Some(named));
+            member.is_some_and(|(member, _)| written_as(&member.0, &known, f.sha256.as_ref()))
+        });
+        unsure.again = unsure.how == How::Edited && unsure.kept;
         unsure.apart = seen.apart;
         Found::Unsure(unsure)
     }
@@ -605,6 +708,10 @@ impl Released<'_> {
             let look = |text: &str| {
                 let mut seen = self.seen((path, &at), format, text, &known.tokens);
                 let more = self.seen((path, &at), format, text, &all);
+                for (_, spot) in &more.rest {
+                    seen.vague.remove(&spot.line);
+                    seen.back.remove(&spot.line);
+                }
                 seen.rest.extend(more.rest);
                 seen.longer.extend(more.longer);
                 seen.apart.own.extend(more.apart.own);
@@ -612,7 +719,8 @@ impl Released<'_> {
                 seen
             };
             let left = look(&after);
-            out.closed = known.closed;
+            // As long as nobody knows all there is to look for, more may be there.
+            out.closed = known.closed || !known.sure;
             if !left.rest.is_empty() {
                 let now = text(now).map(|now| look(&now));
                 let now = now.filter(|now| !now.rest.is_empty());
@@ -623,6 +731,13 @@ impl Released<'_> {
                     there.retain(|line| lines.contains(line));
                 }
                 out.longer.retain(|_, there| !there.is_empty());
+                // What goes with this change is still there now, and is not what is in the way.
+                let vague = |(_, spot): &(usize, Spot)| left.vague.contains(&spot.line);
+                out.vague = match left.rest.iter().all(vague) {
+                    true => lines.clone(),
+                    false => &seen.vague & &lines,
+                };
+                out.back = &seen.back & &lines;
                 out.lines = lines.into_iter().collect();
             }
             out.apart = left.apart;
@@ -631,6 +746,76 @@ impl Released<'_> {
             out.first = self.first(path, f, now, &out.lines);
         }
         out
+    }
+
+    /// Whether the file `f` is in still has a value of `f` anywhere once it is `after`, whoever
+    /// answers for it there; `more` as in [`Self::rest`]. `None`: nobody can tell.
+    pub(super) fn anywhere(
+        &self,
+        path: &Path,
+        f: &Fragment,
+        after: Option<&NodeState>,
+        more: &[(&FileOp, Option<&NodeState>)],
+    ) -> Option<bool> {
+        self.shape(path, f).zip(text(after))?;
+        let rest = self.rest(path, f, None, after, more);
+        let there = !rest.lines.is_empty() || rest.apart != Apart::default();
+        (there || !rest.closed).then_some(there)
+    }
+
+    /// Whether `node`, the file `f` is in, has none of the secrets `ids`, each of which is one that
+    /// `f` answers for.
+    pub(super) fn none_of(
+        &self,
+        path: &Path,
+        f: &Fragment,
+        ids: &BTreeSet<String>,
+        node: &NodeState,
+    ) -> bool {
+        let known = self.known(path, f);
+        let (Some((format, at)), Some(text)) = (self.shape(path, f), text(Some(node))) else {
+            return false;
+        };
+        if !known.sure || known.closed {
+            return false;
+        }
+        // One that has the same value as another is known by the name of that one.
+        let named = |id: &String| known.tokens.iter().any(|t| &t.name == id);
+        let all = !ids.iter().all(named);
+        let seen = self.seen((path, &at), format, &text, &known.tokens);
+        let mut rest = seen.rest.iter();
+        !rest.any(|(n, _)| all || ids.contains(&known.tokens[*n].name))
+    }
+
+    /// The connection `f` stands in `node` as it was released. What is said of the secrets that
+    /// were released into the file before and that nobody takes any more, when they are there or
+    /// nobody can tell.
+    pub fn left_behind(&self, path: &Path, f: &Fragment, node: &NodeState) -> Option<String> {
+        let strays = self.strays(path);
+        if strays.is_empty() || self.none_of(path, f, &strays, node) {
+            return None;
+        }
+        let lines: BTreeSet<usize> = self.beside(path, f, Some(node)).into_iter().collect();
+        let file = path.display();
+        if !lines.is_empty() {
+            return Some(format!(
+                "{file} 第 {} 行还有以前放行过的密钥，打开这个文件把那几行里的删掉",
+                numbers(&lines)
+            ));
+        }
+        let known = self.known(path, f);
+        let target = f
+            .readers
+            .iter()
+            .find(|r| self.live.landings.contains_key(*r));
+        (known.closed || !known.sure).then(|| {
+            format!(
+                "{file} 里可能还有以前放行过的密钥{}，本机查不了。打开这个文件，确认没有以后，收回放行一次就不再提醒（命令行是 secret.revoke，target 填 {}，entry 填 {}），还要用就再放行",
+                quoted(&strays),
+                target.or(f.readers.first()).map_or("", String::as_str),
+                connection(f).unwrap_or_default()
+            )
+        })
     }
 
     /// `op` stands in `node` as it was written: the lines beside it that have a value of `f` as
@@ -701,6 +886,20 @@ impl Released<'_> {
         if out.rest.is_empty() {
             return out;
         }
+        let of = |vague: bool| {
+            let those = out.rest.iter().filter(|(n, _)| tokens[*n].vague == vague);
+            those.map(|(_, spot)| spot.line).collect::<BTreeSet<_>>()
+        };
+        out.vague = &of(true) - &of(false);
+        let of = |back: bool| {
+            let all = out.rest.iter();
+            let is = |n: &usize, spot: &Spot| {
+                !spot.keys.is_empty() && spot.keys.is_subset(&tokens[*n].back)
+            };
+            let those = all.filter(|(n, spot)| is(n, spot) == back);
+            those.map(|(_, spot)| spot.line).collect::<BTreeSet<_>>()
+        };
+        out.back = &of(true) - &of(false);
         let others = self.here().iter();
         for (_, g) in others.filter(|(p, g)| p == here.0 && g.locator.as_deref() != Some(here.1)) {
             let known = self.known(here.0, g);
@@ -820,5 +1019,18 @@ fn renamed(node: &mut Value, value: &str, name: &str) {
         Value::Array(items) => items.iter_mut().for_each(|v| renamed(v, value, name)),
         Value::Object(map) => map.values_mut().for_each(|v| renamed(v, value, name)),
         _ => {}
+    }
+}
+
+/// The names of `ids` in brackets, as far as they have any.
+pub(super) fn quoted(ids: &BTreeSet<String>) -> String {
+    let ids: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .collect();
+    match ids.is_empty() {
+        true => String::new(),
+        false => format!("（{}）", ids.join("、")),
     }
 }

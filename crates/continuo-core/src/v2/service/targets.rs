@@ -26,7 +26,7 @@ use crate::{
     v2::{
         adapter::{
             self,
-            host::{AdapterHost, Answer, Stopped},
+            host::{AdapterHost, Answer, Newer, Stopped},
         },
         compose::{self, Composition, Unreadable},
         contract::{
@@ -153,6 +153,28 @@ pub(super) struct Live {
     pub pairs: Vec<(Instance, ResolvedTarget)>,
 }
 
+/// Membership in the reviewed layout, including disabled or undetectable
+/// agents. The checkout can lag behind that layout while a landing is paused.
+pub(super) fn selected_ids(env: &ServiceEnv, lock: &TxLock) -> Result<(String, BTreeSet<String>)> {
+    let (approved, back) = Approved::readable(env)?;
+    let (head, expansion) = if let Some(back) = back {
+        let state = &approved.active.state;
+        let staging = trusted_staging(env, state);
+        let entries = staging.approved_entries(&back.head)?;
+        let export = staging.export(lock, &back.head)?;
+        let library = Library::open(export.path())?;
+        if library.repo_id() != state.repo_id {
+            return Err(Code::RepoMismatch.err("那个提交是另一个知识库的"));
+        }
+        let view = library.reviewed(&entries)?;
+        (back.head, approved.expansion(env, &view)?)
+    } else {
+        let expansion = approved.expansion(env, &approved.view()?)?;
+        (approved.head, expansion)
+    };
+    Ok((head, expansion.landings.into_iter().map(|l| l.id).collect()))
+}
+
 impl Live {
     /// `None` unless the worktree is held back (see `state::HeldBack`).
     pub fn load(env: &ServiceEnv) -> Result<Option<Self>> {
@@ -221,6 +243,7 @@ fn ready(landing: &Landing) -> Result<ResolvedTarget> {
 
 /// B1 composition of one landing without touching the machine (previews).
 pub(super) fn compose_landing(
+    env: &ServiceEnv,
     view: &Reviewed<'_>,
     expansion: &Expansion,
     id: &str,
@@ -228,39 +251,90 @@ pub(super) fn compose_landing(
     let landing = expansion
         .get(id)
         .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
-    compose::resolve(view, ready(landing)?, None, &expansion.vars)
+    compose::resolve_at(
+        view,
+        ready(landing)?,
+        None,
+        &expansion.vars,
+        Some(env.home()),
+    )
 }
 
 /// A landing ready to render on this machine.
 pub(super) struct Resolved {
     pub instance: Instance,
     pub target: ResolvedTarget,
-    /// Skills it should have and does not: the library's version cannot be read.
+    /// Skills and notes it should have and does not: the library's version cannot be read.
     pub unreadable: Unreadable,
     /// Those of them this machine installed before the library's got that way, and the commit of
     /// the version it has ([`Resolved::keep`]). They are in `target`.
-    pub kept: BTreeMap<String, String>,
+    pub kept: Kept,
+    /// Nothing this machine approved stands here: the whole landing is about to be written.
+    pub first: bool,
 }
 
+/// The commit of the version that stays, by entry.
+pub(super) type Kept = BTreeMap<(Slot, String), String>;
+
 impl Resolved {
-    /// Leave the version of an unreadable skill where this machine installed one. What stands in
+    /// Leave the version of an unreadable entry where this machine installed one. What stands in
     /// the agent's directory of a landing nobody applied here, or that was given back, is not
     /// that version.
     pub fn keep(&mut self, ledger: &Ledger, given_back: bool) {
         let id = &self.target.id;
-        let Some(live) = ledger.landings.get(id) else {
+        let live = ledger.landings.get(id).filter(|live| {
+            !given_back && ledger.started(id, &self.instance) && !live.moved_to(&self.instance)
+        });
+        let Some(live) = live else {
+            self.first = true;
             return;
         };
-        if given_back || !ledger.started(id, &self.instance) || live.moved_to(&self.instance) {
-            return;
-        }
-        for skill in &live.target.skills {
-            let commit = live.commit_of(Slot::Skill, &skill.id);
-            if let (true, Some(commit)) = (self.unreadable.contains_key(&skill.id), commit) {
-                self.kept.insert(skill.id.clone(), commit.to_owned());
-                self.target.skills.push(skill.clone());
+        let mut chosen = effective::items(&self.target);
+        for (key, item) in effective::items(&live.target) {
+            let commit = live.commit_of(key.0, &key.1);
+            if let (true, Some(commit)) = (self.waits(&key), commit) {
+                self.kept.insert(key.clone(), commit.to_owned());
+                chosen.insert(key, item);
             }
         }
+        if !self.kept.is_empty() {
+            let order = [self.target.clone(), live.target.clone()];
+            self.target = effective::with_items(&self.target, &order, &chosen);
+        }
+    }
+
+    /// Whether the library's version of this entry of an approved landing cannot be read. A note
+    /// may be used in another way there by now.
+    fn waits(&self, (slot, id): &(Slot, String)) -> bool {
+        let is = |slot| self.unreadable.contains_key(&(slot, id.clone()));
+        match slot {
+            Slot::Always | Slot::OnDemand => is(Slot::Always) || is(Slot::OnDemand),
+            _ => is(*slot),
+        }
+    }
+
+    /// What was left out, for the person: what is wrong, and what the agent has meanwhile.
+    pub fn left_out(&self) -> Vec<String> {
+        let said = self.unreadable.iter().map(|((slot, id), one)| {
+            let kept = |slot| self.kept.contains_key(&(slot, id.clone()));
+            let then = match slot {
+                Slot::Always | Slot::OnDemand if kept(Slot::Always) || kept(Slot::OnDemand) => {
+                    "先用这台电脑上原来的旧版"
+                }
+                Slot::Always | Slot::OnDemand => "改好以后再写",
+                _ => "agent 里现有的那份不动",
+            };
+            format!("{}；{then}", one.words(id))
+        });
+        said.collect()
+    }
+
+    /// Why this landing cannot be started: the text the agent has now would be replaced by one
+    /// that lacks a note of it.
+    pub fn incomplete(&self) -> Option<String> {
+        let mut texts = self.unreadable.iter().filter(|(k, _)| k.0 == Slot::Always);
+        let ((_, id), one) = texts.next().filter(|_| self.first)?;
+        Some(compose::lacking(&one.words(id)))
     }
 }
 
@@ -270,7 +344,7 @@ pub(super) fn resolve(
     expansion: &Expansion,
     id: &str,
 ) -> Result<Resolved> {
-    resolve_among(env, view, expansion, id, &recorded(env)?)
+    resolve_among(env, view, expansion, id, &recorded(env)?, None)
 }
 
 fn recorded(env: &ServiceEnv) -> Result<Ownership> {
@@ -283,6 +357,7 @@ fn resolve_among(
     expansion: &Expansion,
     id: &str,
     owned: &Ownership,
+    ledger: Option<&Ledger>,
 ) -> Result<Resolved> {
     let landing = expansion
         .get(id)
@@ -303,15 +378,16 @@ fn resolve_among(
             .err("这个 agent 会改读另一个文件，不读 Continuo 写的那份；移走或清空它以前，这个落点先停着")
             .details(json!({"target": target.id, "shadowed_by": shown})));
     }
-    skills_place(env, expansion, id, &instance)?;
+    skills_place(env, expansion, id, &instance, ledger)?;
     places_open(env, id, &instance, owned)?;
     target.install = host.skill_install(&instance, landing.requested_install)?;
-    let composed = compose::resolve(view, target, None, &expansion.vars)?;
+    let composed = compose::resolve_at(view, target, None, &expansion.vars, Some(env.home()))?;
     Ok(Resolved {
         instance,
         target: composed.target,
         unreadable: composed.unreadable,
-        kept: BTreeMap::new(),
+        kept: Kept::new(),
+        first: false,
     })
 }
 
@@ -378,10 +454,18 @@ fn skills_place(
     expansion: &Expansion,
     id: &str,
     instance: &Instance,
+    ledger: Option<&Ledger>,
 ) -> Result<()> {
     let host = env.adapters();
     host.own_skills(instance, env.guard())?;
-    let ledger = effective_ops::ledger(env)?;
+    let own;
+    let ledger = match ledger {
+        Some(l) => l,
+        None => {
+            own = effective_ops::ledger(env)?;
+            &own
+        }
+    };
     if let Some(approved) = ledger.landings.get(id) {
         // Nobody has written it yet, or it was given back and not applied since: the person
         // starts it where it is now.
@@ -515,6 +599,16 @@ pub(super) fn veiled(env: &ServiceEnv, receipt: &Receipt, e: crate::Error) -> cr
 /// recorded with; `None` when it may be written, and when its whole directory is gone: that is
 /// not about its version.
 pub(super) fn stopped(env: &ServiceEnv, instance: &Instance) -> Option<Stopped> {
+    env.adapters().stopped(&as_it_says(env, instance)?)
+}
+
+/// Its agent is written for, and is newer than what was tried.
+pub(super) fn newer(env: &ServiceEnv, instance: &Instance) -> Option<Newer> {
+    env.adapters().newer(&as_it_says(env, instance)?)
+}
+
+/// `instance` with the version its agent says now; `None` when its whole directory is gone.
+fn as_it_says(env: &ServiceEnv, instance: &Instance) -> Option<Instance> {
     let mut now = instance.clone();
     match env.probes().ask(&instance.agent, env.guard()) {
         None => {}
@@ -522,7 +616,7 @@ pub(super) fn stopped(env: &ServiceEnv, instance: &Instance) -> Option<Stopped> 
         Some(Answer::Unknown) if gone(&now.home) => return None,
         Some(Answer::Unknown | Answer::Silent(_)) => now.version = None,
     }
-    env.adapters().stopped(&now)
+    Some(now)
 }
 
 /// Nothing is at `home`, and that is certain: the folder it was in can be read. Where that one is
@@ -570,7 +664,7 @@ pub(super) fn wanted(
     target.install = env
         .adapters()
         .skill_install(instance, landing.requested_install)?;
-    Ok(compose::resolve(view, target, None, &expansion.vars)?.target)
+    Ok(compose::resolve_at(view, target, None, &expansion.vars, Some(env.home()))?.target)
 }
 
 /// Every landing of the selected layout that resolves on this machine, and why the others do
@@ -580,14 +674,29 @@ pub(super) fn resolve_all(
     view: &Reviewed<'_>,
     expansion: &Expansion,
 ) -> (Vec<Resolved>, Vec<(String, crate::Error)>) {
+    resolve_recorded(
+        env,
+        view,
+        expansion,
+        recorded(env).as_ref().map_err(Clone::clone),
+        None,
+    )
+}
+
+pub(super) fn resolve_recorded(
+    env: &ServiceEnv,
+    view: &Reviewed<'_>,
+    expansion: &Expansion,
+    owned: Result<&Ownership>,
+    ledger: Option<&Ledger>,
+) -> (Vec<Resolved>, Vec<(String, crate::Error)>) {
     let mut ok = Vec::new();
     let mut failed = Vec::new();
-    let owned = recorded(env);
     for landing in &expansion.landings {
         let found = owned
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|owned| resolve_among(env, view, expansion, &landing.id, owned));
+            .and_then(|owned| resolve_among(env, view, expansion, &landing.id, owned, ledger));
         match found {
             Ok(r) => ok.push(r),
             Err(e) => failed.push((landing.id.clone(), e)),

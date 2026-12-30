@@ -819,7 +819,9 @@ fn malformed_metadata_and_missing_variant_are_never_installed() {
     );
     let c = resolve(root, None).unwrap();
     assert!(c.target.skills.iter().all(|s| s.id != "folio"));
-    assert!(c.unreadable.contains_key("folio"));
+    assert!(c
+        .unreadable
+        .contains_key(&(continuo_core::v2::effects::Slot::Skill, "folio".into())));
 }
 
 #[test]

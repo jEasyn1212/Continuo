@@ -36,6 +36,10 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// Nobody can tell what a change brings, so nobody is asked either.
+pub(in crate::v2) const UNDETERMINED: &str =
+    "现在判断不了这次改动会带来什么，所以先停着，什么都没改";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmationBinding {
     pub method: String,
@@ -286,7 +290,7 @@ pub fn authorize_with(
 ) -> Result<Option<Confirmation>> {
     let tier = effects.tier();
     if tier == Tier::Pause {
-        return Err(Code::Blocked.err("判断不了这个改动会带来什么，先停在这里"));
+        return Err(Code::Blocked.err(UNDETERMINED));
     }
     if confirm != Confirm::Always && tier == Tier::Auto {
         return Ok(None);

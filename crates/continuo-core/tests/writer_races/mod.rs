@@ -216,12 +216,12 @@ fn a_file_put_back_does_not_make_the_next_one_look_untouched() {
     let earlier = h.writer.earlier(std::slice::from_ref(&third)).unwrap();
     assert_eq!(earlier.len(), 1);
     assert_eq!((&earlier[0].path, earlier[0].was), (&third, "file"));
-    let backup = fs::read(earlier[0].backup.as_ref().unwrap()).unwrap();
-    let backup: serde_json::Value = serde_json::from_slice(&backup).unwrap();
-    let kept: NodeState = serde_json::from_value(backup["data"].clone()).unwrap();
-    let NodeState::File { content, .. } = kept else {
-        panic!("{backup}");
-    };
+    let backup = earlier[0].backup.as_ref().unwrap();
+    assert_eq!(
+        backup.parent(),
+        Some(h.paths.state().join("texts").as_path())
+    );
+    let content = fs::read(backup).unwrap();
     assert_eq!(content, before(&third));
     fs::write(&third, content).unwrap();
     let report = h.writer.recover(&h.lock).unwrap();

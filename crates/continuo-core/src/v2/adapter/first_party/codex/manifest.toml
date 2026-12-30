@@ -1,8 +1,11 @@
-# Codex CLI. Only the version verified in core-model-v2 §6.8 is writable.
+# Codex CLI. Written for from the version verified in core-model-v2 §6.8 up to the next major one.
+# Codex comes out about every week, and an exact version stopped its landings each time (§6.2).
 id = "codex"
 name = "Codex"
 api = 1
-supported_versions = "=0.177.4"
+supported_versions = ">=0.177.4, <1.0"
+# The newest one tried with the real program. A newer one is written for, and the page says so.
+tried_version = "0.177.4"
 require_version = true
 exclude = [
   "auth.json", "sessions", "archived_sessions", "history.jsonl",

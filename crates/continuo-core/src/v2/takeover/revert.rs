@@ -18,8 +18,8 @@ use crate::v2::{
         host::{self, stuck},
         onlookers::alters,
     },
-    effective::held,
-    secrets::sealed::Confidential,
+    effective::{held, Loaded},
+    secrets::{grants, sealed::Confidential},
     sync::graded,
     writer::{refused_node, Found},
 };
@@ -654,12 +654,34 @@ impl Takeover<'_> {
         let from = self.staging.worktree_head(self.worktree)?;
         let mut to = from.clone();
         if receipt.is_some() {
-            let now = Ledger::load(self.paths, self.writer)?.node;
-            if node_sha256(&now) != backup.ledger_before {
+            let Loaded { ledger, node: now } = Ledger::load(self.paths, self.writer)?;
+            let mut after = self.earlier_ledger(backup)?;
+            // What was released since stays on record, but for what this writes away itself.
+            let mut then = Ledger::parse(self.paths, &after)?;
+            let was = then.released_secrets.clone();
+            grants::carry(&mut then, &ledger);
+            let written = Changeset {
+                changes: changes.clone(),
+                reverts: None,
+                links: Vec::new(),
+            };
+            grants::settle(
+                &mut then,
+                self.host,
+                self.paths,
+                self.staging.env(),
+                &written,
+            );
+            if then.released_secrets.iter().flatten().next().is_some()
+                && then.released_secrets != was
+            {
+                after = then.with_traces(self.paths, &after)?;
+            }
+            if node_sha256(&now) != node_sha256(&after) {
                 changes.push(FileChange {
                     path: Ledger::path(self.paths),
                     before: now,
-                    after: self.earlier_ledger(backup)?,
+                    after,
                     fragments: Vec::new(),
                 });
             }
@@ -1228,6 +1250,7 @@ impl Takeover<'_> {
             switch_id: Some(switch_id.clone()),
             keep: plan.left.iter().cloned().collect(),
             given_back: given_back.clone(),
+            left: Vec::new(),
         });
         store::save_state(lock, &state)?;
         let shown = sync_status
@@ -1340,7 +1363,7 @@ impl Takeover<'_> {
         let replaced = entries.filter(|e| plan.replaced.contains(&e.path));
         let replaced = replaced.map(|e| Replaced {
             path: e.path.clone(),
-            backup: (e.backup.as_ref()).map(|name| self.paths.writer_state().join(name)),
+            backup: self.writer.original(e),
         });
         let replaced = replaced.collect();
         Ok(RevertReport {
@@ -1443,7 +1466,7 @@ impl Takeover<'_> {
         mut kept: BTreeSet<PathBuf>,
     ) -> std::result::Result<BTreeSet<PathBuf>, Vec<PathBuf>> {
         let unknown = |_| Vec::new();
-        let report = self.writer.recover(lock).map_err(|e| super::named(&e))?;
+        let report = self.recover_write(lock).map_err(|e| super::named(&e))?;
         if let Recovery::Blocked { paths } = report.action {
             return Err(paths);
         }

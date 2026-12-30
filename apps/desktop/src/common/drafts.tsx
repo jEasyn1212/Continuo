@@ -14,7 +14,8 @@ import { Modal } from "./Modal";
 
 interface Drafts {
   set: (id: string, label: string | null) => void;
-  leave: () => Promise<boolean>;
+  /** With an `id`, only that draft is left behind. */
+  leave: (id?: string) => Promise<boolean>;
 }
 const DraftContext = createContext<Drafts | null>(null);
 
@@ -59,10 +60,11 @@ export function DraftGuard({ children }: { children: ReactNode }) {
         else drafts.current.set(id, label);
         tell();
       },
-      leave() {
-        if (!drafts.current.size) return Promise.resolve(true);
+      leave(id) {
+        const left = [...drafts.current].filter(([k]) => !id || k === id);
+        if (!left.length) return Promise.resolve(true);
         if (answer.current) return Promise.resolve(false);
-        setAsking([...drafts.current.values()]);
+        setAsking(left.map(([, label]) => label));
         return new Promise((resolve) => (answer.current = resolve));
       },
     }),
@@ -107,14 +109,21 @@ export function DraftGuard({ children }: { children: ReactNode }) {
   );
 }
 
-/** Register an editor's unsaved state. `label` names it in the question, e.g. 「护栏」. */
-export function useDraft(dirty: boolean, label: string) {
-  const { set } = useDrafts();
+/**
+ * Register an editor's unsaved state. `label` names it in the question, e.g. 「护栏」. Returns
+ * `useLeave` for this draft alone, where others stay on screen.
+ */
+export function useDraft(
+  dirty: boolean,
+  label: string,
+): () => Promise<boolean> {
+  const { set, leave } = useDrafts();
   const id = useId();
   useEffect(() => {
     set(id, dirty ? label : null);
     return () => set(id, null);
   }, [set, id, dirty, label]);
+  return useCallback(() => leave(id), [leave, id]);
 }
 
 /** Call before showing something else in place of an editor: `if (await leave()) select(id)`. */

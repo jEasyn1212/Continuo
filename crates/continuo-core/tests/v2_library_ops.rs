@@ -382,6 +382,26 @@ fn the_list_has_every_entry_with_where_it_is_used() {
         json!({"kind": "skill", "id": "swatches", "path": "../lock.toml"}),
         "not_found",
     );
+    // Every file of a third-party skill is the locked one.
+    for (action, mut edit) in [
+        (
+            "write",
+            json!({"path": "default/SKILL.md", "content": FOLD}),
+        ),
+        ("write", json!({"path": "default/run.sh", "content": "x\n"})),
+        (
+            "write",
+            json!({"from": "default/references/pairs.md", "path": "x.md", "content": "x\n"}),
+        ),
+        ("delete", json!({"path": "default/references/pairs.md"})),
+    ] {
+        edit["kind"] = json!("skill");
+        edit["id"] = json!("swatches");
+        edit["expected"] = skill["version"].clone();
+        lab.fail(&format!("library.{action}"), edit.clone(), "blocked");
+        edit["action"] = json!(action);
+        lab.fail("library.preview", edit, "blocked");
+    }
     lab.fail(
         "library.read",
         json!({"kind": "note", "id": "nowhere"}),

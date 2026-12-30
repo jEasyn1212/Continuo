@@ -5,7 +5,6 @@ use super::{
     install::{folded, install},
     *,
 };
-use continuo_core::v2::contract::NodeState;
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
@@ -340,12 +339,19 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
     assert!(e["details"]["rolled_back"].is_null());
     let skill = fs::read_to_string(copy.join("SKILL.md")).unwrap();
     assert!(skill.contains("one"), "the others are back");
+    // Whoever only looks at the page reads the same, for as long as it is so.
+    let last_error = || lab.ok("sync.status", json!({}))["last_error"].clone();
+    let told = last_error();
+    for part in ["code", "message", "details"] {
+        assert_eq!(told[part], e[part], "{part}");
+    }
     let status = lab.fail("local.status", json!({}), "journal_pending");
     let (mut open, mut stuck) = (named(&status.details.unwrap()), stuck);
     open.sort();
     stuck.sort();
     assert_eq!(open, stuck);
     lab.fail("sync.run", json!({}), "journal_pending");
+    assert_eq!(last_error(), told);
     mode(0o700);
     // Meanwhile somebody changes one that is back already. What it was before is asked for, and
     // where that is; the new text would not do.
@@ -354,6 +360,7 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
     let details = e.details.unwrap();
     let name = "~/.claude-desk/skills/fold/SKILL.md";
     assert_eq!(details["paths"], json!([name]), "{details:#}");
+    assert_eq!(last_error()["details"], details);
     let before = &details["before"][0];
     assert_eq!(
         (&before["path"], &before["was"]),
@@ -368,17 +375,14 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
         .unwrap()
         .strip_prefix("~/")
         .unwrap();
-    let backup: Value = serde_json::from_str(&text(&lab, backup)).unwrap();
-    assert!(!details
-        .to_string()
-        .contains(backup["data"]["content"].as_str().unwrap()));
-    let kept: NodeState = serde_json::from_value(backup["data"].clone()).unwrap();
-    let NodeState::File { content, .. } = kept else {
-        panic!("{backup:#}");
-    };
+    assert!(backup.starts_with(".config/continuo/state/texts/"));
+    let content = text(&lab, backup);
+    assert_eq!(content.as_bytes(), was[&copy.join("SKILL.md")].1);
+    assert!(!details.to_string().contains(content.trim()));
     fs::write(copy.join("SKILL.md"), content).unwrap();
     // It is taken back before the round, for which the new version waits like any other.
     round(&lab);
+    assert_eq!(last_error(), Value::Null);
     let changed: Vec<_> = files()
         .into_iter()
         .filter(|(p, n)| was.get(p) != Some(n))

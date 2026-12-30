@@ -5,16 +5,29 @@ import {
   oneLine,
   Panel,
   ReadsAlong,
+  type Released,
+  releaseItems,
+  BeforeReleases,
+  ReleaseMany,
+  type ReleaseRow,
   Said,
   secretName,
   useAgents,
   useConnection,
   useNames,
+  useReleased,
   useTitle,
   visible,
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
-import { type DeviceList, type Recipients, type SecretList } from "./model";
+import {
+  type DeviceList,
+  type Recipients,
+  type RunReport,
+  type Revoked,
+  type SecretList,
+} from "./model";
+import { runText } from "./runText";
 
 /** An RFC 3339 time as the service stores it; shown as is when it is not one. */
 const joined = (at?: string | number) => {
@@ -518,8 +531,10 @@ function Release({
   const shared = (use.with ?? []).filter(takes);
   const readers = (use.with ?? []).filter((target) => !takes(target));
   const { status, manual_steps: steps = [] } = use;
-  // The line is only named where the value was found.
-  const stands = steps.find((step) => /第 [\d、 ]+ 行还有/.test(step));
+  // The line is only named where the value was found, or it stands as it was written.
+  const stands = steps.find((step) =>
+    /第 [\d、 ]+ 行(还有|有这个密钥)|密钥还在里面/.test(step),
+  );
   return (
     <li>
       <span>
@@ -573,18 +588,43 @@ function Release({
   );
 }
 
+/** What taking a release back did to the file, and what is left in it. */
+function takenBack(done: Revoked | null) {
+  const { changed, remains } = done ?? {};
+  const did = changed
+    ? "收回了，放行时写进配置文件的那一处已经换回密钥的名字。"
+    : changed === false
+      ? "只取消了放行记录，没有改配置文件。"
+      : "收回了。";
+  if (remains === "no")
+    return changed
+      ? "收回了，配置文件里不再有它的密钥。"
+      : `${did}文件里没有它的密钥。`;
+  if (remains === "yes")
+    return `${did}和这个密钥一样的内容还留在文件里，没有动，以后不再提醒。`;
+  return `${did}没法确认文件里还有没有这个密钥，请自己打开看一眼。`;
+}
+
 function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const change = useChange(reread, list);
   const { layout } = useAgents();
   const title = useTitle();
   const nameOf = useNames();
+  const released = useReleased();
   const { can } = useConnection();
   const [name, setName] = useState("");
   const [target, setTarget] = useState("");
   const [open, setOpen] = useState<string | null>(null);
-  const ids = [
-    ...new Set([...list.published, ...list.local_only, ...list.drafts]),
-  ].sort();
+  const stored = new Set([
+    ...list.published,
+    ...list.local_only,
+    ...list.drafts,
+  ]);
+  // One that left the library, and may still stand in a file of an agent.
+  const over = (list.uses ?? [])
+    .filter((use) => use.status !== "pending" && !stored.has(use.id))
+    .map((use) => use.id);
+  const ids = [...new Set([...stored, ...over])].sort();
   const targets = layout?.targets ?? [];
   const named = (id: string) => secretName(id, list.uses, nameOf);
   const set = (id: string) =>
@@ -612,21 +652,29 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
         return `${named(use.id)} 可以在这台电脑上给 ${who}用了，已经写进配置文件。在 agent 里开一个新会话就能用。`;
       },
     );
+  const release = (rows: ReleaseRow[], again: boolean) =>
+    void change.change(
+      () => change.run<Released>("secret.grant_again", releaseItems(rows)),
+      (done) => released(done, again),
+    );
+  const sync = () =>
+    void change.change(() => change.run<RunReport>("sync.run"), runText);
   const revoke = (use: Use) =>
     void change.change(
       () =>
-        change.run<{ targets?: string[]; notice?: string } | null>(
-          "secret.revoke",
-          {
-            id: use.id,
-            target: use.target,
-            ...(use.entry && { entry: use.entry }),
-          },
-        ),
+        change.run<Revoked | null>("secret.revoke", {
+          id: use.id,
+          target: use.target,
+          ...(use.entry && { entry: use.entry }),
+        }),
       (done) =>
         use.status === "recorded"
           ? `不再记着这次放行了，没有改文件。${users(use, done?.targets)} 应用或接管以后，要用就再放行。`
-          : `收回了，配置文件里不再有它的密钥。${users(use, done?.targets)} 用不了${use.entry ? ` ${nameOf("mcp", use.entry)} ` : "这条连接"}了，要再用就重新放行。${done?.notice ? `${done.notice}。` : ""}`,
+          : `${takenBack(done)}${
+              done?.changed || done?.remains === "no"
+                ? `${users(use, done.targets)} 用不了${use.entry ? ` ${nameOf("mcp", use.entry)} ` : "这条连接"}了，要再用就重新放行。`
+                : ""
+            }${done?.notice ? `${done.notice}。` : ""}`,
     );
   return (
     <Panel title="密钥" aside={<span className="muted">{ids.length} 个</span>}>
@@ -637,6 +685,13 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
         </p>
       )}
       <Outcome of={change} />
+      <BeforeReleases list={list} busy={change.busy} sync={sync} />
+      <ReleaseMany
+        list={list}
+        busy={change.busy}
+        release={release}
+        alone={grant}
+      />
       {list.drafts.length > 0 && (
         <div className="sync-todo">
           <span>{list.drafts.length} 个填好了还没发布，别的电脑用不了</span>
@@ -680,11 +735,13 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                 <strong>{named(id)}</strong>
                 {named(id) !== oneLine(id) && <small>编号 {oneLine(id)}</small>}
                 <small>
-                  {list.drafts.includes(id)
-                    ? "填好了，还没发布"
-                    : list.published.includes(id)
-                      ? "已加密存进私有仓"
-                      : "只在这台电脑上"}
+                  {!stored.has(id)
+                    ? "知识库里没有它，agent 的文件里可能还有"
+                    : list.drafts.includes(id)
+                      ? "填好了，还没发布"
+                      : list.published.includes(id)
+                        ? "已加密存进私有仓"
+                        : "只在这台电脑上"}
                 </small>
               </span>
               <span className="actions">
@@ -759,26 +816,28 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                       </div>
                     )}
                   </Can>
-                  <Can method="secret.forget">
-                    <div className="actions">
-                      <span className="muted">
-                        移除后所有电脑都不能再用它，网站上的旧密钥要另外作废
-                      </span>
-                      <button
-                        type="button"
-                        className="danger"
-                        disabled={change.busy}
-                        onClick={() =>
-                          void change.change(
-                            () => change.run("secret.forget", { id }),
-                            `移除了 ${named(id)}。`,
-                          )
-                        }
-                      >
-                        移除
-                      </button>
-                    </div>
-                  </Can>
+                  {stored.has(id) && (
+                    <Can method="secret.forget">
+                      <div className="actions">
+                        <span className="muted">
+                          移除后所有电脑都不能再用它，网站上的旧密钥要另外作废
+                        </span>
+                        <button
+                          type="button"
+                          className="danger"
+                          disabled={change.busy}
+                          onClick={() =>
+                            void change.change(
+                              () => change.run("secret.forget", { id }),
+                              `移除了 ${named(id)}。`,
+                            )
+                          }
+                        >
+                          移除
+                        </button>
+                      </div>
+                    </Can>
+                  )}
                 </div>
               )}
             </li>

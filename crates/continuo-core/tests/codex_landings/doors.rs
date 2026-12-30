@@ -241,6 +241,7 @@ const ELSEWHERE: [(&str, &[&str]); 5] = [
             "library.delete",
             "library.rename_id",
             "library.encrypt",
+            "vendor.add",
             "vendor.update",
             "import.commit",
             "import.batch_commit",
@@ -262,7 +263,12 @@ const ELSEWHERE: [(&str, &[&str]); 5] = [
     ),
     (
         "writes credentials, never entries (`v2_c3`, `grant_shared`)",
-        &["secret.grant", "secret.revoke", "secret.forget"],
+        &[
+            "secret.grant",
+            "secret.grant_again",
+            "secret.revoke",
+            "secret.forget",
+        ],
     ),
     (
         "writes no agent's files",

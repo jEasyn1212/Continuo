@@ -257,6 +257,21 @@ fn manifest_api_validates_body_and_extensions_and_rejects_unsafe_options() {
         .fields
         .contains_key("startup_timeout_sec"));
 
+    // What it was tried with is one of the versions it is for.
+    let tried = |version: &str| {
+        let line = "supported_versions = \">=0.100, <1.0\"\n";
+        let with = format!("{line}tried_version = \"{version}\"\n");
+        manifest::validate(&CODEX_LIKE_MANIFEST.replace(line, &with))
+    };
+    tried("0.177.4").unwrap();
+    for version in ["0.99.9", "1.0.0", "0.177.4-rc.1", "soon"] {
+        assert_eq!(
+            tried(version).unwrap_err().code,
+            "invalid_params",
+            "{version}"
+        );
+    }
+
     // Valid target extension fills in defaults.
     let mut raw = Map::new();
     raw.insert("skills_mode".into(), json!("isolated"));

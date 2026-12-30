@@ -348,8 +348,8 @@ impl Writer {
         };
         let mut survey = self.survey(lock.guard(), &j)?;
         if survey.meddled() && self.receipted(&j)? {
-            self.verify_backups(&j)?;
-            self.finish(&j, true)?;
+            self.verify_backups(lock, &j)?;
+            self.finish(lock, &j, true)?;
             return Ok(RecoveryReport {
                 journal: Some(j.receipt.id.clone()),
                 action: Recovery::Completed {
@@ -371,7 +371,7 @@ impl Writer {
                 kept: Vec::new(),
             });
         }
-        self.settle(&j, survey)
+        self.settle(lock, &j, survey)
     }
 
     /// Take back what the interrupted transaction wrote and leave everything somebody else
@@ -391,7 +391,7 @@ impl Writer {
         }
         survey.complete = false;
         survey.keep(&j)?;
-        self.settle(&j, survey)
+        self.settle(lock, &j, survey)
     }
 
     /// What an interrupted transaction left. Nothing is changed.
@@ -461,7 +461,7 @@ impl Writer {
     }
 
     /// Finish the transaction, or undo what `survey` lists, and clear the journal.
-    fn settle(&self, j: &Journal, survey: Survey) -> Result<RecoveryReport> {
+    fn settle(&self, lock: &TxLock, j: &Journal, survey: Survey) -> Result<RecoveryReport> {
         let managed = managed(&j.changes);
         let kept = left(j, &survey);
         let Survey {
@@ -488,7 +488,7 @@ impl Writer {
             };
             let gone = match left {
                 Left::Known(node) => self.replace("cleanup", &tmp, &node, &None, "", Some(step)),
-                Left::Unfinished(most) => self.discard(&tmp, most, &places),
+                Left::Unfinished(most) => self.drop_unfinished(&tmp, most, &places),
             };
             match gone {
                 Err(e) if e.message == INTERRUPTED => return Err(e),
@@ -500,7 +500,7 @@ impl Writer {
             if !stuck.is_empty() {
                 return Err(not_back(&j.receipt.id, &stuck));
             }
-            self.verify_backups(j)?;
+            self.verify_backups(lock, j)?;
             Recovery::Completed {
                 receipt: j.receipt.id.clone(),
             }
@@ -544,7 +544,7 @@ impl Writer {
             }
         }
         verify(&j.changes, !complete, &kept)?;
-        self.finish(j, complete)?;
+        self.finish(lock, j, complete)?;
         Ok(RecoveryReport {
             journal: Some(j.receipt.id.clone()),
             action,

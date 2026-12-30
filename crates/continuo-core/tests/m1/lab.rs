@@ -599,6 +599,20 @@ impl Pair {
         self.remote.with_file_name("crane.git")
     }
 
+    /// One more machine of the same person, which read the library and chose nothing yet.
+    pub fn another(&self, name: &str) -> Machine {
+        let person = Person {
+            paper: self.a.person.paper.clone(),
+            ..Default::default()
+        };
+        let m = Machine::new(self.remote.with_file_name(name), person, &self.source());
+        m.ok(
+            "repo.join",
+            json!({"device": name, "repo": "~/library", "remote": self.remote}),
+        );
+        m
+    }
+
     /// The tip everybody else sees.
     pub fn published(&self) -> String {
         git(&self.remote, &["rev-parse", "refs/heads/main"])

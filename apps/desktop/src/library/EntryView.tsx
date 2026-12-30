@@ -15,6 +15,7 @@ import { Editor, useText } from "./Editor";
 import { Manage } from "./Manage";
 import { useKept } from "./reading";
 import { CopyText } from "./Reads";
+import { SkillFiles } from "./SkillFiles";
 import type { Composition, Entry, Kind, Row } from "./types";
 import type { Done } from "./acting";
 import { Source } from "./Source";
@@ -52,6 +53,8 @@ export function EntryView({
     call<Entry>("library.read", { kind, id }),
   );
   const draft = useText(read.data);
+  /** One of the other files of a skill has changes that are not saved. */
+  const [filing, setFiling] = useState(false);
   const gone =
     read.error instanceof ServiceError && read.error.code === "not_found";
   const entry = read.data;
@@ -60,7 +63,7 @@ export function EntryView({
     editable && text && !row.vendor && (kind !== "mcp" || formFits(entry));
   const content = entry?.content ?? "";
   const manual = row.sets.some((s) => s.use === "manual");
-  if (gone && !draft.dirty)
+  if (gone && !draft.dirty && !filing)
     return (
       <Panel title={oneLine(row.title)}>
         <p role="status">
@@ -133,8 +136,14 @@ export function EntryView({
           </>
         )}
       </Panel>
-      {!gone && entry?.files && entry.files.length > 1 && (
-        <Files id={id} files={entry.files} when={when} />
+      {entry?.files && (gone ? filing : editable || entry.files.length > 1) && (
+        <SkillFiles
+          entry={entry}
+          when={when}
+          editable={editable}
+          reread={reread}
+          onDraft={setFiling}
+        />
       )}
       {!gone && entry?.pins && (
         <Source id={id} title={row.title} pins={entry.pins} reread={reread} />
@@ -145,7 +154,7 @@ export function EntryView({
           sets={sets}
           composition={composition}
           when={when}
-          locked={draft.dirty}
+          locked={draft.dirty || filing}
           editable={editable}
           reread={reread}
           onRead={onRead}
@@ -157,7 +166,7 @@ export function EntryView({
           entries={entries}
           sets={sets}
           when={when}
-          locked={draft.dirty}
+          locked={draft.dirty || filing}
           reread={reread}
           onDone={onDone}
         />
@@ -203,58 +212,5 @@ function Connection({ entry, fits }: { entry: Entry; fits: boolean }) {
           : "这个文件的写法比较特别，从表单保存会丢掉一部分，所以这里只能看。要改的话，请直接编辑知识库文件夹里的这个文件。"}
       </p>
     </>
-  );
-}
-
-function Files({
-  id,
-  files,
-  when,
-}: {
-  id: string;
-  files: NonNullable<Entry["files"]>;
-  when: string;
-}) {
-  const [path, setPath] = useState<string | null>(null);
-  const read = useKept<Entry>(path && `file ${id}/${path}`, when, () =>
-    call<Entry>("library.read", { kind: "skill", id, path }),
-  );
-  return (
-    <Panel title="技能里的文件">
-      <ul className="rows">
-        {files.map((file) => (
-          <li key={file.path}>
-            <code>{oneLine(file.path)}</code>
-            <span className="library-row-end">
-              {file.executable && <span className="tag warn">可执行</span>}
-              <button
-                type="button"
-                aria-expanded={path === file.path}
-                aria-label={`${path === file.path ? "收起" : "看"} ${file.path}`}
-                onClick={() => setPath(path === file.path ? null : file.path)}
-              >
-                {path === file.path ? "收起" : "看内容"}
-              </button>
-            </span>
-            {path === file.path && (
-              <div className="library-wide">
-                {read.error !== undefined ? (
-                  <ErrorNotice error={read.error} retry={read.reload} />
-                ) : !read.data ? (
-                  <p role="status">正在读取…</p>
-                ) : read.data.content === null ? (
-                  <p className="muted">这不是文字，或者太长，这里不显示。</p>
-                ) : (
-                  <pre className="library-source" tabIndex={0}>
-                    {visible(read.data.content)}
-                  </pre>
-                )}
-              </div>
-            )}
-          </li>
-        ))}
-      </ul>
-      <p className="muted">这里只能改技能说明（SKILL.md），其他文件只能看。</p>
-    </Panel>
   );
 }

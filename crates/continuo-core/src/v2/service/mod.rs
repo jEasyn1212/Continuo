@@ -31,14 +31,17 @@ mod history_view;
 mod import_ops;
 mod installs;
 mod interrupted;
+mod later;
 mod leaving;
 mod library_ops;
+mod link_ops;
 mod native_ops;
 pub(crate) mod onlookers;
 mod own_places;
 mod receipts;
 mod releases;
 mod repo_ops;
+pub(crate) mod retention;
 mod round_ops;
 mod shared;
 mod state;
@@ -57,6 +60,7 @@ use super::{
         Origin, PathGuard, Recovery, RecoveryReport, RoundLock, TxLock,
     },
     diff::Differ,
+    effective::status::Status,
     git::{control::Git, publish::Staging},
     secrets::sealed::Confidential,
     writer::{SwitchOutcome, Writer},
@@ -72,6 +76,7 @@ use std::{
 };
 
 pub use handlers::Handler;
+pub(super) use library_ops::released_again;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandlerKind {
@@ -307,6 +312,7 @@ pub struct Ctx<'a> {
     pub lock: Option<&'a TxLock>,
     /// The first `prepare` of this call, for the second one: what the person has confirmed.
     pub confirmed: Option<&'a Prepared>,
+    source: &'a vendor_ops::Source,
 }
 
 /// Output of a mutating handler's side-effect-free first phase.
@@ -384,7 +390,15 @@ impl Service {
     pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value> {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
-        super::contract::cancel::scope(caller.cancel(), || {
+        let allowed = operation(method).is_some_and(|op| permitted(op, caller));
+        let writes = allowed && Self::handler_kind(method) == Some(HandlerKind::Mutate);
+        let directory = || {
+            std::fs::symlink_metadata(env.paths().writer_state())
+                .ok()
+                .and_then(|m| unchanged::identity(&m))
+        };
+        let before = writes.then(directory);
+        let result = super::contract::cancel::scope(caller.cancel(), || {
             serving(&env, caller, || {
                 super::git::control::reading(|| {
                     handlers::with_grant_host(&env, method, || {
@@ -394,7 +408,22 @@ impl Service {
                     })?
                 })
             })
-        })
+        });
+        // The operation is over, whatever came of it; its result stands as it is.
+        if allowed {
+            retention::after(&self.env, caller, writes);
+        }
+        // Refresh after a write (including a sync round), so ordinary status
+        // reads leave the machine untouched. A lost cache can be rebuilt later.
+        if before.is_some_and(|was| was != directory()) {
+            if let Ok(lock) = self.env.clone().with_lock_wait(Duration::ZERO).lock() {
+                let writer = Writer::new(lock.paths());
+                if writer.settled().is_ok() {
+                    let _ = writer.current_receipts(Some(&lock), None);
+                }
+            }
+        }
+        result
     }
 
     /// Same pipeline with a handler supplied by the caller instead of the registry. For
@@ -451,12 +480,14 @@ impl Service {
         } else {
             own
         };
+        let source = vendor_ops::Source::default();
         let ctx = Ctx {
             env,
             caller,
             op,
             lock: None,
             confirmed: None,
+            source: &source,
         };
         match handler {
             Handler::Read(read) => read(&ctx, &params),
@@ -513,10 +544,10 @@ impl Service {
 /// Operations that must not run beside a sync round: they publish, rewrite unpublished history,
 /// or change the remote or the confirmed recipients. They still hold the transaction lock for
 /// their network part, because their steps (record, commit, push, finish) may not be entered by
-/// another commit. An update of a third-party skill only reads from the network, and from
+/// another commit. Adding or updating a third-party skill only reads from the network, and from
 /// somewhere else: its commit stays here like any other edit.
 fn excludes_rounds(op: &Operation) -> bool {
-    (op.access.write && op.access.network && op.method != "vendor.update")
+    (op.access.write && op.access.network && !matches!(op.method, "vendor.add" | "vendor.update"))
         || op.method == "device.confirm_recipient"
 }
 
@@ -537,6 +568,7 @@ fn ends_in_round(op: &Operation, params: &Value) -> bool {
         | "local.takeover_revert"
         | "sync.resolve"
         | "sync.unpin"
+        | "vendor.add"
         | "vendor.update" => true,
         _ => false,
     }
@@ -631,25 +663,33 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // The lock is never held while a person reads and answers the confirmation, or while an
     // agent is asked for its version.
     let mut early: Option<RecoveryReport> = None;
-    let prepared = asked_first(env, || {
-        let lock = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
-            let lock = env.lock_for(op)?;
-            let report = interrupted::settle(ctx, params, &lock)?;
-            if report.action != Recovery::None {
-                early = Some(report);
-            }
-            Some(lock)
-        } else {
-            None
-        };
-        prepare(
-            &Ctx {
-                lock: lock.as_ref(),
-                ..*ctx
-            },
-            params,
-        )
-    })?;
+    let mut plan = || {
+        asked_first(env, || {
+            let lock = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
+                let lock = env.lock_for(op)?;
+                let report = interrupted::settle(ctx, params, &lock)?;
+                if report.action != Recovery::None {
+                    early = Some(report);
+                }
+                Some(lock)
+            } else {
+                None
+            };
+            prepare(
+                &Ctx {
+                    lock: lock.as_ref(),
+                    ..*ctx
+                },
+                params,
+            )
+        })
+    };
+    // A plan that needs a source of a skill says so and gives the lock back: a slow source holds
+    // nobody else up. With the source at hand it is made again from the beginning.
+    let prepared = match plan() {
+        Err(_) if ctx.source.bring(env) => plan()?,
+        planned => planned?,
+    };
     let (effects, summary) = readable(env.home(), &prepared.effects, &prepared.summary);
     let confirmation: Option<Confirmation> = authorize_with(
         op.confirm,
@@ -809,13 +849,33 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     // A revert that was interrupted before its round.
     if env.paths().takeover_state().exists() {
         takeover_ops::catch_up(env, lock)?;
+        // An earlier tool may have written again since the last round, or be cleaned up after:
+        // every write is judged by what is there now. A round says so when it cannot look.
+        let _ = takeover_ops::writeback(env, lock);
     }
     Ok(writer)
 }
 
 /// Every write that stopped halfway is finished or taken back. Nothing new is started, so this
-/// can also end what such a round left.
+/// can also end what such a round left. One that cannot end keeps every round from starting:
+/// `sync.status` says so for as long as it is open.
 fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
+    let ended = end_each(env, lock);
+    let known = Status::load(env.paths()).ok().and_then(|s| s.last_error);
+    let open = known.filter(|e| e.code == Code::JournalPending.as_str());
+    let now = match (&ended, open) {
+        // The one that left it open also knew why.
+        (Err(e), Some(open)) if open.message == e.message => return ended,
+        (Err(e), _) => Err(e),
+        (Ok(_), Some(_)) => Ok(&Value::Null),
+        (Ok(_), None) => return ended,
+    };
+    // That it cannot be kept changes nothing.
+    let _ = effective_ops::remember(env, lock, now);
+    ended
+}
+
+fn end_each(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     let paths = env.paths();
     if paths.takeover_state().exists() {
         takeover_ops::recover(env, lock)?;
@@ -846,7 +906,7 @@ fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
             .collect();
         let way = interrupted::way_out(env, lock)?;
         let mut next = format!(
-            "两种办法。一是在这台电脑上处理这次中断的写入（命令行是 {way}）：这些文件留着现在的样子，那次写入的其余部分退回去。二是先另存你要的内容，再把它们改回那次写入以前的样子，权限也要一样，别的内容不行，然后再试一次。`before` 里写着以前是什么：`nothing` 是原来没有，把现在的挪走；`file` 的内容在 `backup` 的 `data.content` 里（base64），`link` 原来指到哪里在 `data.target` 里。在那以前什么都不会再写"
+            "两种办法。一是在这台电脑上处理这次中断的写入（命令行是 {way}）：这些文件留着现在的样子，那次写入的其余部分退回去。二是先另存你要的内容，再把它们改回那次写入以前的样子，权限也要一样，别的内容不行，然后再试一次。`before` 里写着以前是什么：`nothing` 是原来没有，把现在的挪走；`file` 的 `backup` 直接指向原文文件，`link` 的 `backup` 里用 `data.target` 记录原来的链接目标。在那以前什么都不会再写"
         );
         let mut details = json!({
             "journal": writer.journal,
@@ -1013,7 +1073,10 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, mut cause: Error) -> Err
         Err(stuck) => {
             let mut details = stuck.details.unwrap_or_else(|| json!({}));
             details["cause"] = json!({"code": cause.code, "message": cause.message});
-            return Code::JournalPending.err(stuck.message).details(details);
+            let open = Code::JournalPending.err(stuck.message).details(details);
+            // As in `end_writes`, now with the cause.
+            let _ = effective_ops::remember(env, lock, Err(&open));
+            return open;
         }
     };
     Error::new(&cause.code, format!("{said}：{}", cause.message)).details(details)

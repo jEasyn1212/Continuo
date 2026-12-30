@@ -12,10 +12,16 @@ use super::{
 use crate::{
     format_v1,
     v2::{
-        contract::{error::Code, is_id, paths, sha256_hex, RepoChangeset, TxLock},
+        contract::{
+            error::Code,
+            is_id,
+            limits::{IMPORT, SETTINGS},
+            paths, sha256_hex, RepoChangeset, TxLock,
+        },
         effective::{
+            standing::Standing,
             status::{Status, Unreachable},
-            Held, Ledger,
+            Held, Landing, Ledger,
         },
         effects::{EntryKey, Reason},
         git::{control::Git, publish::Staging, scan::Host},
@@ -23,6 +29,7 @@ use crate::{
         library::Library,
         secrets::sealed::Opener,
         sync::not_as_approved,
+        takeover::store::load_state,
     },
     Error, Result,
 };
@@ -177,7 +184,13 @@ impl HeldBack {
         }
         let stays = "知识库先停在这台电脑确认过的版本";
         let mut message = match message.is_empty() {
-            true if links.is_empty() => vec![format!("{stays}；再同步一次")],
+            true if links.is_empty() => {
+                let first = self.written_back(env);
+                vec![format!(
+                    "{stays}；{}",
+                    first.as_deref().unwrap_or("再同步一次")
+                )]
+            }
             true => Vec::new(),
             false => vec![format!("{stays}。{}", message.join("；"))],
         };
@@ -218,8 +231,14 @@ impl HeldBack {
             all.iter()
                 .any(|p| (&p.target, &p.path) == (&place.target, &place.path))
         };
+        // Its link says what to do there.
+        let told = |place: &Unreachable| {
+            let at = expand_path(env, &place.path);
+            at.is_ok_and(|at| links.iter().any(|link| link.path.starts_with(&at)))
+        };
         let mut others = Vec::new();
-        for place in last.into_iter().filter(|p| p.library).chain(waiting) {
+        let all = last.into_iter().filter(|p| p.library).chain(waiting);
+        for place in all.filter(|place| !told(place)) {
             let into = match place.library {
                 true => &mut out.places,
                 false => &mut others,
@@ -232,6 +251,18 @@ impl HeldBack {
             out.places = others;
         }
         out
+    }
+
+    /// What comes first where an earlier tool wrote to a landing again: no round goes on there
+    /// before that.
+    fn written_back(&self, env: &ServiceEnv) -> Option<String> {
+        let takeover = load_state(env.paths()).unwrap_or_default();
+        let stopped = |(id, l): (&String, &Landing)| {
+            Standing::of(&self.ledger, &takeover, id, &l.instance) == Standing::WrittenBack
+        };
+        self.ledger.landings.iter().any(stopped).then(|| {
+            "旧工具又写了 agent 的文件，那里先停着：先停掉旧工具，删掉它写的内容（是哪个工具、怎么停，写在 local.status 的 `takeover.alerts`），再同步一次（sync.run）".to_owned()
+        })
     }
 
     /// Connections that would load other code from the active worktree at `main` than they were
@@ -289,7 +320,20 @@ impl HeldBack {
             steps.push("`links` 里的链接还指着知识库文件夹，照每一条写的办法处理好，再同步一次（sync.run）".into());
         }
         if steps.is_empty() {
-            steps.push("再同步一次（sync.run）就会跟上".into());
+            // Also for who reads the library's folder itself: what was refused stays there.
+            let settle = !(self.ledger.held.is_empty() && self.ledger.pins.is_empty());
+            let settle = settle.then(|| self.ledger.settle(None));
+            // Nothing of a landing an earlier tool writes to can be decided before that is over.
+            match self.written_back(env) {
+                Some(first) => {
+                    steps.push(first);
+                    steps.extend(settle.map(|then| format!("然后{then}")));
+                }
+                None => {
+                    steps.extend(settle.map(Into::into));
+                    steps.push("再同步一次（sync.run）就会跟上".into());
+                }
+            }
         }
         steps.push(meanwhile.into());
         let items = why.asks.iter().chain(&why.refused).chain(&why.of_agents);
@@ -300,6 +344,43 @@ impl HeldBack {
         }
         if !links.is_empty() {
             out["links"] = json!(links);
+        }
+        out
+    }
+
+    /// `manual_steps` of a plan meanwhile: that it only writes what is approved, and what a
+    /// person does so that the library goes on.
+    pub fn steps(&self, env: &ServiceEnv) -> Vec<String> {
+        let links = super::leaving::holding(env, self).unwrap_or_default();
+        let why = self.waits(env, &links);
+        // Whatever waits keeps the approved version where nothing else explains it.
+        let (told, held) = (
+            why.known() || !links.is_empty(),
+            !self.ledger.held.is_empty(),
+        );
+        let mut out = Vec::new();
+        if !why.asks.is_empty() || !told && held {
+            out.push("这台电脑还有改动在等你决定，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们有了决定才应用（命令行是 sync.held 和 sync.decide）".to_owned());
+        }
+        if !why.refused.is_empty() || !told && !held {
+            out.push("有改动你在这台电脑上选了「不要」，还留着旧版本，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们恢复跟随才应用（命令行是 sync.held 和 sync.unpin）".to_owned());
+        }
+        for agent in &why.agents {
+            let (what, next) = (said(agent, "what"), said(agent, "next"));
+            let next = next.trim_end_matches('。');
+            out.push(format!(
+                "{what}，所以这次按已经批准的版本写。{next}，再同步一次就继续"
+            ));
+        }
+        if !why.places.is_empty() {
+            out.push(format!(
+                "知识库先停在这台电脑确认过的版本，所以这次按那个版本写；这些位置处理好，再同步一次就继续，不用你决定什么：{}",
+                shown(&why.places)
+            ));
+        }
+        if !links.is_empty() {
+            let held = super::leaving::held_by(env, &links);
+            out.push(format!("这次按已经批准的版本写。{held}"));
         }
         out
     }
@@ -368,7 +449,14 @@ pub(super) fn held_back(env: &ServiceEnv, state: &RepoState) -> Result<Option<He
 /// Read a small local state file without following a link at the leaf. `None` when absent.
 pub(super) fn read_state(env: &ServiceEnv, path: &Path) -> Result<Option<String>> {
     env.check_path(path)?;
-    paths::read_private(env.guard(), path)
+    paths::read_private(env.guard(), path, &SETTINGS)
+}
+
+/// `state/import/pending.toml` as text. It lists every file of the import.
+pub(super) fn read_pending(env: &ServiceEnv) -> Result<Option<String>> {
+    let path = pending_file(env);
+    env.check_path(&path)?;
+    paths::read_private(env.guard(), &path, &IMPORT)
 }
 
 /// What files are called that `write_private` did not finish, see `paths::write_private`.
@@ -385,7 +473,7 @@ pub(super) fn sweep(lock: &TxLock) {
 /// Write `text` to `path` as a private file (0600) in a private directory (0700): same-directory
 /// temporary file, fsync, rename, directory fsync. Only called from `commit` under the lock.
 pub(super) fn write_private(env: &ServiceEnv, path: &Path, text: &str) -> Result<()> {
-    paths::write_private(env.guard(), path, text, UNFINISHED)
+    paths::write_private(env.guard(), path, text, UNFINISHED, &SETTINGS)
 }
 
 fn quoted(value: &str) -> String {
@@ -573,7 +661,7 @@ impl PendingImport {
     }
 
     pub fn load(env: &ServiceEnv, state: &RepoState) -> Result<Option<Self>> {
-        let Some(text) = read_state(env, &pending_file(env))? else {
+        let Some(text) = read_pending(env)? else {
             return Ok(None);
         };
         let record: Self = toml::from_str(&text)
@@ -611,7 +699,7 @@ impl PendingImport {
             }
             text.push_str(&format!("executable = {}\n", f.executable));
         }
-        write_private(env, &pending_file(env), &text)
+        paths::write_private(env.guard(), &pending_file(env), &text, UNFINISHED, &IMPORT)
     }
 
     /// Remove the record (the import is complete or never committed).
@@ -775,6 +863,37 @@ mod tests {
     #![cfg(unix)]
     use super::*;
     use crate::v2::contract::LegacyDirs;
+
+    /// An import that stopped is found again, however many files it has.
+    #[test]
+    fn the_record_of_a_large_import_is_read_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let state = RepoState {
+            repo: home.join("library"),
+            repo_id: "lab".into(),
+            device: "desk".into(),
+        };
+        let mut record = PendingImport::new(
+            &state,
+            &RepoChangeset::default(),
+            "preview",
+            "claude-code",
+            &home,
+            None,
+            None,
+        );
+        let file = |n| PendingFile {
+            path: format!("skills/fold/pages/page-{n}.md"),
+            sha256: Some("0".repeat(64)),
+            executable: false,
+        };
+        record.files = (0..5000).map(file).collect();
+        record.save(&env).unwrap();
+        let read = PendingImport::load(&env, &state).unwrap().unwrap();
+        assert_eq!(read.files.len(), 5000);
+    }
 
     #[test]
     fn whoever_gets_the_lock_takes_away_what_a_killed_write_left() {

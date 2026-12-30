@@ -17,21 +17,31 @@
 //! `held`: content-addressed approved copies under `out/held/<resource>/<digest>/`;
 //! `status`: volatile sync bookkeeping (last remote check, offline summary, failure count,
 //! notices) under `state/effective/`; `exec`: execution entries (`${skill_dir:}` in MCP
-//! commands and merge drivers) and the reader inventory used before freezing.
+//! commands and merge drivers) and the reader inventory used before freezing;
+//! `texts`: whole texts under `state/texts/`, each kept once, for records that name them.
+mod collect;
 pub mod exec;
+pub(crate) use collect::{collect, retiring};
+mod records;
+mod repair;
+pub use records::Index as RecordIndex;
 pub mod held;
 pub mod standing;
 pub mod status;
+pub(crate) mod store;
+pub mod texts;
 
 use crate::{
     v2::{
         adapter::{host::AdapterHost, onlookers::Told, transforms},
         contract::{
-            digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
-            NodeState, Receipt, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill,
-            ResolvedTarget,
+            digest_json, limits, paths::physical_path, plan::file_sha256, Code, Effects, EntryKind,
+            FileChange, Instance, LocalPaths, NodeState, Ownership, Receipt, ResolvedMcp,
+            ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget, TxLock,
         },
+        drift::left,
         effects::{Class, EntryKey, Reason, Slot},
+        secrets::{grants::Traces, sealed::Confidential},
         writer::Writer,
     },
     Error, Result,
@@ -46,13 +56,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const FORMAT: u32 = 1;
-const LEDGER: &str = "effective.json";
-/// Largest ledger accepted (it carries note bodies of every landing).
-const LIMIT: u64 = 32 * 1024 * 1024;
+pub const FORMAT: u32 = 2;
+const NAME: &str = "effective.json";
 
 pub fn ledger_path(paths: &LocalPaths) -> PathBuf {
-    paths.config_dir().join(LEDGER)
+    paths.config_dir().join(NAME)
 }
 
 /// One resolved entry of a target, at one version.
@@ -142,8 +150,9 @@ pub fn items(target: &ResolvedTarget) -> Items {
     out
 }
 
-/// `shape` with its entries replaced by `chosen`, keeping `order`'s order for entries it
-/// has and appending the others in their previous order.
+/// `shape` with its entries replaced by `chosen`, in the order of the first of `order`. An entry
+/// only a later one has keeps its place: right after the one it followed there. So a file whose
+/// only change waits is not rewritten.
 pub fn with_items(
     shape: &ResolvedTarget,
     order: &[ResolvedTarget],
@@ -169,10 +178,21 @@ pub fn with_items(
             }
         }
     };
+    let mut keys: Vec<(Slot, String)> = Vec::new();
     for source in order {
+        let mut at = 0;
         for key in ordered_keys(source) {
-            push(&key, &mut t);
+            match keys.iter().position(|k| *k == key) {
+                Some(there) => at = there + 1,
+                None => {
+                    keys.insert(at, key);
+                    at += 1;
+                }
+            }
         }
+    }
+    for key in &keys {
+        push(key, &mut t);
     }
     for key in chosen.keys() {
         push(key, &mut t);
@@ -365,7 +385,7 @@ impl Held {
         self.reasons.iter().all(|r| r.place().is_some())
     }
 
-    /// The library's version of this skill cannot be read ([`Reason::Unreadable`]).
+    /// The library's version of this entry cannot be read ([`Reason::Unreadable`]).
     pub fn unreadable(&self) -> bool {
         self.reasons.contains(&Reason::Unreadable)
     }
@@ -455,6 +475,48 @@ pub struct Turned {
 pub const KEEP_RECORDS: usize = 50;
 pub const KEEP_SECS: u64 = 30 * 24 * 3600;
 
+/// Text names of the landings already on disk when this ledger was loaded. Excluded from equality
+/// so two ledgers with the same logical content compare equal.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Kept {
+    landings: BTreeMap<String, (Landing, texts::TextId)>,
+    unavailable: BTreeMap<String, (texts::TextId, String)>,
+    private_texts: BTreeMap<texts::TextId, Vec<texts::TextId>>,
+}
+
+impl PartialEq for Kept {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// A ledger planned to be written: the `effective.json` change plus the new texts that must be on
+/// disk before the writer transaction runs. Staging touches nothing on disk.
+#[derive(Debug, Clone)]
+pub struct Staged {
+    pub change: FileChange,
+    pub texts: texts::Pending,
+}
+
+impl Staged {
+    /// Persist the planned texts under `lock` and return the `effective.json` change for the
+    /// writer.
+    pub fn commit(self, lock: &TxLock) -> Result<FileChange> {
+        self.texts.write(lock)?;
+        Ok(self.change)
+    }
+
+    #[doc(hidden)]
+    pub fn commit_with_fault(
+        self,
+        lock: &TxLock,
+        fault: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<FileChange> {
+        self.texts.write_with_fault(lock, fault)?;
+        Ok(self.change)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Ledger {
     pub format: u32,
@@ -477,17 +539,25 @@ pub struct Ledger {
     /// end of it is kept here, so it is written, and rolled back, with the apply that ended it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resumed: BTreeMap<String, String>,
+    /// The owner released these damaged landings without changing their files.
+    /// Only a takeover can identify and claim the unmanaged fragments again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub abandoned: BTreeSet<String>,
     /// Hashes only. Maps an approved symbolic MCP operation to its exact
     /// materialized fragment. This is evidence of installation, never authority
     /// to release a value. C3 still requires a fresh destination grant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub released: BTreeMap<String, String>,
+    /// The secrets that were released into each file and not seen gone since, by name alone
+    /// (`secrets::grants::traces`). Missing only from a ledger older than this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_secrets: Option<Traces>,
     #[serde(default)]
     pub held: Vec<Held>,
     #[serde(default)]
     pub pins: Vec<Pin>,
     #[serde(default)]
-    pub records: Vec<Record>,
+    pub records: Vec<RecordIndex>,
     /// Places a landing left while something of it stayed there, oldest first and without
     /// entries (`drift::left`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -496,6 +566,8 @@ pub struct Ledger {
     /// person was told and went on (`adapter::onlookers`). Only what is new is asked about.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub told: BTreeSet<Told>,
+    #[serde(skip)]
+    pub(crate) kept: Kept,
 }
 
 /// The ledger as loaded, with the node it was read from (the writer's `before`).
@@ -509,65 +581,153 @@ fn untrusted() -> crate::Error {
     Code::ExternalChange.err("生效记录和这台电脑上次写的不一样，什么都没写")
 }
 
+/// The directory a landing goes to may be the one it comes from under another name: both, as the
+/// person is told them.
+struct Renamed {
+    old: String,
+    /// What there is under the old name now.
+    now: &'static str,
+    new: String,
+    /// What has to go there first.
+    first: String,
+}
+
+impl Renamed {
+    fn way(&self) -> String {
+        let Self { old, first, .. } = self;
+        format!("如果只是给目录改了名字，{first}把目录和布局都改回 {old} 就能继续")
+    }
+
+    fn details(&self, mut details: serde_json::Value) -> serde_json::Value {
+        details["old_home"] = json!(self.old);
+        details["new_home"] = json!(self.new);
+        details
+    }
+}
+
 impl Ledger {
+    /// `None` when what landing `id` had is still at its directory, or it does not go to another.
+    /// `within` is a path the new one has.
+    fn moves(
+        &self,
+        host: &AdapterHost,
+        owned: &Ownership,
+        (id, new): (&String, &Instance),
+        within: Option<&Path>,
+    ) -> Option<Renamed> {
+        let landing = self.landings.get(id)?;
+        let (old, new) = (&landing.instance.home, &new.home);
+        let found = |p: &Path| fs::canonicalize(p).ok();
+        // Where a disk does not tell upper case from lower, the old name still finds it.
+        let spelled = found(new).filter(|at| {
+            let [at, new] = [at.as_path(), new.as_path()].map(Path::as_os_str);
+            at.eq_ignore_ascii_case(new)
+        });
+        let mut all = [Some(new.clone()), spelled].into_iter().flatten();
+        let new = all.find(|at| at != old && within.is_none_or(|path| path.starts_with(at)))?;
+        let shown = host.shown(old);
+        let link = fs::symlink_metadata(old).is_ok_and(|m| m.is_symlink());
+        let mut first = match link {
+            true => format!("先删掉 {shown} 这个链接，再"),
+            false => String::new(),
+        };
+        let now = match host.root_away(old) {
+            Some(_) => "现在不在",
+            None if found(old) == found(&new) => "和新的是同一处",
+            None if left::emptied(landing, owned, host) => {
+                first = format!("先把现在的 {shown} 挪开，再");
+                "里已经没有 Continuo 写的内容"
+            }
+            None => return None,
+        };
+        Some(Renamed {
+            new: host.shown(&new),
+            old: shown,
+            now,
+            first,
+        })
+    }
+
+    /// `e` refuses what somebody changed at the directory landing `id` comes from. When nothing
+    /// of it is there at all, the person may have given the directory another name.
+    pub(in crate::v2) fn emptied(
+        &self,
+        host: &AdapterHost,
+        owned: &Ownership,
+        now: (&String, &Instance),
+        e: Error,
+    ) -> Error {
+        let Some(it) = self.moves(host, owned, now, None) else {
+            return e;
+        };
+        let details = it.details(e.details.clone().unwrap_or_default());
+        let (Renamed { old, now, new, .. }, way) = (&it, it.way());
+        Code::ExternalChange
+            .err(format!(
+                "原来的目录 {old} {now}，布局里这个落点换到了 {new}。{way}；里面的内容是你删掉的，就先处理那处手改，再接受"
+            ))
+            .details(details)
+    }
+
     /// `e` refuses what stands in the directory a landing goes to (`now`) and has no record here.
-    /// That may be the directory it comes from under another name: when that one is not there,
-    /// or is the same one, the person is told both, and the way back. Nothing is guessed from it.
+    /// That may be the directory it comes from under another name: when that one is not there, is
+    /// the same one or has nothing any more, the person is told both, and the way back. Nothing
+    /// is guessed from it.
     pub(in crate::v2) fn renamed<'a>(
         &self,
         host: &AdapterHost,
+        owned: &Ownership,
         now: impl IntoIterator<Item = (&'a String, &'a Instance)>,
         e: Error,
     ) -> Error {
-        let mut details = e.details.clone().unwrap_or_default();
+        let details = e.details.clone().unwrap_or_default();
         let Some(path) = details["path"]
             .as_str()
             .filter(|_| details["reason"] == transforms::NO_RECORD)
         else {
             return e;
         };
-        let moved = now.into_iter().find_map(|(id, new)| {
-            let (old, new) = (&self.landings.get(id)?.instance.home, &new.home);
-            let found = |p: &Path| fs::canonicalize(p).ok();
-            // Where a disk does not tell upper case from lower, the old name still finds it.
-            let spelled = found(new).filter(|at| {
-                let [at, new] = [at.as_path(), new.as_path()].map(Path::as_os_str);
-                at.eq_ignore_ascii_case(new)
-            });
-            let mut all = [Some(new.clone()), spelled].into_iter().flatten();
-            let new = all.find(|at| at != old && Path::new(path).starts_with(at))?;
-            let now = match host.root_away(old) {
-                Some(_) => "现在不在",
-                None if found(old) == found(&new) => "和新的是同一处",
-                None => return None,
-            };
-            Some((host.shown(old), now, host.shown(&new)))
-        });
-        let Some((old, now, new)) = moved else {
+        let path = Some(Path::new(path));
+        let mut now = now.into_iter();
+        let Some(it) = now.find_map(|now| self.moves(host, owned, now, path)) else {
             return e;
         };
-        details["old_home"] = json!(old);
-        details["new_home"] = json!(new);
+        let (Renamed { old, now, new, .. }, way) = (&it, it.way());
         Code::Blocked
             .err(format!(
-                "原来的目录 {old} {now}；新的目录 {new} 里有 Continuo 以前写的、这台电脑没有记录的内容，所以没有写。如果只是给目录改了名字，把目录和布局都改回 {old} 就能继续"
+                "原来的目录 {old} {now}；新的目录 {new} 里有 Continuo 以前写的、这台电脑没有记录的内容，所以没有写。{way}"
             ))
-            .details(details)
+            .details(it.details(details.clone()))
     }
 
     pub fn path(paths: &LocalPaths) -> PathBuf {
         ledger_path(paths)
     }
 
-    /// Read and verify against the newest writer receipt for the ledger path.
+    /// Read and verify against the newest writer receipt for the ledger path. One of ours is read
+    /// whatever its size: earlier versions wrote ones that are too large ([`Self::change`]).
     pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
-        Self::load_among(paths, writer, &writer.receipts()?)
+        Self::load_among(
+            paths,
+            writer,
+            &writer.current_receipts(None, Some(&ledger_path(paths)))?,
+        )
     }
 
     /// [`Self::load`] with all receipts (oldest first) read already.
     pub fn load_among(paths: &LocalPaths, writer: &Writer, receipts: &[Receipt]) -> Result<Loaded> {
+        let first = Self::read_among(paths, writer, receipts)?;
+        // An unlocked reader may have opened the old ledger just as its last reference went.
+        if !first.ledger.kept.unavailable.is_empty()
+            && read_private(&ledger_path(paths), None)? != first.node
+        {
+            return Self::read_among(paths, writer, &writer.receipts()?);
+        }
+        Ok(first)
+    }
+
+    fn read_among(paths: &LocalPaths, writer: &Writer, receipts: &[Receipt]) -> Result<Loaded> {
         let path = ledger_path(paths);
-        let mut node = read_private(&path)?;
         let latest = receipts
             .iter()
             .rev()
@@ -576,6 +736,8 @@ impl Ledger {
             let actual = node.as_ref().map(NodeState::sha256);
             latest.map_or(actual.is_none(), |e| e.after == actual)
         };
+        let known = latest.and_then(|e| e.after.as_deref());
+        let mut node = read_private(&path, known)?;
         if !trusted(&node) {
             // An interrupted transaction got as far as the ledger: until it is finished, the
             // one before is in force.
@@ -584,26 +746,115 @@ impl Ledger {
                 return Err(untrusted());
             }
         }
-        let ledger = Self::parse(&node)?;
+        let ledger = Self::current(paths, &node)?;
         Ok(Loaded { ledger, node })
     }
 
     /// What the file says while a write is unfinished, for a read that says so: nothing in it
     /// counts.
     pub fn unfinished(paths: &LocalPaths) -> Result<Ledger> {
-        Self::parse(&read_private(&ledger_path(paths))?)
+        let file = ledger_path(paths);
+        let node = read_private(&file, None)?;
+        Self::parse(paths, &node).or_else(|_| Self::parse(paths, &read_private(&file, None)?))
     }
 
     /// The ledger a node holds (an empty one when there is none). Callers verify the node
     /// first: [`Self::load`] against the newest receipt, a rollback against its own backup.
-    pub fn parse(node: &Option<NodeState>) -> Result<Ledger> {
+    pub fn parse(paths: &LocalPaths, node: &Option<NodeState>) -> Result<Ledger> {
+        let ledger = Self::current(paths, node)?;
+        if let Some((target, (_, reason))) = ledger.kept.unavailable.first_key_value() {
+            return Err(Code::Io.err(format!("落点 {target} 无法退回，{reason}")));
+        }
+        Ok(ledger)
+    }
+
+    pub(crate) fn unavailable(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.kept.unavailable.iter().map(|(id, (_, e))| (id, e))
+    }
+
+    pub(crate) fn unavailable_private(&self) -> bool {
+        self.kept.unavailable.values().any(|(id, _)| id.is_apart())
+    }
+
+    pub(crate) fn available(&self, id: &str) -> Result<()> {
+        if let Some((_, why)) = self.kept.unavailable.get(id) {
+            return Err(Code::Blocked.err(format!(
+                "落点 {id} 暂停，{why}。请在本机预览并重新应用这个落点"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The unavailable reference stays on disk until the owner confirms the
+    /// replacement. Only the draft for that landing may forget it.
+    pub(crate) fn rebuilding(&mut self, target: &str) {
+        self.kept.unavailable.remove(target);
+    }
+
+    /// An inverse may carry an opaque reference unchanged, never replace, add
+    /// or drop one when we cannot tell what it would restore.
+    pub(crate) fn check_unavailable(&self, other: &Self) -> Result<()> {
+        let a = &self.kept.unavailable;
+        let b = &other.kept.unavailable;
+        if let Some(id) = a.keys().chain(b.keys()).find(|id| a.get(*id) != b.get(*id)) {
+            return Err(Code::Blocked.err(format!(
+                "这次写入所需的落点 {id} 记录丢失或损坏，不能退回这次写入。"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn current(paths: &LocalPaths, node: &Option<NodeState>) -> Result<Ledger> {
         Ok(match node {
             Some(NodeState::File { content, .. }) => {
-                let mut ledger: Ledger =
+                // Reject an unrecognized format before requiring the new shape of its fields.
+                let value: serde_json::Value =
                     serde_json::from_slice(content).map_err(|_| untrusted())?;
-                if ledger.format != FORMAT {
+                let format = value
+                    .get("format")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(untrusted)?;
+                if format < u64::from(FORMAT) {
+                    return Err(Code::InvalidFormat.err("生效记录是旧格式，这一版不支持直接读"));
+                }
+                if format > u64::from(FORMAT) {
                     return Err(Code::InvalidFormat.err("生效记录的格式不认识，请升级 Continuo"));
                 }
+                let wire: store::WireLedger =
+                    serde_json::from_value(value).map_err(|_| untrusted())?;
+                let mut landings = BTreeMap::new();
+                let mut kept = Kept {
+                    private_texts: wire.private_texts,
+                    ..Default::default()
+                };
+                for (id, text_id) in wire.landings {
+                    let landing = match store::load_landing(paths, &text_id) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            kept.unavailable.insert(id, (text_id, e.message));
+                            continue;
+                        }
+                    };
+                    kept.landings.insert(id.clone(), (landing.clone(), text_id));
+                    landings.insert(id, landing);
+                }
+                let mut ledger = Ledger {
+                    format: wire.format,
+                    applied: wire.applied,
+                    checkout: wire.checkout,
+                    landings,
+                    started: wire.started,
+                    resumed: wire.resumed,
+                    abandoned: wire.abandoned,
+                    released: wire.released,
+                    released_secrets: wire.released_secrets,
+                    held: wire.held,
+                    pins: wire.pins,
+                    records: wire.records,
+                    left: wire.left,
+                    told: wire.told,
+                    kept,
+                };
                 ledger.share_skills();
                 // Before the record existed only an apply, a takeover or a round put approved
                 // entries in a landing.
@@ -624,9 +875,34 @@ impl Ledger {
             None => Ledger {
                 format: FORMAT,
                 started: Some(BTreeMap::new()),
+                released_secrets: Some(Traces::new()),
                 ..Ledger::default()
             },
         })
+    }
+
+    /// Remember the on-disk text name of landing `id` from `other` (e.g. when rebasing a landing
+    /// back from a backed-up ledger), so writing does not store a duplicate copy.
+    pub(crate) fn keep_landing_from(&mut self, id: &str, other: &Ledger) {
+        if let Some(entry) = other.kept.landings.get(id) {
+            self.kept.landings.insert(id.to_owned(), entry.clone());
+            if let Some(children) = other.kept.private_texts.get(&entry.1) {
+                self.kept
+                    .private_texts
+                    .insert(entry.1.clone(), children.clone());
+            }
+        } else {
+            self.kept.landings.remove(id);
+        }
+    }
+
+    /// Text names of the landings currently on disk (for tests and cleanup).
+    pub fn landing_text_ids(&self) -> BTreeMap<String, texts::TextId> {
+        self.kept
+            .landings
+            .iter()
+            .map(|(id, (_, text_id))| (id.clone(), text_id.clone()))
+            .collect()
     }
 
     /// A landing that reads its skills in the directory of another one has there what is approved
@@ -659,18 +935,138 @@ impl Ledger {
         }
     }
 
-    pub fn node(&self) -> Result<NodeState> {
-        Ok(NodeState::file_mode(serde_json::to_vec(self)?, 0o600))
+    /// Giving back a takeover changes only the traces of files still holding a release.
+    /// Preserve the exact old references, even when the ledger is over the write limit.
+    pub(crate) fn with_traces(
+        &self,
+        paths: &LocalPaths,
+        before: &Option<NodeState>,
+    ) -> Result<Option<NodeState>> {
+        let Some(NodeState::File { content, .. }) = before else {
+            return Ok(self
+                .stage(paths, before, &Confidential::default())?
+                .change
+                .after);
+        };
+        let mut wire: store::WireLedger =
+            serde_json::from_slice(content).map_err(|_| untrusted())?;
+        wire.released_secrets.clone_from(&self.released_secrets);
+        Ok(Some(NodeState::file_mode(
+            serde_json::to_vec(&wire)?,
+            0o600,
+        )))
     }
 
-    /// The ledger write as one node of a writer change set.
-    pub fn change(&self, paths: &LocalPaths, before: &Option<NodeState>) -> Result<FileChange> {
-        Ok(FileChange {
+    /// Nothing was released, or all of it is gone again.
+    pub fn nothing_released(&self) -> bool {
+        self.released.is_empty() && self.released_secrets.iter().flatten().next().is_none()
+    }
+
+    /// Plan the ledger write without touching the disk: chooses names for any new or changed
+    /// landings and their texts, and checks size limits for every text and for `effective.json`.
+    pub fn stage(
+        &self,
+        paths: &LocalPaths,
+        before: &Option<NodeState>,
+        confidential: &Confidential,
+    ) -> Result<Staged> {
+        let mut pending = texts::Pending::default();
+        let mut private_texts = BTreeMap::new();
+        let mut landing_ids: BTreeMap<_, _> = self
+            .kept
+            .unavailable
+            .iter()
+            .map(|(id, (name, _))| (id.clone(), name.clone()))
+            .collect();
+        for (id, landing) in &self.landings {
+            self.available(id)?;
+            let needs_apart = store::landing_confidential(landing, confidential);
+            let reused = self
+                .kept
+                .landings
+                .get(id)
+                .filter(|(was, text_id)| was == landing && (!needs_apart || text_id.is_apart()))
+                .map(|(_, text_id)| text_id.clone());
+            let text_id = match reused {
+                Some(text_id) => text_id,
+                None => {
+                    store::stage_landing(landing, &mut private_texts, &mut pending, confidential)?
+                }
+            };
+            landing_ids.insert(id.clone(), text_id);
+        }
+        let records = self
+            .records
+            .iter()
+            .map(|r| r.stage(paths, &mut pending, confidential))
+            .collect::<Result<_>>()?;
+        pending.check(paths)?;
+        for name in landing_ids.values() {
+            if let Some(deps) = self.kept.private_texts.get(name) {
+                private_texts.insert(name.clone(), deps.clone());
+            }
+        }
+        let wire = store::WireLedger {
+            format: FORMAT,
+            applied: self.applied.clone(),
+            checkout: self.checkout.clone(),
+            landings: landing_ids,
+            private_texts,
+            started: self.started.clone(),
+            resumed: self.resumed.clone(),
+            abandoned: self.abandoned.clone(),
+            released: self.released.clone(),
+            released_secrets: self.released_secrets.clone(),
+            held: self.held.clone(),
+            pins: self.pins.clone(),
+            records,
+            left: self.left.clone(),
+            told: self.told.clone(),
+        };
+        let bytes = serde_json::to_vec(&wire)?;
+        let change = FileChange {
             path: ledger_path(paths),
             before: before.clone(),
-            after: Some(self.node()?),
+            after: Some(NodeState::file_mode(bytes, 0o600)),
             fragments: Vec::new(),
+        };
+        limits::LEDGER.change(&change)?;
+        Ok(Staged {
+            change,
+            texts: pending,
         })
+    }
+
+    /// Persist any new landing texts under `lock` and return the `effective.json` write as one
+    /// node of a writer change set. Refused before any write when a text or the ledger is too
+    /// large.
+    pub fn change(&self, lock: &TxLock, before: &Option<NodeState>) -> Result<FileChange> {
+        self.change_with(lock, before, &Confidential::default())
+    }
+
+    /// [`Self::change`] with the library's confidentiality set, keeping encrypted entries apart.
+    pub fn change_with(
+        &self,
+        lock: &TxLock,
+        before: &Option<NodeState>,
+        confidential: &Confidential,
+    ) -> Result<FileChange> {
+        self.stage(lock.paths(), before, confidential)?.commit(lock)
+    }
+
+    /// Entries whose words this ledger carries: notes it has the text of, approved or moved by
+    /// a record, and whatever the effects of a waiting entry may quote.
+    pub fn quotes(&self) -> BTreeSet<(EntryKind, &str)> {
+        let notes = self.landings.values().flat_map(|l| {
+            let always = l.target.always.iter().map(|n| n.id.as_str());
+            always.chain(l.target.on_demand.iter().map(|n| n.id.as_str()))
+        });
+        let moved = self.records.iter().flat_map(|r| &r.changes);
+        (notes.map(|id| (EntryKind::Note, id)))
+            .chain(moved.map(|c| (c.key.slot.kind(), c.key.id.as_str())))
+            .filter(|(kind, _)| *kind == EntryKind::Note)
+            .chain((self.held.iter()).map(|h| (h.key.slot.kind(), h.key.id.as_str())))
+            .collect()
     }
 
     /// Whether the person has the landing `target` at `instance` written on this machine. The
@@ -688,7 +1084,7 @@ impl Ledger {
         self.pins.iter().find(|p| &p.key == key)
     }
 
-    pub fn record(&self, id: &str) -> Option<&Record> {
+    pub fn record(&self, id: &str) -> Option<&RecordIndex> {
         self.records.iter().find(|r| r.id == id)
     }
 
@@ -756,6 +1152,24 @@ impl Ledger {
         }
     }
 
+    /// Forget the versions and the apply file, retaining enough to explain why undo stopped.
+    /// A pin names an entry in the current landing and needs no old text.
+    pub(crate) fn expire(&mut self, now: u64, confidential: &Confidential) -> bool {
+        let mut changed = false;
+        for row in &mut self.records {
+            if !row.expired && row.due(now, confidential) {
+                row.expired = true;
+                row.sha256.clear();
+                for m in &mut row.changes {
+                    m.from = None;
+                    m.to = None;
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Keep the 50 newest records and every record younger than 30 days, plus anything a pin
     /// still depends on.
     pub fn prune(&mut self, now: u64) {
@@ -773,14 +1187,15 @@ impl Ledger {
     }
 }
 
-/// Read a private state node without following a final link.
-pub(crate) fn read_private(path: &Path) -> Result<Option<NodeState>> {
+/// Read the ledger's node without following a final link. One larger than the limit is read when
+/// its digest is `known`; nothing else gets that much memory.
+fn read_private(path: &Path, known: Option<&str>) -> Result<Option<NodeState>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    if !meta.is_file() || meta.len() > LIMIT {
+    if !meta.is_file() {
         return Err(untrusted());
     }
     #[cfg(unix)]
@@ -790,5 +1205,8 @@ pub(crate) fn read_private(path: &Path) -> Result<Option<NodeState>> {
     };
     #[cfg(not(unix))]
     let mode = 0o600;
+    if meta.len() > limits::LEDGER.most && Some(file_sha256(path, mode)?.as_str()) != known {
+        return Err(untrusted());
+    }
     Ok(Some(NodeState::file_mode(fs::read(path)?, mode)))
 }

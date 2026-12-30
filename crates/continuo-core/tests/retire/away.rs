@@ -165,3 +165,45 @@ fn what_never_comes_back_can_be_let_go_of() {
     assert!(exists(&lab, ".hermes-two/skills/fold/SKILL.md"));
     lab.sentinel_intact();
 }
+
+/// The person let go of it and wants it back after all: undoing that is the way, once the
+/// directory and the landing are there again. A takeover is not, and is not offered: it stops at
+/// instructions of Continuo that are on nobody's record.
+#[test]
+fn what_was_let_go_of_comes_back_by_undoing_that() {
+    let lab = moved(OLD);
+    let before = recorded(&lab);
+    assert!(!before.is_empty());
+    let params = json!({"target": "hermes", "path": "~/.hermes", "action": "unmanage"});
+    let done = does(&lab, "local.reclaim", params);
+    let next = done["next"].as_str().unwrap();
+    for words in ["退回这一次", "local.rollback", "只写 receipt"] {
+        assert!(next.contains(words), "{words}: {next}");
+    }
+    assert!(!next.contains("接管"), "{next}");
+    assert_eq!(recorded(&lab), BTreeSet::new());
+
+    fs::rename(lab.home.join("aside"), lab.home.join(OLD)).unwrap();
+    switch(&lab, "default");
+    round(&lab);
+    accept_all(&lab);
+    assert_eq!(recorded(&lab), BTreeSet::new());
+    // A takeover would not leave it to the person either: it says that it replaces it.
+    let preview = lab.ok("local.takeover_preview", json!({}));
+    assert_eq!(preview["ready"], true, "{:#}", preview["blockers"]);
+    let says = preview["summary"].to_string();
+    let words = [
+        ".hermes/SOUL.md 里已有一段带 Continuo 标记的内容",
+        "原来的会备份",
+    ];
+    assert!(words.iter().all(|w| says.contains(w)), "{says}");
+
+    let native = files(&natives(&lab));
+    does(&lab, "local.rollback", json!({"receipt": done["receipt"]}));
+    assert_eq!(recorded(&lab), before);
+    round(&lab);
+    accept_all(&lab);
+    does(&lab, "local.apply", json!({"target": "hermes"}));
+    same(&files(&natives(&lab)), &native);
+    lab.sentinel_intact();
+}

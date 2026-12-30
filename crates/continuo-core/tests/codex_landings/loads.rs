@@ -50,7 +50,7 @@ fn loading() -> (Lab, String) {
 
 /// The commit this machine approved the connection of `target` at.
 fn approved(lab: &Lab, target: &str) -> String {
-    let ledger: Value = serde_json::from_str(&text(lab, LEDGER)).unwrap();
+    let ledger = super::one_code::ledger(lab);
     let commit = &ledger["landings"][target]["commits"]["mcp:crane"];
     commit
         .as_str()
@@ -146,6 +146,8 @@ fn rolling_back_leaves_the_code() {
         assert_eq!(e.code, "blocked");
         assert_eq!(details["item"], CRANE);
         assert_eq!(details["holding"][0]["item"], CRANE);
+        // No later write is the reason.
+        assert_eq!(details["first"], Value::Null);
         assert!(details["next"]
             .as_str()
             .unwrap()

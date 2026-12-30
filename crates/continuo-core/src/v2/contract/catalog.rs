@@ -92,6 +92,7 @@ pub fn title(method: &str) -> &str {
         "library.delete" => "删除条目",
         "library.rename_id" => "修改条目名",
         "library.encrypt" => "整份加密",
+        "vendor.add" => "从链接添加技能",
         "vendor.update" => "更新第三方技能",
         "local.apply" => "应用到本机",
         "local.rollback" => "回滚",
@@ -117,6 +118,7 @@ pub fn title(method: &str) -> &str {
         "secret.forget" => "移除密钥",
         "secret.publish" => "发布密钥",
         "secret.grant" => "放行密钥",
+        "secret.grant_again" => "一起放行",
         "secret.revoke" => "收回放行",
         "device.setup" => "设置本机钥匙",
         "device.request" => "申请加入",
@@ -147,6 +149,11 @@ const RN: Access = Access {
     write: false,
     network: true,
     admin: false,
+};
+const RNA: Access = Access {
+    write: false,
+    network: true,
+    admin: true,
 };
 const W: Access = Access {
     write: true,
@@ -181,6 +188,11 @@ fn id() -> Value {
 }
 fn sha256() -> Value {
     json!({"type": "string", "format": "sha256"})
+}
+/// Skills to take from a source: the folder of each and the ID it gets.
+fn picked() -> Value {
+    let one = schema(&[("path", string()), ("id", id())], &["path"]);
+    json!({"type": "array", "minItems": 1, "uniqueItems": true, "items": one})
 }
 /// Entries as `sync.held` lists them, each at the version that was seen. `more` is only there
 /// for whoever shows them.
@@ -280,7 +292,7 @@ fn batch(commit: bool) -> Value {
         ],
         &["agent", "root"],
     );
-    let routes = json!({"type":"object","propertyNames":id(),"additionalProperties":one_of(&["encrypted","local_only","discard"])});
+    let routes = json!({"type":"object","propertyNames":id(),"additionalProperties":one_of(&["encrypted","local_only","discard","plain"])});
     let choice = schema(
         &[
             ("id", id()),
@@ -290,6 +302,7 @@ fn batch(commit: bool) -> Value {
                 json!({"type":"array","uniqueItems":true,"items":id()}),
             ),
             ("encrypt", json!({"type":"boolean"})),
+            ("encrypt_all_secrets", json!({"type":"boolean"})),
             ("quote_description", json!({"type":"boolean"})),
             ("secrets", routes),
         ],
@@ -370,25 +383,27 @@ fn build() -> Vec<Operation> {
                 ("content", string()),
                 ("fields", set_fields()),
                 ("path", string()),
+                ("from", string()),
                 ("executable", json!({"type": "boolean"})),
                 ("new_id", id()),
                 ("expected", sha256()),
             ], &["action", "kind", "id"])),
         op("library.write", "B1", W, Risk,
-            "Write one library entry against its expected digest and commit it; a set takes `content` or its `fields`",
+            "Write one library entry against its expected digest and commit it; a set takes `content` or its `fields`, a skill one file at `path`, which with `from` is that file renamed",
             schema(&[
                 ("kind", kind()),
                 ("id", id()),
                 ("content", string()),
                 ("fields", set_fields()),
                 ("path", string()),
+                ("from", string()),
                 ("executable", json!({"type": "boolean"})),
                 ("expected", sha256()),
                 ("plan", sha256()),
             ], &["kind", "id"])),
         op("library.delete", "B1", W, Risk,
-            "Delete one entry with a deletion marker; removing an in-use resource needs confirmation",
-            schema(&[("kind", kind()), ("id", id()), ("expected", sha256()), ("plan", sha256())], &["kind", "id", "expected"])),
+            "Delete one entry with a deletion marker, or with `path` one file of a skill; removing an in-use resource needs confirmation",
+            schema(&[("kind", kind()), ("id", id()), ("path", string()), ("expected", sha256()), ("plan", sha256())], &["kind", "id", "expected"])),
         op("library.rename_id", "B1", W, Risk,
             "Change an entry ID and every reference in one commit",
             schema(&[("kind", kind()), ("id", id()), ("new_id", id()), ("expected", sha256()), ("plan", sha256())], &["kind", "id", "new_id"])),
@@ -398,6 +413,27 @@ fn build() -> Vec<Operation> {
         op("compose.preview", "B1", R, Never,
             "Resolve the composition of a target with impact, sources and budget",
             schema(&[("target", string())], &[])),
+        op("vendor.preview_add", "M2", RNA, Never,
+            "Fetch a repository a person names (`https://` or `git@`, also the address of a folder or a `SKILL.md` in it) into isolation and list its skills: files, programs, size, license, requirements and whatever keeps one from being stored. With `skills`, show what adding those would do; name the repository, `branch` and `commit` of the first answer then. Stores and runs nothing",
+            schema(&[
+                ("link", string()),
+                ("branch", branch()),
+                ("commit", string()),
+                ("skills", picked()),
+                ("set", id()),
+                ("only", ids()),
+            ], &["link"])),
+        op("vendor.add", "M2", WN, Always,
+            "Store the previewed skills as third-party snapshots with a lock each, and put them into `set` (for the agents in `only`) in the same commit; always confirmed on this machine",
+            schema(&[
+                ("link", string()),
+                ("branch", branch()),
+                ("commit", string()),
+                ("skills", picked()),
+                ("set", id()),
+                ("only", ids()),
+                ("plan", sha256()),
+            ], &["link", "commit", "skills"])),
         op("vendor.preview_update", "M2", RN, Never,
             "Fetch a third-party skill from its recorded source into isolation and show what the stored snapshot would become; stores nothing",
             schema(&[("id", id()), ("commit", string()), ("branch", branch())], &["id"])),
@@ -413,10 +449,10 @@ fn build() -> Vec<Operation> {
             none()),
         op("local.plan", "A6", RA, Never,
             "Render the current layout and preview exact native changes, effects and the confirmation binding",
-            schema(&[("target", string())], &[])),
+            schema(&[("target", string()), ("action", one_of(&["abandon"]))], &[])),
         op("local.apply", "A6", WA, Risk,
             "Apply the current plan through the transactional writer; re-applying writes nothing",
-            schema(&[("target", string()), ("plan", sha256())], &[])),
+            schema(&[("target", string()), ("action", one_of(&["abandon"])), ("plan", sha256())], &[])),
         op("local.receipts", "A6", RA, Never,
             "List what can still be rolled back on this machine, newest first: files, targets and whether an apply, a sync round or a takeover wrote them",
             schema(&[("target", string())], &[])),
@@ -488,8 +524,8 @@ fn build() -> Vec<Operation> {
             "Remove a verified, unmodified local path repair backup by its original commit",
             schema(&[("commit",string())],&["commit"])),
         op("sync.repair", "C1", WNA, Always,
-            "Repair non-NFC skill paths, review staging, resume an interrupted import, quarantine an unpublished tip and abandon it, give up an interrupted publication or push it again after the remote was taken back, or rebuild a damaged device record",
-            schema(&[("action",one_of(&["review_main","resume_import","abandon","normalize_paths","give_up","publish_again","rebuild_record"]))],&["action"])),
+            "Repair non-NFC skill paths, pass over old mistakes in the history of the remote that its newest version no longer has, review staging, resume an interrupted import, quarantine an unpublished tip and abandon it, give up an interrupted publication or push it again after the remote was taken back, or rebuild a damaged device record",
+            schema(&[("action",one_of(&["review_main","resume_import","abandon","normalize_paths","skip_history","give_up","publish_again","rebuild_record"]))],&["action"])),
         op("sync.rebuild", "C1", WNA, Always,
             "Quarantine unpublished history and rebuild from the trusted remote, retaining only explicitly selected paths",
             schema(&[("paths",strings())],&[])),
@@ -542,6 +578,10 @@ fn build() -> Vec<Operation> {
         op("secret.grant", "C3", WA, Always,
             "Release a secret to one connection of a target, with its program or address",
             schema(&[("id", id()), ("target", string()), ("entry", id())], &["id", "target"])),
+        op("secret.grant_again", "C3", WA, Always,
+            "Release several connections with one confirmation: `again` in `secret.list` (released before, does not count any more), or the places in `items`. A place of `first` is only taken when `items` names it",
+            schema(&[("items", json!({"type":"array","minItems":1,"uniqueItems":true,
+                "items":schema(&[("target", string()), ("entry", id())], &["target", "entry"])}))], &[])),
         op("secret.revoke", "C3", WA, Always,
             "Take a released secret back out of an agent's file now; its name stays there",
             schema(&[("id", id()), ("target", string()), ("entry", id())], &["id", "target"])),

@@ -220,6 +220,56 @@ fn a_configuration_that_cannot_be_read_is_named() {
     }
 }
 
+/// An agent newer than what was tried is written for, and its files are read as before: one that
+/// cannot be read stops, and is written once it can.
+#[test]
+fn a_newer_agent_still_needs_a_configuration_that_can_be_read() {
+    const MODULES: &str = ".local/lib/node_modules";
+    for (target, says, version, file, broken, good) in [
+        (
+            "claude-code",
+            format!("{MODULES}/@anthropic-ai/claude-code/package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.99.0"}"#,
+            "paper/cc/.claude.json",
+            r#"{"mcpServers":{"press":"#,
+            r#"{"other":1}"#,
+        ),
+        (
+            "codex",
+            format!("{MODULES}/@openai/codex/package.json"),
+            r#"{"name":"@openai/codex","version":"0.178.0"}"#,
+            "paper/cx/config.toml",
+            "[mcp_servers.press\n",
+            "other = 1\n",
+        ),
+        (
+            "hermes",
+            ".hermes/hermes-agent/VERSION".to_owned(),
+            "0.23.0\n",
+            "paper/hm/config.yaml",
+            "mcp_servers: [press\n",
+            "other: 1\n",
+        ),
+    ] {
+        let house = furnished();
+        house.take_over();
+        house.put(&says, version);
+        let _ = fs::remove_file(house.home.join(file));
+        house.put(file, broken);
+        house.gets_press(target);
+        let item = format!("{target}:mcp:press");
+        let why = house.is_stuck(&item, file);
+        assert!(why.contains("格式坏了"), "{target}: {why}");
+        assert_eq!(house.read(file), broken, "{target}");
+        house.put(file, good);
+        house.goes_on("After it was mended.");
+        house.chooses(&item, "accept");
+        house.quiet();
+        assert_eq!(house.times(file, "theirs"), 1, "{target}");
+        assert_eq!(house.times(file, "other"), 1, "{target}");
+    }
+}
+
 /// What could not be put back exactly is refused before it is replaced. Afterwards it can be
 /// accepted and undone like any other.
 fn skill(target: &str, make: fn(&Path), at: &str, says: &str, mend: fn(&Path)) {

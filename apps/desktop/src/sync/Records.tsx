@@ -53,7 +53,7 @@ export function Records({
             )}
             reread={reread}
           />
-          <StillOld changes={held.declined} />
+          <StillOld changes={held.declined} together />
           <History
             records={held.records}
             unseen={status.notices.map((n) => n.record)}
@@ -282,57 +282,65 @@ function History({
               接管写的只能整批退回，在本机应用页的「接管」里。
             </p>
           )}
-          {record.kind !== "undo" && !record.undo && !record.batch && (
-            <Can method="sync.undo_apply" quiet>
-              {asking === record.id ? (
-                <div className="inset" role="group" aria-label="撤回这次应用">
-                  <p>
-                    <strong>只撤回本机</strong>
-                    ：这台电脑退回到应用之前，知识库和别的电脑不变。
-                  </p>
-                  <p>
-                    <strong>连仓库一起退回</strong>
-                    ：知识库也退回去，推送后别的电脑同步时也会跟着退回。
-                  </p>
-                  <p>
-                    之后又改过的内容不会被冲掉。撤回只改文件：agent
-                    在这期间按新内容已经做过的事，撤不回来。
-                  </p>
+          {record.expired && !record.undo && !record.batch && (
+            <p className="muted">
+              这次应用包含加密条目，满 30 天后不能再撤回。
+            </p>
+          )}
+          {record.kind !== "undo" &&
+            !record.undo &&
+            !record.batch &&
+            !record.expired && (
+              <Can method="sync.undo_apply" quiet>
+                {asking === record.id ? (
+                  <div className="inset" role="group" aria-label="撤回这次应用">
+                    <p>
+                      <strong>只撤回本机</strong>
+                      ：这台电脑退回到应用之前，知识库和别的电脑不变。
+                    </p>
+                    <p>
+                      <strong>连仓库一起退回</strong>
+                      ：知识库也退回去，推送后别的电脑同步时也会跟着退回。
+                    </p>
+                    <p>
+                      之后又改过的内容不会被冲掉。撤回只改文件：agent
+                      在这期间按新内容已经做过的事，撤不回来。
+                    </p>
+                    <div className="actions">
+                      <button type="button" onClick={() => setAsking(null)}>
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        disabled={change.busy}
+                        onClick={() => void undo(record.id, true)}
+                      >
+                        连仓库一起退回
+                      </button>
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={change.busy}
+                        onClick={() => void undo(record.id, false)}
+                      >
+                        只撤回本机
+                      </button>
+                    </div>
+                  </div>
+                ) : (
                   <div className="actions">
-                    <button type="button" onClick={() => setAsking(null)}>
-                      取消
-                    </button>
                     <button
                       type="button"
-                      className="danger"
                       disabled={change.busy}
-                      onClick={() => void undo(record.id, true)}
+                      onClick={() => setAsking(record.id)}
                     >
-                      连仓库一起退回
-                    </button>
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={change.busy}
-                      onClick={() => void undo(record.id, false)}
-                    >
-                      只撤回本机
+                      撤回…
                     </button>
                   </div>
-                </div>
-              ) : (
-                <div className="actions">
-                  <button
-                    type="button"
-                    disabled={change.busy}
-                    onClick={() => setAsking(record.id)}
-                  >
-                    撤回…
-                  </button>
-                </div>
-              )}
-            </Can>
-          )}
+                )}
+              </Can>
+            )}
         </article>
       ))}
     </Panel>

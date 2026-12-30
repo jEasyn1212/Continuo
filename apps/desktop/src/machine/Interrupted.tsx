@@ -1,24 +1,18 @@
 import {
   call,
+  cutShort,
   Effects,
   ErrorNotice,
   Fold,
-  OPERATIONS,
   Panel,
   PathText,
   patient,
   useConnection,
   useLoad,
-  type Method,
 } from "../common";
 import { useChange } from "./change";
 import { Outcome, WritesOff } from "./parts";
 import type { Interruption, MachineStatus, Settled } from "./types";
-
-const named = (method: string | undefined) => {
-  const name = method && OPERATIONS[method as Method];
-  return name ? `「${name}」` : "";
-};
 
 const Paths = ({ rows }: { rows: { path: string }[] }) => (
   <ul className="files">
@@ -82,7 +76,7 @@ function Left({
   return (
     <>
       <div className="notice error" role="alert">
-        <strong>上次{named(data.method)}写到一半停了</strong>
+        <strong>{cutShort(data.method)}</strong>
         <p>
           {data.complete
             ? data.files.length > 0

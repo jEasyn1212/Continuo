@@ -36,6 +36,8 @@ import {
   useNames,
   useShell,
   useTitle,
+  Versions,
+  visible,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { History } from "./History";
@@ -52,6 +54,7 @@ import {
   regionsOf,
   unfinished,
   UNREADABLE,
+  unreadableOf,
   type State,
 } from "./states";
 import type { Applied, MachineStatus, Plan } from "./types";
@@ -85,8 +88,9 @@ export function LandingDetail({
   const nameOf = useNames();
   const itemName = useItemName();
   const { id } = landing;
+  const row = status?.targets.find((t) => t.target === id);
   // What others wrote to a file it shares is not its own yet.
-  const fresh = notStarted(status, id);
+  const fresh = !!row?.abandoned || notStarted(status, id);
   const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
   const sorted = byWaiting(waits?.held, waits?.code_changes);
@@ -106,28 +110,26 @@ export function LandingDetail({
   const stopped = stoppedOf(status, id);
   // Nothing can be told or done about its files before that.
   const edits = stopped ? [] : editsOf(regions, held);
-  const kept = status?.targets.find((t) => t.target === id)?.kept_packages;
+  const kept = row?.kept_packages;
   const exposed =
     status?.readable_by_others?.paths.filter((path) =>
       regions.some((r) => r.region.path === path),
     ) ?? [];
-  const row = status?.targets.find((t) => t.target === id);
   const change = useChange(reread, status && [row, held, exposed]);
   const unavailable = status?.unavailable.find((u) => u.target === id);
-  const steps =
-    status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
-  const paused = status?.takeover?.paused_targets?.includes(id);
+  const repair = unavailable?.error.details?.reapply === true;
+  const steps = row?.manual_steps ?? [];
   const stuck = unfinished(status);
-  const back = !stuck && givenBack(status, id);
+  const back = !stuck && (!!row?.abandoned || givenBack(status, id));
   const writable =
     status &&
     !stuck &&
+    !row?.abandoned &&
     landing.status.state === "ready" &&
-    !unavailable &&
-    !paused &&
+    (!unavailable || repair) &&
     !stopped &&
     !edits.length &&
-    (fresh || !held.length);
+    (repair || fresh || !held.length);
 
   return (
     <>
@@ -140,6 +142,7 @@ export function LandingDetail({
             byHand={fresh || givenBack(status, id)}
           />
         )}
+        {row?.newer && <p className="muted">{visible(row.newer.what)}</p>}
         {landing.status.state === "blocked" && (
           <p className="muted">
             <Said text={landing.status.reason} />
@@ -160,9 +163,11 @@ export function LandingDetail({
         )}
         {version.length > 0 && !stopped && (
           <div className="notice">
-            {[...new Set(version.map(agentText))].map((said) => (
-              <p key={said}>{said}</p>
-            ))}
+            {[...new Set(version.map((h) => agentText(h, true)))].map(
+              (said) => (
+                <p key={said}>{said}</p>
+              ),
+            )}
             <SyncAgain />
           </div>
         )}
@@ -173,13 +178,21 @@ export function LandingDetail({
               {tied.map((h) => itemName(h.item).name).join("、")}{" "}
               先用旧的，现在不用你决定。
             </p>
-            <StandsStill rows={tied} />
+            <StandsStill rows={tied} stopped={waits?.stopped} />
             <p>{SAME_COPY}</p>
             {tied.some((h) => !h.tied!.unreachable) && <SyncAgain />}
           </div>
         )}
         <StillOld changes={declinedAt(sync?.declined, id)} />
         <OwnPlaces places={ownOf(status, id)} writable={!!writable} />
+        {(unavailable ? [] : unreadableOf(status, id)).map((entry) => (
+          <div key={`${entry.kind}:${entry.id}`} className="notice">
+            <p>
+              <Said text={entry.why} />。
+            </p>
+            <Versions {...entry} />
+          </div>
+        ))}
         <KeptPackages items={kept} />
         <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (
@@ -219,8 +232,9 @@ export function LandingDetail({
         {writable && (
           <WritePlan
             target={id}
-            back={back}
+            back={back || repair}
             settled={
+              !repair &&
               !back &&
               !fresh &&
               regions.every((r) => ["clean", "kept"].includes(r.status))
@@ -258,6 +272,7 @@ export function LandingDetail({
 export interface Waiting {
   held: HeldEntry[];
   code_changes?: CodeChange[];
+  stopped?: { target: string }[];
 }
 /** Where the agent keeps something of its own, and how to have the library's there instead. */
 function OwnPlaces({
@@ -506,6 +521,11 @@ function AppliedReceipt({
       {done.recovery != null && (
         <p>{removing ? "移除" : "写入"}前，先处理好了上次中断的写入。</p>
       )}
+      {Object.entries(done.backups ?? {}).map(([path, backup]) => (
+        <p key={path}>
+          <PathText path={path} /> 的完整备份在 <PathText path={backup} />
+        </p>
+      ))}
       {!!done.kept?.length && (
         <p>
           这些文件那时被其他程序改过，留着没动：

@@ -105,7 +105,7 @@ impl Staging {
             .clone()
             .with_host(host)
             .build_commit(lock, changes, None, None)?;
-        self.validate_history(lock, &id, Some(base), &clean)?;
+        self.validate_history(lock, &id, Some(base), &clean, Whose::Own)?;
         self.check_publication(&clean, Some(base), &pause_on_recipient_change)?;
         require_confirmation(&self.rebuild_binding(lock, changes)?, proof)?;
         self.reviewed_update(old, &clean)?;
@@ -213,7 +213,7 @@ impl Staging {
             .clone()
             .with_host(host)
             .build_commit(lock, changes, None, None)?;
-        self.validate_history(lock, &id, Some(base), &commit)?;
+        self.validate_history(lock, &id, Some(base), &commit, Whose::Own)?;
         Ok(commit)
     }
 
@@ -281,7 +281,7 @@ impl Staging {
                 );
             }
         }
-        self.validate_history(lock, repo_id, None, &head)?;
+        self.validate_history(lock, repo_id, None, &head, Whose::Own)?;
         if let (None, Some(url)) = (configured, remote) {
             // Interrupted after fsync of the approval and before git config.
             self.approved(lock, url)?;
@@ -318,6 +318,30 @@ impl Staging {
         self.checkout(lock, active, head)
     }
 
+    /// `proof` agreed to join with what was wrong once in the history of `plan`: remember it on
+    /// this machine, and only then take that commit for the baseline.
+    pub(crate) fn join_past(
+        &self,
+        lock: &TxLock,
+        active: &Path,
+        plan: &Incoming,
+        proof: &Confirmation,
+    ) -> Result<()> {
+        if plan.slips.rows.is_empty() {
+            return Ok(());
+        }
+        self.check_lock(lock)?;
+        require_confirmation(&plan.join_binding(active)?, proof)?;
+        let url = self
+            .remote_url()?
+            .ok_or_else(|| Code::Blocked.err("missing join remote"))?;
+        if self.advertised(lock.round(), &url)?.as_deref() != Some(plan.remote()) {
+            return Err(Code::PlanChanged.err("join remote changed"));
+        }
+        self.pass_over(lock, &plan.slips, plan.remote())?;
+        self.record_trusted(lock, &url, plan.remote())
+    }
+
     /// Only for the first detached checkout. Service invokes this after
     /// validation and local review. Later worktree switches belong to C4.
     pub fn finish_join(
@@ -344,7 +368,8 @@ impl Staging {
         {
             return Err(Code::PlanChanged.err("join remote changed"));
         }
-        self.validate_history(lock, &plan.destination.repo_id, None, plan.remote())?;
+        let id = &plan.destination.repo_id;
+        self.validate_history(lock, id, None, plan.remote(), Whose::Received)?;
         self.finish_bootstrap(lock, active, plan.remote())
     }
 
@@ -459,7 +484,12 @@ impl Staging {
                 }
             }
         }
-        self.validate_history(lock, repo_id, None, &target)?;
+        // What the remote has can only be put right there; what is above it was made here.
+        let anchor = self.anchor()?;
+        if let Some(anchor) = &anchor {
+            self.validate_history(lock, repo_id, None, anchor, Whose::Received)?;
+        }
+        self.validate_history(lock, repo_id, anchor.as_deref(), &target, Whose::Own)?;
         let pending_digest = record.as_deref().map(sha256_hex);
         let binding = ConfirmationBinding::new(
             "sync.repair",
@@ -500,7 +530,7 @@ impl Incoming {
             vec![self.destination.repo_id.clone()],
             self.local.clone().unwrap_or_default(),
             &self.remote,
-            digest_json(&(active, &self.destination, &self.join_device))?,
+            digest_json(&(active, &self.destination, &self.join_device, &self.slips))?,
         ))
     }
 }

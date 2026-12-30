@@ -10,6 +10,7 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
+    later::{self, Back},
     leaving, onlookers,
     repo_ops::{downcast, text},
     state::{active, shown, trusted_staging, RepoState, BEHIND},
@@ -20,13 +21,13 @@ use crate::{
         adapter::{host::Stopped, onlookers::Onlooker},
         contract::{
             api::KeptPackage, digest_json, error::Code, redact::redact, Changeset, Confirmation,
-            ConfirmationBinding, Effects, Instance, Ownership, ResolvedTarget, TxLock,
+            ConfirmationBinding, Effects, EntryKind, Instance, Ownership, ResolvedTarget, TxLock,
         },
         effective::{
             exec,
             standing::Standing,
             status::{LastError, SourceStop, Status, Unreachable},
-            Held, Landing, Ledger, Record,
+            Held, Landing, Ledger, RecordIndex as Record,
         },
         effects::{AutoApply, EntryKey, Reason, Slot},
         git::publish::Staging,
@@ -60,7 +61,7 @@ struct ServiceHooks<'a> {
     unreachable: RefCell<BTreeMap<String, Vec<Unreachable>>>,
     /// Per commit already resolved, the landings its layout has that are not rendered here.
     absent: RefCell<BTreeMap<String, Absent>>,
-    /// Per commit already resolved, the skills whose library version cannot be read.
+    /// Per commit already resolved, the entries whose library version cannot be read.
     unreadable: RefCell<BTreeMap<String, sync::Unreadable>>,
     /// Per commit already resolved, the landings its layout has and the instances written here.
     listed: RefCell<BTreeMap<String, (BTreeMap<String, Instance>, Vec<(String, Instance)>)>>,
@@ -107,15 +108,15 @@ impl Hooks for ServiceHooks<'_> {
                 self.absent
                     .borrow_mut()
                     .insert(commit.to_owned(), landed.absent);
-                let skills = landed.ready.iter().flat_map(|r| {
-                    r.unreadable.iter().map(|(id, skill)| {
-                        let key = EntryKey::new(&r.target.id, Slot::Skill, id);
-                        (key, (skill.words(id), skill.sha256.clone()))
+                let unread = landed.ready.iter().flat_map(|r| {
+                    r.unreadable.iter().map(|((slot, id), one)| {
+                        let key = EntryKey::new(&r.target.id, *slot, id);
+                        (key, (one.words(id), one.sha256.clone()))
                     })
                 });
                 self.unreadable
                     .borrow_mut()
-                    .insert(commit.to_owned(), skills.collect());
+                    .insert(commit.to_owned(), unread.collect());
                 let ready = landed.ready.iter();
                 let ready = ready.map(|r| (r.target.id.clone(), r.instance.clone()));
                 self.listed
@@ -714,7 +715,7 @@ pub(super) fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
-fn entry_key(item: &str) -> Result<EntryKey> {
+pub(super) fn entry_key(item: &str) -> Result<EntryKey> {
     let mut parts = item.splitn(3, ':');
     let (Some(target), Some(slot), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(Code::InvalidParams.err("item must be target:slot:id as sync.held lists it"));
@@ -750,7 +751,44 @@ fn record_view(r: &Record, changes: Option<Vec<FileView>>) -> Value {
         "files": r.files,
         "changes": changes,
         "undo": r.undo,
+        "expired": r.expired,
     })
+}
+
+/// For an entry whose version in the library cannot be read: `broken`, when that version got
+/// there and whether somebody else than Continuo wrote it; and `kept`, when the version this
+/// machine goes on with is from, `null` where it has none.
+pub(super) fn versions(staging: &Staging, ledger: &Ledger, key: &EntryKey) -> Result<Value> {
+    let id = &key.id;
+    let paths = match key.slot.kind() {
+        EntryKind::Note => vec![format!("notes/{id}.md")],
+        kind => vec![format!("{}/{id}", kind.dir()), format!("vendor/{id}")],
+    };
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let broken = match staging.head()? {
+        Some(head) => staging.last_change(&head, &paths)?,
+        None => None,
+    };
+    let landing = ledger.landings.get(&key.target);
+    let at = |slot| landing.and_then(|l| l.commit_of(slot, &key.id));
+    let commit = match key.slot {
+        Slot::Always | Slot::OnDemand => at(Slot::Always).or_else(|| at(Slot::OnDemand)),
+        slot => at(slot),
+    };
+    let kept = commit.map(|commit| -> Result<Value> {
+        let made = known(staging.last_change(commit, &paths))?.flatten();
+        // Rebuilt history may not have it any more; the version is held here all the same.
+        Ok(made.map_or_else(|| json!({ "commit": commit }), |made| json!(made)))
+    });
+    let kept = kept.transpose()?;
+    Ok(json!({ "broken": broken, "kept": kept }))
+}
+
+/// Add the fields of `more` to `row`.
+pub(super) fn merge(row: &mut Value, more: Value) {
+    if let (Some(row), Value::Object(more)) = (row.as_object_mut(), more) {
+        row.extend(more);
+    }
 }
 
 /// `None` when a version is no longer in the history of this machine.
@@ -783,8 +821,14 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
                 files.push(known(moved.and_then(|m| history.differs(&m)))?);
             }
             for r in records.iter().take(RECORDS_WITH_CHANGES) {
+                if r.expired {
+                    files.push(None);
+                    continue;
+                }
                 // Several targets move the same file: named once.
-                let mut all = history.of_record(r)?.map(|moves| (moves, BTreeSet::new()));
+                let mut all = history
+                    .of_record(ctx.env.paths(), r)?
+                    .map(|moves| (moves, BTreeSet::new()));
                 if let Some((moves, files)) = &mut all {
                     for m in moves {
                         files.extend(known(history.differs(m))?.unwrap_or_default());
@@ -813,6 +857,9 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
                     v["version"] = json!(version(&ledger, all)?);
                     v["with"] = json!(besides(&h.key, all));
                     v["changes"] = json!(changes.next().flatten());
+                    if h.reasons.contains(&Reason::Unreadable) {
+                        merge(&mut v, versions(e.staging, &ledger, &h.key)?);
+                    }
                     Ok(v)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -1215,7 +1262,7 @@ fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
                 "next": "local.takeover_revert_preview for this batch, then local.takeover_revert",
             })));
     }
-    locked(ctx, |lock| {
+    let prepared = locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let p = if repository {
                 e.prepare_revert(record)?
@@ -1230,7 +1277,8 @@ fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
                 state: Box::new(Undo(p)),
             })
         })
-    })
+    });
+    prepared.map_err(|e| later::named(ctx, Back::Record(record), e))
 }
 
 /// What undoing one apply record on this machine would do.
@@ -1506,17 +1554,19 @@ mod tests {
             switch_id: None,
             backup_path: "backup.json".into(),
         };
-        let record = |id: &str| Record {
-            id: id.into(),
-            kind: RecordKind::Confirmed,
-            at: 7,
-            commit: Some("c1".into()),
-            changes: Vec::new(),
-            files: Vec::new(),
-            undo: None,
-            left: Vec::new(),
-            order: BTreeMap::new(),
-            replaced: Vec::new(),
+        let record = |id: &str| {
+            Record::from(crate::v2::effective::Record {
+                id: id.into(),
+                kind: RecordKind::Confirmed,
+                at: 7,
+                commit: Some("c1".into()),
+                changes: Vec::new(),
+                files: Vec::new(),
+                undo: None,
+                left: Vec::new(),
+                order: BTreeMap::new(),
+                replaced: Vec::new(),
+            })
         };
         let state = TakeoverState {
             batches: vec![batch("t7")],

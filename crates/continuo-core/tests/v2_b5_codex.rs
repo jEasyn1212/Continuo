@@ -14,7 +14,7 @@ use std::{
 };
 use v2::{
     adapter::{
-        host::{AdapterHost, HostView},
+        host::{AdapterHost, HostImportResult, HostView},
         manifest::{self, DeclarativeAdapter},
         planner::{self, KnownReader, MergedPlan, PhysicalPaths, TargetPlan},
     },
@@ -155,9 +155,13 @@ impl Paper {
     }
 
     fn import(&self, profile: Option<&str>) -> ImportSet {
+        self.inspect(profile).import
+    }
+
+    fn inspect(&self, profile: Option<&str>) -> HostImportResult {
         let instance = self.instance(profile);
         let view = self.host.open_read_view(&instance).unwrap();
-        self.host.import(&instance, &view).unwrap().import
+        self.host.import(&instance, &view).unwrap()
     }
 
     fn plan(&self, targets: &[ResolvedTarget]) -> Result<MergedPlan> {
@@ -279,7 +283,9 @@ fn unverified_version_or_capability_and_missing_profile_stop_writes() {
         None,
         Some("unknown"),
         Some("0.133.0"),
-        Some("0.177.5"),
+        Some("0.177.3"),
+        Some("1.0.0"),
+        Some("0.178.0-alpha.1"),
         Some("0.177.4-rc.1"),
         Some("0.177.4"),
     ] {
@@ -538,11 +544,38 @@ fn connection(set: ImportSet, id: &str) -> ResolvedMcp {
     }
 }
 
+/// Model the person's explicit plain choice for this one fixture field. An
+/// adapter import alone contains a temporary handle, not a renderable setting.
+fn choose_plain(imported: HostImportResult, id: &str, group: &str, key: &str) -> ResolvedMcp {
+    let mut mcp = connection(imported.import, id);
+    let record = imported
+        .secrets
+        .records()
+        .iter()
+        .find(|r| r.uncertain && r.pointer == format!("/mcp_servers/{id}/{group}/{key}"))
+        .unwrap();
+    let portable = if group == "http_headers" {
+        "headers"
+    } else {
+        group
+    };
+    let value = &mut mcp.fields[portable][key];
+    assert_eq!(*value, format!("${{secret:{}}}", record.handle.0));
+    let raw = imported.secrets.raw_value(&record.handle).unwrap();
+    *value = json!(std::str::from_utf8(raw.as_bytes()).unwrap());
+    mcp
+}
+
 #[test]
 fn http_round_trip_requires_actual_readers_preserves_siblings_and_rejects_stale_confirmation() {
     let source = Paper::new();
     fs::write(source.root.join("config.toml"), ARCHIVE).unwrap();
-    let archive = connection(source.import(Some("work")), "archive");
+    let archive = choose_plain(
+        source.inspect(Some("work")),
+        "archive",
+        "http_headers",
+        "X-Locale",
+    );
     assert_eq!(
         archive.fields["headers"]["Authorization"],
         "Bearer ${env:PAPER_ARCHIVE}"
@@ -612,7 +645,13 @@ fn http_round_trip_requires_actual_readers_preserves_siblings_and_rejects_stale_
     assert!(doc.get("developer_instructions").is_none());
     assert!(!current.contains("馆内编目"));
     assert_eq!(
-        connection(p.import(Some("personal")), "archive").fields,
+        choose_plain(
+            p.inspect(Some("personal")),
+            "archive",
+            "http_headers",
+            "X-Locale"
+        )
+        .fields,
         archive.fields
     );
     let again = p.plan(&targets).unwrap();
@@ -626,10 +665,15 @@ fn http_round_trip_requires_actual_readers_preserves_siblings_and_rejects_stale_
 #[test]
 fn stdio_codec_preserves_native_fields_and_unowned_server_cannot_be_overwritten() {
     let p = Paper::new();
-    let imported = p.import(Some("work"));
-    let item = imported.items.iter().find(|i| i.id == "printer").unwrap();
+    let imported = p.inspect(Some("work"));
+    let item = imported
+        .import
+        .items
+        .iter()
+        .find(|i| i.id == "printer")
+        .unwrap();
     assert!(item.untranslatable.contains(&"paper_tray".to_string()));
-    let printer = connection(imported, "printer");
+    let printer = choose_plain(imported, "printer", "env", "PAPER_SIZE");
     assert_eq!(printer.fields["x"], json!({"enabled":false}));
     assert_eq!(printer.fields["env"]["PAPER_INK"], "${env:PAPER_INK}");
     assert!(printer.fields.get("paper_tray").is_none());

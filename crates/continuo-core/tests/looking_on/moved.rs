@@ -394,3 +394,71 @@ fn a_link_put_back_to_where_ours_once_led_is_theirs() {
         assert_eq!(house.holding(), [OURS]);
     }
 }
+
+/// Every way to write a link to `to`, a place in the home directory, from `far/skills`. The last
+/// one goes by way of another link.
+fn ways(house: &House, to: &str) -> Vec<PathBuf> {
+    let home = &house.home;
+    let (dir, name) = to.rsplit_once('/').unwrap();
+    house.becomes("way", dir);
+    let mut all = vec![
+        Path::new("../..").join(to),
+        home.join(format!("./{to}/")),
+        home.join("way").join(name),
+    ];
+    // Where the system has another name for the place, and case does not matter.
+    let short = home
+        .strip_prefix("/private")
+        .map(|p| Path::new("/").join(p));
+    all.extend(short.ok().map(|home| home.join(to)));
+    let other = home.join(to.to_uppercase());
+    all.extend(other.exists().then_some(other));
+    all
+}
+
+impl House {
+    /// The link of Codex, where it is now, is written `to` from now on.
+    fn spelled(&self, to: &Path) {
+        let link = self.home.join("far/skills/fold");
+        fs::remove_file(&link).unwrap();
+        symlink(to, &link).unwrap();
+        assert!(link.join("SKILL.md").exists(), "{to:?}");
+    }
+}
+
+#[test]
+fn a_link_into_the_library_counts_however_it_is_written() {
+    let house = given_back();
+    for (n, to) in ways(&house, "library/skills/fold").iter().enumerate() {
+        house.spelled(to);
+        let text = format!("Time {n}.");
+        house.arrives(&text);
+        assert_eq!(house.waiting(), Vec::<Value>::new(), "{to:?}");
+        assert!(house.reads(CLAUDE, &text));
+        assert!(house.reads(OURS, "Once."), "{to:?}");
+        assert_eq!(house.holding(), [OURS], "{to:?}");
+    }
+}
+
+/// One to the skill of Claude Code follows that, and keeps nothing. Written in capitals it is
+/// taken for a new one and asked about once more.
+#[test]
+fn nor_does_it_matter_how_one_to_another_agent_is_written() {
+    let house = given_back();
+    for (n, to) in ways(&house, CLAUDE).iter().enumerate() {
+        house.spelled(to);
+        let text = format!("Time {n}.");
+        house.arrives(&text);
+        if n == 0 || to.to_str().unwrap().ends_with("FOLD") {
+            house.waits_and_names_codex(OF_CLAUDE.0);
+            assert!(!house.reads(OURS, &text));
+            house.confirms(OF_CLAUDE.0);
+        }
+        assert_eq!(house.waiting(), Vec::<Value>::new(), "{to:?}");
+        assert!(
+            house.reads(CLAUDE, &text) && house.reads(OURS, &text),
+            "{to:?}"
+        );
+        assert_eq!(house.holding(), Vec::<String>::new(), "{to:?}");
+    }
+}

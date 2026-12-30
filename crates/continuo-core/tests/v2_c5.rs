@@ -1443,7 +1443,7 @@ fn blockers_stop_entire_batch_in_preview_no_partial_takeover() {
         hooks.landings[0].readiness = LandingReadiness::PendingVariable {
             missing: vec!["studio".into()],
         };
-        hooks.landings[2].instance.version = Some("0.99.0".into()); // unsupported Codex version
+        hooks.landings[2].instance.version = Some("1.0.0".into()); // unsupported Codex version
         let writer = env.writer();
         let takeover = Takeover {
             paths: &env.paths,
@@ -2123,6 +2123,7 @@ fn counterexamples_unreviewed_hand_edit_secret_redaction_local_path_commit_and_c
             switch_id: None,
             keep: vec![],
             given_back: vec![],
+            left: vec![],
         });
         continuo_core::v2::takeover::store::save_state(&lock, &st).unwrap();
 

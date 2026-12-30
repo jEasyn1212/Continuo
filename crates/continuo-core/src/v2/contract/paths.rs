@@ -8,6 +8,7 @@
 use super::{
     cancel,
     error::Code,
+    limits::Limit,
     lock_line::{self, Place, Refused},
     NodeState,
 };
@@ -331,6 +332,10 @@ fn a_link(shown: &impl std::fmt::Display, to: Option<&Path>) -> String {
     )
 }
 
+pub(crate) fn not_a_file(shown: &impl std::fmt::Display) -> String {
+    format!("{shown} 不是一个文件。把它移走，再试一次")
+}
+
 /// For a place where a file has to be and `node` is something else.
 pub(crate) fn no_file(path: &Path, node: &NodeState) -> crate::Error {
     let shown = path.display();
@@ -339,7 +344,7 @@ pub(crate) fn no_file(path: &Path, node: &NodeState) -> crate::Error {
             .err(a_link(&shown, Some(target)))
             .details(json!({ "path": path, "why": InTheWay::Link.code() })),
         _ => Code::Blocked
-            .err(format!("{shown} 不是一个文件。把它移走，再试一次"))
+            .err(not_a_file(&shown))
             .details(json!({ "path": path })),
     }
 }
@@ -486,11 +491,13 @@ impl PathGuard {
                 Err(e) => return Err(e.into()),
             };
             if unapproved(&self.home, &prefix, &meta) {
-                let shown = match prefix.strip_prefix(&self.home) {
+                let short = |path: &Path| match path.strip_prefix(&self.home) {
                     Ok(rest) => format!("~/{}", rest.display()),
-                    Err(_) => prefix.display().to_string(),
+                    Err(_) => path.display().to_string(),
                 };
-                return Err(Code::OutOfScope.err(a_link(&shown, fs::read_link(&prefix).ok().as_deref())).details(
+                let shown = short(&prefix);
+                let to = fs::read_link(&prefix).ok().map(|to| short(&to));
+                return Err(Code::OutOfScope.err(a_link(&shown, to.as_deref().map(Path::new))).details(
                     json!({ "path": shown, "reason": "它是一个链接，不顺着它读写", "why": "link" }),
                 ));
             }
@@ -584,11 +591,12 @@ pub(crate) fn account_home() -> Option<PathBuf> {
     None
 }
 
-/// Largest local state file read in one piece.
-const STATE_LIMIT: u64 = 64 * 1024;
-
 /// A private state file as text, `None` when there is none. Never through a link.
-pub(crate) fn read_private(guard: &PathGuard, path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_private(
+    guard: &PathGuard,
+    path: &Path,
+    limit: &Limit,
+) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Err(Code::OutOfScope.err("a local state file is not a regular file")),
@@ -606,10 +614,11 @@ pub(crate) fn read_private(guard: &PathGuard, path: &Path) -> Result<Option<Stri
     let mut bytes = Vec::new();
     options
         .open(path)?
-        .take(STATE_LIMIT + 1)
+        .take(limit.most + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > STATE_LIMIT {
-        return Err(Code::TooLarge.err("a local state file is too large"));
+    if bytes.len() as u64 > limit.most {
+        let size = fs::symlink_metadata(path)?.len();
+        return Err(limit.unreadable(path, size));
     }
     String::from_utf8(bytes)
         .map(Some)
@@ -640,12 +649,25 @@ pub(crate) fn write_private(
     path: &Path,
     text: &str,
     unfinished: &str,
+    limit: &Limit,
 ) -> Result<()> {
+    limit.room(path, text.len())?;
     let dir = path
         .parent()
         .ok_or_else(|| Code::Internal.err("a state file needs a directory"))?;
     guard.create_dir_all(dir)?;
     guard.verify_node(path)?;
+    write_file(path, text.as_bytes(), unfinished)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// The file alone, as [`write_private`] writes it: its directory, which exists and was verified,
+/// is still to be synced.
+pub(crate) fn write_file(path: &Path, bytes: &[u8], unfinished: &str) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Code::Internal.err("a state file needs a directory"))?;
     let mut file = tempfile::Builder::new()
         .prefix(unfinished)
         .rand_bytes(RANDOM)
@@ -655,11 +677,10 @@ pub(crate) fn write_private(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(text.as_bytes())?;
+    file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(path)
         .map_err(|e| crate::Error::from(e.error))?;
-    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 

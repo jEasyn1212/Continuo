@@ -396,7 +396,7 @@ fn the_manifest_declares_exactly_what_hermes_needs() {
     assert_eq!(summary.info.api, 1);
     assert_eq!(
         summary.supported_versions.as_deref(),
-        Some(">=0.22.5, <0.23.0")
+        Some(">=0.22.5, <1.0")
     );
     assert!(summary.target_extensions.is_empty());
     assert_eq!(
@@ -1075,7 +1075,7 @@ fn an_unconfirmed_or_unsupported_version_pauses_writes_but_not_reading() {
     for version in [
         None,
         Some("0.21.9"),
-        Some("0.23.0"),
+        Some("0.22.4"),
         Some("1.0.0"),
         Some("garbage"),
     ] {
@@ -2052,7 +2052,7 @@ fn scan_asks_the_program_and_reads_the_installation_only_without_one() {
     let own = install.join("hermes");
     fs::rename(&cli, &own).unwrap();
     std::os::unix::fs::symlink(&own, &cli).unwrap();
-    for other in ["0.22.7", "0.22.4", "0.23.0"] {
+    for other in ["0.22.7", "0.22.4", "1.0.0"] {
         fs::write(install.join("VERSION"), other).unwrap();
         scan(Some("0.22.6"), false);
     }
@@ -2080,10 +2080,10 @@ fn scan_asks_the_program_and_reads_the_installation_only_without_one() {
     scan(Some("0.22.8"), false);
     fs::write(
         install.join("install-stamp.json"),
-        r#"{"baseVersion":"0.23.0"}"#,
+        r#"{"baseVersion":"1.0.0"}"#,
     )
     .unwrap();
-    scan(Some("0.23.0"), true);
+    scan(Some("1.0.0"), true);
 }
 
 #[test]

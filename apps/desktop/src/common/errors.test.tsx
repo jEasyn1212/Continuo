@@ -52,6 +52,22 @@ test("The service's own words are folded away, and an unknown code still reads w
   expect(screen.queryByRole("button")).toBeNull();
 });
 
+test("New content that is not on this machine yet names what stops it", () => {
+  const behind = (message: string, more: object) =>
+    describeError(
+      new ServiceError("blocked", message, {
+        ...{ commit: "c1", reason: "behind" },
+        ...more,
+      }),
+    );
+  const said = behind("x", {});
+  expect(said.title).toContain("还没有做完");
+  expect(said.next).toContain("立即同步");
+  const cause = { code: "blocked", message: "~/.claude 是一个链接" };
+  const why = `知识库的新内容还没写完，卡在这一处：${cause.message}。先处理它，再同步一次`;
+  expect(behind(why, { cause }).next).toContain(cause.message);
+});
+
 test("A directory that was moved during a write is named", () => {
   const pending = (moved: string[]) =>
     describeError(
@@ -103,20 +119,37 @@ test("A write that failed halfway says what became of the files", () => {
   expect(unknown.next).toContain("先关掉正在用这个知识库的 Git 程序");
 });
 
+test("A record of our own that got too large says so, and what helps", () => {
+  const { title, next } = describeError(
+    new ServiceError("too_large", "生效账本会有 33.0 MB，所以什么都没有写", {
+      path: "~/.config/continuo/effective.json",
+      most: 33554432,
+      next: "满 30 天以后再试",
+    }),
+  );
+  expect(title).toBe("生效账本会有 33.0 MB，所以什么都没有写");
+  expect(next).toBe("满 30 天以后再试。");
+  expect(describeError(new ServiceError("too_large", "raw", {})).title).toBe(
+    ERRORS.too_large[0],
+  );
+});
+
 test("A file changed after it was written says what to put back, and where that is", () => {
   const said = (before: object[]) =>
     describeError(new ServiceError("journal_pending", "raw", { before }));
   const kept = "~/.config/continuo/state/writer/backup-1.json";
+  const body = `~/.config/continuo/state/texts/${"a".repeat(64)}`;
   const { title, next } = said([
-    { path: "~/my notes/a.md", was: "file", mode: "0644", backup: kept },
+    { path: "~/my notes/a.md", was: "file", mode: "0644", backup: body },
     { path: "~/b", was: "link", backup: kept },
     { path: "~/c", was: "nothing" },
   ]);
   expect(title).toContain("后来又被改过");
   expect(next).toContain("到「本机应用」页最上面处理：改过的留着，其余的退回");
   expect(next).toContain("那次写入之前的样子");
-  expect(next).toContain(`raw -o - ${kept} | base64 -D > ~/'my notes/a.md'；`);
-  expect(next).toContain("（权限 0644）用终端放回");
+  expect(next).toContain(`~/my notes/a.md 的原文在 ${body}`);
+  expect(next).toContain("复制回去后将权限恢复为 0644");
+  expect(next).not.toContain("base64");
   expect(next).toContain(`~/b 那时是一个链接，指向哪里写在 ${kept}`);
   expect(next).toContain("~/c 那时还没有，把现在的移走");
 });
@@ -166,6 +199,19 @@ test("Landings that want something else at one place are named with what they wa
   expect(text({ conflicts }).next).toContain("codex、codex/work");
   const other = [{ kind: "content", targets: ["codex"], path: "~/a" }];
   expect(text({ conflicts: other }).title).toBe(ERRORS.blocked[0]);
+});
+
+test("Places that cannot be written are named with what helps", () => {
+  const { title, next } = describeError(
+    new ServiceError("blocked", "还不能退回", {
+      unwritable: [
+        { path: "~/a", reason: "这个文件上了锁" },
+        { path: "~/b", reason: "这个目录现在不在" },
+      ],
+    }),
+  );
+  expect(title).toBe("有位置现在写不了，没有做任何改动");
+  expect(next).toContain("~/a：这个文件上了锁；~/b：这个目录现在不在。");
 });
 
 test("A write that other landings came to use says whose writes go back first", () => {
@@ -225,10 +271,53 @@ test("A step that needs the latest code leads to what keeps the old one", () => 
   expect(next).toContain("重新决定");
 });
 
+test("A place that keeps the library back is named, and nothing is asked to be decided", () => {
+  const place = {
+    target: "codex",
+    agent: "codex",
+    path: "~/.agents/skills",
+    reason: "现在不在，放回来就一起继续",
+  };
+  const said = (next: string, more: object) =>
+    describeError(
+      new ServiceError("blocked", "raw", {
+        ...{ commit: "b", checkout: "a", items: ["codex:skill:fold"], next },
+        ...more,
+      }),
+    );
+  const only = said("这些位置处理好，再同步一次就继续", {
+    unreachable: [place],
+  });
+  expect(only.title).toContain("没有做任何改动");
+  const away = "codex 的 ~/.agents/skills：现在不在，放回来就一起继续";
+  expect(only.next).toBe(`${away}。处理好以后再同步一次就行，不用你决定什么。`);
+  // Several things may be in the way at once, and each is told.
+  const links = [
+    { path: "/Users/me/bin/a", reason: "它指着知识库", next: "删掉它。" },
+  ];
+  const all = said("逐条接受或拒绝（sync.decide）", {
+    unreachable: [place],
+    links,
+  }).next;
+  expect(all).toContain(
+    `${away}；以前装的链接 ~/bin/a：它指着知识库。删掉它。处理好以后再同步一次。`,
+  );
+  expect(all).toContain("另外，到同步页的「等你处理」里，先决定还在等的改动");
+});
+
+test("A directory that is not there is not something deleted from the library", () => {
+  const { title, next } = describeError(
+    new ServiceError("not_found", "raw", { missing_directory: "~/paper/hm" }),
+  );
+  expect(title).toBe("目录 ~/paper/hm 现在不在");
+  expect(next).toContain("放回来就行");
+});
+
 test("Why a landing is not written has its own words, and what to do", () => {
   const standing = read("crates/continuo-core/src/v2/effective/standing.rs");
   for (const reason of [
     "given_back",
+    "abandoned",
     "not_started",
     "takeover_lost",
     "takeover_record",
@@ -240,6 +329,69 @@ test("Why a landing is not written has its own words, and what to do", () => {
     expect(title).not.toBe(ERRORS.blocked[0]);
     expect(next).toContain("本机应用页");
   }
+});
+
+test("A write whose backup is lost says that the others still go back", () => {
+  const state = read("crates/continuo-core/src/v2/writer/state.rs");
+  expect(state).toContain('"backup_lost"');
+  const { title, next } = describeError(
+    new ServiceError("io_error", "raw words", { reason: "backup_lost" }),
+  );
+  expect(title).toContain("备份丢了或者不完整");
+  expect(next).toContain("别的写入照常能退");
+  expect(next).toContain("重新应用");
+});
+
+test("A write that cannot go back because the library moved on says what to do there", () => {
+  const ledger = read("crates/continuo-core/src/v2/secrets/grants/ledger.rs");
+  expect(ledger).toContain('"source_changed"');
+  const { title, next } = describeError(
+    new ServiceError("blocked", "raw words", {
+      reason: "source_changed",
+      path: "~/.codex/config.toml",
+    }),
+  );
+  expect(title).toContain("没有撤回");
+  expect(next).toContain("改回当时的内容");
+  expect(next).toContain("重新应用");
+});
+
+test("What has to be taken back first is named with its time, its entries and where", () => {
+  const named = (landing: string) => ({ codex: "Codex" })[landing] ?? landing;
+  const said = (first: object[]) =>
+    describeError(
+      new ServiceError("blocked", "raw", {
+        // What it says besides is in the details for troubleshooting.
+        holding: [{ item: "codex:mcp:press", reason: "raw" }],
+        targets: ["codex"],
+        first,
+      }),
+      named,
+    );
+  const at = new Date(2026, 11, 24, 10, 35).getTime() / 1000;
+  const round = {
+    kind: "round",
+    record: "r",
+    at,
+    items: ["codex:always:house", "claude-desk:always:house"],
+  };
+  const one = said([round]);
+  expect(one.title).toBe("后来还有 1 次写入要先撤回，没有做任何改动");
+  expect(one.next).toBe(
+    "2026年12月24日 10:35 的同步后写入（Codex 的 house、claude-desk 的 house），到「同步」页「最近的应用记录」里撤回。然后再来撤回这一次。",
+  );
+  const two = said([
+    { kind: "takeover", batch: "b", at, items: ["codex:skill:fold"] },
+    { kind: "apply", receipt: "a", items: ["codex:always:house"] },
+  ]);
+  expect(two.title).toContain("还有 2 次写入");
+  expect(two.next).toMatch(/^从最近的一次开始：2026年12月24日 10:35 的接管/);
+  const many = said(Array.from({ length: 5 }, () => round));
+  expect(many.title).toContain("还有 5 次写入");
+  expect(many.next.split("同步后写入")).toHaveLength(4);
+  expect(many.next).toContain("；再往前还有 2 次，");
+  // No time is known for this one.
+  expect(two.next).toContain("整批退回；写入（Codex 的 house），");
 });
 
 test("A shared connection that cannot be released says what differs or what is missing", () => {
@@ -259,6 +411,16 @@ test("A shared connection that cannot be released says what differs or what is m
   });
   expect(missing.title).toContain("paper-scan");
   expect(missing.next).toContain("codex/work");
+});
+
+test("Why nothing could be released is told in the service's words", () => {
+  for (const reason of ["none_together", "not_lapsed", "secret_too_common"]) {
+    const own = "密钥「press」太短，放行以后分不清哪里是它。换一个再放行。";
+    const said = describeError(new ServiceError("blocked", own, { reason }));
+    expect(said.title).toMatch(/，没有做任何改动$/);
+    expect(said.title).not.toBe(ERRORS.blocked[0]);
+    expect(said.next).toBe(own);
+  }
 });
 
 test("What stands in the way of a release or of taking it back is told in plain words", () => {
@@ -341,6 +503,23 @@ test("What stands in the way of a release or of taking it back is told in plain 
   expect(said("not_found", "raw", {}).title).toContain("没有可收回的");
 });
 
+test("A backup that is gone after 30 days says so, and what helps instead", () => {
+  const gone = (details: object) =>
+    describeError(
+      new ServiceError(
+        "not_found",
+        "那次写入的备份已经到期，不能逐字节退回，什么都没改。要让文件回到知识库里的内容，重新应用这个落点（命令行是 local.apply）",
+        { path: "~/.codex/AGENTS.md", ...details },
+      ),
+    );
+  const { title, next } = gone({ reason: "backup_expired" });
+  expect(title).toContain("备份已经到期");
+  expect(next).toContain("什么都没改");
+  expect(next).toMatch(/重新应用这个落点。$/);
+  // Anything else that is not there is said as before.
+  expect(gone({}).title).toBe("没有找到要看的内容");
+});
+
 test("Each reason a private repository could not be used has its own words", () => {
   const reasons = [
     ...read("crates/continuo-core/src/v2/git/publish/remote.rs").matchAll(
@@ -389,6 +568,34 @@ test("Why macOS did not verify the owner is told apart", () => {
   );
   expect(new Set(titles).size).toBe(3);
   for (const title of titles) expect(title).toContain("没有做任何改动");
+});
+
+test("A linked directory is named, with what to do about it", () => {
+  const { title, next, detail } = describeError(
+    new ServiceError("out_of_scope", "raw words", {
+      path: "~/.claude/skills",
+      reason: "它是一个链接，不顺着它读写",
+      next: "put a real directory in its place",
+    }),
+  );
+  expect(title).toContain("~/.claude/skills");
+  expect(title).toContain("链接");
+  expect(next).toContain("普通目录");
+  expect(detail).toContain("put a real directory in its place");
+  const twice = describeError(
+    new ServiceError("out_of_scope", "raw words", {
+      path: "~/.claude/CLAUDE.md",
+      reason:
+        "这个文件在别处还有一个硬链接；把它另存一份，再放回原处，就能继续",
+    }),
+  );
+  expect(twice.title).toContain(
+    "~/.claude/CLAUDE.md：这个文件在别处还有一个硬链接",
+  );
+  expect(twice.next).toBe("把它另存一份，再放回原处，就能继续。");
+  expect(describeError(new ServiceError("out_of_scope", "")).title).toBe(
+    ERRORS.out_of_scope[0],
+  );
 });
 
 test("An operation whose push was interrupted is named, with the one step that helps", () => {

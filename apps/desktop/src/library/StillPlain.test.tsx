@@ -4,7 +4,7 @@ import { StillPlain } from "./StillPlain";
 
 afterEach(cleanup);
 const STILL =
-  "历史里的明文仍然看得到，这台电脑和私有仓的 Git 历史里都有。Continuo 的备份里也还有，不会自动删；本机清单里记着正在用的和能撤回的版本。这两处只有这个账户能读。agent 的文件里照旧是明文，它们要读。";
+  "历史里的明文仍然看得到，这台电脑和私有仓的 Git 历史里都有。Continuo 的备份里也还有，满 30 天清掉，接管时留的备份不会自动删；本机清单里记着正在用的和能撤回的版本。这两处只有这个账户能读。agent 的文件里照旧是明文，它们要读。";
 const said = (text: string, done?: boolean) => {
   cleanup();
   return render(<StillPlain text={text} done={done} />).container.textContent!;

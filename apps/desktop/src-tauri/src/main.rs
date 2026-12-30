@@ -19,7 +19,8 @@ use checking::Checks;
 use continuo_core::{
     v2::{
         contract::{
-            Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, LocalInput, Policy,
+            Caller, Cancel, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, LocalInput,
+            Policy,
         },
         service::{envelope, Service, ServiceEnv},
     },
@@ -28,6 +29,7 @@ use continuo_core::{
 use dialog::{Alert, Dialog, Typed};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -73,6 +75,25 @@ struct App {
     env: ServiceEnv,
     dialog: Arc<dyn Dialog>,
     checks: Arc<Checks>,
+    calls: Arc<Calls>,
+}
+
+/// Calls the page may still stop, by the ticket it gave each.
+#[derive(Default)]
+struct Calls(Mutex<BTreeMap<String, Cancel>>);
+
+impl Calls {
+    fn begin(&self, ticket: &Option<String>) -> Cancel {
+        let cancel = Cancel::new();
+        if let (Some(ticket), Ok(mut calls)) = (ticket, self.0.lock()) {
+            calls.insert(ticket.clone(), cancel.clone());
+        }
+        cancel
+    }
+
+    fn end(&self, ticket: &str) -> Option<Cancel> {
+        self.0.lock().ok()?.remove(ticket)
+    }
 }
 
 fn env() -> Result<ServiceEnv> {
@@ -84,9 +105,9 @@ fn env() -> Result<ServiceEnv> {
     Ok(ServiceEnv::new(home, legacy)?.for_page())
 }
 
-fn present(env: ServiceEnv, method: &str, params: Value) -> Value {
+fn present(env: ServiceEnv, method: &str, params: Value, cancel: Cancel) -> Value {
     let shown = Arc::new(Mutex::new(None));
-    let caller = Caller::app(Policy::FULL, Box::new(Present(shown.clone())));
+    let caller = Caller::app(Policy::FULL, Box::new(Present(shown.clone()))).with_cancel(cancel);
     let result = Service::new(env).call(&caller, method, params);
     let request = shown.lock().ok().and_then(|mut s| s.take());
     match (result, request) {
@@ -126,17 +147,32 @@ async fn api_call(
     app: tauri::State<'_, App>,
     method: String,
     params: Value,
+    ticket: Option<String>,
 ) -> std::result::Result<Value, ()> {
     let env = app.env.clone();
     let checks = app.checks.clone();
-    Ok(tauri::async_runtime::spawn_blocking(move || {
+    let cancel = app.calls.begin(&ticket);
+    let answer = tauri::async_runtime::spawn_blocking(move || {
         let read = params["kind"] == "disclosure";
-        let answer = present(env, &method, params);
+        let answer = present(env, &method, params, cancel);
         checks.after(&method, read, &answer);
         answer
     })
     .await
-    .unwrap_or_else(|_| unavailable()))
+    .unwrap_or_else(|_| unavailable());
+    if let Some(ticket) = &ticket {
+        app.calls.end(ticket);
+    }
+    Ok(answer)
+}
+
+/// The person changed their mind about a call they are waiting for. Changes that are being made
+/// are finished: core lets go of the token by then.
+#[tauri::command]
+fn api_cancel(app: tauri::State<'_, App>, ticket: String) {
+    if let Some(cancel) = app.calls.end(&ticket) {
+        cancel.cancel();
+    }
 }
 
 /// The webview asks to confirm the preview it showed (`binding`). Nothing is approved until the
@@ -188,6 +224,7 @@ fn main() {
                 env,
                 dialog,
                 checks,
+                calls: Arc::default(),
             });
             #[cfg(target_os = "macos")]
             leaving::guard_quit();
@@ -202,6 +239,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             api_call,
+            api_cancel,
             api_confirm,
             last_check,
             leaving::drafts
@@ -232,6 +270,11 @@ mod tests {
         process::Command,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    /// A call the person waits for to the end.
+    fn present(env: ServiceEnv, method: &str, params: Value) -> Value {
+        super::present(env, method, params, Cancel::new())
+    }
 
     /// The person's answer in the native dialog, and how often it was shown.
     struct Scripted(bool, AtomicUsize, Mutex<Vec<String>>);
@@ -440,6 +483,21 @@ mod tests {
         let prompts = take_shown();
         assert_eq!(prompts.len(), 4);
         assert!(prompts.iter().all(|p| p.contains(code)), "{prompts:?}");
+    }
+
+    /// The ticket stops the call it was given with and no other, also before it began to work.
+    #[test]
+    fn a_call_is_stopped_by_its_ticket() {
+        let lab = Lab::new();
+        let calls = Calls::default();
+        let [one, other] = ["1", "2"].map(|t| calls.begin(&Some(t.to_owned())));
+        let unnamed = calls.begin(&None);
+        calls.end("1").unwrap().cancel();
+        assert!(calls.end("1").is_none());
+        assert!(!other.is_cancelled() && !unnamed.is_cancelled());
+        let look = json!({"link": "https://source.invalid/art/paper-kit"});
+        let answer = super::present(lab.env(), "vendor.preview_add", look, one);
+        assert_eq!(answer["error"]["code"], "cancelled", "{answer}");
     }
 
     /// After three dialogs that did not pass neither window comes up again for a while, and the

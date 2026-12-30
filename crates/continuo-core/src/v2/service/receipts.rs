@@ -8,7 +8,7 @@
 //! leaves a trace in [`Moment`]; a list that was read across one is dropped and read again.
 use super::{
     effective_ops::{switch_owner, SwitchOwner},
-    native_ops::{applied, candidates, inverse, live_record, newest},
+    native_ops::{applied, candidates, cleared, inverse, live_record, newest, records},
     repo_ops::text,
     state::active,
     unchanged::identity,
@@ -19,14 +19,14 @@ use crate::{
         adapter::transforms::{self, marked},
         contract::{
             api::Change, error::Code, receipt::tightened, FileOp, Fragment, Receipt, ReceiptEntry,
-            TxLock,
+            StructFormat, TxLock,
         },
         diff::format_of,
-        effective::{standing::Standing, Ledger, Loaded, Record},
+        effective::{standing::Standing, Ledger, Loaded, RecordIndex as Record},
         secrets::grants,
         sync::Back,
         takeover::{store, verify},
-        writer::Writer,
+        writer::{is_lost, Writer},
     },
     Result,
 };
@@ -116,12 +116,14 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
         let at = &ledger.landings.get(target)?.instance;
         Some(Standing::of(&ledger, &takeover, target, at) == Standing::Open)
     };
-    let latest = newest(&all, &switches, &ledger, target, &repo, config);
+    let stored = writer.stored_at()?;
+    let kept = records(ctx.env.paths());
+    let cleared = |r: &Receipt| cleared(writer, &all, r, &kept, &stored);
+    let latest = newest(&all, &switches, &ledger, target, &repo, config, &cleared);
     let latest = latest.as_ref().map(|chosen| chosen.receipt());
     let live: BTreeSet<&str> = candidates(&all, &repo, config)
         .map(|r| r.id.as_str())
         .collect();
-    let stored = writer.stored_at()?;
     let records = Records::new(ctx, writer, &all, config);
     let mut rows = Vec::new();
     for (i, r) in all.iter().enumerate().rev() {
@@ -176,8 +178,17 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                 };
                 let changes = record.changes.iter();
                 targets = changes.map(|c| c.key.target.clone()).collect();
-                if targets.iter().any(|t| open(t) == Some(false)) || !back.allows(record)? {
+                if targets.iter().any(|t| open(t) == Some(false)) {
                     continue;
+                }
+                // A paused target is absent from Back's approved set. That
+                // alone does not mean the round was superseded.
+                if targets.iter().all(|id| ledger.available(id).is_ok()) {
+                    match back.allows(ctx.env.paths(), record) {
+                        Ok(false) => continue,
+                        Err(e) => row["unavailable"] = json!(e.message),
+                        Ok(true) => {}
+                    }
                 }
                 row["kind"] = json!("round");
                 row["at"] = json!(record.at);
@@ -190,11 +201,26 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                         now == e.after || now == tightened(&all[i + 1..], &e.path, &e.after)
                     })
                 });
-                if !intact {
+                if !intact || cleared(r) {
                     continue;
                 }
-                // Whose apply it was, or who reads what it wrote when the record does not say.
-                let wrote = applied(ctx, writer, &all, i, &node)?;
+                // An unusable inverse belongs to this row, not the list. Use
+                // the authenticated receipt's readers when its ledger is gone.
+                let wrote = match applied(ctx, writer, &all, i, &node) {
+                    Err(e) => {
+                        row["unavailable"] = json!(e.message);
+                        None
+                    }
+                    Ok(of) => of,
+                };
+                if let Some(e) =
+                    native().find(|e| e.backup.is_some() && writer.original(e).is_none())
+                {
+                    row["unavailable"] = json!(format!(
+                        "{} 的备份丢失或损坏，不能退回这次写入。",
+                        super::below_home(ctx.env.home(), &e.path)
+                    ));
+                }
                 let closed = match &wrote {
                     Some(of) => of.iter().any(|t| open(t) != Some(true)),
                     None => {
@@ -204,7 +230,10 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                 };
                 // Where only secrets went in or out the record names the same sources after it.
                 // A release that was taken back does not come back, so these few are worked out.
-                if closed || (records.silent.contains(&i) && inverse(ctx, writer, &r.id).is_err()) {
+                let stays = || inverse(ctx, writer, &r.id).is_err_and(|e| !is_lost(&e));
+                if row["unavailable"].is_null()
+                    && (closed || (records.silent.contains(&i) && stays()))
+                {
                     continue;
                 }
                 targets = wrote.unwrap_or_else(|| readers.clone());
@@ -217,6 +246,13 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
         let reads = |t: &str| row["kind"] == "apply" && readers.contains(t);
         if target.is_some_and(|t| !targets.contains(t) && !reads(t)) {
             continue;
+        }
+        // Takeover revert has its own complete backup and eligibility check.
+        if batch.is_none() {
+            if let Some(t) = targets.iter().find(|id| ledger.available(id).is_err()) {
+                row["unavailable"] =
+                    json!(format!("落点 {t} 的记录损坏或丢失，不能退回这次写入。"));
+            }
         }
         row["targets"] = json!(targets);
         rows.push(row);
@@ -324,7 +360,8 @@ fn region(path: &Path, locator: &str) -> Result<FileOp> {
         });
     }
     Ok(FileOp::StructKey {
-        format: format_of(&path),
+        // Without an extension it is read as YAML.
+        format: format_of(&path).unwrap_or(StructFormat::Yaml),
         path,
         pointer: locator.to_owned(),
         value: None,

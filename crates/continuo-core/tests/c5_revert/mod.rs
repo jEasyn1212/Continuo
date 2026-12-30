@@ -1017,6 +1017,67 @@ fn a_revert_stopped_before_it_is_on_record_is_through() {
     stopped_at_the_end(false);
 }
 
+/// Dead halfway, a file it had not come to changed, and dead again while the rest goes back. What
+/// is to stay as somebody made it is known all the same: nobody is asked, nothing is marked.
+fn stopped_twice(taking: bool) {
+    let mut lab = Lab::new();
+    let batch = (!taking).then(|| lab.take_over());
+    let start = lab.machine();
+    let saved = Saved::of(&lab);
+    let files = [lab.claude_md(), lab.env.codex_home.join("AGENTS.md")];
+    let halfway = |lab: &mut Lab, edited: &Path| {
+        saved.put_back(lab);
+        dying(lab, 3);
+        let run = AssertUnwindSafe(|| match &batch {
+            Some(batch) => drop(lab.revert(batch, &[], |_| false).unwrap()),
+            None => drop(lab.take_over()),
+        });
+        assert!(catch_unwind(run).is_err());
+        fs::write(edited, EDIT).unwrap();
+        lab.writer = lab.env.writer();
+        let left = lab.with(|_| false, |t, _| t.writer.unfinished(t.guard).unwrap());
+        left.is_some_and(|u| u.unknown.is_empty())
+    };
+    let recover = |lab: &Lab| lab.with(|_| false, |t, lock| t.recover(lock));
+    let mut alone = files.iter().filter(|file| halfway(&mut lab, file));
+    let edited = alone.next().expect("a file it had not come to").clone();
+    assert!(halfway(&mut lab, &edited));
+    cut(&mut lab, None);
+    recover(&lab).unwrap();
+    let all = SEEN.get().0;
+    assert!(all > 3, "{all}");
+    for at in 1..=all {
+        let case = format!("taking over {taking}, {at} of {all}");
+        assert!(halfway(&mut lab, &edited));
+        cut(&mut lab, Some(at));
+        assert!(catch_unwind(AssertUnwindSafe(|| recover(&lab))).is_err());
+        lab.writer = lab.env.writer();
+        let done = recover(&lab);
+        assert!(
+            matches!(done, Ok(None | Some(RecoveryOutcome::RolledBack { .. }))),
+            "{case}: {done:?}"
+        );
+        let state = lab.state();
+        assert!(state.pending.is_none() && state.revert_incomplete.is_none());
+        assert!(lab.writer.switch_pending().unwrap().is_none(), "{case}");
+        assert_eq!(state.active_batch.is_some(), !taking, "{case}");
+        assert_eq!(fs::read_to_string(&edited).unwrap(), EDIT, "{case}");
+        let mut now = lab.machine();
+        now.0.insert(edited.clone(), start.0[&edited].clone());
+        assert_eq!(now, start, "{case}");
+    }
+}
+
+#[test]
+fn a_takeover_stopped_twice_leaves_what_was_changed() {
+    stopped_twice(true);
+}
+
+#[test]
+fn a_revert_stopped_twice_leaves_what_was_changed() {
+    stopped_twice(false);
+}
+
 /// A takeover or a revert that fails with everything written, and so puts it all back.
 fn failing(lab: &Lab, batch: Option<&String>) {
     let failed = match batch {

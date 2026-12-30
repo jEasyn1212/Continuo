@@ -14,8 +14,9 @@ use crate::{
             transforms::{self, structured, swap},
         },
         contract::{
-            paths::link_on_the_way, view, Changeset, FieldRule, FileChange, FileOp, Fragment,
-            Instance, InstanceScope, NodeState, Ownership, PathScope, Receipt,
+            paths::{link_on_the_way, physical_path},
+            view, Changeset, FieldRule, FileChange, FileOp, Fragment, Instance, InstanceScope,
+            NodeState, Ownership, PathScope, Receipt,
         },
         effective::{held::read_node, Landing, Ledger},
         secrets::sealed::widened,
@@ -90,6 +91,34 @@ impl Now {
         let scope = self.0.get(id);
         scope.is_some_and(|scope| view::allowed(scope, path))
     }
+
+    /// Whether `id` has `f` of `path` on record under the name the file has now.
+    fn respelled(&self, owned: &Ownership, id: &String, path: &Path, f: &Fragment) -> bool {
+        let owned = owned.iter().map(|(at, all)| (at, all.as_slice()));
+        let scope = self.0.get(id);
+        let now = scope.and_then(|now| respelled(owned, now, path));
+        let mut now = now.into_iter().flatten().filter(|it| it.sha256.is_some());
+        now.any(|it| it.locator == f.locator && it.readers.contains(id))
+    }
+}
+
+/// What is on record for the file at `path` under the spelling a landing that writes `now` uses.
+/// Where a disk does not tell upper case from lower, a directory whose name got other letters is
+/// still found under the old one: that is the landing's own file and nothing it left behind.
+pub fn respelled<'a>(
+    mut owned: impl Iterator<Item = (&'a PathBuf, &'a [Fragment])>,
+    now: &[PathScope],
+    path: &Path,
+) -> Option<&'a [Fragment]> {
+    if view::allowed(now, path) {
+        return None;
+    }
+    let same = |at: &Path| {
+        at.as_os_str().eq_ignore_ascii_case(path)
+            && view::allowed(now, at)
+            && physical_path(at) == physical_path(path)
+    };
+    owned.find(|(at, _)| same(at)).map(|(_, all)| all)
 }
 
 /// Whether `path` was `place`'s.
@@ -123,6 +152,7 @@ pub fn left(ledger: &Ledger, owned: &Ownership, host: &AdapterHost) -> Vec<Left>
             let live = fragments.iter().filter(|f| f.sha256.is_some());
             regions.extend(
                 live.filter(|f| f.readers.contains(id) && !now.used(path, f))
+                    .filter(|f| !now.respelled(owned, id, path, f))
                     .map(|f| (path.clone(), f.locator.clone())),
             );
         }
@@ -195,6 +225,22 @@ fn says_nothing(op: &FileOp, node: &NodeState) -> Option<bool> {
         }
     }
     Some(false)
+}
+
+/// The directory of `place` is there, and nothing Continuo wrote for it there is any more.
+pub fn emptied(place: &Landing, owned: &Ownership, host: &AdapterHost) -> bool {
+    let mut regions = BTreeSet::new();
+    for (path, all) in owned {
+        let mine = |f: &&Fragment| f.sha256.is_some() && f.readers.contains(&place.target.id);
+        if path.starts_with(&place.instance.home) {
+            let mine = all.iter().filter(mine);
+            regions.extend(mine.map(|f| (path.clone(), f.locator.clone())));
+        }
+    }
+    let place = place.place();
+    let all = Left { place, regions }.look(owned, host);
+    let gone = |found: &Found| matches!(found, Found::Gone | Found::Unseen(Unseen::Empty(_)));
+    !all.is_empty() && all.values().all(gone)
 }
 
 impl Left {

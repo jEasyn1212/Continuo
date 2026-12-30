@@ -2,13 +2,14 @@
 use super::{
     round_ops::{with, UNANSWERED},
     state::{
-        active, check_commit_identity, checked, expand_path, pending_file, pending_import,
-        read_state, remote_dir, staging, trusted_staging, Active, Pending, RemoteState, RepoState,
+        active, check_commit_identity, checked, expand_path, pending_import, read_pending,
+        remote_dir, staging, trusted_staging, Active, Pending, RemoteState, RepoState,
         DEFAULT_LAYOUT,
     },
     Ctx, Prepared, Tx,
 };
 use crate::{
+    format_v1,
     v2::{
         contract::{
             api::{Init, SyncRun},
@@ -539,7 +540,7 @@ fn repair_needed(
     match pending_import(ctx.env, &active.state, staging, head)? {
         Pending::Resumable(_) => return Ok(None),
         Pending::Foreign => {
-            let record = read_state(ctx.env, &pending_file(ctx.env))?.unwrap_or_default();
+            let record = read_pending(ctx.env)?.unwrap_or_default();
             return Ok(Some(
                 match staging.resumable(&record, &active.state.repo_id, head) {
                     true => "resume_import",
@@ -617,6 +618,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "last_error": status.last_error,
         "disagreeing": super::beside::status(ctx, &ledger),
     });
+    if let Some(warning) = super::retention::warning(ctx.env) {
+        out["cleanup"] = json!(warning);
+    }
     super::interrupted::overview(ctx.env, &mut out);
     Ok(out)
 }
@@ -688,7 +692,11 @@ pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             return Err(Code::InvalidParams.err("select a single listed conflict per decision"));
         }
         match (choice, text(params, "content")) {
-            ("merged", Some(content)) => s.merge_note(&mut incoming, entry, content)?,
+            ("merged", Some(content)) => {
+                s.merge_note(&mut incoming, entry, content)?;
+                let id = entry.trim_start_matches("notes/");
+                format_v1::read_note(id, content).map_err(|bad| bad.error(id))?;
+            }
             ("local" | "remote", None) => {}
             _ => return Err(Code::InvalidParams.err("only a merged note takes content")),
         }
@@ -700,6 +708,12 @@ pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 Side::Remote
             },
         );
+        for (key, side) in &choices {
+            let written = key == entry && choice == "merged";
+            if *side == Side::Remote && !written {
+                readable(&s, incoming.remote(), key)?;
+            }
+        }
         let binding = incoming.resolution_binding(&choices)?;
         let mut summary = vec![format!(
             "按你的选择解决 {} 处冲突，然后检查并推送到私有仓",
@@ -734,6 +748,25 @@ pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             state: Box::new(Resolution(plan, incoming, choices)),
         })
     })
+}
+
+/// A merge made here holds no note that cannot be read, so that version cannot be the one picked.
+fn readable(s: &Staging, remote: &str, entry: &str) -> Result<()> {
+    let Some(id) = entry.strip_prefix("notes/") else {
+        return Ok(());
+    };
+    let Some(text) = s.show(remote, &format!("{entry}.md"))? else {
+        return Ok(());
+    };
+    let Err(bad) = format_v1::read_note(id, &String::from_utf8_lossy(&text)) else {
+        return Ok(());
+    };
+    let mut e = bad.error(id);
+    e.message = format!(
+        "私有仓里「{id}」的那一版选不了：{}。选这台电脑的版本，或者把两边的文字合并成一篇写对的",
+        bad.words()
+    );
+    Err(e)
 }
 
 /// What a decision about an entry one side deleted does to the sets.

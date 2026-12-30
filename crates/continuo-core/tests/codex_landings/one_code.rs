@@ -1,11 +1,6 @@
 //! There is one checkout of the library, so every connection that loads code from it runs the
 //! same code (§12.16). Whatever happens, that is the code each of them was approved with.
-use super::{
-    at_once::checkout,
-    decide::{round, LEDGER},
-    halfway::tree,
-    *,
-};
+use super::{at_once::checkout, decide::round, halfway::tree, *};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -25,7 +20,9 @@ pub(super) fn file_of(target: &str) -> String {
 }
 
 pub(super) fn ledger(lab: &Lab) -> Value {
-    serde_json::from_str(&text(lab, LEDGER)).unwrap()
+    use continuo_core::v2::{effective::Ledger, writer::Writer};
+    let paths = lab.service.env().paths();
+    serde_json::to_value(Ledger::load(paths, &Writer::new(paths)).unwrap().ledger).unwrap()
 }
 
 /// The files in packages of the library that are no Markdown, each with its mode and blob.

@@ -2,6 +2,7 @@
 //! nobody can say it does not, nobody new comes to read the file, whichever way they come; the
 //! status says so, and what to do.
 use super::{taken_back::*, *};
+use crate::stored;
 use continuo_core::v2::{
     contract::{Changeset, FileChange, NodeState},
     writer::Writer,
@@ -230,6 +231,54 @@ fn what_nobody_writes_any_more_keeps_new_readers_out() {
     assert_eq!(desk.text(CONFIG), named);
     // It is still the person's.
     desk.settled(&["codex/work", SPARE]);
+}
+
+/// Old copies of the file are cleared, also the one the value was written in: the connection has
+/// another name by now, and the library says which value to look for.
+#[test]
+fn an_old_release_is_known_after_the_copies_were_cleared() {
+    let desk = solo();
+    let paths = desk.d.svc.env().paths().clone();
+    let stored = || fs::read_dir(paths.writer_state()).unwrap().count();
+    desk.release("codex/work", "press");
+    let text = desk.text(CONFIG);
+    let edited = text.replace("mcp_servers.press", "mcp_servers.mine");
+    fs::write(desk.d.home.join(CONFIG), &edited).unwrap();
+    let fold = fs::read_to_string(desk.d.root().join("mcp/fold.toml")).unwrap();
+    let odd = fold.replace("--even", "--odd");
+    desk.d.reviewed("mcp/fold.toml", &odd);
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    let edited = desk.text(CONFIG);
+    assert!(edited.contains("--odd"));
+    let at = format!("第 {} 行", line(&edited, PRIVATE));
+    let was = row(&desk, "codex/work", "press");
+    assert_eq!(was.0, "unknown");
+    says(&was.1, &["「press」", CONFIG, &at, "还有放行过的密钥"]);
+
+    stored::applies(&paths, &desk.d.home.canonicalize().unwrap(), 50);
+    stored::age(&paths, 31);
+    let all = stored();
+    let mut left = all + 1;
+    while stored() < left {
+        left = stored();
+        desk.d.timed().unwrap();
+    }
+    assert!(left < all, "{left} of {all}");
+    // Whether the person had it there before is not known any more, so they take it out.
+    let now = row(&desk, "codex/work", "press");
+    assert_eq!(now.0, was.0);
+    let words = [
+        "还有放行过的密钥",
+        "放行时留的副本不在了",
+        "删掉这几行里的密钥",
+    ];
+    says(&now.1, &["「press」", CONFIG, &at]);
+    says(&now.1, &words);
+    desk.spare();
+    let e = desk.call("local.apply", json!({ "target": SPARE }));
+    says(&e.unwrap_err().message, &["「press」", &at]);
+    assert_eq!(desk.text(CONFIG), edited);
 }
 
 /// A connection that could not go with its landing keeps the value; whoever reads the file next

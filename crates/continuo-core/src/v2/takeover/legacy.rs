@@ -11,13 +11,14 @@
 //!   left there are never touched and the wizard instructs the user to clean them manually.
 use crate::{
     v2::{
-        adapter::transforms::marked,
-        contract::{error::Code, redact::redact},
+        adapter::transforms::{marked, structured, swap},
+        contract::{error::Code, redact::redact, sha256_hex, NodeState, Ownership},
+        diff::format_of,
     },
     Result,
 };
 use serde::{Deserialize, Serialize};
-use std::{cmp::Reverse, ops::Range};
+use std::{cmp::Reverse, ops::Range, path::Path};
 
 /// Legacy `my-hub` identity block markers (core-model-v2 §4, B7 `discover.rs`).
 pub const MY_HUB_START: &str = "<!-- my-hub:identity:start -->";
@@ -364,6 +365,24 @@ fn cut(text: &mut String, at: Range<usize>) {
     text.replace_range(at.start..end, "");
 }
 
+/// The tool that leaves `marker` ([`super::WritebackAlert::marker`]), and what a person stops
+/// doing so that it does not come back.
+pub fn tool_of(marker: &str) -> (&'static str, &'static str) {
+    if marker.starts_with("<!-- my-skills:") {
+        ("link-rules", "不要再运行 link-rules 和 sync-all")
+    } else if marker.starts_with(RELINKED) {
+        ("link-skills", "不要再运行 link-skills 和 sync-all")
+    } else {
+        (
+            "me sync",
+            "不要再运行 me sync，也不要点 my-hub 里的「同步」",
+        )
+    }
+}
+
+/// Starts the marker of a link that leads where it did before the takeover.
+pub const RELINKED: &str = "legacy-symlink-restored:";
+
 /// Detect any legacy marker lines (`my-hub` / `my-skills`) in a managed file (used both during
 /// takeover cleanup verification and for post-takeover writeback detection).
 pub fn scan_legacy_markers(text: &str) -> Vec<String> {
@@ -383,6 +402,44 @@ pub fn scan_legacy_markers(text: &str) -> Vec<String> {
         }
     }
     markers
+}
+
+/// `text`, which `node` at `path` holds, without what Continuo wrote there and nobody changed
+/// since: marks in that came with a note, a skill or a connection. A part somebody changed stays
+/// in, as an earlier tool may have been the one.
+pub(super) fn beside_ours(owned: &Ownership, path: &Path, node: &NodeState, text: &str) -> String {
+    if swap::intact(owned, path, node) {
+        return String::new();
+    }
+    let mut rest = text.to_owned();
+    for f in owned.get(path).into_iter().flatten() {
+        if let (Some(at), Some(sha)) = (&f.locator, &f.sha256) {
+            if let Ok(Some(without)) = cut_part(path, &rest, at, sha) {
+                rest = without;
+            }
+        }
+    }
+    rest
+}
+
+/// `text` without the block or the key `at`, when that is as recorded.
+fn cut_part(path: &Path, text: &str, at: &str, sha256: &str) -> Result<Option<String>> {
+    if !at.starts_with('/') {
+        let body = marked::extract(text, at, marked::END)?;
+        let same = body.is_some_and(|body| sha256_hex(body.as_bytes()) == sha256);
+        return same
+            .then(|| marked::splice(Some(text), at, marked::END, None))
+            .transpose();
+    }
+    let Some(format) = format_of(path) else {
+        return Ok(None);
+    };
+    match structured::extract(format, text, at)? {
+        Some(value) if structured::canonical_digest(&value)? == sha256 => {
+            structured::apply(format, Some(text), at, None)
+        }
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]

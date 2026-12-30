@@ -29,6 +29,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod sealed_retention;
+mod stored;
+
 /// In every encrypted entry, and in nothing else. No operation may return it, and nothing but
 /// owner-only native files and local copies may hold it.
 const MARK: &str = "quokka lantern";
@@ -343,6 +346,7 @@ impl Device {
                 ".config/continuo/state/writer/",
                 // The agents' own files as they were before a takeover.
                 ".config/continuo/state/takeover/",
+                ".config/continuo/state/texts/",
                 ".config/continuo/effective.json",
             ];
             assert!(
@@ -1031,6 +1035,7 @@ fn encrypted_entries_leave_the_agents_only_when_they_were_removed() {
     assert!(
         left.iter()
             .all(|p| p.starts_with(".config/continuo/state/writer/")
+                || p.starts_with(".config/continuo/state/texts/")
                 || p == ".config/continuo/effective.json"
                 || NATIVES.contains(&p.as_str())),
         "{left:?}"
@@ -1511,7 +1516,7 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     #[test]
     fn and_nothing_else_is_written_before_automatic_writing_was_explained() {
         for a in [open(), explained()] {
-            codex(&a, "0.99.0");
+            codex(&a, "1.0.0");
             with_news(&a);
             assert_eq!(news(&a), [true, false, true]);
             codex(&a, "0.177.4");
@@ -1533,7 +1538,7 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     #[test]
     fn and_an_agent_that_cannot_be_written_to_waits_alone() {
         let a = explained();
-        codex(&a, "0.99.0");
+        codex(&a, "1.0.0");
         with_news(&a);
         codex(&a, "0.177.4");
         a.chmod(".codex/AGENTS.md", 0o600);
@@ -1550,7 +1555,7 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     #[test]
     fn and_a_round_that_fails_says_when_the_plain_text_goes() {
         let a = explained();
-        codex(&a, "0.99.0");
+        codex(&a, "1.0.0");
         with_news(&a);
         codex(&a, "0.177.4");
         a.write(".config/continuo/programs.toml", "[programs.codex\n", 0o600);
@@ -1615,7 +1620,7 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     #[test]
     fn and_an_agent_of_a_version_nobody_knows_is_left_alone() {
         let a = explained();
-        codex(&a, "0.99.0");
+        codex(&a, "1.0.0");
         with_news(&a);
         let apply = encrypted(&a);
         assert_eq!(apply["stopped"][0]["target"], "codex", "{apply}");
@@ -2004,9 +2009,15 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "sync.resolve" => ["local", "remote", "merged"]
             .map(|c| json!({"entry":"notes/claude-code.md.age","choice":c}))
             .to_vec(),
-        "sync.repair" => ["review_main", "resume_import", "abandon", "normalize_paths"]
-            .map(|action| json!({ "action": action }))
-            .to_vec(),
+        "sync.repair" => [
+            "review_main",
+            "resume_import",
+            "abandon",
+            "normalize_paths",
+            "skip_history",
+        ]
+        .map(|action| json!({ "action": action }))
+        .to_vec(),
         "sync.rebuild" => vec![none, json!({"paths":["notes/claude-code.md.age"]})],
         "sync.remove_path_backup" => vec![json!({"commit":d.head()})],
         "repo.init" => vec![json!({"repo":"~/library","device":"alpha"})],
@@ -2016,9 +2027,14 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "repo.remote" => vec![json!({"remote":d.home.join("other.git")})],
         "secret.set" | "secret.forget" => vec![json!({"id":"lamp"})],
         "secret.grant" | "secret.revoke" => vec![json!({"id":"lamp","target":"claude-code"})],
+        "secret.grant_again" => vec![none],
         "device.setup" => vec![json!({"backend":"file"})],
         "device.approve" | "device.revoke" => vec![json!({"device":"bravo"})],
         "device.confirm_recipient" => vec![json!({"generation":1})],
+        "vendor.preview_add" => vec![json!({"link":"https://source.invalid/art/kit"})],
+        "vendor.add" => vec![json!({
+            "link":"https://source.invalid/art/kit","commit":"0".repeat(40),"skills":[{"path":"."}],
+        })],
         "vendor.preview_update" => vec![json!({"id":"paper"})],
         "vendor.update" => vec![json!({"id":"paper","commit":"0".repeat(40)})],
         "adapter.install" | "merge_driver.register" => vec![json!({"id":"lamp"})],
@@ -2387,4 +2403,52 @@ fn a_package_several_landings_link_becomes_a_private_copy_for_all_at_once() {
     assert_eq!(waits(), all);
     a.ok("sync.decide", accept("codex"));
     private();
+}
+
+/// Somebody replaces an encrypted note by plain text. The list of the ciphertexts has to name
+/// every one there is, so an edit on the web stops the whole round, with a good head as with one
+/// nobody can read. Where the list was edited along with it, such a head does not make it a note
+/// that merely waits.
+#[test]
+fn an_encrypted_note_does_not_come_back_as_plain_text_nobody_can_read() {
+    let a = origin(SHARED);
+    AGENTS.iter().for_each(|target| drop(a.apply(target)));
+    a.timed();
+    let (remote, had) = (a.remote(), a.head());
+    let main = git(&remote, &["rev-parse", "main"], None);
+    let sealed = "notes/claude-code.md.age";
+    let list = git(&remote, &["show", &format!("main:{MANIFEST}")], None);
+    let mut list: toml::Table = list.parse().unwrap();
+    let files = list["files"].as_array_mut().unwrap();
+    files.retain(|row| row["path"].as_str() != Some(sealed));
+    let list = toml_edit::ser::to_string(&list).unwrap().into_bytes();
+    let bad = "---\ntitle: a: b\n---\nPlain.\n";
+    let (marked, old_mac) = (format!("\u{feff}{bad}"), bad.replace('\n', "\r"));
+    for (text, listed) in [
+        ("Plain.\n", false),
+        (bad, false),
+        (bad, true),
+        (&marked, true),
+        (&old_mac, true),
+    ] {
+        let plain = ("notes/claude-code.md", Some(text.as_bytes().to_vec()));
+        let mut edits = vec![(sealed, None), plain];
+        if listed {
+            edits.push((MANIFEST, Some(list.clone())));
+        }
+        let tip = commit(&remote, &edits);
+        let e = a.call("sync.run", json!({})).unwrap_err();
+        assert_eq!(e.code, "scan_rejected", "{e:?}");
+        if listed {
+            let details = e.details.as_ref().unwrap();
+            assert_eq!(details["reason"], "note_unsealed", "{e:?}");
+            assert!(e.message.contains("整份加密"), "{e}");
+        }
+        assert_eq!((a.head(), a.held("codex")), (had.clone(), vec![]));
+        landed(&a, 1);
+        let back = ["update-ref", "refs/heads/main", &main, &tip];
+        git(&remote, &back, None);
+    }
+    a.timed();
+    a.private();
 }

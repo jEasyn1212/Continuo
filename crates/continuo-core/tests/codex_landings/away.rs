@@ -8,7 +8,6 @@ use super::{
     one_code::{file_of, ledger, odd, trio, SERVER, TRIO},
     *,
 };
-use continuo_core::v2::contract::NodeState;
 
 pub(super) const ASIDE: &str = "aside";
 /// The file alone, or the whole directory of the agent.
@@ -415,7 +414,7 @@ fn an_edit_by_hand_is_given_up_knowingly() {
             "codex:mcp:crane",
             "它在 agent 的文件里被手改过",
             "你改的内容会被换掉；想留着，先自己另存一份",
-            "~/.config/continuo/state/writer",
+            "~/.config/continuo/state/texts",
         ],
     );
     let mut place = json!({
@@ -443,13 +442,13 @@ fn an_edit_by_hand_is_given_up_knowingly() {
         }
     }
     let restored = done(settle("restore"));
-    let kept: Value =
-        serde_json::from_str(&text(&lab, &restored["backup"].as_str().unwrap()[2..])).unwrap();
-    let NodeState::File { content, .. } = serde_json::from_value(kept["data"].clone()).unwrap()
-    else {
-        panic!("{kept:#}");
-    };
-    assert_eq!(content, mine.as_bytes());
+    let backup = restored["backup"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("~/")
+        .unwrap();
+    assert!(backup.starts_with(".config/continuo/state/texts/"));
+    assert_eq!(fs::read(lab.home.join(backup)).unwrap(), mine.as_bytes());
     assert!(!text(&lab, &file_of("codex")).contains("--mine"));
 
     let items = lab.ok("sync.held", json!({}))["declined"][0]["items"].clone();

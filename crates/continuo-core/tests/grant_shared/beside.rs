@@ -115,6 +115,15 @@ fn who_reads_the_file_through_a_link_is_asked_about() {
         assert_eq!(row["status"], "lapsed", "{row:#}");
         assert_eq!(names(&row["newcomers"]), ["Codex"], "{row:#}");
         assert_eq!(names(&row["beside"]).len(), 2, "{row:#}");
+        let list = desk.ok("secret.list", json!({}));
+        assert_eq!(list["again"], json!([]), "{list:#}");
+        assert_eq!(list["alone"][0]["reason"], "reader", "{list:#}");
+        says(
+            &list["alone"].to_string(),
+            &["放行以后多了", "Codex", CONFIG],
+        );
+        let e = desk.call("secret.grant_again", json!({})).unwrap_err();
+        assert_eq!(e.details.unwrap()["reason"], "none_together");
         desk.d.timed().unwrap();
         assert_eq!(desk.found(), before);
         assert_eq!(desk.asked().len(), 0);

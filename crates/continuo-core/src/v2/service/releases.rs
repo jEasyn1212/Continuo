@@ -1,9 +1,13 @@
 //! What became of the secrets released on this machine, for whoever asks: `secret.list`,
 //! `local.status` and `local.plan` say the same. IDs, paths and line numbers only.
-use super::{handlers::with_grant_host, ServiceEnv};
+use super::{
+    handlers::with_grant_host,
+    state::{active, trusted_staging},
+    ServiceEnv,
+};
 use crate::{
     v2::{
-        contract::paths::link_on_the_way,
+        contract::{display::display_safe, paths::link_on_the_way},
         effective::Ledger,
         effects::Slot,
         secrets::grants::{self, Found, Status},
@@ -12,7 +16,10 @@ use crate::{
     },
     Result,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// (landing, connection, secret)
 pub(super) type Use = (String, String, String);
@@ -29,6 +36,12 @@ pub(super) struct Releases {
     over: BTreeSet<Use>,
     /// A write was cut off and nobody finished it yet: nothing on record is certain. What to do.
     unfinished: Option<String>,
+    /// See [`edited`].
+    edited: Option<String>,
+    lapsed: Vec<grants::again::Lapsed>,
+    sync_first: bool,
+    /// See [`grants::State::behind`].
+    library_behind: bool,
 }
 
 /// What a person does about a write that was cut off.
@@ -48,6 +61,27 @@ fn unfinished(env: &ServiceEnv, writer: &Writer) -> Option<String> {
     })
 }
 
+/// Changes in the folder of the library that nobody took in, and what to do about them. A
+/// release rests on the library, so nothing can be told about any before that.
+fn edited(env: &ServiceEnv) -> Option<String> {
+    let repo = active(env).ok()?.state;
+    let (_, all) = trusted_staging(env, &repo)
+        .external_paths(&repo.repo)
+        .ok()?;
+    // What Finder leaves behind is no change.
+    let all = all.iter().filter(|p| !Path::new(p).ends_with(".DS_Store"));
+    let all: Vec<String> = all.map(|p| display_safe(p)).collect();
+    let named = all.iter().take(3).cloned().collect::<Vec<_>>().join("、");
+    let named = match all.len() {
+        0 => return None,
+        1..=3 => named,
+        n => format!("{named} 等 {n} 处"),
+    };
+    Some(format!(
+        "知识库目录里有没经过确认的改动：{named}。现在看不出以前的放行还算不算，先处理这些改动：不要的改回原来的样子；要留的先把内容另存一份、改回去，再到 Continuo 里改。同步不会替你收进去"
+    ))
+}
+
 /// A released value in a file, and what a person can do when its release does not count.
 #[derive(Clone)]
 enum There {
@@ -63,9 +97,14 @@ impl Releases {
         let writer = Writer::new(env.paths());
         let unfinished = unfinished(env, &writer);
         let owned = writer.ownership()?;
-        let uses = with_grant_host(env, "secret.grant", || grants::released(env))
+        let mut state = with_grant_host(env, "secret.grant", || grants::released(env))
             .and_then(|released| released)
-            .unwrap_or(None);
+            .unwrap_or_default();
+        let edited = state.dirty.then(|| edited(env)).flatten();
+        let uses = match edited {
+            Some(_) => Some(grants::Uses::default()),
+            None => state.uses.take(),
+        };
         let host = env.adapters();
         let released = grants::Released::new(ledger, &host, env.paths(), Some(env));
         let leaves = |target: &String, entry: &String| {
@@ -99,6 +138,14 @@ impl Releases {
                     (targets, There::Leaves(words))
                 }
                 Found::Standing(targets) => {
+                    let node = node.as_ref().ok().and_then(Option::as_ref);
+                    if let Some(words) = node.and_then(|node| released.left_behind(&path, &f, node))
+                    {
+                        for target in &targets {
+                            let key = (target.clone(), entry.clone());
+                            behind.entry(key).or_default().insert(words.clone());
+                        }
+                    }
                     // The person may have written the next value somewhere else meanwhile.
                     let lapsed = targets.iter().any(|t| {
                         let mut all = uses.iter().flat_map(|uses| &uses.by);
@@ -107,7 +154,7 @@ impl Releases {
                         })
                     });
                     let beside = match (&node, lapsed || uses.is_none()) {
-                        (Ok(node), true) => released.beside(&path, &f, node.as_ref()),
+                        (Some(_), true) => released.beside(&path, &f, node),
                         _ => Vec::new(),
                     };
                     let beside: Vec<String> = beside.iter().map(usize::to_string).collect();
@@ -119,7 +166,7 @@ impl Releases {
                         ),
                     };
                     let words = format!(
-                        "连接「{entry}」写在 {}，以前的放行已经不算数：设备名单变了（例如加了或撤了设备）、换了布局、密钥发布了新值，或者连接、程序、读它的 agent 有了变化。重新放行之前，原来的密钥还在里面{beside}。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
+                        "连接「{entry}」写在 {}，以前的放行已经不算数：设备名单变了（例如加了或撤了设备）、换了布局、密钥发布了新值、组合里关于它的写法变过，或者连接、程序、读它的 agent 有了变化。重新放行之前，原来的密钥还在里面{beside}。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
                         path.display()
                     );
                     (targets, There::Whole(words))
@@ -151,12 +198,17 @@ impl Releases {
                 }
             }
         }
+        state.compare(&released);
         Ok(Self {
             uses,
             found,
             behind,
             over,
             unfinished,
+            edited,
+            lapsed: state.lapsed,
+            sync_first: state.sync_first,
+            library_behind: state.behind,
         })
     }
 
@@ -211,7 +263,7 @@ impl Releases {
             (_, Some(There::Unsure(words) | There::Leaves(words))) => ("unknown", vec![words]),
             (Some(Status::Pending), Some(There::Whole(words))) => ("lapsed", vec![words]),
             (Some(Status::Pending), None) => ("pending", vec![]),
-            (None, _) => ("unknown", vec![]),
+            (None, _) => ("unknown", self.edited.as_deref().into_iter().collect()),
         };
         words.extend(
             self.behind
@@ -221,6 +273,24 @@ impl Releases {
                 .map(String::as_str),
         );
         (status, words)
+    }
+
+    /// What can be released again together, what only alone, and what has no release yet.
+    pub fn lapsed(&self) -> grants::again::Rows {
+        match self.unfinished {
+            Some(_) => Default::default(),
+            None => grants::again::rows(&self.lapsed),
+        }
+    }
+
+    /// Nothing can be told before the next sync, and nothing else is in the way.
+    pub fn sync_first(&self) -> bool {
+        self.sync_first && self.unfinished.is_none()
+    }
+
+    /// Nothing can be told before the folder of the library is at the published version.
+    pub fn library_behind(&self) -> bool {
+        self.library_behind && self.unfinished.is_none()
     }
 
     /// What was released for a landing that left or gave the connection up, until it is gone.

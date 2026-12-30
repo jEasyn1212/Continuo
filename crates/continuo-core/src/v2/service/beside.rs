@@ -16,6 +16,7 @@ use crate::{
         effective::{self, standing::Standing, Ledger},
         effects::{EntryKey, Slot},
         layout::single::Expansion,
+        sync,
         takeover::store::load_state,
         writer::Writer,
     },
@@ -43,13 +44,18 @@ enum Why {
 }
 
 impl Why {
-    fn next(self) -> &'static str {
-        match self {
+    /// `items`: the entries of the other landing.
+    fn next(self, items: &[String]) -> String {
+        let next = match self {
             Self::Waiting => {
                 "sync.held lists the entry with what it waits for; accept it with sync.decide, then try again"
             }
             Self::Kept => {
-                "sync.unpin the entry, run sync.run, accept it with sync.decide if it is listed by sync.held, then try again"
+                return format!(
+                    "{} 你在这台电脑上选过保持不变。先恢复跟随，同步一次，它又列在「等你处理」里就接受，再试一次。{}",
+                    items.join("、"),
+                    sync::follow_again(items)
+                )
             }
             Self::Behind => {
                 "run sync.run, accept the entry with sync.decide if it is listed by sync.held, then try again"
@@ -57,7 +63,8 @@ impl Why {
             Self::Layout => {
                 "give both targets the same entries in the layout, or turn one of them off, then run sync.run"
             }
-        }
+        };
+        next.to_owned()
     }
 }
 
@@ -69,7 +76,7 @@ pub(super) struct Other {
     /// Its entries that differ there, as `sync.decide` and `sync.unpin` name them.
     items: Vec<String>,
     why: Why,
-    next: &'static str,
+    next: String,
 }
 
 type Wanted = BTreeMap<String, (Instance, BTreeMap<Place, Want>)>;
@@ -103,6 +110,7 @@ fn approved(
             instance,
             target,
             unreadable: Default::default(),
+            first: false,
             kept: BTreeMap::new(),
         };
         if managed {
@@ -192,9 +200,9 @@ fn judged(
     Other {
         target: other.to_owned(),
         path: place.0.clone(),
+        next: why.next(&items),
         items,
         why,
-        next: why.next(),
     }
 }
 
@@ -249,7 +257,7 @@ pub(super) fn check(
     if others.is_empty() {
         return Ok(());
     }
-    let next: BTreeSet<&str> = others.iter().map(|o| o.next).collect();
+    let next: BTreeSet<&str> = others.iter().map(|o| o.next.as_str()).collect();
     let items: Vec<&String> = (others.iter())
         .filter(|o| matches!(o.why, Why::Waiting | Why::Kept))
         .flat_map(|o| &o.items)

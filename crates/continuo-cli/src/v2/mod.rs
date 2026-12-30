@@ -36,8 +36,8 @@ continuo join --repo PATH --device ID --remote URL
 continuo device setup --backend file|keychain
 continuo scan [--root PATH]...
 continuo import --agent ID --root PATH [--select ID]... (--preview | --digest SHA256)
-continuo plan [--target ID]
-continuo apply [--target ID] [--plan SHA256]
+continuo plan [--target ID [--action abandon]]
+continuo apply [--target ID [--action abandon]] [--plan SHA256]
 continuo rollback [--target ID] [--receipt ID] [--plan SHA256]
 continuo recover [--plan SHA256]
 continuo status
@@ -48,12 +48,15 @@ continuo layout list | preview --layout ID | select --layout ID --plan SHA256
 continuo layout vars [--layout ID]
 continuo layout set [NAME=VALUE]... [--unset NAME]... [--plan SHA256]
 continuo encrypt notes/ID.md | skills/ID
+continuo vendor add LINK [--skill FOLDER[=ID]]... [--set ID] [--only AGENT]...
+continuo vendor add REPO --commit OID --skill FOLDER[=ID]... [--branch NAME] [--set ID]
+                    [--only AGENT]... [--plan SHA256]
 continuo vendor update ID [--branch NAME] [--commit OID [--plan SHA256]]
 continuo sync [--background]
 continuo sync status | check
 continuo sync resolve --entry KIND/ID --choice local|remote [--version SHA256]
 continuo sync repair --action review_main|resume_import|abandon|normalize_paths|
-                          give_up|publish_again|rebuild_record
+                          skip_history|give_up|publish_again|rebuild_record
 continuo sync remove-path-backup --commit OID
 continuo sync rebuild [--path PATH]...
 continuo unpin --item TARGET:SLOT:ID [--item ITEM]...
@@ -202,13 +205,21 @@ pub fn parse(args: &[String]) -> Result<Command> {
         }
         "plan" => (
             "local.plan",
-            flags(rest, &[("--target", "target", false)], &[])?,
+            flags(
+                rest,
+                &[("--target", "target", false), ("--action", "action", false)],
+                &[],
+            )?,
         ),
         "apply" => (
             "local.apply",
             flags(
                 rest,
-                &[("--target", "target", false), ("--plan", "plan", false)],
+                &[
+                    ("--target", "target", false),
+                    ("--action", "action", false),
+                    ("--plan", "plan", false),
+                ],
                 &[],
             )?,
         ),
@@ -352,6 +363,50 @@ pub fn parse(args: &[String]) -> Result<Command> {
             "sync.rebuild",
             flags(&rest[1..], &[("--path", "paths", true)], &[])?,
         ),
+        // Without a commit: fetch and show which skills there are, or what adding some would do.
+        "vendor" if rest.first().is_some_and(|s| s == "add") => {
+            let (link, rest) = rest[1..]
+                .split_first()
+                .filter(|(link, _)| !link.starts_with("--"))
+                .ok_or_else(|| usage("vendor add needs the address of a repository"))?;
+            let (mut params, set) = flags(
+                rest,
+                &[
+                    ("--skill", "skills", true),
+                    ("--branch", "branch", false),
+                    ("--commit", "commit", false),
+                    ("--set", "set", false),
+                    ("--only", "only", true),
+                    ("--plan", "plan", false),
+                ],
+                &[],
+            )?;
+            params.insert("link".into(), json!(link));
+            for skill in params
+                .get_mut("skills")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let named = skill.as_str().unwrap_or_default().to_owned();
+                *skill = match named.rsplit_once('=') {
+                    Some((path, id)) => json!({"path": path, "id": id}),
+                    None => json!({ "path": named }),
+                };
+            }
+            let add = params.contains_key("commit");
+            if add {
+                require(&params, &["skills"])?;
+            } else if params.contains_key("plan") {
+                return Err(usage("vendor add takes --plan only with --commit"));
+            }
+            let method = if add {
+                "vendor.add"
+            } else {
+                "vendor.preview_add"
+            };
+            (method, (params, set))
+        }
         // Without a commit: fetch and show what would change, and the commit to confirm.
         "vendor" if rest.first().is_some_and(|s| s == "update") => {
             let (id, rest) = rest[1..]
@@ -592,6 +647,10 @@ fn diagnose(error: &Value) {
     for path in details["paths"].as_array().into_iter().flatten() {
         let _ = writeln!(err, "  unresolved {}", bounded(&text(path), DETAIL_LIMIT));
     }
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
+    for line in earlier(details, now) {
+        let _ = writeln!(err, "  first: {line}");
+    }
     let commands = finish_batch(details);
     for command in &commands {
         let _ = writeln!(err, "  {command}");
@@ -676,6 +735,37 @@ fn finish_batch(details: &Value) -> Vec<String> {
         out.push(call(revert, stay, back, "original"));
     }
     out
+}
+
+/// What has to be taken back first (`details.first`), in that order: the command for each, how
+/// long ago it was and which entries it is about.
+fn earlier(details: &Value, now: u64) -> Vec<String> {
+    let rows = details["first"].as_array().into_iter().flatten();
+    rows.filter_map(|row| {
+        let id = |name: &str| row[name].as_str();
+        let command = match row["kind"].as_str()? {
+            "apply" => format!("continuo rollback --receipt {}", id("receipt")?),
+            "round" => format!("continuo undo --record {}", id("record")?),
+            "takeover" => format!(
+                "continuo call local.takeover_revert --input <(printf %s '{}')",
+                json!({ "batch": id("batch")? })
+            ),
+            _ => return None,
+        };
+        let when = row["at"]
+            .as_u64()
+            .map(|at| match now.saturating_sub(at) / 60 {
+                0 => "刚才，".to_owned(),
+                m @ 1..=59 => format!("{m} 分钟前，"),
+                m @ 60..=1439 => format!("{} 小时前，", m / 60),
+                m => format!("{} 天前，", m / 1440),
+            });
+        let items = row["items"].as_array().into_iter().flatten();
+        let items: Vec<&str> = items.filter_map(Value::as_str).collect();
+        let when = when.unwrap_or_default();
+        Some(format!("{command}  （{when}{}）", items.join("、")))
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -769,6 +859,28 @@ mod tests {
     }
 
     #[test]
+    fn what_has_to_go_back_first_is_a_command_each() {
+        let first = json!([
+            {"kind": "round", "record": "r", "at": 9_000, "items": ["codex:always:a", "b:mcp:c"]},
+            {"kind": "apply", "receipt": "x", "at": 1_000, "items": ["codex:skill:s"]},
+            {"kind": "takeover", "batch": "t", "items": ["codex:skill:s"]},
+            {"kind": "of a later version", "items": []},
+        ]);
+        assert_eq!(
+            earlier(&json!({ "first": first }), 9_010),
+            [
+                "continuo undo --record r  （刚才，codex:always:a、b:mcp:c）",
+                "continuo rollback --receipt x  （2 小时前，codex:skill:s）",
+                "continuo call local.takeover_revert --input <(printf %s '{\"batch\":\"t\"}')  （codex:skill:s）",
+            ]
+        );
+        assert!(earlier(&json!({"next": "x"}), 0).is_empty());
+        for line in ["undo --record r", "rollback --receipt x"] {
+            assert!(parse(&args(line)).is_ok());
+        }
+    }
+
+    #[test]
     fn join_requires_all_three_fields_and_has_no_confirmation_flag() {
         let c = parse(&args(
             "join --device beta --repo library --remote origin.git",
@@ -834,6 +946,27 @@ mod tests {
             follow.params,
             json!({"id": "fold", "commit": "abc", "branch": "next"})
         );
+        let look = parse(&args("vendor add https://source.invalid/art/kit")).unwrap();
+        assert_eq!(look.method, "vendor.preview_add");
+        assert_eq!(
+            look.params,
+            json!({"link": "https://source.invalid/art/kit"})
+        );
+        let add = "vendor add https://source.invalid/art/kit --commit abc --skill skills/fold \
+                   --skill skills/cut=paper-cut --set common --only codex";
+        let add = parse(&args(add)).unwrap();
+        assert_eq!(add.method, "vendor.add");
+        assert_eq!(
+            add.params,
+            json!({
+                "link": "https://source.invalid/art/kit", "commit": "abc", "set": "common",
+                "skills": [{"path": "skills/fold"}, {"path": "skills/cut", "id": "paper-cut"}],
+                "only": ["codex"],
+            })
+        );
+        for bad in ["", " --skill x", " kit --commit abc", " kit --plan x"] {
+            assert!(parse(&args(&format!("vendor add{bad}"))).is_err());
+        }
         for bad in ["", " --commit abc", " fold --plan x"] {
             assert!(parse(&args(&format!("vendor update{bad}"))).is_err());
         }
@@ -885,6 +1018,11 @@ mod tests {
             "r1"
         );
         assert_eq!(parse(&args("status")).unwrap().method, "local.status");
+        for verb in ["plan", "apply"] {
+            let cmd = parse(&args(&format!("{verb} --target old --action abandon"))).unwrap();
+            assert_eq!(cmd.method, format!("local.{verb}"));
+            assert_eq!(cmd.params, json!({"target":"old","action":"abandon"}));
+        }
         let c = parse(&args(
             "reclaim --target t --path ~/.claude/CLAUDE.md --action restore --locator m --plan abc",
         ))

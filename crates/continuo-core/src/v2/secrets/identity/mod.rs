@@ -70,6 +70,10 @@ pub(super) fn read(
 
 // Bookkeeping and key material must never be copied into native writer receipts.
 pub(super) fn save(lock: &TxLock, path: &Path, data: &[u8], replace: bool) -> Result<()> {
+    // [`read`] takes no more.
+    if data.len() > MAX {
+        return Err(invalid());
+    }
     let dir = path.parent().ok_or_else(invalid)?;
     lock.guard().create_dir_all(dir)?;
     lock.guard().verify(path)?;

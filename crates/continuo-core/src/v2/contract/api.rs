@@ -205,6 +205,9 @@ pub struct PlanPreview {
 /// `local.apply`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Apply {
+    /// Original native file to verified backup of its bytes, both relative to home.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub backups: std::collections::BTreeMap<String, String>,
     /// Stored receipt; `None` when neither native bytes nor ownership changed (nothing was
     /// written or recorded, so there is nothing to roll back).
     pub receipt: Option<String>,

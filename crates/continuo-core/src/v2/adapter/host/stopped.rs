@@ -28,6 +28,16 @@ pub struct Stopped {
     pub next: String,
 }
 
+/// An agent that is written for although its version is newer than every one it was tried with.
+/// Nothing waits for that and nobody has to do anything; only the page of the landing says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Newer {
+    pub agent: String,
+    pub version: String,
+    /// In whole sentences.
+    pub what: String,
+}
+
 impl AdapterHost {
     /// For an operation that cannot go on without that agent.
     pub fn refusal(&self, stopped: &Stopped) -> Error {
@@ -111,6 +121,22 @@ impl AdapterHost {
         })
     }
 
+    /// `instance` has the version its agent says now; `None` when it was tried, and when nothing
+    /// is written for it ([`Self::stopped`]).
+    pub fn newer(&self, instance: &Instance) -> Option<Newer> {
+        let AdapterStatus::Available(adapter) = self.resolve(&instance.agent) else {
+            return None;
+        };
+        let version = instance.version.as_ref()?;
+        let name = &Adapter::info(&adapter).name;
+        // Reading a file back only shows that it was written, not that this version looks there.
+        adapter.is_newer_than_tried(version).then(|| Newer {
+            agent: instance.agent.clone(),
+            version: version.clone(),
+            what: format!("{name} {version}：这个版本比我们试过的新，写入照常。要是 {name} 没有读到这里的内容，可能是它换了位置，请先更新 Continuo；写错了可以在这里退回。"),
+        })
+    }
+
     fn find_it(&self, instance: &Instance, name: &str) -> String {
         let agent = &instance.agent;
         match self.program(agent) {
@@ -127,7 +153,7 @@ impl AdapterHost {
             _ => format!(
                 "这台电脑上有它的配置，但找不到它的程序：只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，在 ~/.local/bin 里放一个指向它的链接；用 volta 或 asdf 装的，{}。已经卸载的，把 {} 移走，就会跳过它。",
                 real(agent),
-                instance.home.display()
+                self.shown(&instance.home)
             ),
         }
     }

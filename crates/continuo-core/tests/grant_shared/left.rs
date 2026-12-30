@@ -72,12 +72,14 @@ fn stays_behind(file: &str, target: &str, named: &str, gone: &[&str]) {
         assert_eq!(with.unwrap().len() + 1, all.len(), "{held:#}");
     }
     desk.accept_all();
-    // Nobody can do anything about it now, and it is said.
+    // Where the directory is, the value is: that is said, and nothing is settled.
     let (state, said) = row(&desk, target, "press");
     assert_eq!(state, "unknown");
     says(&said, &["「press」", "现在读不到", "可能还有放行过的密钥"]);
     let e = revoke(&desk, target).0.unwrap_err();
-    says(&e.message, &["现在读不到"]);
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let there = format!("aside/{name}，{}还有密钥", at(&whole, PRIVATE).trim_end());
+    says(&e.message, &["那个文件现在是", &there]);
     fs::rename(&aside, &root).unwrap();
     assert_eq!(desk.text(file), whole);
 
@@ -358,4 +360,111 @@ fn letting_go_of_what_is_away_names_the_secret() {
     let name = format!("${{secret:{}}}", desk.press);
     assert_eq!(desk.text(FILES[1]), whole.replace(PRIVATE, &name));
     quiet("granted");
+}
+
+/// What was let go of had a released value in it: the record does not come back by undoing that
+/// alone. The person is told so before, and what they are told to do goes all the way.
+fn comes_back_once_it_is_revoked(target: &str, dir: &str, gone: &[&str], file: &str) {
+    let desk = Desk::new();
+    let layout = desk.d.root().join("layouts/default.toml");
+    let layout = fs::read_to_string(layout).unwrap();
+    let [root, aside] = [dir, "aside"].map(|p| desk.d.home.join(p));
+    desk.release(target, "press");
+    let whole = desk.text(file);
+    fs::rename(&root, &aside).unwrap();
+    without(&desk, gone);
+    desk.accept_all();
+    desk.asked();
+    let params = json!({"target": target, "path": format!("~/{dir}"), "action": "unmanage"});
+    let done = desk.ok("local.reclaim", params);
+    let asked = desk.asked().pop().unwrap().summary.join("\n");
+    says(&asked, &["不能直接退回", "先收回", "「press」"]);
+    let next = done["next"].as_str().unwrap();
+    let entry = format!("target 填 {target}，entry 填 press");
+    let way = [
+        "放行过的密钥",
+        "不能直接退回",
+        "secret.revoke",
+        &entry,
+        "local.rollback",
+        "只写 receipt",
+        "重新放行",
+    ];
+    says(next, &way);
+    assert!(!next.contains("接管"), "{next}");
+
+    // Undone right away it is refused, and nothing changes.
+    let undo = json!({"receipt": done["receipt"]});
+    let e = desk.call("local.rollback", undo.clone()).unwrap_err();
+    assert_eq!(e.code, "blocked", "{e}");
+    fs::rename(&aside, &root).unwrap();
+    let e = desk.call("local.rollback", undo.clone()).unwrap_err();
+    assert_eq!(e.code, "blocked", "{e}");
+    assert_eq!(desk.text(file), whole);
+
+    // As it says, with the landing back before or after.
+    let back = || {
+        desk.d.reviewed("layouts/default.toml", &layout);
+        desk.d.timed().unwrap();
+    };
+    let first = target == PERSONAL;
+    if first {
+        back();
+    }
+    revoke(&desk, target).0.unwrap();
+    if first {
+        // Nothing goes back into a landing nobody started again, not even what is on record.
+        let e = desk.call("local.rollback", undo.clone()).unwrap_err();
+        assert_eq!(e.details.unwrap()["reason"], "not_started");
+        let before = desk.text(file);
+        desk.ok("local.apply", json!({ "target": target }));
+        assert_eq!(desk.text(file), before);
+    }
+    desk.ok("local.rollback", undo);
+    if !first {
+        back();
+    }
+    desk.accept_all();
+    let done = desk.ok("local.apply", json!({ "target": target }));
+    assert_eq!(done["writes"], 0, "{done}");
+    assert_eq!(row(&desk, target, "press").0, "pending");
+    desk.release(target, "press");
+    let granted = ("granted".into(), String::new());
+    assert_eq!(row(&desk, target, "press"), granted);
+    assert_eq!(desk.text(file), whole);
+}
+
+#[test]
+fn a_released_place_that_was_let_go_of_comes_back_with_claude_code() {
+    comes_back_once_it_is_revoked(PERSONAL, ".claude-personal", &[PERSONAL], FILES[1]);
+}
+
+#[test]
+fn a_released_place_that_was_let_go_of_comes_back_with_hermes() {
+    let both = ["hermes-work", "hermes-personal"];
+    comes_back_once_it_is_revoked(both[0], ".hermes", &both, FILES[3]);
+}
+
+/// Only the value is another one, written by hand: the rest is as Continuo wrote it, also where
+/// no landing uses it any more.
+#[test]
+fn a_new_value_left_behind_is_all_the_person_changed() {
+    const LATER: &str = "third-made-up-value";
+    let desk = Desk::new();
+    desk.release(PERSONAL, "press");
+    super::known::draft(&desk, "press", LATER);
+    let path = desk.d.home.join(FILES[1]);
+    let now = desk.text(FILES[1]).replace(PRIVATE, LATER);
+    let [root, aside] = [".claude-personal", "aside"].map(|p| desk.d.home.join(p));
+    fs::rename(&root, &aside).unwrap();
+    without(&desk, &[PERSONAL]);
+    desk.accept_all();
+    fs::rename(&aside, &root).unwrap();
+    fs::write(&path, &now).unwrap();
+    let (done, said) = revoke(&desk, PERSONAL);
+    done.unwrap();
+    says(&said, &[&at(&now, LATER), "这一条的其他内容都留着"]);
+    assert!(!said.contains("不是 Continuo 写的"), "{said}");
+    let name = format!("${{secret:{}}}", desk.press);
+    assert_eq!(desk.text(FILES[1]), now.replace(LATER, &name));
 }

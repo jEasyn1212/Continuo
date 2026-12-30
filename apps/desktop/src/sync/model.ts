@@ -3,6 +3,7 @@ import {
   countsOf,
   call,
   patient,
+  type Releasable,
   ServiceError,
   useNames,
   visible,
@@ -15,6 +16,7 @@ import {
   type Counts,
   type Waits,
   type Unreached,
+  type Version,
 } from "../common";
 
 /*
@@ -43,6 +45,9 @@ export interface Held extends HeldEntry {
   version?: string;
   /** The other items that accepting this one accepts too: `target:slot:id`. */
   with?: string[];
+  /** Only of one that cannot be read. */
+  broken?: Version | null;
+  kept?: Version | null;
 }
 export interface ApplyRecord {
   id: string;
@@ -52,6 +57,7 @@ export interface ApplyRecord {
   entries: string[];
   /** For an undo the record it undid, otherwise the undo that undid this one. */
   undo?: string | null;
+  expired?: boolean;
   /** The takeover that wrote it: given back as a whole, never undone by itself. */
   batch?: string;
   changes?: FileChange[];
@@ -107,6 +113,8 @@ export type RepairAction =
   | "resume_import"
   | "abandon"
   | "normalize_paths"
+  /** Old mistakes in the history of the private repository. */
+  | "skip_history"
   /** The three for an operation whose push was interrupted, and for the record of it. */
   | "give_up"
   | "publish_again"
@@ -118,6 +126,7 @@ export interface Unfinished {
   stop: "built_on" | "taken_back" | "replaced" | null;
 }
 export type Status = SyncStatus & {
+  cleanup?: string;
   path_backups?: { commit: string; name: string; remove: string }[];
   source?: { stamp?: unknown; drafts?: string[] } | null;
   repair?: { action: RepairAction } | null;
@@ -194,7 +203,7 @@ export interface Recipients {
     approved_by?: string;
   }[];
 }
-export interface SecretList {
+export interface SecretList extends Releasable {
   published: string[];
   local_only: string[];
   drafts: string[];
@@ -287,6 +296,12 @@ const EFFECT_REASONS: Record<string, string> = {
   takeover: "会替换 agent 自己的内容，原来的先备份。",
   visibility_expansion: "能看到这份内容的 agent 变多了。",
 };
+/**
+ * Whether an agent may read any of this without Continuo writing it. That it has the new content
+ * already only stands in what the service says of the entry, so nobody can say that it has not.
+ */
+export const mayBeRead = (held: Pick<Held, "effects">[]) =>
+  held.some((h) => h.effects.some((e) => e.kind === "visibility_expansion"));
 const REASONS: Record<string, string> = {
   off: "你设置了不自动应用这类改动。",
   pinned: "你在本机撤回过它，之后的改动都先问你。",
@@ -299,7 +314,7 @@ const REASONS: Record<string, string> = {
     "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问版本。",
   version_unknown: "同步时认不出这个 agent 的版本，所以先不写它。",
   version_unsupported: "Continuo 不支持这个 agent 同步时的版本，所以先不写它。",
-  unreadable: "它的 SKILL.md 开头读不了，改好之前不会写进 agent。",
+  unreadable: "它的开头写坏了，读不了，改好之前不会写进 agent。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
   order: "几篇文字换了先后，这样排会让其中某一行开始起作用。",
@@ -352,3 +367,12 @@ export const waitingCounts = (
     : undefined;
 
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));
+
+/** What `secret.revoke` did. Without `remains` nobody knows what is left in the file. */
+export interface Revoked {
+  targets?: string[];
+  notice?: string;
+  /** Whether the file was written this time. */
+  changed?: boolean;
+  remains?: "yes" | "no" | "unknown";
+}

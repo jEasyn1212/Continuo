@@ -11,6 +11,7 @@ import {
   useTitle,
 } from "../common";
 import { Receipt, useActing, type Done } from "./acting";
+import { AgentChoice } from "./AgentChoice";
 import { Proposal } from "./Proposal";
 import { useKept } from "./reading";
 import type { Composition, Entry, Kind, Row, Use, Written } from "./types";
@@ -403,50 +404,16 @@ function Scope({
       }
     >
       {(busy) => (
-        <fieldset className="library-scope" disabled={busy}>
-          <legend>
-            「{oneLine(title)}」把「{oneLine(row.title)}」给谁用
-          </legend>
-          <label>
-            <input type="radio" checked={all} onChange={() => setAll(true)} />
-            <span>
-              <strong>所有 agent</strong>
-              <small>以后新接上的也会有</small>
-            </span>
-          </label>
-          <label>
-            <input type="radio" checked={!all} onChange={() => setAll(false)} />
-            <span>
-              <strong>只给选中的 agent</strong>
-              <small>以后新接上的不会自动有，要回到这里加</small>
-            </span>
-          </label>
-          {!all && (
-            <div className="library-agents">
-              {agents.map((agent) => (
-                <label key={agent}>
-                  <input
-                    type="checkbox"
-                    checked={picked.includes(agent)}
-                    onChange={(e) =>
-                      setPicked(
-                        e.target.checked
-                          ? [...picked, agent]
-                          : picked.filter((other) => other !== agent),
-                      )
-                    }
-                  />
-                  <span>{agentName(agent)}</span>
-                </label>
-              ))}
-            </div>
-          )}
-          {!all && !chosen.length && (
-            <p className="warn-text">
-              至少选一个。哪个 agent 都不想给，就用「移出」。
-            </p>
-          )}
-        </fieldset>
+        <AgentChoice
+          legend={`「${oneLine(title)}」把「${oneLine(row.title)}」给谁用`}
+          agents={agents}
+          all={all}
+          picked={picked}
+          disabled={busy}
+          none="至少选一个。哪个 agent 都不想给，就用「移出」。"
+          onAll={setAll}
+          onPicked={setPicked}
+        />
       )}
     </SetEdit>
   );

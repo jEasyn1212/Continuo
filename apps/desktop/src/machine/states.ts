@@ -1,5 +1,7 @@
 import {
+  AWAY,
   byWaiting,
+  rightNow,
   GOES_ON,
   oneLine,
   ServiceError,
@@ -90,10 +92,16 @@ const DECIDE: State = {
   mark: "●",
   text: "等你决定",
 };
-/** Everything that waits does so for the agent, whose version was not right at the last round. */
+/**
+ * Everything that waits does so for the agent, whose version was not right at the last round. It
+ * is by now, or the landing would be among the stopped ones.
+ */
 const HELD_BACK: State = {
   ...REGIONS.pending_review,
-  about: "上次同步时没有对上 agent 的版本，这里保持上次批准的样子。",
+  mark: "↓",
+  text: "还差同步",
+  about:
+    "上次同步时没有对上 agent 的版本，现在可以用了。再同步一次之前，这里保持上次批准的样子。",
 };
 /** Only the list on the sync page says what for, and it was not read. */
 const HELD: State = {
@@ -104,6 +112,12 @@ const HELD: State = {
 const TIED: State = {
   ...REGIONS.pending_review,
   about: "有一处代码要和别的落点一起换，那边现在停着，所以这里先用旧的。",
+};
+/** The same, and that other one only waits for the next round. */
+const TIED_BACK: State = {
+  ...HELD_BACK,
+  about:
+    "有一处代码要和别的落点一起换，那边的 agent 版本已经可以用了，只差再同步一次。在那之前，这里先用旧的。",
 };
 /** What was undone here goes on as it was, until the person has it follow the library again. */
 const STAYS: State = {
@@ -144,7 +158,8 @@ const PAUSED: State = {
   rank: 0,
   mark: "⚠",
   text: "旧工具写回，已暂停",
-  about: "旧工具又改了这里的文件，Continuo 先停下，不和它来回覆盖。",
+  about:
+    "旧工具又写了这里的文件，Continuo 先不自动写，免得和它来回覆盖。停掉旧工具，删掉它写的内容，再同步一次就继续；是哪个工具、怎么停，写在最上面。",
 };
 const GIVEN_BACK: State = {
   rank: 8,
@@ -170,9 +185,9 @@ const ABSENT: State = {
 const SKIPPED: State = {
   rank: 12,
   mark: "⚠",
-  text: "有技能读不了",
+  text: "有内容读不了",
   about:
-    "知识库里有技能的 SKILL.md 开头读不了，所以只有它没更新，本机现有的那份不动。其他内容照常。到知识库里改好就行。",
+    "知识库里有内容的开头写坏了，读不了，所以只有它没更新，其他内容照常。到知识库里改好就行。",
 };
 /** Everything else of the landing goes on. */
 const OWN: State = {
@@ -221,7 +236,11 @@ export function stateOf(
   status: MachineStatus | undefined,
   otherwise: State,
   waiting: string[] = [],
-  list?: { held: HeldEntry[]; code_changes?: CodeChange[] },
+  list?: {
+    held: HeldEntry[];
+    code_changes?: CodeChange[];
+    stopped?: { target: string }[];
+  },
   declined?: DeclinedHere[],
   unreached?: Unreached[],
 ): State {
@@ -251,9 +270,18 @@ export function stateOf(
         text: "停着，没有写",
         about: `${oneLine(`${details.path}：${details.reason}`)}。${barred ? GOES_ON : ""}`,
       };
+    if (details?.missing_directory)
+      return {
+        ...ABSENT,
+        text: "目录不在",
+        about: `目录 ${oneLine(details.missing_directory)} 现在不在，所以没有写这里。${AWAY}${barred ? GOES_ON : "再点「刷新」。"}`,
+      };
     return code === "not_found" ? ABSENT : UNREADABLE;
   }
   if (status.takeover?.lost) return LOST;
+  const abandoned = status.targets.find((t) => t.target === id)?.abandoned;
+  if (abandoned)
+    return { rank: 4, mark: "⚠", text: "需要重新接管", about: abandoned };
   if (barred)
     return {
       ...UNREADABLE,
@@ -280,14 +308,20 @@ export function stateOf(
       list?.code_changes,
     );
     const here = (e: HeldEntry) => held.includes(e.item);
+    const tied = [...version, ...parked].filter((e) => here(e) && e.tied);
     states.unshift(
       decide.some(here)
         ? DECIDE
         : version.some((e) => here(e) && !e.tied)
           ? HELD_BACK
-          : [...version, ...parked].some((e) => here(e) && e.tied)
-            ? TIED
-            : HELD,
+          : !tied.length
+            ? HELD
+            : tied.every(
+                  ({ tied: lead }) =>
+                    !lead!.unreachable && rightNow(lead!.item, list?.stopped),
+                )
+              ? TIED_BACK
+              : TIED,
     );
   } else if (held.length && !old) states.push(STAYS);
   // It has what was approved here, which is not what the library has.
@@ -354,8 +388,10 @@ export const notStarted = (
   return !!status && !status.interrupted && (!row || !!row.not_started);
 };
 
-const unreadableOf = (status: MachineStatus | undefined, target: string) =>
-  status?.targets.find((t) => t.target === target)?.unreadable ?? [];
+export const unreadableOf = (
+  status: MachineStatus | undefined,
+  target: string,
+) => status?.targets.find((t) => t.target === target)?.unreadable ?? [];
 
 /** Places left to the agent. Those that wait for an answer are among what waits. */
 export const ownOf = (status: MachineStatus | undefined, target: string) =>
@@ -365,7 +401,7 @@ export const ownOf = (status: MachineStatus | undefined, target: string) =>
 
 /**
  * Entries of a landing (`target:slot:id`) that stay as approved: those that wait, which is
- * `waiting` of `sync.status`, and those that were turned down or undone here. A skill that cannot
+ * `waiting` of `sync.status`, and those that were turned down or undone here. An entry that cannot
  * be read waits for a correction instead, and keeps nothing else waiting.
  */
 export const heldOf = (
@@ -376,8 +412,10 @@ export const heldOf = (
   [...new Set([...(status?.held_back?.items ?? []), ...waiting])].filter(
     (i) =>
       i.startsWith(`${target}:`) &&
-      !unreadableOf(status, target).some(
-        (s) => i === `${target}:skill:${s.id}`,
+      !unreadableOf(status, target).some(({ kind = "skill", id }) =>
+        (kind === "note" ? ["always", "on_demand"] : [kind]).some(
+          (slot) => i === `${target}:${slot}:${id}`,
+        ),
       ),
   );
 

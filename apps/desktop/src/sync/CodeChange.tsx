@@ -185,9 +185,11 @@ export function CodeChangeCard({
 export function StillCode({
   change,
   rows,
+  stopped,
 }: {
   change: CodeChange;
   rows: Sorted<Held>[];
+  stopped?: { target: string }[];
 }) {
   const card = useOpenedFor(rows.map((h) => h.item));
   return (
@@ -209,7 +211,7 @@ export function StillCode({
       <About change={change} />
       <div>
         <h3>为什么停着</h3>
-        <StandsStill rows={rows} />
+        <StandsStill rows={rows} stopped={stopped} />
         <p>{SAME_COPY}</p>
       </div>
     </article>

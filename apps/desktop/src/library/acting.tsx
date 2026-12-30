@@ -221,6 +221,12 @@ export function Receipt({
     parked,
   } = byWaiting(written.apply?.held, written.apply?.code_changes);
   const applied = wrote.filter(mine);
+  const abandoned = (preview?.targets ?? [])
+    .filter((t) => t.reasons.some((r) => r.reason === "abandoned"))
+    .filter((t) =>
+      written.apply?.unreachable?.some((u) => u.target === t.target),
+    )
+    .map((t) => t.target);
   const held = waiting.filter((h) => h.new ?? mine(h.key)).map((h) => h.key);
   const landingsOfMine = (rows: typeof waiting) =>
     rows.filter((h) => h.new ?? mine(h.key)).map((h) => h.key.target);
@@ -286,6 +292,15 @@ export function Receipt({
             </span>
           </li>
         )}
+        {abandoned.length > 0 && (
+          <li>
+            <span className="tag warn">没有写进 agent</span>
+            <span>{landings(abandoned)} 已放弃过，要重新接管才会继续写。</span>
+            <button type="button" onClick={() => openPage("machine")}>
+              看本机应用
+            </button>
+          </li>
+        )}
         {barred.length > 0 && (
           <li>
             <span className="tag">先不写</span>
@@ -341,6 +356,7 @@ export function Receipt({
         {!applied.length &&
           !held.length &&
           !stopped.length &&
+          !abandoned.length &&
           !barred.length &&
           !tied.length &&
           !written.apply?.error && (
@@ -349,9 +365,11 @@ export function Receipt({
               <span>
                 {preview?.unresolved?.length
                   ? `有 ${preview.unresolved.length} 个落点暂时算不出影响，其他落点不用更新。`
-                  : written.apply?.not_started?.length
-                    ? "还没有写进过的 agent，应用或接管以后才会自动更新。"
-                    : "这台电脑上没有落点因为这次改动要更新。"}
+                  : written.apply?.written_back?.length
+                    ? "旧工具又写了 agent 的文件，先不自动写。怎么处理写在本机应用页最上面。"
+                    : written.apply?.not_started?.length
+                      ? "还没有写进过的 agent，应用或接管以后才会自动更新。"
+                      : "这台电脑上没有落点因为这次改动要更新。"}
               </span>
             </li>
           )}

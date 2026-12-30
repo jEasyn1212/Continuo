@@ -59,7 +59,7 @@
 |---|---|---|---|---|---:|
 | B1 完整格式与组合 | 无 | `K/format_v1/`、`V/{library/,compose/}` | ②③④⑦ | 固定快照校验接口，补齐 `skills.d` 和组合生成与按项合并，验证三层顺序、全库改 ID、删除前摘要与标记、回溯来源、常驻和索引预算。完整引用相同才去重，模式或触发语冲突、同服务异密钥、循环依赖分别阻断 | 2 |
 | B2 布局与本机选择 | B1 | `V/layout/` | ①②④⑥ | 接替 A1 的单落点模块。五条绑定展开七处，覆盖优先级、缺变量、布局消失和切换增留删预览。人格不写进 Codex 全局，最后一个读者退出才允许清理 | 2 |
-| B3 适配器宿主和共享资源规划 | 无 | `V/adapter/{host/,planner/,manifest/,transforms/}` | ①③④⑧⑩ | 按独立 API 验清单正文和 `targets.x.<agent>`，清单按版本选变体，缺插件或未知版本只读。导入和渲染前过滤字段、换密钥句柄，适配器看不到原值。归并物理路径和片段，装法冲突阻断、扩大读者须确认。复用旧 MCP 局部编解码并报告效果 | 3 |
+| B3 适配器宿主和共享资源规划 | 无 | `V/adapter/{host/,planner/,manifest/,transforms/}` | ①③④⑧⑩ | 按独立 API 验清单正文和 `targets.x.<agent>`，清单按版本选变体，缺插件、版本认不出或不在支持的范围里只读。导入和渲染前过滤字段、换密钥句柄，适配器看不到原值。归并物理路径和片段，装法冲突阻断、扩大读者须确认。复用旧 MCP 局部编解码并报告效果 | 3 |
 | B4 Claude Code 清单 | B1、B3 | `V/adapter/first_party/claude-code/` | ①②③④⑤⑧⑩ | 两根 `CLAUDE.md`、共享技能、可信导入范围、`/mcpServers` 局部合并，保留账号等其他子树。外部导入与动态命令按效果报告 | 1 |
 | B5 Codex 清单 | B1、B3 | `V/adapter/first_party/codex/` | ①②③④⑤⑧⑩ | 共用 `AGENTS.md` 与两份 `developer_instructions` 分离，技能共享，跳过内置目录。TOML 注释和未知键保留，工作 MCP 写入全局前要确认读者 | 2 |
 | B6 Hermes 清单 | B1、B3 | `V/adapter/first_party/hermes/` | ①②③④⑤⑧⑩ | 默认和具名 profile 的 `SOUL.md`、YAML 局部合并、技能分类与副本方案，按内置清单排除内置资源，自动记忆零读写，外部新技能只报候选 | 2 |

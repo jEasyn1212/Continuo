@@ -7,10 +7,10 @@
 use super::{
     adapter_ops, batch_ops, drift_ops, effective_ops, entry_ops,
     history_view::connection,
-    import_ops, interrupted, library_ops, native_ops, receipts,
+    import_ops, interrupted, leaving, library_ops, native_ops, receipts,
     releases::Releases,
     repo_ops, round_ops,
-    state::{active, trusted_staging},
+    state::{active, held_back, trusted_staging},
     sync_ops, takeover_ops, targets, vars_ops, Ctx, Prepared, Service, ServiceEnv, Tx,
 };
 use crate::{
@@ -150,6 +150,11 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: entry_ops::rename_prepare,
             commit: entry_ops::commit,
         },
+        "vendor.preview_add" => Handler::Read(entry_ops::add_preview),
+        "vendor.add" => Handler::Mutate {
+            prepare: entry_ops::add_prepare,
+            commit: entry_ops::commit,
+        },
         "vendor.preview_update" => Handler::Read(entry_ops::update_preview),
         "vendor.update" => Handler::Mutate {
             prepare: entry_ops::update_prepare,
@@ -188,6 +193,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         // N1 is closed by C4: a connection that loads library code indirectly is frozen
         // whenever that code changes, until this machine confirms (docs/m1-interfaces.md §6).
         "secret.grant" => grants::handler(),
+        "secret.grant_again" => grants::again::handler(),
         "secret.revoke" => grants::revoke::handler(),
         "secret.list" => Handler::Read(secret_list),
         "library.encrypt" => Handler::Mutate {
@@ -221,6 +227,7 @@ pub(super) fn with_grant_host<T>(
     if !matches!(
         method,
         "secret.grant"
+            | "secret.grant_again"
             | "local.receipts"
             | "local.rollback_preview"
             | "local.rollback"
@@ -231,6 +238,7 @@ pub(super) fn with_grant_host<T>(
             | "library.write"
             | "library.delete"
             | "library.rename_id"
+            | "vendor.add"
             | "vendor.update"
     ) {
         return Ok(call());
@@ -318,7 +326,8 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 /// is for all of them), and `manual_steps` what to do where a release does not count any more.
 /// `beside`: agents that read it too through a link of their own, in words, and `newcomers`
 /// those the release does not count for. `why`: what to do about the file before anything can be
-/// released into it. IDs, paths and line numbers only.
+/// released into it. `again` are the places `secret.grant_again` releases together, `alone` those
+/// that lapsed and have to be asked about one by one. IDs, paths and line numbers only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
     // A write that was cut off may have left the ledger half done: every use says so then.
@@ -350,10 +359,17 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
+    out["sync_first"] = json!(false);
+    let show = |out: &mut Value, rows: grants::again::Rows| {
+        out["again"] = json!(rows.again);
+        out["alone"] = json!(rows.alone);
+        out["first"] = json!(rows.first);
+    };
+    show(&mut out, grants::again::Rows::default());
     let published = out["published"]
         .as_array()
         .is_some_and(|ids| !ids.is_empty());
-    if uses.is_empty() && ledger.released.is_empty() && !published {
+    if uses.is_empty() && ledger.nothing_released() && !published {
         out["uses"] = json!([]);
         return Ok(out);
     }
@@ -403,6 +419,19 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         })
     });
     out["uses"] = rows.collect();
+    show(&mut out, releases.lapsed());
+    out["sync_first"] = json!(releases.sync_first());
+    if releases.library_behind() {
+        // No sync moves a folder that is kept where it is: what does is said instead.
+        match held_back(ctx.env, &active(ctx.env)?.state)? {
+            Some(back) => {
+                let links = leaving::holding(ctx.env, &back).unwrap_or_default();
+                let meanwhile = "在那以前，这台电脑上的放行说不准，也不能放行";
+                out["held_back"] = back.told(ctx.env, &links, meanwhile);
+            }
+            None => out["sync_first"] = json!(true),
+        }
+    }
     Ok(out)
 }
 

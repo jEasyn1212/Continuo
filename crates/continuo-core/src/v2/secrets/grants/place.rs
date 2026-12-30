@@ -2,7 +2,10 @@
 //! one `config.toml`: a value put there is there for all of them, so it is judged, released and
 //! taken back once.
 use super::*;
-use crate::v2::{contract::FieldRule, git::control::read_blobs};
+use crate::{
+    format_v1::{parse_header, Set},
+    v2::{contract::FieldRule, effects::skill_dir_ids, git::control::read_blobs},
+};
 use destination::Slot;
 use program::Program;
 
@@ -49,6 +52,8 @@ pub(super) struct Route {
     /// Landings that take the connection here, with how each is bound. `None`: its live
     /// version is another one, or it has none yet.
     pub takers: BTreeMap<String, Option<String>>,
+    /// The same of all of them, live or not, with its parts.
+    pub bound: BTreeMap<String, Bound>,
     /// Who reads the file too: a landing that is switched off or leaves, waits for a decision,
     /// or has no such connection.
     pub others: BTreeSet<String>,
@@ -178,9 +183,25 @@ pub(super) fn differences(takers: &[&Taker]) -> Result<Option<Vec<String>>> {
     Ok(Some(out))
 }
 
-/// How `target` is bound. A change needs a new release even when the connection is the same.
-pub(super) fn bound(target: &ResolvedTarget, layouts: &mut Layouts) -> Result<String> {
-    digest_json(&(
+/// How a landing is bound. A change needs a new release even when the connection is the same.
+#[derive(Clone)]
+pub(super) struct Bound {
+    pub now: String,
+    /// The part of the landing itself and of the layout.
+    pub layout: String,
+    /// The part of the sets.
+    pub sets: String,
+}
+
+/// How `target` is bound, and which way connection `mcp` comes to it: which sets it goes
+/// through, and every commit that changed what they say about this connection.
+pub(super) fn bound(
+    target: &ResolvedTarget,
+    mcp: &ResolvedMcp,
+    common: &str,
+    history: &mut History,
+) -> Result<Bound> {
+    let layout = digest_json(&(
         &target.id,
         &target.layout,
         &target.agent,
@@ -188,13 +209,19 @@ pub(super) fn bound(target: &ResolvedTarget, layouts: &mut Layouts) -> Result<St
         &target.native_profile,
         &target.persona,
         &target.extension,
-        layouts.touched(target)?,
-    ))
+        history.layout(target)?,
+    ))?;
+    let sets = history.sets(target, mcp, common)?;
+    Ok(Bound {
+        now: digest_json(&("by set", &layout, common, &sets))?,
+        layout,
+        sets: digest_json(&(common, sets))?,
+    })
 }
 
-/// The versions of a layout file, for telling which commits changed what it says about one
-/// landing. A change that was taken back again counts; a change to another landing does not.
-pub(super) struct Layouts<'a> {
+/// The versions of a file, for telling which commits changed what it says about one landing or
+/// one connection. A change that was taken back again counts; what it says about others does not.
+pub(super) struct History<'a> {
     dir: &'a Path,
     head: &'a str,
     read: BTreeMap<String, Vec<Step>>,
@@ -205,7 +232,7 @@ struct Step {
     after: Option<Vec<u8>>,
 }
 
-impl<'a> Layouts<'a> {
+impl<'a> History<'a> {
     pub fn new(dir: &'a Path, head: &'a str) -> Self {
         Self {
             dir,
@@ -214,24 +241,57 @@ impl<'a> Layouts<'a> {
         }
     }
 
-    fn touched(&mut self, target: &ResolvedTarget) -> Result<BTreeSet<String>> {
-        if !self.read.contains_key(&target.layout) {
-            let steps = self.steps(&target.layout)?;
-            self.read.insert(target.layout.clone(), steps);
+    /// The commits that changed what the layout says about `target`.
+    fn layout(&mut self, target: &ResolvedTarget) -> Result<BTreeSet<String>> {
+        let path = format!("layouts/{}.toml", target.layout);
+        self.changed(&path, |text| says(text, &target.id))
+    }
+
+    /// File → the commits that changed what it says about how `mcp` comes to `target`: the sets
+    /// `target` is composed of, and the header, which names the common one.
+    fn sets(
+        &mut self,
+        target: &ResolvedTarget,
+        mcp: &ResolvedMcp,
+        common: &str,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        let skills = !skill_dir_ids(&mcp.fields).is_empty();
+        let mut out = BTreeMap::new();
+        for set in [Some(common), target.persona.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let path = format!("sets/{set}.toml");
+            let changed = self.changed(&path, |text| lists(text, &mcp.id, skills))?;
+            out.insert(path, changed);
+        }
+        let header = "continuo.toml";
+        out.insert(header.into(), self.changed(header, names_common)?);
+        Ok(out)
+    }
+
+    /// The commits after which `says` answers something else about the file at `path`.
+    fn changed(
+        &mut self,
+        path: &str,
+        says: impl Fn(&Option<Vec<u8>>) -> Result<Option<String>>,
+    ) -> Result<BTreeSet<String>> {
+        if !self.read.contains_key(path) {
+            let steps = self.steps(path)?;
+            self.read.insert(path.to_owned(), steps);
         }
         let mut out = BTreeSet::new();
-        for step in &self.read[&target.layout] {
-            if says(&step.before, &target.id)? != says(&step.after, &target.id)? {
+        for step in &self.read[path] {
+            if says(&step.before)? != says(&step.after)? {
                 out.insert(step.commit.clone());
             }
         }
         Ok(out)
     }
 
-    fn steps(&self, layout: &str) -> Result<Vec<Step>> {
+    fn steps(&self, path: &str) -> Result<Vec<Step>> {
         let git = Git::default();
-        let path = format!("layouts/{layout}.toml");
-        let list = ["rev-list", "--full-history", self.head, "--", &path];
+        let list = ["rev-list", "--full-history", self.head, "--", path];
         let commits = git.run(self.dir, &list, None)?;
         let differ = [
             "diff-tree",
@@ -242,7 +302,7 @@ impl<'a> Layouts<'a> {
             "--no-renames",
             "--no-abbrev",
             "--",
-            &path,
+            path,
         ];
         let raw = git.run(self.dir, &differ, Some(&commits))?;
         let raw = std::str::from_utf8(&raw).map_err(|_| pending())?;
@@ -282,6 +342,38 @@ impl<'a> Layouts<'a> {
             })
             .collect()
     }
+}
+
+/// What a set says about connection `id`: that it has it, and for which agents. A connection
+/// that names the directory of a skill (none of those can be released yet) also depends on
+/// `skills`: another skill may bring that one along, so all of them count. A set this version
+/// cannot read counts as a whole.
+fn lists(text: &Option<Vec<u8>>, id: &str, skills: bool) -> Result<Option<String>> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let set = std::str::from_utf8(text).ok();
+    let Some(set) = set.and_then(|text| toml::from_str::<Set>(text).ok()) else {
+        return Ok(Some(sha256_hex(text)));
+    };
+    let times = set.mcp.iter().filter(|m| *m == id).count();
+    let only = set.only.mcp.get(id);
+    if times == 0 && only.is_none() && !skills {
+        // Like a set that is not there: it says nothing about this connection.
+        return Ok(None);
+    }
+    let skills = skills.then_some((&set.skills, &set.only.skills));
+    Ok(Some(digest_json(&(times, only, skills))?))
+}
+
+/// Which set the header says every landing has.
+fn names_common(text: &Option<Vec<u8>>) -> Result<Option<String>> {
+    let header = text.as_ref().map(|text| {
+        let header = std::str::from_utf8(text).ok();
+        let header = header.and_then(|text| parse_header(text).ok());
+        header.map_or_else(|| sha256_hex(text), |h| h.common)
+    });
+    Ok(header)
 }
 
 /// The ID Git writes for a side that has no such file.
@@ -360,5 +452,59 @@ mod tests {
         differ(&both, &vars, &["cx", "cx/work", "cx/home"]);
         assert_eq!(super::says(&None, "cx").unwrap(), None);
         differ("not toml", "nor this", &["cx"]);
+    }
+
+    #[test]
+    fn what_a_set_says_about_other_entries_is_not_about_this_connection() {
+        let set = |text: &str| Some(text.as_bytes().to_vec());
+        let plain = |text: &str| lists(&set(text), "press", false).unwrap();
+        let with_skills = |text: &str| lists(&set(text), "press", true).unwrap();
+        let press = "mcp=['press']\n";
+        for same in [
+            "title='Desk'\nmcp=['press']\n",
+            "always=['tidy']\nmanual=['desk']\nmcp=['fold','press']\n",
+            "skills=['fold']\nmcp=['press','fold']\n",
+            "mcp=['press']\n[[on_demand]]\nnote='desk'\nwhen='tidying'\n",
+            "mcp=['fold','press']\n[only]\nmcp={fold=['codex']}\nnotes={press=['codex']}\n",
+        ] {
+            assert_eq!(plain(press), plain(same), "{same}");
+        }
+        for other in [
+            "",
+            "mcp=['fold']\n",
+            "mcp=['press','press']\n",
+            "mcp=['press']\n[only]\nmcp={press=['codex']}\n",
+            "mcp=['press']\n[only]\nmcp={press=['codex','hermes']}\n",
+            "mcp=['press']\nsomething=1\n",
+            "mcp=['press'\n",
+        ] {
+            assert_ne!(plain(press), plain(other), "{other}");
+        }
+        // Nothing about it, whether the set is there or not.
+        assert_eq!(plain("mcp=['fold']\n"), None);
+        assert_eq!(lists(&None, "press", true).unwrap(), None);
+        // The connection runs what a skill has: any of them may bring that one along.
+        let more = "skills=['fold']\nmcp=['press']\n";
+        assert_ne!(with_skills(press), with_skills(more));
+        assert_ne!(
+            with_skills(more),
+            with_skills(&format!("{more}[only]\nskills={{fold=['codex']}}\n"))
+        );
+        let notes = format!("always=['tidy']\n{more}");
+        assert_eq!(with_skills(more), with_skills(&notes));
+    }
+
+    #[test]
+    fn the_header_only_says_which_set_everybody_has() {
+        let header = |more: &str| {
+            let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+            Some(format!("format = 1\nrepo_id = \"{id}\"\n{more}").into_bytes())
+        };
+        let named = |text: &Option<Vec<u8>>| names_common(text).unwrap();
+        let common = named(&header("common = \"base\"\n"));
+        assert_eq!(common.as_deref(), Some("base"));
+        assert_ne!(common, named(&header("common = \"other\"\n")));
+        assert_ne!(common, named(&Some(b"not a header".to_vec())));
+        assert_eq!(named(&None), None);
     }
 }

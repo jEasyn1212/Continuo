@@ -9,6 +9,11 @@
 //!   sensitive query params) AND any remaining value matching `redact::suspect` are replaced with
 //!   opaque `${secret:<handle>}` placeholders before the adapter sees a single byte.
 //! - Raw secret bytes are never included in `Debug`, `Serialize`, errors, or logs.
+mod intake;
+
+use crate::v2::compose::home;
+pub(crate) use intake::{field_label, literal_ref, literal_warning, review_edit};
+
 use crate::{
     v2::{
         adapter::transforms::structured,
@@ -49,6 +54,10 @@ pub struct SecretRecord {
     pub pointer: String,
     pub key_hint: String,
     pub value_sha256: String,
+    /// True when the field name and value did not match known secret rules, so an interactive
+    /// import must ask the person whether to encrypt it or store it in plain text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
 }
 
 /// Host-side table mapping issued `SecretHandle`s to safe metadata and (host-internal) raw bytes.
@@ -79,11 +88,51 @@ impl SecretLedger {
         self.raw.get(&handle.0)
     }
 
-    /// True if `haystack` contains any raw secret value captured in this ledger.
+    /// True if `haystack` contains any raw value of a recognized secret captured in this ledger.
+    /// Uncertain fields (which may hold short or common plain values like `"a"` or `"http"`) are
+    /// screened separately per chosen destination via [`Self::leaks_handles_into`].
     pub fn leaks_into(&self, haystack: &[u8]) -> bool {
-        self.raw
-            .values()
-            .any(|s| !s.0.is_empty() && haystack.windows(s.0.len()).any(|w| w == s.0.as_slice()))
+        self.leaked_record(haystack).is_some()
+    }
+
+    pub(crate) fn leaked_record(&self, haystack: &[u8]) -> Option<&SecretRecord> {
+        self.records.iter().filter(|r| !r.uncertain).find(|r| {
+            self.raw.get(&r.handle.0).is_some_and(|s| {
+                !s.0.is_empty() && haystack.windows(s.0.len()).any(|w| w == s.0.as_slice())
+            })
+        })
+    }
+
+    /// A short captured value may occur by accident inside unrelated
+    /// generated strings. Still detect the complete value in a native field.
+    pub(crate) fn leaked_text(&self, text: &[u8]) -> Option<&SecretRecord> {
+        self.records.iter().filter(|r| !r.uncertain).find(|r| {
+            self.raw.get(&r.handle.0).is_some_and(|s| {
+                let raw = s.as_bytes();
+                !raw.is_empty()
+                    && (text == raw || raw.len() >= 8 && text.windows(raw.len()).any(|w| w == raw))
+            })
+        })
+    }
+
+    pub(super) fn in_values(&self, value: &Value) -> bool {
+        match value {
+            Value::String(s) => self.leaked_text(s.as_bytes()).is_some(),
+            Value::Object(map) => map
+                .iter()
+                .any(|(k, v)| self.leaked_text(k.as_bytes()).is_some() || self.in_values(v)),
+            Value::Array(list) => list.iter().any(|v| self.in_values(v)),
+            _ => false,
+        }
+    }
+
+    /// True if `haystack` contains any raw value captured for the specified `handles`.
+    pub fn leaks_handles_into(&self, haystack: &[u8], handles: &BTreeSet<String>) -> bool {
+        handles.iter().any(|h| {
+            self.raw.get(h).is_some_and(|s| {
+                !s.0.is_empty() && haystack.windows(s.0.len()).any(|w| w == s.0.as_slice())
+            })
+        })
     }
 
     /// Issue a new opaque handle for `raw_value` and record its provenance.
@@ -93,6 +142,29 @@ impl SecretLedger {
         pointer: &str,
         key_hint: &str,
         raw_value: &str,
+    ) -> SecretHandle {
+        self.issue_with(path, pointer, key_hint, raw_value, false)
+    }
+
+    /// Issue a new opaque handle for an unrecognized field value whose destination (encrypt vs
+    /// plain) must be chosen interactively by the person during import.
+    pub(crate) fn issue_uncertain(
+        &mut self,
+        path: &Path,
+        pointer: &str,
+        key_hint: &str,
+        raw_value: &str,
+    ) -> SecretHandle {
+        self.issue_with(path, pointer, key_hint, raw_value, true)
+    }
+
+    fn issue_with(
+        &mut self,
+        path: &Path,
+        pointer: &str,
+        key_hint: &str,
+        raw_value: &str,
+        uncertain: bool,
     ) -> SecretHandle {
         self.next_id += 1;
         let id = format!("host-secret-{}", self.next_id);
@@ -104,6 +176,7 @@ impl SecretLedger {
             pointer: pointer.to_string(),
             key_hint: key_hint.to_string(),
             value_sha256: sha,
+            uncertain,
         });
         self.raw
             .insert(id, SecretBytes(raw_value.as_bytes().to_vec()));
@@ -134,6 +207,88 @@ pub fn filter_structured_file(
     raw_bytes: &[u8],
     ledger: &mut SecretLedger,
 ) -> Result<FilteredFile> {
+    filter_structured_file_inner(rule, raw_bytes, ledger, Capture::Read)
+}
+
+const BARE_NAMES: [&str; 3] = ["env_vars", "env_http_headers", "bearer_token_env_var"];
+const REFERENCES: [&str; 3] = ["env", "headers", "http_headers"];
+
+pub(super) fn variable_field(key: &str) -> bool {
+    BARE_NAMES.contains(&key) || REFERENCES.contains(&key)
+}
+
+/// Compare only projected fields. A pasted token in a variable slot may
+/// have been masked by the final sweep. It counts as an edit, but only
+/// its digest may leave this function. Keep actual credentials masked.
+pub(crate) fn for_comparison(
+    rule: &FieldRule,
+    raw: &[u8],
+    pointer: &str,
+) -> Result<(String, Option<String>)> {
+    let mut ledger = SecretLedger::new();
+    let file = filter_structured_file_inner(rule, raw, &mut ledger, Capture::Known)?;
+    let extract = |bytes: &[u8]| {
+        let missing = || Code::PlanChanged.err("connection changed while comparing");
+        let text = std::str::from_utf8(bytes).map_err(|_| missing())?;
+        structured::extract(rule.format, text, pointer)?.ok_or_else(missing)
+    };
+    let mut current = extract(&file.bytes)?;
+    let mut private = false;
+    if !ledger.records().is_empty() {
+        let original = extract(raw)?;
+        for record in ledger.records() {
+            let Some(at) = record
+                .pointer
+                .strip_prefix(pointer)
+                .filter(|s| s.starts_with('/'))
+            else {
+                continue;
+            };
+            let Some(input) = original.pointer(at) else {
+                continue;
+            };
+            let field = at[1..].split('/').next().unwrap_or_default();
+            if BARE_NAMES.contains(&field)
+                || (REFERENCES.contains(&field) && input.as_str().is_some_and(is_symbolic_ref))
+            {
+                if let Some(slot) = current.pointer_mut(at) {
+                    slot.clone_from(input);
+                    private = true;
+                }
+            }
+        }
+    }
+    Ok((
+        structured::canonical_digest(&current)?,
+        (!private).then(|| current.to_string()),
+    ))
+}
+
+/// Like [`filter_structured_file`], additionally capturing unrecognized headers, environment
+/// variables, URL query parameters, and command-line arguments as `uncertain` handles so import
+/// asks the person before storing any value in plain text.
+pub fn filter_structured_file_with_uncertain(
+    rule: &FieldRule,
+    raw_bytes: &[u8],
+    ledger: &mut SecretLedger,
+    home: &Path,
+) -> Result<FilteredFile> {
+    filter_structured_file_inner(rule, raw_bytes, ledger, Capture::Import(home))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Capture<'a> {
+    Known,
+    Read,
+    Import(&'a Path),
+}
+
+fn filter_structured_file_inner(
+    rule: &FieldRule,
+    raw_bytes: &[u8],
+    ledger: &mut SecretLedger,
+    capture: Capture<'_>,
+) -> Result<FilteredFile> {
     let text = std::str::from_utf8(raw_bytes)
         .map_err(|_| Code::Blocked.err("structured native file is not UTF-8 text"))?;
     let doc = structured::parse_document(rule.format, Some(text))?;
@@ -159,14 +314,31 @@ pub fn filter_structured_file(
         &mut stripped_keys,
     );
 
-    // Substitute secrets declared by `rule.secret`.
-    substitute_by_patterns(&mut projected, &[], &secret_patterns, &rule.path, ledger);
+    if capture != Capture::Known {
+        intake::screen_variables(
+            &mut projected,
+            &mut stripped_keys,
+            matches!(capture, Capture::Import(_)),
+        );
+    }
+    substitute_by_patterns(
+        &mut projected,
+        &[],
+        &secret_patterns,
+        &rule.path,
+        ledger,
+        capture,
+    );
 
     // Defense-in-depth sweep: no suspected credential may survive anywhere in the filtered output.
     sweep_suspected(&mut projected, &[], &rule.path, ledger);
 
     let bytes = structured::serialize_document(rule.format, &projected)?;
-    if redact::suspect(&bytes).is_some() || ledger.leaks_into(&bytes) {
+    let leak = match capture {
+        Capture::Import(_) => ledger.in_values(&projected),
+        _ => ledger.leaks_into(&bytes),
+    };
+    if redact::suspect(&bytes).is_some() || leak {
         return Err(Code::Blocked
             .err("filtered structured file still matches a credential rule; refused to expose"));
     }
@@ -293,6 +465,10 @@ fn is_single_ref(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn sensitive_value(key: &str, value: &str) -> bool {
+    is_sensitive_key_name(key) && !crate::format_v1::setting_literal(value)
+}
+
 fn is_sensitive_key_name(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     [
@@ -312,40 +488,132 @@ fn is_sensitive_key_name(key: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+/// Short, fixed allowlist of HTTP header names that carry non-secret transport metadata.
+const HARMLESS_HEADERS: &[&str] = &[
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "content-type",
+    "user-agent",
+];
+
+/// Short, fixed allowlist of environment variable names that carry non-secret runtime settings.
+const HARMLESS_ENV: &[&str] = &[
+    "lang",
+    "lc_all",
+    "log_level",
+    "no_color",
+    "node_env",
+    "rust_log",
+    "tz",
+];
+
+/// Short, fixed allowlist of URL query parameter names that carry non-secret presentation options.
+const HARMLESS_QUERY_PARAMS: &[&str] = &["format", "lang", "version"];
+
+fn is_harmless_header(key: &str) -> bool {
+    HARMLESS_HEADERS.iter().any(|h| key.eq_ignore_ascii_case(h))
+}
+
+fn is_harmless_env(key: &str) -> bool {
+    HARMLESS_ENV.iter().any(|e| key.eq_ignore_ascii_case(e))
+}
+
+fn is_harmless_query_param(key: &str, value: &str) -> bool {
+    // Only exempt conventional locale tags (zh, zh_CN, en-US, zh-Hant-TW).
+    // The same key can also be a credential destination.
+    if key.eq_ignore_ascii_case("locale") {
+        let mut parts = value.split(['-', '_']);
+        let language = parts.next().unwrap_or_default();
+        return matches!(language.len(), 2 | 3)
+            && language.bytes().all(|b| b.is_ascii_alphabetic())
+            && parts
+                .all(|p| matches!(p.len(), 2 | 4) && p.bytes().all(|b| b.is_ascii_alphabetic()));
+    }
+    HARMLESS_QUERY_PARAMS
+        .iter()
+        .any(|q| key.eq_ignore_ascii_case(q))
+}
+
 fn substitute_by_patterns(
     node: &mut Value,
     path: &[String],
     patterns: &[Vec<String>],
     file_path: &Path,
     ledger: &mut SecretLedger,
+    capture: Capture<'_>,
 ) {
+    // Only batch discovery asks about command lines and non-query URL components.
+    if let Capture::Import(home) = capture {
+        if path.len() == 3 {
+            let ptr = structured::encode_pointer(path.iter().map(String::as_str));
+            if intake::capture(&path[2], node, &ptr, file_path, ledger, home) {
+                return;
+            }
+        }
+        // Native interpolation and library references can have the same
+        // spelling. Preserve the original before an adapter normalizes it.
+        if let Value::String(s) = node {
+            if literal_ref(s) {
+                let ptr = structured::encode_pointer(path.iter().map(String::as_str));
+                let handle = if intake::suspect(s) {
+                    ledger.issue(file_path, &ptr, "", s)
+                } else {
+                    ledger.issue_uncertain(file_path, &ptr, "", s)
+                };
+                *s = format!("${{secret:{}}}", handle.0);
+                return;
+            }
+        }
+    }
     let matched = !path.is_empty()
         && patterns
             .iter()
             .any(|pat| matches_exact(pat, path) || pattern_covers(pat, path));
 
     if matched {
+        let key_name = path.last().map(String::as_str).unwrap_or("");
+        let ptr = structured::encode_pointer(path.iter().map(String::as_str));
         if let Value::String(s) = node {
-            let key_name = path.last().map(String::as_str).unwrap_or("");
             let parent_name = if path.len() >= 2 {
                 path[path.len() - 2].as_str()
             } else {
                 ""
             };
-            let ptr = structured::encode_pointer(path.iter().map(String::as_str));
-            if key_name == "url" {
-                *s = sanitize_url_string(s, file_path, &ptr, ledger);
+            if key_name == "url" && (!matches!(capture, Capture::Import(_)) || path.len() == 3) {
+                *s = sanitize_url_string_inner(
+                    s,
+                    file_path,
+                    &ptr,
+                    ledger,
+                    capture != Capture::Known,
+                );
                 return;
             }
-            let sensitive_container = parent_name.eq_ignore_ascii_case("headers")
-                || parent_name.eq_ignore_ascii_case("http_headers")
-                || parent_name.eq_ignore_ascii_case("env");
-            if (!sensitive_container
-                || is_sensitive_key_name(key_name)
-                || redact::suspect(s.as_bytes()).is_some())
-                && !is_symbolic_ref(s)
+            let is_header = parent_name.eq_ignore_ascii_case("headers")
+                || parent_name.eq_ignore_ascii_case("http_headers");
+            let is_env = parent_name.eq_ignore_ascii_case("env");
+            let sensitive_container = is_header || is_env;
+            let harmless_env = match capture {
+                Capture::Import(home) if s.contains(home.to_string_lossy().as_ref()) => {
+                    home::single_path(s, home)
+                }
+                _ => is_harmless_env(key_name),
+            };
+            if is_symbolic_ref(s) {
+                return;
+            }
+            if !sensitive_container
+                || sensitive_value(key_name, s)
+                || redact::suspect(s.as_bytes()).is_some()
+                || (matches!(capture, Capture::Import(_)) && intake::suspect(s))
             {
                 *s = substitute_string_value(s, file_path, &ptr, key_name, ledger);
+            } else if capture != Capture::Known
+                && !((is_header && is_harmless_header(key_name)) || (is_env && harmless_env))
+            {
+                let handle = ledger.issue_uncertain(file_path, &ptr, key_name, s);
+                *s = format!("${{secret:{}}}", handle.0);
             }
             return;
         }
@@ -356,14 +624,14 @@ fn substitute_by_patterns(
             for (k, v) in map.iter_mut() {
                 let mut child = path.to_vec();
                 child.push(k.clone());
-                substitute_by_patterns(v, &child, patterns, file_path, ledger);
+                substitute_by_patterns(v, &child, patterns, file_path, ledger, capture);
             }
         }
         Value::Array(items) => {
             for (idx, item) in items.iter_mut().enumerate() {
                 let mut child = path.to_vec();
                 child.push(idx.to_string());
-                substitute_by_patterns(item, &child, patterns, file_path, ledger);
+                substitute_by_patterns(item, &child, patterns, file_path, ledger, capture);
             }
         }
         _ => {}
@@ -401,6 +669,16 @@ pub fn sanitize_url_string(
     pointer: &str,
     ledger: &mut SecretLedger,
 ) -> String {
+    sanitize_url_string_inner(raw, file_path, pointer, ledger, false)
+}
+
+fn sanitize_url_string_inner(
+    raw: &str,
+    file_path: &Path,
+    pointer: &str,
+    ledger: &mut SecretLedger,
+    capture_uncertain: bool,
+) -> String {
     let Ok(parsed) = url::Url::parse(raw) else {
         if redact::suspect(raw.as_bytes()).is_some() && !is_symbolic_ref(raw) {
             return substitute_string_value(raw, file_path, pointer, "url", ledger);
@@ -428,11 +706,16 @@ pub fn sanitize_url_string(
         .collect();
     let mut new_pairs: Vec<(String, String)> = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
-        if (is_sensitive_key_name(&k) || redact::suspect(v.as_bytes()).is_some())
-            && !is_symbolic_ref(&v)
-        {
+        if is_symbolic_ref(&v) {
+            new_pairs.push((k, v));
+        } else if sensitive_value(&k, &v) || redact::suspect(v.as_bytes()).is_some() {
             let q_ptr = format!("{pointer}?{k}");
             let handle = ledger.issue(file_path, &q_ptr, &k, &v);
+            new_pairs.push((k, format!("${{secret:{}}}", handle.0)));
+            changed = true;
+        } else if capture_uncertain && !is_harmless_query_param(&k, &v) {
+            let q_ptr = format!("{pointer}?{k}");
+            let handle = ledger.issue_uncertain(file_path, &q_ptr, &k, &v);
             new_pairs.push((k, format!("${{secret:{}}}", handle.0)));
             changed = true;
         } else {
@@ -562,12 +845,21 @@ pub fn sanitize_mcp_fields(
 
     let mut sanitized = Value::Object(out);
     // Apply secret substitution to url, headers/*, env/* and a full defense-in-depth sweep.
+    // Connections already stored in the library may carry user-approved plaintext headers/env/args,
+    // so only recognized secrets are substituted on render (`Capture::Known`).
     let patterns = vec![
         vec!["url".to_string()],
         vec!["headers".to_string(), "*".to_string()],
         vec!["env".to_string(), "*".to_string()],
     ];
-    substitute_by_patterns(&mut sanitized, &[], &patterns, &virtual_path, ledger);
+    substitute_by_patterns(
+        &mut sanitized,
+        &[],
+        &patterns,
+        &virtual_path,
+        ledger,
+        Capture::Known,
+    );
     sweep_suspected(&mut sanitized, &[], &virtual_path, ledger);
     Ok(sanitized)
 }

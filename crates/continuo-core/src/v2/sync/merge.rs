@@ -68,7 +68,7 @@ fn diff<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<Hunk<'a>> {
 }
 
 fn conflict() -> crate::Error {
-    Code::Blocked.err("那次应用以后，同样的几行又改过，先撤销后来的那次")
+    Code::Blocked.err("这一条在那次写入以后又变过，先撤回后来的那一次，再来撤回这一次")
 }
 
 /// Three-way merge: changes `base → ours` and `base → theirs` combined, `None` on overlap.

@@ -20,6 +20,8 @@ struct Trusted {
     // passes validation, it is only an ancestry constraint.
     #[serde(default)]
     joining: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skipped: Option<Skipped>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -396,6 +398,7 @@ impl Staging {
             if !state.commit.is_empty() {
                 state.other_anchors.insert(state.remote, state.commit);
             }
+            state.skipped = None;
             state.remote = approval.url_hash.clone();
             state.commit = state
                 .other_anchors

@@ -21,6 +21,14 @@ impl Drop for Route {
         wipe(&mut self.before);
     }
 }
+impl Route {
+    /// The file has `after` now, and Continuo's members in it are `owners`.
+    pub fn wrote(&mut self, after: &Option<NodeState>, owners: &[Fragment]) {
+        wipe(&mut self.before);
+        self.before.clone_from(after);
+        self.owners = owners.to_vec();
+    }
+}
 
 pub(super) struct Op(pub FileOp);
 impl Drop for Op {

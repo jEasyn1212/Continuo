@@ -8,6 +8,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { Lab } from "../common/lab.testing";
@@ -295,6 +297,35 @@ test("What needs a confirmation cannot be saved in a browser, and the draft stay
   expect(ask.textContent).toContain("「编目」");
   await click("继续编辑", ask);
   expect(screen.getByLabelText("「编目」的正文")).toBeTruthy();
+});
+
+test("A script for a skill cannot be saved in a browser either, until it was confirmed elsewhere", async () => {
+  lab.shelves();
+  await open();
+  await click(/^fold/, await list());
+  const files = await panel("技能里的文件");
+  await click("新增文件", files);
+  const script = "#!/bin/sh\necho one\n";
+  await type("新文件的内容", () => script);
+  await type("文件名", () => "scripts/run.sh");
+  await screen.findByText(/由 macOS 验证是你本人/, {}, LONG);
+  await save();
+  const dialog = await screen.findByRole("dialog", {}, LONG);
+  expect(dialog.textContent).toContain("还没有做任何改动");
+  await click("知道了", dialog);
+  await screen.findByText(/回到这里点「刷新」/);
+  const there = path.join(lab.home, "library/skills/fold/scripts");
+  expect(existsSync(there)).toBe(false);
+  const typed = () =>
+    screen.getByLabelText<HTMLTextAreaElement>("新文件的内容").value;
+  expect(typed()).toBe(script);
+
+  lab.reviewed({ "skills/fold/scripts/run.sh": script });
+  await click("刷新");
+  await screen.findByRole("button", { name: "打开 scripts/run.sh" }, LONG);
+  expect(screen.queryByText(/回到这里点「刷新」/)).toBeNull();
+  await within(files).findByText(/技能里已经有这个文件了/);
+  expect(typed()).toBe(script);
 });
 
 test("A new text is created, put into a set, and then found from the agent's side", async () => {

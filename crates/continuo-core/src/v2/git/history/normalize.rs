@@ -293,7 +293,7 @@ impl Staging {
         {
             return Err(stale());
         }
-        self.validate_history(lock, &plan.id, None, &child)?;
+        self.validate_history(lock, &plan.id, None, &child, Whose::Received)?;
         self.check_publication(&child, Some(parent), &pause_on_recipient_change)?;
         recheck()?;
         self.quarantine(parent)?;

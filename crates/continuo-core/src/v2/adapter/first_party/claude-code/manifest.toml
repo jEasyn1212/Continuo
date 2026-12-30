@@ -8,6 +8,8 @@ id                 = "claude-code"
 name               = "Claude Code"
 api                = 1
 supported_versions = ">=1.0, <3.0"
+# The newest one tried with the real program (docs/m1-interfaces.md §12.9).
+tried_version      = "2.1.354"
 require_version    = true
 exclude            = ["projects", ".credentials.json", "history.jsonl", "sessions", "statsig", "todos", "debug"]
 

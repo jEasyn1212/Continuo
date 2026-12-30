@@ -99,7 +99,7 @@ fn so_does_a_command_in_the_file_it_reads() {
     assert_eq!(house.waiting(), Vec::<Value>::new());
     house.pushed_by_another(SCRIPT, "#!/bin/sh\necho fold\n");
     house.round();
-    house.has_already(ITEM, MINE, "它已经读到新内容");
+    house.has_already(ITEM, MINE, "确认以后");
     house.named_when_asked(ITEM, MINE);
 }
 

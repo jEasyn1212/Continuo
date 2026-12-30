@@ -108,3 +108,67 @@ fn a_link_in_the_way_of_an_apply_is_named() {
     fs::remove_file(&file).unwrap();
     desk.ok("local.apply", target);
 }
+
+/// A folder above the file is a link, before the release and after it: the same words as for
+/// the file itself, for the release and in the list.
+#[test]
+fn a_folder_that_is_a_link_is_named_like_the_file() {
+    let desk = Desk::new();
+    let home = &desk.d.home;
+    let moved = home.join("moved");
+    for (target, folder) in [
+        (PERSONAL, ".claude-personal"),
+        ("codex", ".codex"),
+        ("hermes-work", ".hermes"),
+        ("hermes-personal", ".hermes/profiles"),
+        ("hermes-personal", ".hermes/profiles/mambo"),
+    ] {
+        let at = home.join(folder);
+        let words = [folder, "是一个链接", "moved", "换成真的文件或文件夹"];
+        for released in [false, true] {
+            println!("{target} {folder} {released}");
+            if released {
+                desk.release(target, "press");
+            }
+            fs::rename(&at, &moved).unwrap();
+            symlink(&moved, &at).unwrap();
+            let before = desk.found();
+            let e = desk.grant(target, "press").unwrap_err();
+            assert_eq!(e.code, "blocked", "{e}");
+            says(&e.message, &words);
+            plain(&e.message);
+            let details = e.details.unwrap();
+            assert_eq!(details["reason"], "native_mode", "{details:#}");
+            assert_eq!(details["why"], "link", "{details:#}");
+            assert_eq!(details["for"], target, "{details:#}");
+            assert_eq!(desk.found(), before);
+            says(&desk.why(target, "press"), &words);
+            fs::remove_file(&at).unwrap();
+            fs::rename(&moved, &at).unwrap();
+            assert_eq!(desk.why(target, "press"), "");
+        }
+        assert!(desk.has("press").contains(target));
+    }
+}
+
+#[test]
+fn a_folder_where_the_file_belongs_is_named() {
+    let desk = Desk::new();
+    for (target, file) in [
+        (PERSONAL, PERSONAL_FILE),
+        ("codex", CONFIG),
+        ("hermes-work", ".hermes/config.yaml"),
+    ] {
+        let at = desk.d.home.join(file);
+        fs::remove_file(&at).unwrap();
+        fs::create_dir(&at).unwrap();
+        let words = [file, "不是一个文件", "移走"];
+        let e = desk.grant(target, "press").unwrap_err();
+        says(&e.message, &words);
+        plain(&e.message);
+        let details = e.details.unwrap();
+        assert_eq!(details["reason"], "native_mode", "{details:#}");
+        assert_eq!(details["why"], "not_a_file", "{details:#}");
+        says(&desk.why(target, "press"), &words);
+    }
+}

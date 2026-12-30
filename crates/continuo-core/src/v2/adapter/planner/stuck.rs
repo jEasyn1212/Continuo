@@ -137,9 +137,11 @@ impl Stuck {
     }
 
     pub fn refusal(&self, agent: &str, place: &Path) -> Error {
-        Code::Blocked
-            .err(self.words(agent, place))
-            .details(serde_json::json!({ "path": self.at(place) }))
+        let mut details = serde_json::json!({ "path": self.at(place) });
+        if let Self::Mode(_) = self {
+            details["reason"] = "special_permissions".into();
+        }
+        Code::Blocked.err(self.words(agent, place)).details(details)
     }
 }
 
