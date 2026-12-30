@@ -398,6 +398,7 @@ fn refuse_non_executables_and_config_links_without_touching_any_mapping() {
 fn a_missing_relative_script_names_the_argument_in_list_and_grant() {
     let desk = fold("fold-mcp", "--script=./absent/index.js");
     let info = info_for(&desk, "codex");
+    assert_eq!(info["error_in"], "arguments");
     taken_back::says(info["error"].as_str().unwrap(), &["第 1 个参数", "不存在"]);
     let error = desk.grant("codex", "fold").unwrap_err();
     taken_back::says(&error.message, &["第 1 个参数", "不存在", "fold"]);
@@ -506,6 +507,36 @@ fn already_stored_inline_credentials_are_hidden_in_grants_and_changes() {
     assert!(!format!("{error:?}").contains(PASTED));
     taken_back::says(&error.message, &["第 1 个参数", "直接写", "环境变量"]);
     assert!(desk.asked().is_empty());
+}
+
+#[test]
+fn existing_arguments_can_be_accepted_and_corrected_across_shared_files() {
+    let desk = fold("paper-runner", "plain");
+    let common = fs::read_to_string(desk.d.root().join("sets/common.toml")).unwrap();
+
+    for (count, key) in [
+        (4096, format!("OTHER_API_KEY={PASTED}")),
+        (8192, "OTHER_API_KEY".into()),
+    ] {
+        desk.d.reviewed("mcp/mopen.toml", &format!("transport = \"stdio\"\ncommand = \"npx\"\nargs = [\"--max-tokens={count}\", \"-e\", {key:?}]\n"));
+        if count == 4096 {
+            desk.d.reviewed(
+                "sets/common.toml",
+                &common.replacen("mcp = [", "mcp = [\"mopen\", ", 1),
+            );
+        }
+        desk.d.timed().unwrap();
+        desk.accept_all();
+        assert!(!format!("{:?}", desk.asked()).contains(PASTED));
+        for file in FILES {
+            let text = desk.text(file);
+            assert!(text.contains(&format!("--max-tokens={count}")), "{file}");
+            assert_eq!(text.contains(PASTED), count == 4096);
+        }
+        desk.settled(&SEVEN);
+    }
+    desk.ok("local.takeover_revert", json!({"batch":desk.batch}));
+    assert_eq!(desk.found(), desk.original);
 }
 
 fn public_arguments(name: &str, args: &[&str], prefix: &str) -> Desk {
@@ -697,3 +728,70 @@ fn unsupported_environment_names_explain_the_same_problem_before_takeover_and_on
     }
     assert!(desk.asked().is_empty());
 }
+
+#[test]
+fn broken_programs_can_be_replaced_for_single_and_grouped_releases() {
+    use std::os::unix::fs::PermissionsExt;
+    let desk = fold("paper-runner", "plain");
+    let bad = desk
+        .d
+        .put(".local/bin/paper-runner", "unreadable candidate", 0o100);
+    let original = desk.d.put("bin/original", "first program", 0o700);
+    let single = |path: &Path| json!({"target":"codex/work","entry":"fold","id":desk.fold,"program_path":path});
+    let batch = |path: &Path| json!({"items":[{"target":"claude-code-work","entry":"fold","program_path":path},{"target":"hermes-work","entry":"fold","program_path":path}]});
+    let broken = || {
+        for target in ["codex/work", "claude-code-work", "hermes-work"] {
+            let info = info_for(&desk, target);
+            assert_eq!(info["error_in"], "program", "{target}: {info}");
+            assert_eq!(info["needs_choice"], true);
+            assert!(info["error"].is_string());
+        }
+        desk.asked();
+        assert!(desk.grant("codex/work", "fold").is_err());
+        assert!(desk.asked().is_empty());
+    };
+    broken();
+    desk.ok("secret.grant", single(&original));
+    desk.ok("secret.grant_again", batch(&original));
+    fs::remove_file(bad).unwrap();
+    let mut old = original;
+    for (case, mode) in [
+        ("unreadable", Some(0o100)),
+        ("deleted", None),
+        ("notexecutable", Some(0o600)),
+    ] {
+        if let Some(mode) = mode {
+            fs::set_permissions(&old, fs::Permissions::from_mode(mode)).unwrap()
+        } else {
+            fs::remove_file(&old).unwrap()
+        }
+        broken();
+        let next = desk.d.put(&format!("bin/{case}"), "replacement", 0o700);
+        desk.ok("secret.grant", single(&next));
+        desk.ok("secret.grant_again", batch(&next));
+        let prompts = desk.asked();
+        assert_eq!(prompts.len(), 2);
+        for prompt in prompts {
+            assert!(
+                prompt.summary.join(" ").contains(&format!("/bin/{case}")),
+                "{:?}",
+                prompt.summary
+            );
+        }
+        for (target, file) in [
+            ("codex/work", CONFIG),
+            ("claude-code-work", ACCOUNT),
+            ("hermes-work", ".hermes/config.yaml"),
+        ] {
+            let info = info_for(&desk, target);
+            assert!(info["error_in"].is_null());
+            assert_eq!(info["selected"], json!(next));
+            let text = desk.text(file);
+            assert!(text.contains(next.to_str().unwrap()) && text.contains(PRIVATE));
+        }
+        old = next;
+    }
+    desk.settled(&SEVEN);
+}
+
+mod matrix;

@@ -101,11 +101,33 @@ fn allowed_transport(raw: &str, url: &Url) -> bool {
             || url.scheme() == "http" && matches!(host.as_str(), "127.0.0.1" | "[::1]"))
 }
 
+fn url_problem(words: &str) -> crate::Error {
+    about(reason("unsafe_url"), "says", json!(words))
+}
+
 fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
-    if raw
-        .split("${")
-        .skip(1)
-        .any(|part| !part.starts_with("secret:"))
+    check_query(raw, slots).map_err(|e| {
+        if why(&e) == "unsafe_destination" {
+            url_problem(
+                "网址或查询参数不符合放行要求。请移除账号、密码和片段，并使用不重复的有名参数",
+            )
+        } else {
+            e
+        }
+    })
+}
+
+fn check_query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
+    let host_variable = raw.split_once("://").is_some_and(|(_, tail)| {
+        tail.split(['/', '?', '#'])
+            .next()
+            .is_some_and(|host| host.contains('$'))
+    });
+    if host_variable
+        || raw
+            .split("${")
+            .skip(1)
+            .any(|part| !part.starts_with("secret:"))
     {
         return Err(about(
             reason("variable_url"),
@@ -115,8 +137,12 @@ fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
     }
     let url = Url::parse(raw).map_err(|_| pending())?;
     let base = raw.split('?').next().ok_or_else(pending)?;
-    if !allowed_transport(raw, &url)
-        || !url.username().is_empty()
+    if !allowed_transport(raw, &url) {
+        return Err(url_problem(
+            "请使用固定的 https 网址，只有 127.0.0.1 和 [::1] 可以使用 http",
+        ));
+    }
+    if !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
         || !safe(base)
@@ -142,11 +168,15 @@ fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
                 || !name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                || !names.insert(name.to_ascii_lowercase())
                 || decoded.contains('\u{fffd}')
                 || pair.contains(';')
             {
                 return Err(pending());
+            }
+            if !names.insert(name.to_ascii_lowercase()) {
+                return Err(url_problem(
+                    "网址里有重名的查询参数，请改成不同的名字再放行",
+                ));
             }
             if let Some(id) = handle(value) {
                 slots.push(Slot {
@@ -177,6 +207,18 @@ pub(super) struct Destination {
     pub references: Vec<String>,
 }
 
+fn remote(name: &str) -> bool {
+    name == "mcp-remote" || name.starts_with("mcp-remote@")
+}
+
+fn explanation(error: &crate::Error) -> &str {
+    error
+        .details
+        .as_ref()
+        .and_then(|d| d["says"].as_str())
+        .unwrap_or("网址或请求头不符合放行要求，请检查变量引用和密钥位置")
+}
+
 /// Only report positions. This also runs over unconfirmed native input.
 pub(super) fn stdio<'a>(
     fields: &'a Value,
@@ -198,6 +240,17 @@ pub(super) fn stdio<'a>(
     }
     if let Some(args) = fields.get("args") {
         let args = args.as_array().ok_or("命令、参数或工作目录的格式有误")?;
+        let executable = Path::new(command).file_name().and_then(|n| n.to_str());
+        let endpoint = if executable.is_some_and(remote) {
+            Some(0)
+        } else {
+            args.iter()
+                .position(|v| {
+                    v.as_str()
+                        .is_some_and(|a| remote(a.strip_prefix("--package=").unwrap_or(a)))
+                })
+                .map(|i| i + 1)
+        };
         for (i, arg) in args.iter().enumerate() {
             if let Some(label) = arguments::mask(args, i) {
                 return Err(format!(
@@ -206,6 +259,18 @@ pub(super) fn stdio<'a>(
                 ));
             }
             let arg = arg.as_str().ok_or("命令、参数或工作目录的格式有误")?;
+            if let Some(first) = endpoint {
+                let address = arg.strip_prefix("--url=").unwrap_or(arg);
+                if address.contains("://") || (i == first && !address.starts_with('-')) {
+                    query(address, &mut vec![]).map_err(|e| {
+                        format!(
+                            "第 {} 个参数是 mcp-remote 的网址。{}",
+                            i + 1,
+                            explanation(&e)
+                        )
+                    })?;
+                }
+            }
             let vars = variable_names(arg, None).map_err(|_| {
                 format!(
                     "第 {} 个参数含无效引用或受保护的值，请把密钥放在环境变量中",
@@ -214,12 +279,6 @@ pub(super) fn stdio<'a>(
             })?;
             if !vars.is_empty() {
                 references.push(format!("第 {} 个参数 引用 {}", i + 1, vars.join("、")));
-            }
-            if arg.starts_with('-') && sensitive(arg.split('=').next().unwrap_or_default()) {
-                return Err(format!(
-                    "第 {} 个参数看起来在传密钥，请改放在环境变量中",
-                    i + 1
-                ));
             }
         }
     }
@@ -269,15 +328,42 @@ pub(super) fn stdio<'a>(
 }
 
 pub(super) fn parse(mcp: &ResolvedMcp) -> Result<Destination> {
+    parse_fields(&mcp.transport, &mcp.fields).map_err(|e| {
+        if mcp.transport == "http" && why(&e) == "unsafe_destination" {
+            url_problem(explanation(&e))
+        } else {
+            e
+        }
+    })
+}
+
+pub(super) fn http_warning(fields: &Value) -> Option<String> {
+    parse_fields("http", fields)
+        .err()
+        .map(|e| explanation(&e).to_owned())
+}
+
+fn parse_fields(transport: &str, fields: &Value) -> Result<Destination> {
     let mut references = vec![];
-    let fields = &mcp.fields;
     let mut slots = vec![];
-    let http = mcp.transport == "http";
+    let http = transport == "http";
     let destination = if http {
         query(fields["url"].as_str().ok_or_else(pending)?, &mut slots)?
-    } else if mcp.transport == "stdio" {
-        let command = stdio(fields, &mut references, &mut slots)
-            .map_err(|message| about(reason("program_invalid"), "says", json!(message)))?;
+    } else if transport == "stdio" {
+        let command = stdio(fields, &mut references, &mut slots).map_err(|message| {
+            let error = about(reason("program_invalid"), "says", json!(message));
+            match fields["command"]
+                .as_str()
+                .filter(|s| safe(s) && !s.contains(char::is_whitespace))
+            {
+                Some(command) => about(
+                    error,
+                    "program",
+                    program::invalid_arguments(command, fields, message),
+                ),
+                None => error,
+            }
+        })?;
         format!(
             "{command} {}",
             arguments::display(fields)
@@ -312,7 +398,9 @@ pub(super) fn parse(mcp: &ResolvedMcp) -> Result<Destination> {
                 // A credential-shaped field still cannot carry literal data
                 // alongside a name, even if the name itself is valid.
                 let name_only = sensitive(name) && !crate::format_v1::setting_literal(value);
-                let vars = variable_names(value, name_only.then_some(prefix))?;
+                let vars = variable_names(value, name_only.then_some(prefix)).map_err(|_| {
+                    url_problem("请求头含不支持的密钥或变量写法。请使用完整引用，密钥前只支持 Bearer 加一个空格")
+                })?;
                 if !vars.is_empty() {
                     references.push(format!("请求头 {name} 引用 {}", vars.join("、")));
                 }

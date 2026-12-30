@@ -99,31 +99,64 @@ impl SecretLedger {
     }
 
     pub(crate) fn leaked_record(&self, haystack: &[u8]) -> Option<&SecretRecord> {
-        self.records.iter().filter(|r| !r.uncertain).find(|r| {
-            self.raw.get(&r.handle.0).is_some_and(|s| {
-                !s.0.is_empty() && haystack.windows(s.0.len()).any(|w| w == s.0.as_slice())
+        self.recognized()
+            .find_map(|(r, raw)| haystack.windows(raw.len()).any(|w| w == raw).then_some(r))
+    }
+
+    fn recognized(&self) -> impl Iterator<Item = (&SecretRecord, &[u8])> {
+        self.records
+            .iter()
+            .filter(|r| !r.uncertain)
+            .filter_map(|r| {
+                let raw = self.raw_value(&r.handle)?.as_bytes();
+                (!raw.is_empty()).then_some((r, raw))
             })
-        })
     }
 
     /// A short captured value may occur by accident inside unrelated
     /// generated strings. Still detect the complete value in a native field.
     pub(crate) fn leaked_text(&self, text: &[u8]) -> Option<&SecretRecord> {
-        self.records.iter().filter(|r| !r.uncertain).find(|r| {
-            self.raw.get(&r.handle.0).is_some_and(|s| {
-                let raw = s.as_bytes();
-                !raw.is_empty()
-                    && (text == raw || raw.len() >= 8 && text.windows(raw.len()).any(|w| w == raw))
-            })
+        self.recognized().find_map(|(r, raw)| {
+            (text == raw || raw.len() >= 8 && text.windows(raw.len()).any(|w| w == raw))
+                .then_some(r)
+        })
+    }
+
+    // Short rejected options such as "--auth fold" can coincide with
+    // mcp_servers.fold or a word fragment in an unrelated note ("folder").
+    // They can never be released. Keep screening native values and every
+    // byte proposed for storage, including these short operands.
+    fn short_argument(r: &SecretRecord, raw: &[u8]) -> bool {
+        raw.len() < 8
+            && r.pointer
+                .rsplit_once("/args/")
+                .is_some_and(|(_, i)| i.parse::<usize>().is_ok())
+    }
+
+    pub(super) fn in_note(&self, note: &str) -> bool {
+        self.recognized().any(|(r, raw)| {
+            if Self::short_argument(r, raw) && raw.iter().all(u8::is_ascii_alphanumeric) {
+                note.split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word.as_bytes() == raw)
+            } else {
+                note.as_bytes().windows(raw.len()).any(|w| w == raw)
+            }
         })
     }
 
     pub(super) fn in_values(&self, value: &Value) -> bool {
         match value {
             Value::String(s) => self.leaked_text(s.as_bytes()).is_some(),
-            Value::Object(map) => map
-                .iter()
-                .any(|(k, v)| self.leaked_text(k.as_bytes()).is_some() || self.in_values(v)),
+            Value::Object(map) => map.iter().any(|(k, v)| {
+                let server = k.len() < 8 && (v.get("command").is_some() || v.get("url").is_some());
+                let leaked = if server {
+                    self.recognized()
+                        .any(|(r, raw)| raw == k.as_bytes() && !Self::short_argument(r, raw))
+                } else {
+                    self.leaked_text(k.as_bytes()).is_some()
+                };
+                leaked || self.in_values(v)
+            }),
             Value::Array(list) => list.iter().any(|v| self.in_values(v)),
             _ => false,
         }
@@ -542,21 +575,6 @@ fn substitute_by_patterns(
     ledger: &mut SecretLedger,
     capture: Capture<'_>,
 ) {
-    // Ordinary reads must not expose pasted credentials to the adapter.
-    // Discovery additionally asks about unknown arguments below.
-    if capture == Capture::Read && path.len() == 3 && path[2] == "args" {
-        if let Value::Array(args) = node {
-            let ptr = structured::encode_pointer(path.iter().map(String::as_str));
-            for i in (0..args.len()).rev() {
-                if let Some(label) = arguments::mask(args, i) {
-                    if let Value::String(arg) = &mut args[i] {
-                        let h = ledger.issue(file_path, &format!("{ptr}/{i}"), &label, arg);
-                        *arg = format!("${{secret:{}}}", h.0);
-                    }
-                }
-            }
-        }
-    }
     // Only batch discovery asks about command lines and non-query URL components.
     if let Capture::Import(home) = capture {
         if path.len() == 3 {

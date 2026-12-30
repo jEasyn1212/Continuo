@@ -102,7 +102,8 @@ pub(crate) fn refused(e: &crate::Error) -> bool {
     Code::Blocked.is(e) && (e.message == WAIT || SAID.contains(&why(e)))
 }
 /// The reasons [`said`] has words for.
-const SAID: [&str; 6] = [
+const SAID: [&str; 7] = [
+    "unsafe_url",
     "program_invalid",
     "program_not_mapped",
     "variable_url",
@@ -135,7 +136,7 @@ fn said(mut e: crate::Error, target: &str, id: &str) -> crate::Error {
             format!("落点 {target} 没有用到密钥「{id}」的{connection}，不用放行"),
             "secret.list",
         ),
-        ("variable_url" | "program_invalid" | "program_not_mapped", _) => (
+        ("unsafe_url" | "variable_url" | "program_invalid" | "program_not_mapped", _) => (
             format!("落点 {target} 的{connection}没有放行：{}", of("says")),
             "secret.grant",
         ),
@@ -463,7 +464,12 @@ pub(crate) fn released_when(env: &ServiceEnv, when: When) -> Result<State> {
                     with,
                     beside: route.beside.values().cloned().collect(),
                     newcomers: words(ledger.newcomers(route)?),
-                    why: None,
+                    why: route
+                        .asks
+                        .program
+                        .info
+                        .as_ref()
+                        .and_then(|p| p.error.clone()),
                 });
                 if status == Status::Pending {
                     use_.status = status;
@@ -897,6 +903,14 @@ pub(crate) fn describe(
         match of(&old, name) {
             Some(was) if was != *value => {
                 summary.push(format!("「{id}」的{name}：{was} → {value}"))
+            }
+            Some(_)
+                if name == "命令"
+                    && before.map(|m| &m.fields["args"]) != after.map(|m| &m.fields["args"]) =>
+            {
+                summary.push(format!(
+                    "「{id}」的命令参数有变化（部分内容不显示）：{value}"
+                ))
             }
             // A secret that stays goes to whatever the command or address is now.
             Some(_) if name == "命令" || name == "地址" || value.contains("${secret:") => {

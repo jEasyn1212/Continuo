@@ -15,9 +15,12 @@ pub(super) struct Program {
     files: BTreeMap<String, RepoEntry>,
     #[serde(skip)]
     pub info: Option<Info>,
+    // For this request only: a named replacement for a broken mapping.
+    #[serde(skip)]
+    pub replaces: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Info {
     pub command: String,
     args: Vec<String>,
@@ -26,9 +29,31 @@ pub struct Info {
     pub selected: Option<PathBuf>,
     needs_choice: bool,
     pub fixed: bool,
-    error: Option<String>,
+    pub error: Option<String>,
+    error_in: Option<&'static str>,
     #[serde(skip)]
     missing_target: Option<String>,
+}
+
+fn shown_args(fields: &Value) -> Vec<String> {
+    arguments::display(fields)["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn invalid_arguments(command: &str, fields: &Value, message: String) -> Value {
+    json!(Info {
+        command: command.into(),
+        fixed: command.contains('/'),
+        args: shown_args(fields),
+        error: Some(message),
+        error_in: Some("arguments"),
+        ..Info::default()
+    })
 }
 
 pub(super) fn problem(words: &str) -> crate::Error {
@@ -236,31 +261,21 @@ impl Program {
             Some(cwd.join(&command))
         } else {
             mapped
-                .filter(|p| choices.contains(p))
                 .cloned()
                 .or_else(|| (choices.len() == 1).then(|| choices[0].clone()))
         };
-        let args = arguments::display(&m.fields)["args"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let downloader = downloads(&command, &args);
         let mut info = Info {
             command,
-            args,
-            warnings: vec![],
+            args: shown_args(&m.fields),
             candidates: choices,
             needs_choice: selected.is_none(),
             selected,
             fixed,
-            error: None,
-            missing_target: None,
+            ..Info::default()
         };
         let bound = (|| -> Result<()> {
             if let Some(path) = &info.selected {
+                m.fields["command"] = Value::String(path.to_str().ok_or_else(pending)?.into());
                 if path.starts_with(repo) {
                     if !program.bind_file(repo, path, entries)?.executable {
                         return Err(problem("知识库里的启动程序没有执行权限，请先修正"));
@@ -271,14 +286,28 @@ impl Program {
                     }
                     program.local = Some((path.clone(), digest(env, path)?));
                 }
-                m.fields["command"] = Value::String(path.to_str().ok_or_else(pending)?.into());
             }
-            if downloader {
+            Ok(())
+        })();
+        if let Err(e) = bound {
+            info.error = Some(e.message.clone());
+            info.error_in = Some("program");
+            if fixed {
+                return Err(about(e, "program", json!(info)));
+            }
+            // Keep a broken mapping discoverable so chosen() can replace it
+            // for all readers. require_program() refuses this proposal.
+            info.needs_choice = true;
+            info.selected = None;
+        }
+        let arguments = (|| -> Result<()> {
+            if downloads(&info.command, &info.args) {
                 info.warnings
                     .push(format!("{} 会下载并运行代码", info.command));
             }
             for (i, arg) in info.args.iter().enumerate() {
-                let (prefix, value) = operand(arg);
+                // Bind real paths even when an operand is hidden for display.
+                let (prefix, value) = operand(m.fields["args"][i].as_str().ok_or_else(pending)?);
                 let path = argument(repo, &cwd, value, |s| entries.contains_key(s))
                     .map_err(|e| problem(&format!("第 {} 个参数：{}", i + 1, e.message)))?;
                 if let Some(path) = path {
@@ -299,8 +328,9 @@ impl Program {
             }
             Ok(())
         })();
-        if let Err(e) = bound {
+        if let Err(e) = arguments {
             info.error = Some(e.message.clone());
+            info.error_in = Some("arguments");
             return Err(about(e, "program", json!(info)));
         }
         program.info = Some(info);
@@ -335,6 +365,9 @@ impl Program {
             .collect()
     }
     pub fn recheck(&self, env: &ServiceEnv) -> Result<()> {
+        if let Some(error) = self.info.as_ref().and_then(|p| p.error.as_ref()) {
+            return Err(problem(error));
+        }
         if let Some((path, sha)) = &self.local {
             if digest(env, path)? != *sha {
                 return Err(pending());
@@ -385,6 +418,9 @@ pub(super) fn ask_together(takers: &mut [place::Taker]) {
 impl Route {
     pub(super) fn require_program(&self) -> Result<()> {
         if let Some(info) = &self.asks.program.info {
+            if let Some(error) = &info.error {
+                return Err(about(problem(error), "program", json!(info)));
+            }
             if info.needs_choice {
                 let words = if info.candidates.is_empty() {
                     "没有找到可执行程序，请填写程序的绝对路径"
@@ -421,6 +457,7 @@ impl Batch {
             .map(Vec::as_slice)
             .unwrap_or(std::slice::from_ref(params));
         let mut choices = BTreeMap::new();
+        let mut replacing = BTreeMap::new();
         for item in items {
             let Some(path) = item["program_path"].as_str() else {
                 continue;
@@ -455,6 +492,9 @@ impl Batch {
             if info.selected.as_ref() != Some(&path) {
                 executable(env.guard(), env.paths().config_dir(), &path)?;
             }
+            if info.error_in == Some("program") && item.get("entry").is_some() {
+                replacing.insert((&route.path, &route.server), batch.basis(route)?.connection);
+            }
             for (key, _) in route.takers.iter().filter(|(_, live)| live.is_some()) {
                 let key = (key.clone(), info.command.clone());
                 if choices
@@ -473,7 +513,11 @@ impl Batch {
         }
         let mut selected = (*current).clone();
         selected.programs.extend(choices);
-        Self::read(env, Rc::new(selected)).map_err(diagnostic)
+        let mut updated = Self::read(env, Rc::new(selected)).map_err(diagnostic)?;
+        for route in &mut updated.routes {
+            route.asks.program.replaces = replacing.remove(&(&route.path, &route.server));
+        }
+        Ok(updated)
     }
 }
 
@@ -485,6 +529,9 @@ pub(crate) fn import_warning(
     fields: &Value,
 ) -> Option<String> {
     let repo = library.library().root();
+    if fields.get("url").is_some() {
+        return destination::http_warning(fields);
+    }
     fields.get("command")?;
     let command = match destination::stdio(fields, &mut vec![], &mut vec![]) {
         Ok(command) => command,

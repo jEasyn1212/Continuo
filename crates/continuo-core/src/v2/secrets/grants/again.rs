@@ -348,10 +348,14 @@ fn judge(
             "这台机器的钥匙、设备名或者知识库的远端换过",
         )));
     }
-    if was.program != now.program {
+    // An explicitly selected replacement for a broken executable gets
+    // a full review. Still check the old destination, scripts and readers.
+    let replacement =
+        route.asks.program.replaces.as_ref() == Some(&was.connection) && was.edits == now.edits;
+    if was.program != now.program && !replacement {
         return Ok(Err(alone("program", "连接用的程序或脚本换过")));
     }
-    if was.connection != now.connection {
+    if was.connection != now.connection && !replacement {
         return Ok(Err(alone(
             "connection",
             "连接的命令、地址或别的设置和上次放行时不一样",
@@ -513,6 +517,12 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             continue;
         };
         batch.routes[index].require_program()?;
+        if l.first.is_none() && batch.routes[index].asks.program.replaces.is_some() {
+            l.first = Some(First::Other(alone(
+                "program",
+                "原程序不可用，本次改用新选的程序",
+            )));
+        }
         let new = match l.same {
             true => Ok(Vec::new()),
             false => {
