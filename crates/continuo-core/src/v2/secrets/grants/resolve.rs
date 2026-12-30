@@ -597,7 +597,13 @@ impl Batch {
     ) -> Result<Vec<(ResolvedMcp, Result<(At, Taker)>)>> {
         // Composition already narrows `x` to the selected agent's flat options (B5), the
         // only members B3's codec accepts.
-        let mut resolved = match compose::resolve(view, target.clone(), None, &expansion.vars) {
+        let mut resolved = match compose::resolve_at(
+            view,
+            target.clone(),
+            None,
+            &expansion.vars,
+            Some(env.home()),
+        ) {
             // A landing stopped by an encrypted entry has nothing to release; the
             // others do not wait for it.
             Err(e) if sealed::refused(&e) => return Ok(vec![]),

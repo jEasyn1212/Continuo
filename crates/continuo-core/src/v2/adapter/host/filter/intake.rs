@@ -123,7 +123,11 @@ fn address(raw: &str, ptr: &str, file: &Path, ledger: &mut SecretLedger) -> Stri
             if pair.is_empty() {
                 continue;
             }
-            let Some((name, _)) = pair.split_once('=') else {
+            // Padding on a nameless base64 value is not a key/value separator.
+            let Some((name, _)) = pair
+                .split_once('=')
+                .filter(|(_, rest)| !rest.trim_matches('=').is_empty())
+            else {
                 out.push_str(&placeholder(
                     ledger,
                     file,
@@ -183,11 +187,32 @@ pub(crate) fn field_label(tail: &str, hint: &str) -> String {
 }
 
 /// Reclaim has no per-field choices. Only a changed value requires a new decision.
-pub(crate) fn review_edit(id: &str, key: &str, old: &Value, new: &Value) -> Result<()> {
+pub(crate) fn review_edit(
+    id: &str,
+    key: &str,
+    old: &Value,
+    new: &Value,
+    home: &Path,
+) -> Result<()> {
     let ptr = format!("/{key}");
     let inspect = |value: &Value| {
         let mut ledger = SecretLedger::new();
-        capture(key, &mut value.clone(), &ptr, Path::new(""), &mut ledger);
+        if let ("env", Value::Object(env)) = (key, value) {
+            for (name, value) in env {
+                if let Some(raw) = value.as_str() {
+                    placeholder(
+                        &mut ledger,
+                        Path::new(""),
+                        &format!("/env/{name}"),
+                        name,
+                        raw,
+                        is_sensitive_key_name(name) || suspect(raw),
+                    );
+                }
+            }
+        } else {
+            capture(key, &mut value.clone(), &ptr, Path::new(""), &mut ledger);
+        }
         ledger
     };
     let before = inspect(old);
@@ -198,8 +223,23 @@ pub(crate) fn review_edit(id: &str, key: &str, old: &Value, new: &Value) -> Resu
             .iter()
             .any(|r| r.pointer == record.pointer && r.value_sha256 == record.value_sha256)
         {
+            // The only new literal reclaim can recognise without asking is
+            // a home path. Never infer that an entire command is safe merely
+            // because it contains a path.
+            if record.uncertain
+                && key != "url"
+                && after
+                    .raw_value(&record.handle)
+                    .and_then(|bytes| std::str::from_utf8(bytes.as_bytes()).ok())
+                    .is_some_and(|s| {
+                        Path::new(s).starts_with(home)
+                            && (key != "command" || !s.contains(char::is_whitespace))
+                    })
+            {
+                continue;
+            }
             let field = field_label(&record.pointer, &record.key_hint);
-            return Err(Code::Blocked.err(format!("连接「{id}」的{field}可能含有密钥，不能直接收回知识库。请改回原值，或从导入页重新导入并逐项确认。")));
+            return Err(Code::Blocked.err(format!("连接「{id}」的{field}可能含有密钥，不能直接收回知识库。请改回原值，或先选「不再管理这一处」，再到导入页换个名字导入并逐项确认。")));
         }
     }
     Ok(())

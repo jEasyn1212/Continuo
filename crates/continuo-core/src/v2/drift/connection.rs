@@ -3,6 +3,7 @@
 use super::*;
 use crate::v2::{
     adapter::{manifest::DeclarativeAdapter, transforms::structured},
+    compose::home,
     library::logical_digest,
 };
 use serde_json::Value;
@@ -46,10 +47,12 @@ pub(super) fn identify(
     let mut trial = value.clone();
     let mut fields = vec![];
     for (key, native) in [
-        ("url", codec.http.url),
-        ("command", codec.stdio.command),
-        ("args", codec.stdio.args),
+        ("url", Some(codec.http.url)),
+        ("command", Some(codec.stdio.command)),
+        ("args", Some(codec.stdio.args)),
+        ("env", codec.stdio.env),
     ] {
+        let Some(native) = native else { continue };
         if actual.get(&native) == value.get(&native) {
             continue;
         }
@@ -61,13 +64,18 @@ pub(super) fn identify(
         let portable = |v: &Value| {
             v.as_str().is_some_and(|s| {
                 !s.contains('$')
-                    && !s.starts_with(['/', '~'])
-                    && !s.contains(":\\")
-                    && !s.contains("file:/")
+                    && !s.starts_with('~')
+                    && (key != "url"
+                        || !(s.starts_with('/') || s.contains(":\\") || s.contains("file:/")))
                     && redact::suspect(s.as_bytes()).is_none()
             })
         };
-        if !(portable(after) || (key == "args" && after.as_array()?.iter().all(portable))) {
+        if key == "env" {
+            let (before, after) = (before.as_object()?, after.as_object()?);
+            if before.keys().ne(after.keys()) || !after.values().all(portable) {
+                return None;
+            }
+        } else if !(portable(after) || (key == "args" && after.as_array()?.iter().all(portable))) {
             return None;
         }
         trial[&native] = after.clone();
@@ -98,9 +106,8 @@ impl Drift<'_> {
         region: &Region,
         edit: Edit,
     ) -> Result<(RepoChangeset, Effects)> {
-        for (key, old, new) in &edit.fields {
-            crate::v2::adapter::host::filter::review_edit(&edit.id, key, old, new)?;
-        }
+        let home = self.host.user_home();
+        let mut effects = Effects::none();
         let parent = self.staging.head()?.ok_or_else(stale)?;
         let path = format!("mcp/{}.toml", edit.id);
         let bytes = self.staging.show(&parent, &path)?.ok_or_else(stale)?;
@@ -111,16 +118,23 @@ impl Drift<'_> {
         let before = RepoEntry::of(text.as_bytes(), false);
         for (key, old, new) in &edit.fields {
             let pointer = format!("/{key}");
-            if structured::extract(StructFormat::Toml, &text, &pointer)?.as_ref() != Some(old) {
+            let mut prior =
+                structured::extract(StructFormat::Toml, &text, &pointer)?.ok_or_else(stale)?;
+            home::expand(key, &mut prior, home);
+            if &prior != old {
                 return Err(stale());
             }
-            text = structured::apply(StructFormat::Toml, Some(&text), &pointer, Some(new))?
+            let mut stored = new.clone();
+            for detail in home::fold(&edit.id, key, &mut stored, home)? {
+                effects.push(EffectKind::McpConnection, Some(path.clone()), detail);
+            }
+            crate::v2::adapter::host::filter::review_edit(&edit.id, key, old, new, home)?;
+            text = structured::apply(StructFormat::Toml, Some(&text), &pointer, Some(&stored))?
                 .ok_or_else(stale)?;
         }
         if text.contains(self.host.user_home().to_string_lossy().as_ref()) {
             return Err(stale());
         }
-        let mut effects = Effects::none();
         for (instance, target) in self.targets {
             let mut next = target.clone();
             let Some(mcp) = next.mcp.iter_mut().find(|m| m.id == edit.id) else {

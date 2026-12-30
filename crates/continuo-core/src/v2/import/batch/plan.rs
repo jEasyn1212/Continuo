@@ -89,17 +89,7 @@ impl Batch<'_> {
                 return Err(blocked());
             }
             let text = std::str::from_utf8(bytes).map_err(|_| blocked())?;
-            if [
-                "/Users/",
-                "/home/",
-                "/private/",
-                "/tmp/",
-                "file://",
-                ":\\Users\\",
-            ]
-            .iter()
-            .any(|p| text.contains(p))
-            {
+            if crate::v2::compose::home::local_marker(text) {
                 return Err(blocked());
             }
         }
@@ -114,7 +104,7 @@ impl Batch<'_> {
             parent: Some(self.parent.into()),
             changes: vec![],
         };
-        let held = Held::new(self.library)?;
+        let held = Held::new(self.library, self.guard.home())?;
         let mut existing = vec![];
         let mut differences = BTreeMap::new();
         let mut items = vec![];
@@ -301,6 +291,7 @@ impl Batch<'_> {
                             &row,
                             fields,
                             &inventory.ledgers[ledger],
+                            self.guard.home(),
                             choice,
                             &mut private,
                         )?;

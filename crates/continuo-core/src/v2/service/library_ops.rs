@@ -40,7 +40,7 @@ pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     };
     let mut out = Vec::new();
     for id in ids {
-        let row = match targets::compose_landing(&view, &expansion, &id) {
+        let row = match targets::compose_landing(ctx.env, &view, &expansion, &id) {
             Ok(c) => {
                 let sources: Vec<Value> = c
                     .origins

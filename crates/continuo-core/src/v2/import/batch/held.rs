@@ -5,7 +5,7 @@ use super::{
     private::{encode_query_value, substitute},
     *,
 };
-use crate::v2::{adapter::transforms::mcp::find_secret_handles, library::Storage};
+use crate::v2::{adapter::transforms::mcp::find_secret_handles, compose::home, library::Storage};
 
 /// A find the library has. It is not offered again, and nothing about it changes.
 #[derive(Debug, Serialize)]
@@ -271,7 +271,7 @@ fn namespace(fields: &mut Value, agent: Option<&str>) {
 }
 
 impl<'a> Held<'a> {
-    pub fn new(view: &'a Reviewed<'a>) -> Result<Self> {
+    pub fn new(view: &'a Reviewed<'a>, home: &Path) -> Result<Self> {
         let stored = view.stored();
         let mut out = Self {
             view,
@@ -294,7 +294,12 @@ impl<'a> Held<'a> {
                     out.skills.insert(id.clone(), files);
                 }
                 EntryKind::Mcp => {
-                    let fields: Value = view.parse(&format!("mcp/{id}.toml"))?;
+                    let mut fields: Value = view.parse(&format!("mcp/{id}.toml"))?;
+                    for key in home::FIELDS {
+                        if let Some(value) = fields.get_mut(key) {
+                            home::expand(key, value, home);
+                        }
+                    }
                     out.connections.insert(id.clone(), masked(&fields, None)?.0);
                 }
                 EntryKind::Set => {

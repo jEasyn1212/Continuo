@@ -388,7 +388,7 @@ pub(crate) fn mask_local_paths(text: &str) -> String {
     out
 }
 
-fn absolute_path(text: &str) -> bool {
+pub(crate) fn absolute_path(text: &str) -> bool {
     let unix = LOCAL_ROOTS.iter().any(|root| {
         text.match_indices(root)
             .any(|(i, _)| unix_path(text, i, root))

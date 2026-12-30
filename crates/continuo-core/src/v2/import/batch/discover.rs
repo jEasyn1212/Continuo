@@ -266,7 +266,7 @@ impl Batch<'_> {
                             digest_json(fields)?,
                             item.effects,
                         )?;
-                        private::inspect(&mut row, fields, &imported.secrets)?;
+                        private::inspect(&mut row, fields, &imported.secrets, self.guard.home())?;
                         if !item.untranslatable.is_empty() {
                             row.warnings.push("未声明字段保留在原生文件".into())
                         }

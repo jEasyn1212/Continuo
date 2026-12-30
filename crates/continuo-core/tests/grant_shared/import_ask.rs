@@ -842,7 +842,8 @@ const CANARY: &str = "tulip-anchor-ninety";
 fn positional_fields_are_private_and_block_only_their_own_connection() {
     let desk = solo();
     let source = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
-    let url = format!("https://zz.paper.invalid/s/{CANARY}/mcp?lang=zh&{CANARY}");
+    let url =
+        format!("https://zz.paper.invalid/s/{CANARY}/mcp?lang=zh&{CANARY}&{CANARY}=&{CANARY}==");
     let args = [
         format!("-p{CANARY}"),
         format!("--pin:{CANARY}"),
@@ -921,9 +922,15 @@ args = ["-pghp_0123456789abcdef0123456789abcdef0123"]
                 .chain(["启动命令".to_owned()])
                 .collect()
         } else {
-            ["网址路径第 1 段", "网址路径第 2 段", "网址第 2 个查询参数"]
-                .map(String::from)
-                .into()
+            [
+                "网址路径第 1 段",
+                "网址路径第 2 段",
+                "网址第 2 个查询参数",
+                "网址第 3 个查询参数",
+                "网址第 4 个查询参数",
+            ]
+            .map(String::from)
+            .into()
         };
         assert_eq!(positions, expected);
         let key = row["key"].as_str().unwrap();
@@ -959,6 +966,8 @@ args = ["-pghp_0123456789abcdef0123456789abcdef0123"]
         "第 1 个参数",
         "网址路径第 2 段",
         "网址第 2 个查询参数",
+        "网址第 3 个查询参数",
+        "网址第 4 个查询参数",
         "会明文进库",
     ] {
         assert!(summary.contains(label));
@@ -1014,6 +1023,18 @@ fn reclaim_refuses_unreviewed_native_values_before_confirmation() {
         (
             "zu",
             "zu.paper.invalid/mcp",
+            format!("zu.paper.invalid/mcp?{CANARY}="),
+            "网址第 1 个查询参数",
+        ),
+        (
+            "zu",
+            "zu.paper.invalid/mcp",
+            format!("zu.paper.invalid/mcp?{CANARY}=="),
+            "网址第 1 个查询参数",
+        ),
+        (
+            "zu",
+            "zu.paper.invalid/mcp",
             format!("zu.paper.invalid/mcp?x={CANARY}"),
             "/url?x",
         ),
@@ -1046,7 +1067,9 @@ fn reclaim_refuses_unreviewed_native_values_before_confirmation() {
             assert!(
                 err.message.contains(id)
                     && err.message.contains(position)
-                    && err.message.contains("导入页"),
+                    && err
+                        .message
+                        .contains("先选「不再管理这一处」，再到导入页换个名字导入"),
                 "{err}"
             );
         }
@@ -1061,4 +1084,168 @@ fn reclaim_refuses_unreviewed_native_values_before_confirmation() {
         CANARY.as_bytes(),
         "local config and logs",
     );
+}
+
+#[test]
+fn home_paths_follow_the_device_on_import_restore_and_reclaim() {
+    let a = Device::new();
+    a.publish();
+    fs::create_dir(a.home.join(".claude")).unwrap();
+    let config = a.home.join(".claude.json");
+    let server = |root: &str, folder: &str| {
+        json!({
+            "type":"stdio",
+            "command": format!("{root}/bin/fold"),
+            "args": ["--stdio", format!("{root}/{folder}"), format!("--dir={root}/notes")],
+            "env": {"WORK_DIR": format!("{root}/{folder}")}
+        })
+    };
+    let home = a.home.to_str().unwrap();
+    let outside = format!("/Users/other/{CANARY}");
+    let native = json!({"mcpServers":{
+        "files":server(home, "papers"),
+        "badarg":{"command":"fold","args":["--stdio",outside]},
+        "badcmd":{"command":outside},
+        "sibling":{"command":format!("{home}-other/bin/fold")},
+        "parent":{"command":"fold","args":[format!("{home}/../elsewhere")]},
+        "badenv":{"command":"fold","env":{"WORK_DIR":outside}}
+    }});
+    fs::write(&config, native.to_string()).unwrap();
+    let source = json!({"sources":[{"agent":"claude-code","root":"~/.claude"}]});
+    let found = a.call("import.batch_preview", source.clone()).unwrap();
+    assert!(!found.to_string().contains(CANARY));
+    for (id, field) in [
+        ("badarg", "第 2 个参数"),
+        ("badcmd", "启动命令"),
+        ("sibling", "启动命令"),
+        ("parent", "第 1 个参数"),
+        ("badenv", "环境变量 WORK_DIR"),
+    ] {
+        let row = find_item(&found, id);
+        assert_eq!(row["selectable"], false, "{row}");
+        let warning = row["warnings"].to_string();
+        assert!(
+            warning.contains(id) && warning.contains(field) && warning.contains("主目录"),
+            "{warning}"
+        );
+    }
+    let row = find_item(&found, "files");
+    assert_eq!(row["selectable"], true, "{row}");
+    for label in [
+        "启动命令",
+        "第 2 个参数",
+        "第 3 个参数",
+        "环境变量 WORK_DIR",
+    ] {
+        assert!(
+            row["warnings"].as_array().unwrap().iter().any(|w| {
+                let w = w.as_str().unwrap();
+                w.contains(label) && w.contains("${home}") && !w.contains(home)
+            }),
+            "{row}"
+        );
+    }
+    let mut answers = json!({});
+    for f in row["secrets"].as_array().unwrap() {
+        answers[f["key"].as_str().unwrap()] = json!("plain");
+    }
+    let mut params = source.clone();
+    params["choices"] =
+        json!({row["key"].as_str().unwrap():{"id":"files","set":"common","secrets":answers}});
+    params["preview"] = a.call("import.batch_preview", params.clone()).unwrap()["digest"].clone();
+    a.call("import.batch_commit", params).unwrap();
+    let stored = || -> Value {
+        let bytes = a.s.show(&a.head(), "mcp/files.toml").unwrap().unwrap();
+        toml::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap()
+    };
+    let check = |actual: &Value, expected: Value| {
+        for key in ["command", "args", "env"] {
+            assert_eq!(actual[key], expected[key], "{key}");
+        }
+    };
+    check(&stored(), server("${home}", "papers"));
+    let again = a.call("import.batch_preview", source).unwrap();
+    assert!(
+        again["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "files"),
+        "{again}"
+    );
+    let before = fs::read(&config).unwrap();
+    a.call("local.apply", json!({})).unwrap();
+    assert_eq!(fs::read(&config).unwrap(), before);
+    let read = |d: &Device| -> Value {
+        serde_json::from_slice(&fs::read(d.home.join(".claude.json")).unwrap()).unwrap()
+    };
+    check(&read(&a)["mcpServers"]["files"], server(home, "papers"));
+    assert_eq!(a.call("local.apply", json!({})).unwrap()["writes"], 0);
+    a.quiet();
+    let b = Device::new();
+    b.call(
+        "repo.join",
+        json!({"device":"bravo","repo":"~/library","remote":a.remote()}),
+    )
+    .unwrap();
+    fs::create_dir(b.home.join(".claude")).unwrap();
+    let switch = b
+        .call("layout.preview_switch", json!({"layout":"default"}))
+        .unwrap();
+    b.call(
+        "layout.select",
+        json!({"layout":"default","plan":switch["digest"]}),
+    )
+    .unwrap();
+    b.call("local.apply", json!({})).unwrap();
+    assert_ne!(a.home, b.home);
+    check(
+        &read(&b)["mcpServers"]["files"],
+        server(b.home.to_str().unwrap(), "papers"),
+    );
+    assert_eq!(b.call("local.apply", json!({})).unwrap()["writes"], 0);
+    b.quiet();
+    let mut changed = read(&a);
+    let original = changed["mcpServers"]["files"].clone();
+    let reclaim = json!({"target":"claude-code","path":config,"locator":"/mcpServers/files","action":"reclaim"});
+    for (pointer, field) in [
+        ("/args/1", "第 2 个参数"),
+        ("/env/WORK_DIR", "环境变量 WORK_DIR"),
+        ("/command", "启动命令"),
+    ] {
+        let files = &mut changed["mcpServers"]["files"];
+        *files = original.clone();
+        *files.pointer_mut(pointer).unwrap() = json!(outside);
+        fs::write(&config, changed.to_string()).unwrap();
+        for method in ["local.reclaim_preview", "local.reclaim"] {
+            let err = a.call(method, reclaim.clone()).unwrap_err();
+            assert!(
+                err.message.contains("files")
+                    && err.message.contains(field)
+                    && err.message.contains("主目录"),
+                "{err}"
+            );
+            assert!(!format!("{err:?}").contains(CANARY));
+        }
+    }
+    let edited = server(home, "drafts");
+    let files = &mut changed["mcpServers"]["files"];
+    files["args"] = edited["args"].clone();
+    files["env"] = edited["env"].clone();
+    files["command"] = json!(format!("{home}/bin/new"));
+    fs::write(&config, changed.to_string()).unwrap();
+    let preview = a.call("local.reclaim_preview", reclaim.clone()).unwrap();
+    assert!(
+        preview["effects"].to_string().contains("${home}"),
+        "{preview}"
+    );
+    a.call("local.reclaim", reclaim).unwrap();
+    let mut expected = server("${home}", "drafts");
+    expected["command"] = json!("${home}/bin/new");
+    check(&stored(), expected);
+    assert_eq!(read(&a), changed);
+    for repo in [a.svc.env().paths().staging().to_path_buf(), a.remote()] {
+        let all = git_all_objects(&repo);
+        assert!(!contains_bytes(&all, home.as_bytes()) && !contains_bytes(&all, CANARY.as_bytes()));
+    }
 }

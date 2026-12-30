@@ -221,6 +221,7 @@ fn ready(landing: &Landing) -> Result<ResolvedTarget> {
 
 /// B1 composition of one landing without touching the machine (previews).
 pub(super) fn compose_landing(
+    env: &ServiceEnv,
     view: &Reviewed<'_>,
     expansion: &Expansion,
     id: &str,
@@ -228,7 +229,13 @@ pub(super) fn compose_landing(
     let landing = expansion
         .get(id)
         .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
-    compose::resolve(view, ready(landing)?, None, &expansion.vars)
+    compose::resolve_at(
+        view,
+        ready(landing)?,
+        None,
+        &expansion.vars,
+        Some(env.home()),
+    )
 }
 
 /// A landing ready to render on this machine.
@@ -351,7 +358,7 @@ fn resolve_among(
     skills_place(env, expansion, id, &instance)?;
     places_open(env, id, &instance, owned)?;
     target.install = host.skill_install(&instance, landing.requested_install)?;
-    let composed = compose::resolve(view, target, None, &expansion.vars)?;
+    let composed = compose::resolve_at(view, target, None, &expansion.vars, Some(env.home()))?;
     Ok(Resolved {
         instance,
         target: composed.target,
@@ -626,7 +633,7 @@ pub(super) fn wanted(
     target.install = env
         .adapters()
         .skill_install(instance, landing.requested_install)?;
-    Ok(compose::resolve(view, target, None, &expansion.vars)?.target)
+    Ok(compose::resolve_at(view, target, None, &expansion.vars, Some(env.home()))?.target)
 }
 
 /// Every landing of the selected layout that resolves on this machine, and why the others do

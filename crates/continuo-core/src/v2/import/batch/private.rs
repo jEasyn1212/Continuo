@@ -3,6 +3,7 @@
 use super::*;
 use crate::v2::{
     adapter::{host::filter::field_label, transforms::mcp::find_secret_handles},
+    compose::home,
     secrets::envelope::{LocalInput, Secret},
 };
 use age::secrecy::SecretString;
@@ -64,7 +65,14 @@ const UNCERTAIN_ARG_NOTICE: &str =
 const UNCERTAIN_URL_NOTICE: &str =
     "这里不支持密钥引用。是密钥请先改放到请求头或带名称的查询参数，确认不是密钥再选照旧明文，会明文进库。";
 
-pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger) -> Result<()> {
+pub(super) fn inspect(
+    row: &mut Candidate,
+    fields: &Value,
+    ledger: &SecretLedger,
+    home: &Path,
+) -> Result<()> {
+    // Inspect possible plaintext without changing any bytes destined for encryption.
+    let mut preview = fields.clone();
     let location = &row.sources[0].source;
     let parent = location.locator.as_deref().ok_or_else(invalid)?;
     let mut fingerprints = vec![];
@@ -110,6 +118,15 @@ pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger
             &digest_json(&(&row.key, tail, row.secrets.len()))?[..24]
         );
         let command = tail.starts_with("/args/") || tail == "/command";
+        if record.uncertain && (command || tail.starts_with("/env/")) {
+            let bytes = ledger.raw_value(&handle).ok_or_else(invalid)?;
+            let raw = std::str::from_utf8(bytes.as_bytes()).map_err(|_| invalid())?;
+            substitute(
+                &mut preview,
+                &format!("${{secret:{}}}", handle.0),
+                Some(raw),
+            )?;
+        }
         let literal = command || tail == "/url" || tail.starts_with("/url/");
         let options = match (record.uncertain, literal) {
             (false, false) => vec![
@@ -155,6 +172,17 @@ pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger
             uncertain: record.uncertain,
             notice,
         });
+    }
+    for key in home::FIELDS {
+        if let Some(value) = preview.get_mut(key) {
+            match home::fold(&row.id, key, value, home) {
+                Ok(notices) => row.warnings.extend(notices),
+                Err(e) => {
+                    row.selectable = false;
+                    row.warnings.push(e.message);
+                }
+            }
+        }
     }
     if !row.secrets.is_empty() {
         if row
@@ -244,6 +272,7 @@ pub(super) fn connection(
     row: &Candidate,
     mut fields: Value,
     ledger: &SecretLedger,
+    home: &Path,
     choice: &Choice,
     inputs: &mut PrivateInputs,
 ) -> Result<(String, BTreeSet<Vec<u8>>)> {
@@ -331,6 +360,11 @@ pub(super) fn connection(
             text_val.to_owned()
         };
         substitute(&mut fields, &token, Some(replacement.as_str()))?;
+    }
+    for key in home::FIELDS {
+        if let Some(value) = fields.get_mut(key) {
+            home::fold(&choice.id, key, value, home)?;
+        }
     }
     if let Some(x) = fields.as_object_mut().ok_or_else(invalid)?.remove("x") {
         fields["x"] = serde_json::json!({(row.sources[0].agent.clone()): x});
