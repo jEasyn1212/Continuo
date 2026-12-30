@@ -51,6 +51,32 @@ fn sensitive(s: &str) -> bool {
     .any(|v| lower.contains(v))
 }
 
+/// Only arguments and ordinary values may carry agent-side variable names.
+/// Keep commands, working directories and addresses on the literal-only path.
+/// Never consult the process environment, or interpret other template syntax.
+/// With a required prefix, only that prefix plus one whole name is valid.
+fn variable_names<'a>(mut text: &'a str, required_prefix: Option<&str>) -> Result<Vec<&'a str>> {
+    let mut names = Vec::new();
+    while let Some((before, tail)) = text.split_once("${") {
+        let (body, after) = tail.split_once('}').ok_or_else(pending)?;
+        let name = body.strip_prefix("env:").unwrap_or(body);
+        if !safe(before)
+            || !identifier(name)
+            || !safe(name)
+            || crate::v2::git::scan::secret_value(name)
+            || required_prefix.is_some_and(|prefix| before != prefix || !after.is_empty())
+        {
+            return Err(pending());
+        }
+        names.push(name);
+        text = after;
+    }
+    if !safe(text) || required_prefix.is_some() && names.is_empty() {
+        return Err(pending());
+    }
+    Ok(names)
+}
+
 fn allowed_transport(raw: &str, url: &Url) -> bool {
     let Some(rest) = raw.strip_prefix(&format!("{}://", url.scheme())) else {
         return false;
@@ -73,6 +99,17 @@ fn allowed_transport(raw: &str, url: &Url) -> bool {
 }
 
 fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
+    if raw
+        .split("${")
+        .skip(1)
+        .any(|part| !part.starts_with("secret:"))
+    {
+        return Err(about(
+            reason("variable_url"),
+            "says",
+            json!("网址含变量引用，无法确定密钥会交给谁。请把连接的网址改成固定地址，再放行"),
+        ));
+    }
     let url = Url::parse(raw).map_err(|_| pending())?;
     let base = raw.split('?').next().ok_or_else(pending)?;
     if !allowed_transport(raw, &url)
@@ -130,7 +167,14 @@ fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
     ))
 }
 
-pub(super) fn parse(mcp: &ResolvedMcp) -> Result<(String, Vec<Slot>)> {
+pub(super) struct Destination {
+    pub display: String,
+    pub slots: Vec<Slot>,
+    pub references: Vec<String>,
+}
+
+pub(super) fn parse(mcp: &ResolvedMcp) -> Result<Destination> {
+    let mut references = vec![];
     let fields = &mcp.fields;
     let mut slots = vec![];
     let http = mcp.transport == "http";
@@ -148,11 +192,13 @@ pub(super) fn parse(mcp: &ResolvedMcp) -> Result<(String, Vec<Slot>)> {
             return Err(pending());
         }
         if let Some(args) = fields.get("args") {
-            for arg in args.as_array().ok_or_else(pending)? {
+            for (i, arg) in args.as_array().ok_or_else(pending)?.iter().enumerate() {
                 let arg = arg.as_str().ok_or_else(pending)?;
-                if !safe(arg)
-                    || arg.starts_with('-') && sensitive(arg.split('=').next().unwrap_or_default())
-                {
+                let vars = variable_names(arg, None)?;
+                if !vars.is_empty() {
+                    references.push(format!("第 {} 个参数 引用 {}", i + 1, vars.join("、")));
+                }
+                if arg.starts_with('-') && sensitive(arg.split('=').next().unwrap_or_default()) {
                     return Err(pending());
                 }
             }
@@ -190,9 +236,15 @@ pub(super) fn parse(mcp: &ResolvedMcp) -> Result<(String, Vec<Slot>)> {
             } else {
                 ""
             };
-            let Some(id) = handle(&value[prefix.len()..]) else {
-                if (sensitive(name) && !crate::format_v1::setting_literal(value)) || !safe(value) {
-                    return Err(pending());
+            let payload = &value[prefix.len()..];
+            let Some(id) = handle(payload) else {
+                // A credential-shaped field still cannot carry literal data
+                // alongside a name, even if the name itself is valid.
+                let name_only = sensitive(name) && !crate::format_v1::setting_literal(value);
+                let vars = variable_names(value, name_only.then_some(prefix))?;
+                if !vars.is_empty() {
+                    let field = if http { "请求头" } else { "环境变量" };
+                    references.push(format!("{field} {name} 引用 {}", vars.join("、")));
                 }
                 continue;
             };
@@ -211,7 +263,11 @@ pub(super) fn parse(mcp: &ResolvedMcp) -> Result<(String, Vec<Slot>)> {
     if slots.len() != mcp_codec::count_secret_handles(fields) {
         return Err(pending());
     }
-    Ok((destination, slots))
+    Ok(Destination {
+        display: destination,
+        slots,
+        references,
+    })
 }
 
 impl Slot {
@@ -438,7 +494,7 @@ mod tests {
                 fields,
                 sha256: sha256_hex(b"sample"),
             };
-            let (_, slots) = parse(&mcp).unwrap();
+            let slots = parse(&mcp).unwrap().slots;
             assert!(slots.iter().all(|s| s.id == "paper"));
             slots.iter().map(Slot::words).collect()
         };
@@ -481,6 +537,34 @@ mod tests {
             stdio[field] = was;
         }
     }
+    #[test]
+    fn names_do_not_exempt_other_text_or_dynamic_destinations() {
+        assert_eq!(
+            variable_names("--team=${env:TEAM}-${REGION}", None).unwrap(),
+            ["TEAM", "REGION"]
+        );
+        assert_eq!(
+            variable_names("Bearer ${env:API_KEY}", Some("Bearer ")).unwrap(),
+            ["API_KEY"]
+        );
+        let literal = format!("Bearer {}", "x".repeat(20));
+        rejected(
+            "http",
+            json!({"url":"https://site.invalid","headers":{"X-Team":literal}}),
+        );
+        for fields in [
+            json!({"command":"${APP}"}),
+            json!({"command":"test","cwd":"${DIR}"}),
+            json!({"command":"test","env":{"TOKEN":"value-${NAME}"}}),
+            json!({"command":"test","env":{"TEAM":"${secret:paper}-${NAME}"}}),
+            json!({"command":"test","args":["${NAME}\nextra"]}),
+            json!({"command":"test","args":["${var:other}"]}),
+            json!({"command":"test","args":["${env:}"]}),
+        ] {
+            rejected("stdio", fields);
+        }
+    }
+
     #[test]
     fn never_expand_into_argv_or_shell_and_leave_oauth_to_native_login() {
         rejected("oauth", json!({}));

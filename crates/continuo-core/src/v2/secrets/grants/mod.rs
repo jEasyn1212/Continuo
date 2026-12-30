@@ -101,7 +101,7 @@ pub(crate) fn refused(e: &crate::Error) -> bool {
     Code::Blocked.is(e) && (e.message == WAIT || SAID.contains(&why(e)))
 }
 /// The reasons [`said`] has words for.
-const SAID: [&str; 3] = ["native_changed", "no_route", "native_mode"];
+const SAID: [&str; 4] = ["variable_url", "native_changed", "no_route", "native_mode"];
 fn why(e: &crate::Error) -> &str {
     let details = e.details.as_ref();
     details.and_then(|d| d["reason"].as_str()).unwrap_or("")
@@ -126,6 +126,10 @@ fn said(mut e: crate::Error, target: &str, id: &str) -> crate::Error {
         ("no_route", _) => (
             format!("落点 {target} 没有用到密钥「{id}」的{connection}，不用放行"),
             "secret.list",
+        ),
+        ("variable_url", _) => (
+            format!("落点 {target} 的{connection}没有放行：{}", of("says")),
+            "secret.grant",
         ),
         ("native_mode", _) => {
             let words = match of("says") {

@@ -20,6 +20,9 @@ pub(super) struct Asks {
     pub codec: McpCodec,
     pub rule: FieldRule,
     pub slots: Vec<Slot>,
+    /// Presentation only. The original references are already bound in mcp.
+    #[serde(skip)]
+    pub references: Vec<String>,
     pub program: Program,
     /// The connection as it is written, secrets by name.
     pub entry: Value,
@@ -115,7 +118,14 @@ impl Route {
             };
             format!("放在{}；{how}", places.join("、"))
         });
-        lines.collect()
+        let mut lines: Vec<_> = lines.collect();
+        if !self.asks.references.is_empty() {
+            lines.push(format!(
+                "普通变量只写名字，不读取变量值：{}",
+                self.asks.references.join("、")
+            ));
+        }
+        lines
     }
 
     /// Who else has the secret once it is written, one line for each.
