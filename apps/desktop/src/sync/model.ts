@@ -361,3 +361,12 @@ export const waitingCounts = (
     : undefined;
 
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));
+
+/** What `secret.revoke` did. Without `remains` nobody knows what is left in the file. */
+export interface Revoked {
+  targets?: string[];
+  notice?: string;
+  /** Whether the file was written this time. */
+  changed?: boolean;
+  remains?: "yes" | "no" | "unknown";
+}

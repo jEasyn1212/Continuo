@@ -2585,7 +2585,7 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
   };
   answers["secret.grant"] = new Ask({ targets: ["codex"] });
   answers["secret.revoke"] = new Ask({
-    targets: ["codex"],
+    ...{ targets: ["codex"], changed: true, remains: "no" },
     notice: "Continuo 的备份里还有旧的密钥",
   });
   await open();
@@ -2667,6 +2667,32 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
     await click("去确认");
     expect(panel()).toContain(said);
     expect(panel()).not.toContain("已经写进配置文件");
+  }
+
+  // The service says whether the file was written and what is left in it; the page adds nothing.
+  const GONE = "配置文件里不再有它的密钥";
+  const ONLY = "只取消了放行记录，没有改配置文件";
+  const LEFT = "还留在文件里，没有动，以后不再提醒";
+  const LOOK = "没法确认文件里还有没有这个密钥，请自己打开看一眼";
+  const SWAPPED = "已经换回密钥的名字";
+  const all = [GONE, ONLY, LEFT, LOOK, SWAPPED];
+  for (const [done, ...says] of [
+    [{ changed: true, remains: "no" }, GONE],
+    [{ changed: true, remains: "yes" }, SWAPPED, LEFT],
+    [{ changed: true, remains: "unknown" }, SWAPPED, LOOK],
+    [{ changed: false, remains: "no" }, ONLY],
+    [{ changed: false, remains: "yes" }, ONLY, LEFT],
+    [{ changed: false, remains: "unknown" }, ONLY, LOOK],
+    [{}, LOOK],
+  ] as [object, ...string[]][]) {
+    const notice = "第 7 行按你自己的内容算，没有动";
+    answers["secret.revoke"] = new Ask({ targets: ["codex"], notice, ...done });
+    await click("收回", within(row("mail")));
+    await click("去确认");
+    expect(all.filter((words) => panel().includes(words))).toEqual(
+      all.filter((words) => says.includes(words)),
+    );
+    expect(panel()).toContain(`${notice}。`);
   }
 
   answers["secret.revoke"] = new No("not_found", {});
