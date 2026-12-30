@@ -351,9 +351,27 @@ impl AdapterHost {
         }
 
         // Defense-in-depth: guarantee no captured secret value leaked into the ImportSet.
-        let encoded = serde_json::to_vec(&import_set)
-            .map_err(|_| Code::Internal.err("failed to serialize import result for screening"))?;
-        if ledger.leaks_into(&encoded) {
+        let leak = if view.batch_intake() {
+            // The envelope contains fixed tags such as "external" and
+            // "attention" which can coincide with a captured setting.
+            use crate::v2::contract::ImportContent;
+            import_set.items.iter().any(|item| {
+                item.untranslatable
+                    .iter()
+                    .any(|k| ledger.leaked_text(k.as_bytes()).is_some())
+                    || match &item.content {
+                        ImportContent::Mcp { fields } => ledger.in_values(fields),
+                        ImportContent::Note { markdown } => ledger.leaks_into(markdown.as_bytes()),
+                        ImportContent::Skill { .. } => false,
+                    }
+            })
+        } else {
+            let encoded = serde_json::to_vec(&import_set).map_err(|_| {
+                Code::Internal.err("failed to serialize import result for screening")
+            })?;
+            ledger.leaks_into(&encoded)
+        };
+        if leak {
             return Err(Code::Blocked
                 .err("host safety check caught a secret value in adapter import output"));
         }

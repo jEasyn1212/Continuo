@@ -164,6 +164,7 @@ fn match_string(held: &str, found: &str, ledger: &SecretLedger, used_secret: &mu
                 }
             }
             // Treated as discarded (absent from `held`).
+            *used_secret = true;
         }
         return h_idx == h_pairs.len();
     }
@@ -238,8 +239,11 @@ fn match_value(held: &Value, found: &Value, ledger: &SecretLedger, used_secret: 
                 }
             }
             for (k, fv) in fm {
-                if !hm.contains_key(k) && !all_discardable(fv) {
-                    return false;
+                if !hm.contains_key(k) {
+                    if !all_discardable(fv) {
+                        return false;
+                    }
+                    *used_secret = true;
                 }
             }
             true

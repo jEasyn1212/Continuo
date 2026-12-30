@@ -504,8 +504,8 @@ impl Drift<'_> {
         {
             return Err(stale());
         }
-        let state = adapter.read_owned(&rendered.instance, &view, receipt)?;
-        let [owned] = state.regions.as_slice() else {
+        let mut state = adapter.read_owned(&rendered.instance, &view, receipt)?;
+        let [owned] = state.regions.as_mut_slice() else {
             return Err(stale());
         };
         if owned.path != region.path
@@ -552,6 +552,12 @@ impl Drift<'_> {
                 row.status = Status::Clean;
                 return Ok(());
             }
+        }
+        // An adapter also sees handles for ambiguous plaintext settings. Compare
+        // those privately, retaining the projection and credential checks.
+        if actual != row.current && view.ledger().records().iter().any(|r| r.uncertain) {
+            self.compare_plain_connection(&op, &rendered.scope, &change, owned)?;
+            row.current = owned.current.clone();
         }
         // A filtered value can omit credentials or native-only fields. Never
         // replace such a subtree with a projection or write handles as plaintext.

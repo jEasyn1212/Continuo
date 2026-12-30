@@ -373,6 +373,46 @@ fn encrypt_all_secrets_leaves_zero_plaintext_in_repo_backups_preview_and_prompts
         );
     }
     desk.settled(&CODEX);
+
+    // A fresh adapter process sees only handles, even if an adjacent field
+    // changed since release and the digest of the installed region no longer matches.
+    use continuo_core::v2::contract::{Instance, ReadOnlyView};
+    let check = || {
+        let host = continuo_core::v2::adapter::host::AdapterHost::new(&desk.d.home);
+        let inst = Instance {
+            agent: "codex".into(),
+            home: desk.d.home.join(".codex"),
+            native_profile: Some("work".into()),
+            version: Some("0.177.4".into()),
+            read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
+        };
+        let view = host.open_read_view(&inst).unwrap();
+        let bytes = view.read(&path).unwrap().unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for value in all_secrets {
+            assert!(!text.contains(value));
+        }
+        for slot in ["/http_headers/X-Other", "/env/CUSTOM_VAR", "/url?x"] {
+            let ledger = view.ledger();
+            let rec = ledger
+                .records()
+                .iter()
+                .find(|r| r.pointer.ends_with(slot))
+                .unwrap();
+            assert!(text.contains(&format!("${{secret:{}}}", rec.handle.0)));
+        }
+    };
+    check();
+    fs::write(
+        &path,
+        desk.text(CONFIG)
+            .replace("--quiet", "--stdio")
+            .replace(".invalid/mcp", ".invalid/mcp2"),
+    )
+    .unwrap();
+    check();
 }
 
 /// Choosing `"plain"` explicitly confirms with "会明文进库" (still hiding values), stores the
@@ -1519,15 +1559,16 @@ fn overlapping_protected_values_identify_the_connection_without_exposing_the_val
     // This value collides with a fixed metadata key in the final preview.
     fs::write(
         &file,
-        json!({"mcpServers":{"metadata":{"command":"fold","env":{"API_TOKEN":"selectable"}}}})
+        json!({"mcpServers":{"metadata":{"command":"fold","env":{
+            "API_TOKEN":"selectable", "API_KEY":"external", "OTHER_TOKEN":"encrypted", "SERVICE_PASSWORD":"x"
+        }}}})
             .to_string(),
     )
     .unwrap();
-    let err = a.call("import.batch_preview", params).unwrap_err();
-    assert!(
-        err.message.contains("metadata") && !format!("{err:?}").contains("selectable"),
-        "{err}"
-    );
+    let found = a.call("import.batch_preview", params).unwrap();
+    let row = find_item(&found, "metadata");
+    assert_eq!(row["selectable"], true);
+    assert!(row["secrets"][0].get("uncertain").is_none());
     assert_eq!(a.head(), original);
 }
 
@@ -1558,4 +1599,45 @@ fn hermes_cwd_uses_the_same_path_check_as_codex() {
     assert_eq!(stored["cwd"], "${home}/project");
     a.call("local.apply", json!({})).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn settings_with_sensitive_names_are_explicit_choices_and_do_not_block_other_servers() {
+    let a = Device::new();
+    a.publish();
+    fs::create_dir(a.home.join(".claude")).unwrap();
+    let path = a.home.join(".claude.json");
+    let values = json!({"MCP_AUTH_ENABLED":"true","TOKENIZERS_PARALLELISM":"false","MAX_TOKENS":"4096","AUTH_MODE":"none"});
+    let servers = json!({"flags":{"command":"fold","env":values}, "good":{"command":"fold"},
+        "query":{"url":"https://paper.invalid/mcp?auth=false","headers":{"X-Auth-Enabled":"true"}}});
+    fs::write(&path, json!({"mcpServers":servers}).to_string()).unwrap();
+    let mut params = json!({"sources":[{"agent":"claude-code","root":"~/.claude"}]});
+    let preview = a.call("import.batch_preview", params.clone()).unwrap();
+    let mut choices = json!({});
+    let mut shown = preview.clone();
+    for (id, count) in [("good", 0), ("flags", 4), ("query", 2)] {
+        let row = find_item(&preview, id);
+        assert_eq!(row["selectable"], true, "{row}");
+        let mut answers = json!({});
+        for field in row["secrets"].as_array().into_iter().flatten() {
+            assert_eq!(field["uncertain"], true, "{row}");
+            assert!(field["options"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("encrypted")));
+            answers[field["key"].as_str().unwrap()] = json!("plain");
+        }
+        assert_eq!(answers.as_object().unwrap().len(), count);
+        choices[row["key"].as_str().unwrap()] = json!({"id":id,"set":"common","secrets":answers});
+        params["choices"] = choices.clone();
+        shown = a.call("import.batch_preview", params.clone()).unwrap();
+    }
+    params["preview"] = shown["digest"].clone();
+    a.call("import.batch_commit", params).unwrap();
+    let bytes = a.s.show(&a.head(), "mcp/flags.toml").unwrap().unwrap();
+    let stored: Value = toml::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(stored["env"], values);
+    a.call("local.apply", json!({})).unwrap();
+    assert_eq!(a.call("local.apply", json!({})).unwrap()["writes"], 0);
+    a.quiet();
 }

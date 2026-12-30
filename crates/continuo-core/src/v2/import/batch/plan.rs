@@ -4,6 +4,7 @@ use super::{held::Held, *};
 /// Identify the connection owning the protected bytes without quoting a value.
 fn check_overlap(
     bytes: &[u8],
+    metadata: bool,
     ledgers: &[SecretLedger],
     protected: &BTreeMap<Vec<u8>, String>,
 ) -> Result<()> {
@@ -23,7 +24,12 @@ fn check_overlap(
         ))
     };
     for ledger in ledgers {
-        if let Some(record) = ledger.leaked_record(bytes) {
+        let record = if metadata {
+            ledger.leaked_text(bytes)
+        } else {
+            ledger.leaked_record(bytes)
+        };
+        if let Some(record) = record {
             let id = record.pointer.split('/').nth(2).unwrap_or_default();
             return Err(collision(id));
         }
@@ -34,6 +40,31 @@ fn check_overlap(
         }
     }
     Ok(())
+}
+
+// Only string contents can carry a captured value. JSON field names,
+// delimiters and generated flags (e.g. selectable: true) are not native data.
+fn check_preview(
+    value: &Value,
+    ledgers: &[SecretLedger],
+    protected: &BTreeMap<Vec<u8>, String>,
+) -> Result<()> {
+    match value {
+        Value::String(text) => check_overlap(text.as_bytes(), true, ledgers, protected),
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|v| check_preview(v, ledgers, protected)),
+        Value::Object(map) => map
+            .iter()
+            .filter(|(key, value)| match key.as_str() {
+                // Closed enums, including the destination selected for a handle.
+                "options" | "kind" | "origin" | "type" | "compared" | "basis" => false,
+                "secrets" if value.is_object() => false,
+                _ => true,
+            })
+            .try_for_each(|(_, v)| check_preview(v, ledgers, protected)),
+        _ => Ok(()),
+    }
 }
 
 fn add_reference(set: &mut Set, row: &Candidate, choice: &Choice) -> Result<()> {
@@ -124,7 +155,7 @@ impl Batch<'_> {
                 Some(id) => private::refuse(id),
                 None => blocked(),
             };
-            check_overlap(bytes, ledgers, encrypted_values)?;
+            check_overlap(bytes, false, ledgers, encrypted_values)?;
             if self.contains_root(bytes) {
                 return Err(refuse());
             }
@@ -426,9 +457,9 @@ impl Batch<'_> {
             incomplete,
             binding,
         };
-        let output = serde_json::to_vec(&preview)
+        let output = serde_json::to_value(&preview)
             .map_err(|_| Code::Blocked.err("无法生成导入预览，请重新扫描。"))?;
-        check_overlap(&output, &inventory.ledgers, &encrypted_values)?;
+        check_preview(&output, &inventory.ledgers, &encrypted_values)?;
         Ok(Prepared {
             preview,
             changes,

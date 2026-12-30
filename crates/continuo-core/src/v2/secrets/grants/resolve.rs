@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::v2::{
-    adapter::host::{filter::filter_for_grant, SecretLedger},
+    adapter::host::{filter::filter_structured_file, SecretLedger},
     contract::paths::{not_a_file, InTheWay},
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
@@ -1099,6 +1099,30 @@ impl Batch {
         Ok(installed)
     }
 
+    /// Batch import creates the connection and its newly encrypted values
+    /// atomically. Keep refusing a pre-existing credential redirected into an
+    /// unrecognised slot. A secret's name alone cannot prove how it was added.
+    fn introduced(&self, path: &str) -> Result<Vec<u8>> {
+        let commit = Git::default().run(
+            self.staging.dir(),
+            &[
+                "log",
+                "--format=%H",
+                "-1",
+                "--diff-filter=A",
+                "--no-merges",
+                &self.head,
+                "--",
+                path,
+            ],
+            None,
+        )?;
+        if commit.is_empty() {
+            return Err(pending());
+        }
+        Ok(commit)
+    }
+
     /// `node` with the connection of `route` and the secrets in it, and the digest of that
     /// member.
     pub fn filled(
@@ -1121,7 +1145,7 @@ impl Batch {
             }
             for slot in route.asks.slots.iter().filter(|s| s.variable.is_none()) {
                 let secret = envelope::decrypt(&self.cipher(&slot.id)?, &key)?;
-                expected.push(sha256_hex(&secret));
+                expected.push((slot, sha256_hex(&secret)));
                 let text = std::str::from_utf8(&secret).map_err(|_| pending())?;
                 let around = route.asks.entry.to_string();
                 lost |= known::common([&around, &route.pointer], text);
@@ -1142,7 +1166,7 @@ impl Batch {
         if !expected.is_empty() {
             let mut ledger = SecretLedger::new();
             let prefix = format!("{}/", route.pointer);
-            let filtered = filter_for_grant(&route.asks.rule, content, &mut ledger);
+            let filtered = filter_structured_file(&route.asks.rule, content, &mut ledger);
             let filtered = filtered.and_then(|f| {
                 // Every released value inside this connection must not appear anywhere outside
                 // it, including inside another connection's unrecognized header/env/arg.
@@ -1150,7 +1174,8 @@ impl Batch {
                     .records()
                     .iter()
                     .filter(|r| {
-                        r.pointer.starts_with(&prefix) && expected.contains(&r.value_sha256)
+                        r.pointer.starts_with(&prefix)
+                            && expected.iter().any(|(_, sha)| sha == &r.value_sha256)
                     })
                     .filter_map(|r| ledger.raw_value(&r.handle).map(|v| v.as_bytes().to_vec()))
                     .collect();
@@ -1162,7 +1187,7 @@ impl Batch {
                 let outside_uncertain = ledger.records().iter().any(|r| {
                     r.uncertain
                         && !r.pointer.starts_with(&prefix)
-                        && (expected.contains(&r.value_sha256)
+                        && (expected.iter().any(|(_, sha)| sha == &r.value_sha256)
                             || ledger.raw_value(&r.handle).is_some_and(|raw| {
                                 ledger.leaks_into(raw.as_bytes())
                                     || contains_released(raw.as_bytes())
@@ -1180,17 +1205,21 @@ impl Batch {
                 true => too_common(route),
                 false => in_plain_sight(route, node, &ledger).unwrap_or(e),
             })?;
-            for record in ledger
-                .records()
-                .iter()
-                .filter(|r| r.pointer.starts_with(&prefix))
-            {
-                if let Some(i) = expected.iter().position(|s| s == &record.value_sha256) {
-                    expected.swap_remove(i);
+            for (slot, digest) in expected {
+                let pointer = slot.pointer(&route.asks.codec, &route.pointer)?;
+                let Some(record) = ledger
+                    .records()
+                    .iter()
+                    .find(|r| r.pointer == pointer && r.value_sha256 == digest)
+                else {
+                    return Err(if lost { too_common(route) } else { pending() });
+                };
+                if record.uncertain
+                    && self.introduced(&format!("mcp/{}.toml", route.asks.mcp.id))?
+                        != self.introduced(&format!("secrets/{}.age", slot.id))?
+                {
+                    return Err(pending());
                 }
-            }
-            if !expected.is_empty() {
-                return Err(if lost { too_common(route) } else { pending() });
             }
         }
         let digest = transforms::fragment_sha256(&op.0, after.0.as_ref())?;

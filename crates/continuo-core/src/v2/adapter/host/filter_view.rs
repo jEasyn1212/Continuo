@@ -198,6 +198,10 @@ impl HostView {
         self
     }
 
+    pub(super) fn batch_intake(&self) -> bool {
+        self.import_home.is_some()
+    }
+
     /// Snapshot of all secret handles issued so far by this view.
     pub fn ledger(&self) -> SecretLedger {
         self.state.lock().unwrap().ledger.clone()

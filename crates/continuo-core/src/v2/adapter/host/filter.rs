@@ -102,6 +102,29 @@ impl SecretLedger {
         })
     }
 
+    /// A short captured value may occur by accident inside unrelated
+    /// generated strings. Still detect the complete value in a native field.
+    pub(crate) fn leaked_text(&self, text: &[u8]) -> Option<&SecretRecord> {
+        self.records.iter().filter(|r| !r.uncertain).find(|r| {
+            self.raw.get(&r.handle.0).is_some_and(|s| {
+                let raw = s.as_bytes();
+                !raw.is_empty()
+                    && (text == raw || raw.len() >= 8 && text.windows(raw.len()).any(|w| w == raw))
+            })
+        })
+    }
+
+    pub(super) fn in_values(&self, value: &Value) -> bool {
+        match value {
+            Value::String(s) => self.leaked_text(s.as_bytes()).is_some(),
+            Value::Object(map) => map
+                .iter()
+                .any(|(k, v)| self.leaked_text(k.as_bytes()).is_some() || self.in_values(v)),
+            Value::Array(list) => list.iter().any(|v| self.in_values(v)),
+            _ => false,
+        }
+    }
+
     /// True if `haystack` contains any raw value captured for the specified `handles`.
     pub fn leaks_handles_into(&self, haystack: &[u8], handles: &BTreeSet<String>) -> bool {
         handles.iter().any(|h| {
@@ -183,7 +206,13 @@ pub fn filter_structured_file(
     raw_bytes: &[u8],
     ledger: &mut SecretLedger,
 ) -> Result<FilteredFile> {
-    filter_structured_file_inner(rule, raw_bytes, ledger, Capture::Known)
+    filter_structured_file_inner(rule, raw_bytes, ledger, Capture::Read)
+}
+
+/// Host-only comparison of an owned plaintext region. The adapter must
+/// always receive the more restrictive read view, including for hand edits.
+pub(crate) fn for_comparison(rule: &FieldRule, raw: &[u8]) -> Result<FilteredFile> {
+    filter_structured_file_inner(rule, raw, &mut SecretLedger::new(), Capture::Known)
 }
 
 /// Like [`filter_structured_file`], additionally capturing unrecognized headers, environment
@@ -198,19 +227,10 @@ pub fn filter_structured_file_with_uncertain(
     filter_structured_file_inner(rule, raw_bytes, ledger, Capture::Import(home))
 }
 
-/// Grant verification only needs the positions where format 1 permits a secret.
-pub(crate) fn filter_for_grant(
-    rule: &FieldRule,
-    raw_bytes: &[u8],
-    ledger: &mut SecretLedger,
-) -> Result<FilteredFile> {
-    filter_structured_file_inner(rule, raw_bytes, ledger, Capture::Grant)
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Capture<'a> {
     Known,
-    Grant,
+    Read,
     Import(&'a Path),
 }
 
@@ -258,7 +278,11 @@ fn filter_structured_file_inner(
     sweep_suspected(&mut projected, &[], &rule.path, ledger);
 
     let bytes = structured::serialize_document(rule.format, &projected)?;
-    if redact::suspect(&bytes).is_some() || ledger.leaks_into(&bytes) {
+    let leak = match capture {
+        Capture::Import(_) => ledger.in_values(&projected),
+        _ => ledger.leaks_into(&bytes),
+    };
+    if redact::suspect(&bytes).is_some() || leak {
         return Err(Code::Blocked
             .err("filtered structured file still matches a credential rule; refused to expose"));
     }
@@ -383,6 +407,10 @@ fn is_single_ref(s: &str) -> bool {
     inner
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn sensitive_value(key: &str, value: &str) -> bool {
+    is_sensitive_key_name(key) && !crate::format_v1::setting_literal(value)
 }
 
 fn is_sensitive_key_name(key: &str) -> bool {
@@ -510,7 +538,7 @@ fn substitute_by_patterns(
                 return;
             }
             if !sensitive_container
-                || is_sensitive_key_name(key_name)
+                || sensitive_value(key_name, s)
                 || redact::suspect(s.as_bytes()).is_some()
                 || (matches!(capture, Capture::Import(_)) && intake::suspect(s))
             {
@@ -614,7 +642,7 @@ fn sanitize_url_string_inner(
     for (k, v) in pairs {
         if is_symbolic_ref(&v) {
             new_pairs.push((k, v));
-        } else if is_sensitive_key_name(&k) || redact::suspect(v.as_bytes()).is_some() {
+        } else if sensitive_value(&k, &v) || redact::suspect(v.as_bytes()).is_some() {
             let q_ptr = format!("{pointer}?{k}");
             let handle = ledger.issue(file_path, &q_ptr, &k, &v);
             new_pairs.push((k, format!("${{secret:{}}}", handle.0)));

@@ -252,6 +252,18 @@ fn secrets(tree: &Tree) -> Result<Names> {
     Ok(names)
 }
 
+/// Configuration switches and short counts can have names like MCP_AUTH_ENABLED.
+/// Import still requires an explicit choice before storing one in plaintext.
+pub(crate) fn setting_literal(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() < 8
+        && (value.bytes().all(|b| b.is_ascii_digit())
+            || matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "false" | "yes" | "no" | "on" | "off" | "none" | "null" | "auto"
+            ))
+}
+
 fn sensitive(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     ["TOKEN", "KEY", "SECRET", "PASSWORD", "AUTH"]
@@ -320,7 +332,7 @@ fn valid_query(url: &url::Url, secrets: &Names) -> bool {
         if key.contains("${secret:") {
             return false;
         }
-        if sensitive(&key) || value.contains("${secret:") {
+        if (sensitive(&key) && !setting_literal(&value)) || value.contains("${secret:") {
             return value
                 .strip_prefix("${secret:")
                 .and_then(|v| v.strip_suffix('}'))
@@ -479,6 +491,7 @@ fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
             }
             let value = raw.strip_prefix("Bearer ").unwrap_or(raw);
             if sensitive(key)
+                && !setting_literal(raw)
                 && !value
                     .strip_prefix("${secret:")
                     .and_then(|v| v.strip_suffix('}'))

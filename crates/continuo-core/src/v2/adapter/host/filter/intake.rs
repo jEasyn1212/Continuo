@@ -162,7 +162,7 @@ fn address(raw: &str, ptr: &str, file: &Path, ledger: &mut SecretLedger) -> Stri
             if suspect(&key) {
                 return invalid("网址查询参数名", ledger);
             }
-            let known = is_sensitive_key_name(&key) || suspect(&value);
+            let known = sensitive_value(&key, &value) || suspect(&value);
             if is_symbolic_ref(&value) || (!known && is_harmless_query_param(&key)) {
                 out.push_str(pair);
             } else {

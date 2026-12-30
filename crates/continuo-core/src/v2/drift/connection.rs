@@ -102,6 +102,51 @@ pub(crate) fn digest(path: &str, bytes: &[u8]) -> String {
 }
 
 impl Drift<'_> {
+    pub(super) fn compare_plain_connection(
+        &self,
+        op: &PlanOp,
+        scope: &InstanceScope,
+        change: &FileChange,
+        owned: &mut OwnedRegion,
+    ) -> Result<()> {
+        let FileOp::StructKey {
+            path,
+            pointer,
+            format,
+            value: Some(value),
+        } = &op.op
+        else {
+            return Err(stale());
+        };
+        if !transforms::mcp::find_secret_handles(value).is_empty() {
+            return Err(stale());
+        }
+        // A retired or edited release may still contain the last credential.
+        if crate::v2::secrets::grants::Released::was_release(
+            self.lock.paths(),
+            &self.receipts()?,
+            path,
+            pointer,
+            owned.recorded.as_ref(),
+        ) {
+            return Err(stale());
+        }
+        let rule = scope
+            .fields
+            .iter()
+            .find(|r| r.path == *path)
+            .ok_or_else(stale)?;
+        let Some(NodeState::File { content, .. }) = &change.before else {
+            return Err(stale());
+        };
+        let filtered = crate::v2::adapter::host::filter::for_comparison(rule, content)?;
+        let text = std::str::from_utf8(&filtered.bytes).map_err(|_| stale())?;
+        let current = structured::extract(*format, text, pointer)?.ok_or_else(stale)?;
+        owned.current = Some(structured::canonical_digest(&current)?);
+        owned.text = Some(current.to_string());
+        Ok(())
+    }
+
     pub(super) fn reclaim_connection(
         &self,
         region: &Region,
