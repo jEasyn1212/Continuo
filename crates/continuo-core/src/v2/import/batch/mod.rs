@@ -242,6 +242,7 @@ enum Content {
     Package(BTreeMap<String, RepoBlob>),
     Vendor(Import),
     Connection(Value, usize),
+    Withheld(Option<String>),
     Local,
 }
 struct Found {
@@ -279,7 +280,7 @@ fn stale() -> crate::Error {
     Code::PlanChanged.err("import changed since review; preview again")
 }
 fn blocked() -> crate::Error {
-    Code::Blocked.err("this import needs local review")
+    Code::Blocked.err("导入内容未通过安全检查，无法定位到具体条目。请核对来源文件并移除明文密钥或本机路径后重试。")
 }
 fn attention(reason: &str) -> Column {
     Column::Attention {

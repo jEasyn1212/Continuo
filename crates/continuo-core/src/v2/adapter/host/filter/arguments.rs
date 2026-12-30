@@ -10,12 +10,15 @@ fn path(value: &str) -> bool {
         .any(|p| value.starts_with(p))
 }
 
+fn auth_scheme(value: &str) -> bool {
+    ["bearer", "basic", "token"]
+        .iter()
+        .any(|s| value.eq_ignore_ascii_case(s))
+}
+
 fn references(mut value: &str) -> bool {
     if let Some((scheme, rest)) = value.split_once(char::is_whitespace) {
-        if ["bearer", "basic", "token"]
-            .iter()
-            .any(|s| scheme.eq_ignore_ascii_case(s))
-        {
+        if auth_scheme(scheme) {
             value = rest.trim_start();
         }
     }
@@ -41,7 +44,20 @@ fn protected(key: &str, value: &str) -> bool {
         && !value.is_empty()
         && !matches!(
             value.to_ascii_lowercase().as_str(),
-            "true" | "false" | "on" | "off" | "yes" | "no"
+            "true"
+                | "false"
+                | "on"
+                | "off"
+                | "yes"
+                | "no"
+                | "none"
+                | "null"
+                | "basic"
+                | "bearer"
+                | "token"
+                | "oauth"
+                | "default"
+                | "auto"
         )
         && !(value.len() <= 8 && value.bytes().all(|c| c.is_ascii_digit()))
         && !path(value)
@@ -85,13 +101,16 @@ fn words(command: &str) -> Vec<String> {
     out
 }
 
-fn operand(previous: &str, arg: &str) -> Option<String> {
-    if suspect(arg)
+pub(super) fn matches_format(arg: &str) -> bool {
+    suspect(arg)
         || arg
             .strip_prefix('-')
             .and_then(|s| s.get(1..))
             .is_some_and(suspect)
-    {
+}
+
+fn operand(previous: &str, arg: &str) -> Option<String> {
+    if matches_format(arg) {
         return Some(HIDDEN.into());
     }
     if arg.trim_start().starts_with(['{', '[']) {
@@ -157,14 +176,30 @@ fn compound(command: &str) -> bool {
         if operand(previous, part).is_some() {
             return true;
         }
-        if part.ends_with(':')
-            && (matches!(previous, "--header" | "-H")
-                || part.starts_with("--header=")
-                || part.starts_with("-H="))
+        // In an unquoted shell header the scheme alone is public. Check
+        // the following credential with the scheme before deciding.
+        if matches!(previous, "--header" | "-H")
+            || part.starts_with("--header=")
+            || part.starts_with("-H=")
         {
-            if let Some(next) = parts.get(i + 1) {
-                let pair = format!("{part} {next}");
-                if operand(previous, &pair).is_some() {
+            if let Some((_, rest)) = part.split_once(':') {
+                let mut header = part.clone();
+                let mut value = rest;
+                let mut tail = parts.iter().skip(i + 1);
+                if value.is_empty() {
+                    if let Some(next) = tail.next() {
+                        value = next;
+                        header.push(' ');
+                        header.push_str(next);
+                    }
+                }
+                if auth_scheme(value) {
+                    if let Some(next) = tail.next().filter(|s| !s.starts_with('-')) {
+                        header.push(' ');
+                        header.push_str(next);
+                    }
+                }
+                if operand(previous, &header).is_some() {
                     return true;
                 }
             }
@@ -320,6 +355,14 @@ mod tests {
             "off",
             "yes",
             "no",
+            "none",
+            "NULL",
+            "Basic",
+            "bEaReR",
+            "token",
+            "OAuth",
+            "default",
+            "AUTO",
             "12345678",
             "/etc/key",
             "~/key",
@@ -344,7 +387,7 @@ mod tests {
         }
         for text in [
             "123456789",
-            "none",
+            "none-other",
             "fold",
             "certs/a.pem",
             "${NAME}suffix",
@@ -361,6 +404,8 @@ mod tests {
             "node tool --auth-token fiction",
             "node tool --auth-token fiction TEAM=${NAME}",
             "curl --header=Authorization: Bearer fiction",
+            "curl -H Authorization:Token fiction",
+            "curl --header Authorization: Basic fiction",
         ] {
             let data = json!({"args":["-c",arg]});
             assert_eq!(display(&data)["args"][1], HIDDEN, "{arg}");
@@ -388,13 +433,14 @@ mod tests {
         ledger.issue(file, "/servers/other/args/1", HIDDEN, "fold");
         let servers = json!({"fold":{"command":"node"}});
         assert!(!ledger.in_values(&servers));
-        assert!(!ledger.in_note("an unrelated folder"));
+        assert!(ledger.note_overlap(b"an unrelated folder").is_none());
         assert!(ledger.in_values(&json!({"env":{"KEY":"fold"}})));
-        assert!(ledger.in_note("a duplicate fold value"));
+        assert!(ledger.note_overlap(b"a duplicate fold value").is_none());
+        assert!(ledger.leaks_into(b"a duplicate fold value"));
         assert!(ledger.leaks_into(b"folder"));
         ledger.issue(file, "/servers/other/env/TOKEN", "TOKEN", "fold");
         assert!(ledger.in_values(&servers));
-        assert!(ledger.in_note("an unrelated folder"));
+        assert!(ledger.note_overlap(b"an unrelated folder").is_some());
     }
 
     #[test]

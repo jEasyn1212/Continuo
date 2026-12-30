@@ -112,9 +112,16 @@ fn safe_path(s: &str) -> bool {
     !s.chars().any(char::is_control) && redact::suspect(s.as_bytes()).is_none()
 }
 
-fn digest(env: &ServiceEnv, path: &Path) -> Result<String> {
-    let real = executable(env.guard(), env.paths().config_dir(), path)?;
-    let bad = || problem("无法读取所选程序来核对内容，请检查文件或另选程序");
+fn unreadable(path: &Path) -> crate::Error {
+    problem(&format!(
+        "无法读取所选程序「{}」来核对内容，请检查文件或另选程序",
+        path.display()
+    ))
+}
+
+// Call only after executable() has checked the path and followed links.
+fn readable(real: &Path, path: &Path) -> Result<fs::File> {
+    let bad = || unreadable(path);
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -122,17 +129,27 @@ fn digest(env: &ServiceEnv, path: &Path) -> Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = options.open(real).map_err(|_| bad())?;
+    let file = options.open(real).map_err(|_| bad())?;
     if !file.metadata().map_err(|_| bad())?.is_file() {
         return Err(bad());
     }
+    Ok(file)
+}
+
+fn digest(env: &ServiceEnv, path: &Path) -> Result<String> {
+    let real = executable(env.guard(), env.paths().config_dir(), path)?;
+    let mut file = readable(&real, path)?;
     // Executables such as node can be larger than the private state files.
     let mut sha = Sha256::new();
-    std::io::copy(&mut file, &mut sha).map_err(|_| bad())?;
+    std::io::copy(&mut file, &mut sha).map_err(|_| unreadable(path))?;
     Ok(format!("{:x}", sha.finalize()))
 }
 
-fn candidates(env: &ServiceEnv, name: &str, mapped: Option<&PathBuf>) -> Vec<PathBuf> {
+fn candidates(
+    env: &ServiceEnv,
+    name: &str,
+    mapped: Option<&PathBuf>,
+) -> (Vec<PathBuf>, Option<crate::Error>) {
     let home = env.home();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs = [
@@ -148,14 +165,22 @@ fn candidates(env: &ServiceEnv, name: &str, mapped: Option<&PathBuf>) -> Vec<Pat
         .chain(std::env::split_paths(&path))
         .map(|dir| dir.join(name));
     let mut seen = BTreeSet::new();
-    mapped
-        .cloned()
-        .into_iter()
-        .chain(found)
-        .filter(|p| {
-            seen.insert(p.clone()) && executable(env.guard(), env.paths().config_dir(), p).is_ok()
-        })
-        .collect()
+    let mut choices = Vec::new();
+    let mut error = None;
+    for path in mapped.cloned().into_iter().chain(found) {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if let Ok(real) = executable(env.guard(), env.paths().config_dir(), &path) {
+            match readable(&real, &path) {
+                Ok(_) => choices.push(path),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+    }
+    (choices, error)
 }
 
 fn location(repo: &Path, cwd: &Path, text: &str) -> Result<PathBuf> {
@@ -252,8 +277,8 @@ impl Program {
         }
         let fixed = command.contains('/');
         let mapped = host.programs.get(&(target.to_owned(), command.clone()));
-        let choices = if fixed {
-            vec![]
+        let (choices, unreadable) = if fixed {
+            (vec![], None)
         } else {
             candidates(env, &command, mapped)
         };
@@ -285,6 +310,10 @@ impl Program {
                         return Err(problem("相对命令路径指向知识库外，请填写绝对路径"));
                     }
                     program.local = Some((path.clone(), digest(env, path)?));
+                }
+            } else if info.candidates.is_empty() {
+                if let Some(e) = unreadable {
+                    return Err(e);
                 }
             }
             Ok(())
@@ -556,7 +585,9 @@ pub(crate) fn import_warning(
             return Some("相对命令路径指向知识库外，请填写绝对路径".into());
         } else {
             let paths = crate::v2::contract::LocalPaths::for_home(guard.home());
-            if let Err(e) = executable(guard, paths.config_dir(), &path) {
+            if let Err(e) =
+                executable(guard, paths.config_dir(), &path).and_then(|real| readable(&real, &path))
+            {
                 return Some(format!("启动命令不可用。{}", e.message));
             }
         }

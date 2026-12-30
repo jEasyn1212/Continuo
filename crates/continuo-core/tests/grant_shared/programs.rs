@@ -751,6 +751,19 @@ fn broken_programs_can_be_replaced_for_single_and_grouped_releases() {
         assert!(desk.asked().is_empty());
     };
     broken();
+    let initial = info_for(&desk, "codex/work");
+    assert_eq!(initial["candidates"], json!([]));
+    assert!(initial["error"]
+        .as_str()
+        .unwrap()
+        .contains(bad.to_str().unwrap()));
+    let good = desk
+        .d
+        .put(".bun/bin/paper-runner", "readable candidate", 0o700);
+    let mixed = info_for(&desk, "codex/work");
+    assert_eq!(mixed["candidates"], json!([good]));
+    assert_eq!(mixed["selected"], json!(good));
+    fs::remove_file(good).unwrap();
     desk.ok("secret.grant", single(&original));
     desk.ok("secret.grant_again", batch(&original));
     fs::remove_file(bad).unwrap();
