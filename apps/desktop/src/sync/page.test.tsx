@@ -2711,8 +2711,9 @@ test("A wrong program can be changed at any time, before and after the release",
 test("A program that cannot be used is changed for another; what is wrong with an argument is only said", async () => {
   const why = "无法读取所选程序来核对内容，请检查文件或另选程序";
   const broken = {
-    ...{ command: "npx", args: [], warnings: [], candidates: ["/a/npx"] },
-    ...{ selected: "/a/npx", needs_choice: false, fixed: false },
+    ...{ command: "npx", args: [], warnings: [], candidates: [] },
+    // The service does not call it the chosen one any more.
+    ...{ selected: null, needs_choice: true, fixed: false },
     ...{ error: why, error_in: "program" },
   };
   const row = (entry: string, program: object) => ({
@@ -2730,7 +2731,7 @@ test("A program that cannot be used is changed for another; what is wrong with a
   answers["secret.list"] = {
     ...{ published: ["github-token"], local_only: [], drafts: [] },
     paused: false,
-    first: [row("press", broken)],
+    first: [row("press", { ...broken, candidates: ["/a/npx"] })],
     again: [row("kite", other("uvx"))],
     alone: [
       row("mirror", other("deno")),
@@ -2750,12 +2751,10 @@ test("A program that cannot be used is changed for another; what is wrong with a
   await tab(/^设备与密钥/);
   const part = within(screen.getByRole("region", { name: "要放行的连接" }));
   const change = async (entry: string, command: string, where: Where) => {
-    await click(`${entry} 换成别的程序`, where);
-    const label = `${entry} 要用的 ${command} 的完整路径`;
-    // The one that cannot be used does not become usable by being filled in.
-    await type(label, "/a/npx");
     where.getByText(`现在不能放行：${why}`);
-    await type(label, `/b/${entry}`);
+    await type(`${entry} 要用的 ${command} 的完整路径`, `/b/${entry}`);
+    // That was about the other one.
+    expect(where.queryByText(`现在不能放行：${why}`)).toBeNull();
   };
   const box = (entry: string) =>
     part.getByRole<HTMLInputElement>("checkbox", {
@@ -2766,6 +2765,7 @@ test("A program that cannot be used is changed for another; what is wrong with a
     ["kite", "uvx"],
   ]) {
     expect([box(entry).disabled, box(entry).checked]).toEqual([true, false]);
+    if (entry === "press") await type("press 的密钥交给哪个 npx", "own");
     await change(entry, command, within(box(entry).closest("li")!));
     await act(async () => void fireEvent.click(box(entry)));
   }

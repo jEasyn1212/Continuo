@@ -508,6 +508,65 @@ test.runIf(ownerDouble())(
 );
 
 test.runIf(ownerDouble())(
+  "A program that can be run but not read is changed for another, before the release and after it",
+  async () => {
+    const { at, held } = await programs("lamp", "torn");
+    const mode = (file: string, to: number) => chmodSync(file, to);
+    const uses = (file: string) =>
+      lab.read(CONFIG).split(`command = ${JSON.stringify(file)}`).length - 1;
+    const UNREAD = /现在不能放行：无法读取所选程序/;
+    /** Fills in another one where the connection stands. */
+    const change = async (where: HTMLElement, to: string) => {
+      expect(where.textContent).toMatch(UNREAD);
+      // One that was found can be taken as well, if it is of any use.
+      const found = within(where).queryByLabelText(
+        "lamp 的密钥交给哪个 paper-lamp",
+      );
+      if (found)
+        await act(
+          async () =>
+            void fireEvent.change(found, { target: { value: "own" } }),
+        );
+      const field = await within(where).findByLabelText(
+        "lamp 要用的 paper-lamp 的完整路径",
+        {},
+        LONG,
+      );
+      await act(
+        async () => void fireEvent.change(field, { target: { value: to } }),
+      );
+      expect(where.textContent).not.toMatch(UNREAD);
+    };
+    mode(at.lamp, 0o111);
+    await row("lamp");
+    const part = await region("要放行的连接");
+    const box = () =>
+      within(part).getByRole<HTMLInputElement>("checkbox", { name: /^lamp/ });
+    expect(box().disabled).toBe(true);
+    await change(box().closest("li")!, at.hidden);
+    await act(async () => void fireEvent.click(box()));
+    await click("放行这 1 条", part);
+    await answer("去确认");
+    await says(/^放行了 1 条，已经写进配置文件/);
+    expect([uses(at.hidden), held()]).toEqual([1, 1]);
+    // The same command with an argument that leads nowhere: another program does not help.
+    const torn = await row("torn");
+    expect(torn.textContent).toMatch(/现在不能放行：第 1 个参数/);
+    expect(within(torn).queryByRole("button", { name: /换成/ })).toBeNull();
+
+    mode(at.lamp, 0o755);
+    mode(at.hidden, 0o111);
+    lab.cli("sync");
+    const again = await row("lamp");
+    await change(again, at.lamp);
+    await click("重新放行", again);
+    await answer("去确认");
+    await says(/给 .*work.* 的 lamp 用了/);
+    expect([uses(at.lamp), uses(at.hidden), held()]).toEqual([1, 0, 1]);
+  },
+);
+
+test.runIf(ownerDouble())(
   "A release that was only noted down is forgotten without a word about the file",
   async () => {
     await desk();
