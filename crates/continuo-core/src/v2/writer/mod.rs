@@ -20,6 +20,7 @@
 //! state of that path recovery knows and undoes. While the path is a link, what the change set
 //! lists below it does not exist and is never looked up through the link.
 //! Transaction order and recovery extracted from K/native.rs @ fb30d4a.
+mod copies;
 #[cfg(feature = "test-halfway")]
 mod halfway;
 mod index;
@@ -83,6 +84,7 @@ struct Step<'a> {
 
 #[derive(Debug, Clone)]
 pub struct Writer {
+    paths: LocalPaths,
     dir: PathBuf,
     fault: Option<fn(&str, &str) -> bool>,
 }
@@ -92,6 +94,7 @@ impl Writer {
     pub fn new(paths: &LocalPaths) -> Self {
         Self {
             dir: paths.writer_state(),
+            paths: paths.clone(),
             #[cfg(not(feature = "test-halfway"))]
             fault: None,
             #[cfg(feature = "test-halfway")]
@@ -199,6 +202,11 @@ impl Writer {
             // What goes back was there, and nothing may be left halfway.
             if changes.reverts.is_none() {
                 limits::check(lock.paths(), c)?;
+                for node in [&c.before, &c.after] {
+                    if let Some(NodeState::File { content, .. }) = node {
+                        limits::TEXT.room(&c.path, content.len())?;
+                    }
+                }
             }
         }
         validate_tree(changes)?;
@@ -213,7 +221,7 @@ impl Writer {
                 make_receipt(Uuid::new_v4().to_string(), changes, changes.reverts.clone())?;
             let seq = self.next_seq()?;
             nodes::private_dir(&self.dir)?;
-            self.save_baselines(&receipt, changes)?;
+            self.save_baselines(lock, &receipt, changes)?;
             self.save("receipt", &receipt_name(seq, &receipt.id), &receipt)?;
             return Ok(Some(receipt));
         }
@@ -227,7 +235,7 @@ impl Writer {
             changes: changes.clone(),
             places: None,
         };
-        self.prepare(&j, &places)?;
+        self.prepare(lock, &j, &places)?;
         let order = execution_order(changes);
         // The directories to be made or kept come first.
         let dirs = order.partition_point(|&i| is_dir(&changes.changes[i].after));
@@ -252,7 +260,7 @@ impl Writer {
         }
         verify(changes, false, &[])?;
         self.checkpoint("apply", "readback")?;
-        self.finish(&j, true)?;
+        self.finish(lock, &j, true)?;
         Ok(Some(j.receipt))
     }
 

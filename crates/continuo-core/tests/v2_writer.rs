@@ -1251,3 +1251,67 @@ fn what_cannot_go_back_is_named_and_the_rest_goes_back() {
     assert!(report.kept.is_empty() && h.remains().is_empty());
     assert_eq!(fs::read(&stuck[1]).unwrap(), b"old");
 }
+
+#[test]
+fn a_baseline_and_the_next_backup_have_one_body_and_rollback_requires_that_body() {
+    let h = Home::new();
+    let first = h.apply(&h.batch(1));
+    let path = h.root.join("note-0");
+    let second = h.apply(&batch_of(vec![change(
+        path.clone(),
+        file("new"),
+        file("later"),
+    )]));
+    let reference = |name: &Option<String>| {
+        let bytes = fs::read(h.writer.dir().join(name.as_ref().unwrap())).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(manifest["data"].get("content").is_none());
+        manifest["data"]["text"].as_str().unwrap().to_owned()
+    };
+    let text = reference(&first.entries[0].baseline);
+    assert_eq!(text, reference(&second.entries[0].backup));
+    let body = h.paths.state().join("texts").join(text);
+    assert_eq!(fs::read(&body).unwrap(), b"new");
+    fs::write(&body, b"bad").unwrap();
+    assert!(h.rollback(&second.id).is_err());
+    assert_eq!(fs::read(&body).unwrap(), b"bad");
+    fs::remove_file(&body).unwrap();
+    assert!(h.rollback(&second.id).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"later");
+}
+
+#[test]
+fn recovery_uses_the_journal_even_when_the_text_store_disappeared() {
+    for (phase, step, hit) in [
+        ("node", "rename", 1),
+        ("node", "rename", 2),
+        ("baseline", "texts", 1),
+        ("receipt", "rename", 1),
+    ] {
+        let h = Home::new();
+        let work = h.batch(2);
+        interrupt(&h, phase, step, hit)
+            .apply(&h.lock, &work)
+            .unwrap_err();
+        let earlier = h.writer.earlier(&[h.root.join("note-0")]).unwrap();
+        let original = earlier[0].backup.as_ref().unwrap();
+        assert!(original.starts_with(h.paths.state().join("texts")));
+        assert_eq!(fs::read(original).unwrap(), b"old");
+        fs::remove_dir_all(h.paths.state().join("texts")).unwrap();
+        let restart = Writer::new(&h.paths);
+        restart.recover(&h.lock).unwrap();
+        restart.settled().unwrap();
+        if let Some(r) = restart.receipts().unwrap().first() {
+            assert_eq!(
+                restart.backed_up(&r.id, &h.root.join("note-0")).unwrap(),
+                file("old")
+            );
+            assert_eq!(
+                restart.baseline(&r.id, &h.root.join("note-0")).unwrap(),
+                file("new")
+            );
+            h.rollback(&r.id).unwrap();
+        }
+        assert_eq!(fs::read(h.root.join("note-0")).unwrap(), b"old");
+    }
+}

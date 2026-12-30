@@ -108,7 +108,7 @@ impl Writer {
             Side::Before => (backup_name(&receipt.id, index), &entry.before),
             Side::After => (baseline_name(&receipt.id, index), &entry.after),
         };
-        let node: Option<NodeState> = self.load(&name).ok()?;
+        let node = self.load_copy(&name).ok()?;
         node.filter(|n| Some(n.sha256()) == *digest)
     }
 

@@ -165,7 +165,7 @@ impl Pending {
     }
 
     /// Write every planned text to `state/texts/` and sync the directory. Already-valid private
-    /// copies are kept as they are; damaged or exposed ones are written again.
+    /// copies are kept as they are; a changed copy is never overwritten.
     pub fn write(&self, lock: &TxLock) -> Result<()> {
         self.write_with_fault(lock, &mut |_| false)
     }
@@ -184,13 +184,17 @@ impl Pending {
         let dir = dir(paths);
         guard.create_dir_all(&dir)?;
         for (id, text) in &self.entries {
-            if !(private(paths, id) && get(guard, paths, id).is_ok()) {
-                let file = id.file(paths);
-                guard.verify_node(&file)?;
-                paths::write_file(&file, text, UNFINISHED)?;
-                if fault("text") {
-                    return Err(Code::Io.err("injected text store interruption"));
+            match get(guard, paths, id) {
+                Ok(_) => continue,
+                Err(Lost::Gone) => {
+                    let file = id.file(paths);
+                    guard.verify_node(&file)?;
+                    paths::write_file(&file, text, UNFINISHED)?;
+                    if fault("text") {
+                        return Err(Code::Io.err("injected text store interruption"));
+                    }
                 }
+                Err(_) => return Err(Code::Io.err("本机保存的正文已经改变或不可读，未覆盖原文件")),
             }
         }
         if fault("sync") {
@@ -202,7 +206,7 @@ impl Pending {
 }
 
 /// Keep every one of `texts`, and return their names in the same order. Once it returns they
-/// outlast a power cut, also those that were there already. A damaged one is written again. When
+/// outlast a power cut, also those that were there already. A damaged one stops the write. When
 /// one is too large nothing is written at all.
 pub fn put(lock: &TxLock, texts: &[(&[u8], Kept)]) -> Result<Vec<TextId>> {
     let mut pending = Pending::default();
@@ -212,18 +216,6 @@ pub fn put(lock: &TxLock, texts: &[(&[u8], Kept)]) -> Result<Vec<TextId>> {
         .collect();
     pending.write(lock)?;
     Ok(ids)
-}
-
-/// Whether nobody else may read the file of `id`.
-fn private(paths: &LocalPaths, id: &TextId) -> bool {
-    let meta = fs::symlink_metadata(id.file(paths));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_ok_and(|m| m.permissions().mode() & 0o077 == 0)
-    }
-    #[cfg(not(unix))]
-    meta.is_ok()
 }
 
 /// Every directory along `config/state/texts` must be a real directory, never a link.
@@ -310,7 +302,7 @@ pub fn get(
 }
 
 /// Never replace an unexpected object during recovery.
-pub(super) fn restore(lock: &TxLock, id: &TextId, content: &[u8]) -> Result<()> {
+pub(crate) fn restore(lock: &TxLock, id: &TextId, content: &[u8]) -> Result<()> {
     let path = id.file(lock.paths());
     TEXT.room(&path, content.len())?;
     lock.guard().verify_node(&path)?;
@@ -435,9 +427,9 @@ mod tests {
         assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), before);
     }
 
-    /// One that is not what was written is told from the others, and put right when it comes again.
+    /// One that is not what was written is told from the others, and never replaced.
     #[test]
-    fn a_damaged_text_is_lost_alone_and_written_again() {
+    fn a_damaged_text_is_lost_alone_and_never_overwritten() {
         let desk = Desk::new();
         let (id, other) = (desk.put("fold", Shared), desk.put("crane", Shared));
         let file = id.file(&desk.paths);
@@ -466,6 +458,11 @@ mod tests {
             damage();
             assert_eq!(desk.get(&id).err(), lost);
             assert_eq!(desk.get(&other).unwrap(), "crane");
+            if lost != Some(Lost::Gone) {
+                assert!(put(&desk.lock, &[(b"fold", Shared)]).is_err());
+                assert_eq!(desk.get(&id).err(), lost);
+                fs::remove_file(&file).unwrap();
+            }
             assert_eq!(desk.put("fold", Shared), id);
             assert_eq!(desk.get(&id).unwrap(), "fold");
             assert_eq!(desk.mode(&id), 0o600);

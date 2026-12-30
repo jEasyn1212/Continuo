@@ -1,6 +1,6 @@
 //! What the writer has stored, as if time had passed and more had been written.
 use continuo_core::v2::{
-    contract::{digest_json, LocalPaths, NodeState, Receipt, ReceiptEntry},
+    contract::{digest_json, LocalPaths, Receipt, ReceiptEntry},
     writer::Writer,
 };
 use serde_json::{json, Value};
@@ -63,12 +63,10 @@ pub fn with(paths: &LocalPaths, text: &str) -> BTreeSet<String> {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
         if name.starts_with("backup-") || name.starts_with("baseline-") {
-            let mut record: Value =
-                serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
-            if let Ok(NodeState::File { content, .. }) =
-                serde_json::from_value(record["data"].take())
-            {
-                if String::from_utf8(content).unwrap().contains(text) {
+            let record: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            if let Some(id) = record["data"]["text"].as_str() {
+                let bytes = fs::read(paths.state().join("texts").join(id)).unwrap();
+                if String::from_utf8_lossy(&bytes).contains(text) {
                     names.insert(name);
                 }
             }

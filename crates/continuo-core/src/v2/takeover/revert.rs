@@ -1363,7 +1363,7 @@ impl Takeover<'_> {
         let replaced = entries.filter(|e| plan.replaced.contains(&e.path));
         let replaced = replaced.map(|e| Replaced {
             path: e.path.clone(),
-            backup: (e.backup.as_ref()).map(|name| self.paths.writer_state().join(name)),
+            backup: self.writer.original(e),
         });
         let replaced = replaced.collect();
         Ok(RevertReport {

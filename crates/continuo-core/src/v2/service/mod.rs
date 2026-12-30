@@ -41,7 +41,7 @@ mod own_places;
 mod receipts;
 mod releases;
 mod repo_ops;
-mod retention;
+pub(crate) mod retention;
 mod round_ops;
 mod shared;
 mod state;

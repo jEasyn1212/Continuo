@@ -116,6 +116,59 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
     Ok(left + writer.discard(&lock, out, limit - left)?)
 }
 
+/// Apply the same classification as retention before a copy gets a name.
+/// A recovery with an unreadable history errs on the side of a separate copy.
+pub(crate) fn apart(
+    lock: &crate::v2::contract::TxLock,
+    writer: &Writer,
+    receipt: &Receipt,
+    side: Side,
+) -> Result<BTreeSet<PathBuf>> {
+    let paths = lock.paths();
+    let paths_of = || receipt.entries.iter().map(|e| e.path.clone()).collect();
+    if !paths.staging().exists() {
+        return Ok(BTreeSet::new());
+    }
+    let mut receipts = match writer.receipts() {
+        Ok(r) => r,
+        Err(_) => return Ok(paths_of()),
+    };
+    if receipts.last().is_none_or(|r| r.id != receipt.id) {
+        receipts.push(receipt.clone());
+    }
+    let staged =
+        crate::v2::git::publish::Staging::new(paths, crate::v2::git::control::Git::default())
+            .with_guard(lock.guard().clone());
+    let confidential = Confidential::load(&staged);
+    let mut private = released(&receipts, &grants::record_path(paths));
+    let none = BTreeSet::new();
+    let ledger = effective::ledger_path(paths);
+    let history = History {
+        receipts: &receipts,
+        aged: &none,
+        stored: &none,
+        library: Path::new(""),
+        paths,
+        ledger: ledger.clone(),
+        records: &[],
+    };
+    private.extend(history.rendered(&confidential));
+    Ok(receipt
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            let hidden = private.contains(&(receipt.id.as_str(), i, side))
+                || held::entry_of(paths, &e.path).is_some_and(|entry| confidential.covers(&entry))
+                || e.path
+                    .ancestors()
+                    .filter_map(|root| e.path.strip_prefix(root).ok()?.to_str())
+                    .any(|file| confidential.covers_file(file));
+            hidden.then(|| e.path.clone())
+        })
+        .collect())
+}
+
 /// Copies of agents' files a released secret may be in: from the write that released one there
 /// to the one that took it back, `grants` being the record both write. Only those two know what
 /// they look for and leave nothing of it. After anything else (the connection changed, went, got
