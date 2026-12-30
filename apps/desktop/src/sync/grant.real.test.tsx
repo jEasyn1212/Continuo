@@ -314,7 +314,7 @@ test.runIf(ownerDouble())(
 );
 
 /** Connections that start programs of this machine in several ways; nothing here is ever run. */
-async function programs() {
+async function programs(...all: string[]) {
   await desk();
   const tool = (at: string, link?: string) => {
     lab.put(link ?? at, "#!/bin/sh\nexit 1\n");
@@ -338,11 +338,11 @@ async function programs() {
       /^command = .*$/m,
       `command = ${JSON.stringify(command)}\nargs = ${JSON.stringify(args)}`,
     );
-  const all = ["fold", "lamp", "press", "scan", "torn"];
   lab.reviewed({
     "mcp/scan.toml": starts("paper-scan", "-y", "@paper/scan"),
     "mcp/lamp.toml": starts("paper-lamp", "https://lamp.invalid/mcp"),
     "mcp/press.toml": starts("paper-press"),
+    "mcp/mint.toml": starts("paper-press", "--mint"),
     "mcp/torn.toml": starts("paper-lamp", "./torn.js"),
     "sets/work.toml": lab
       .read("library/sets/work.toml")
@@ -358,7 +358,9 @@ async function programs() {
 test.runIf(ownerDouble())(
   "Connections that start a program are released together, to the one chosen on the page",
   async () => {
-    const { at, held } = await programs();
+    const { at, held } = await programs(
+      ...["fold", "lamp", "press", "scan", "torn"],
+    );
     await row();
     const part = await region("要放行的连接");
     const box = (name: string) =>
@@ -438,11 +440,70 @@ test.runIf(ownerDouble())(
     // The choice is remembered.
     await row("scan");
     const left = await region("要放行的连接");
-    expect(
-      within(left).getByLabelText<HTMLSelectElement>(
-        "scan 的密钥交给哪个 paper-scan",
-      ).value,
-    ).toBe(at.linked);
+    expect(left.textContent).toMatch(/交给：.*\.local\/bin\/paper-scan/);
+  },
+);
+
+test.runIf(ownerDouble())(
+  "A program chosen by mistake is changed after the release, and what shares it is released again",
+  async () => {
+    const { at, held } = await programs("mint", "press");
+    const uses = (file: string) =>
+      lab.read(CONFIG).split(`command = ${JSON.stringify(file)}`).length - 1;
+    const path = (name: string) => `${name} 要用的 paper-press 的完整路径`;
+    const fill = async (label: string, value: string, where: HTMLElement) => {
+      const field = await within(where).findByLabelText(label, {}, LONG);
+      await act(
+        async () => void fireEvent.change(field, { target: { value } }),
+      );
+    };
+    await row("press");
+    const part = await region("要放行的连接");
+    await fill(path("press"), at.other, part);
+    await act(async () =>
+      fireEvent.click(within(part).getByRole("checkbox", { name: /^全选/ })),
+    );
+    await click("放行这 2 条", part);
+    await answer("去确认");
+    await says(/^放行了 2 条，已经写进配置文件/);
+    expect([uses(at.other), held()]).toEqual([2, 2]);
+
+    // The only one there is now, and still not the last word.
+    const wrong = await row("press");
+    expect(wrong.textContent).toMatch(/已放行.*交给：.*\.bun\/bin\/paper-scan/);
+    await click("press 换成别的程序", wrong);
+    expect(wrong.textContent).toContain("mint 也用 paper-press，会一起换");
+    await click("press 不换程序了", wrong);
+    await click("press 换成别的程序", wrong);
+    await fill(path("press"), "/nowhere/paper-press", wrong);
+    // Refused at once: nobody is asked to confirm it.
+    await click("重新放行", wrong);
+    await says(/要交给的程序或它带的参数不能用，没有做任何改动/);
+    await says(/^请选择普通的可执行文件，或填写它的绝对路径。$/);
+    expect(uses(at.other)).toBe(2);
+    // Read again since; what was filled in is still there to be put right.
+    const field = () =>
+      within(
+        screen.getByText("press", { selector: "small" }).closest("li")!,
+      ).getByLabelText<HTMLInputElement>(path("press"));
+    await waitFor(() => expect(field().disabled).toBe(false), LONG);
+    expect(field().value).toBe("/nowhere/paper-press");
+    const still = field().closest("li")!;
+    await fill(path("press"), at.hidden, still);
+    await click("重新放行", still);
+    await answer("去确认");
+    await says(/给 .*work.* 的 press 用了/);
+    expect([uses(at.hidden), uses(at.other)]).toEqual([1, 1]);
+
+    // The other one is said to be out of date, and follows with one click.
+    await row("press");
+    const lapsed = await region("要放行的连接");
+    expect(lapsed.textContent).toContain("有 1 条连接的放行失效了");
+    expect(lapsed.textContent).toMatch(/mint.*tools\/paper-press/);
+    await click(/^重新放行/, lapsed);
+    await answer("去确认");
+    await says(/放行了 1 条|的 mint 用了/);
+    expect([uses(at.hidden), uses(at.other), held()]).toEqual([2, 0, 2]);
   },
 );
 

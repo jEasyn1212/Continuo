@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useNames } from "./agents";
 import { PathText } from "./PathText";
 import { Said } from "./plain";
 import { oneLine } from "./visible";
@@ -24,40 +25,99 @@ interface Place {
   program?: LocalProgram | null;
 }
 
+/** What the person is choosing: one of those found, or a path of their own as it is typed. */
+interface Edit {
+  path: string;
+  own: boolean;
+}
+/** A connection, as far as it says which program it starts (`secret.list`). */
+interface Starts extends Place {
+  entry?: string;
+  with?: string[];
+}
+
 /** The programs the person chose. One command is one program for everything of a landing. */
 export interface Programs {
   /** `undefined`: still to be chosen. */
   pathOf: (place: Place) => string | undefined;
-  /** What is in the field, usable or not. */
-  typed: (place: Place) => string;
-  choose: (place: Place, path: string) => void;
+  /** Set while it is being chosen or changed. */
+  edit: (place: Place) => Edit | undefined;
+  /** `null`: back to the one there was. */
+  choose: (place: Starts, edit: Edit | null) => void;
   /** Whether its secrets can be released as it stands. */
   ready: (place: Place) => boolean;
+  /** Whether another one is chosen than the one in use. */
+  changed: (place: Place) => boolean;
+  /** Other connections that get the same program with it. */
+  along: (place: Starts) => string[];
   /** What the release takes for it: exactly the program on screen. */
   params: (place: Place) => { program_path?: string };
 }
 
-export function usePrograms(): Programs {
-  const [chosen, setChosen] = useState<Record<string, string>>({});
-  const key = ({ target, program }: Place) =>
-    `${target}\0${program?.command ?? ""}`;
+const optionsOf = ({ selected, candidates }: LocalProgram) => [
+  ...new Set([...(selected ? [selected] : []), ...candidates]),
+];
+
+export function usePrograms(uses: Starts[] = []): Programs {
+  const [edits, setEdits] = useState<Record<string, Edit>>({});
+  const keyOf = (target: string, program: LocalProgram) =>
+    `${target}\0${program.command}`;
+  const edit = ({ target, program }: Place) =>
+    program ? edits[keyOf(target, program)] : undefined;
+  /** The landings that have the connection from the same file: the choice is for all of them. */
+  const having = ({ target, entry, with: others = [] }: Starts) => [
+    target,
+    ...others.filter((other) =>
+      uses.some((use) => use.target === other && use.entry === entry),
+    ),
+  ];
   const pathOf = (place: Place) => {
     const { program } = place;
+    const now = edit(place);
     if (!program) return undefined;
-    const { candidates, selected, fixed } = program;
-    if (fixed) return selected ?? undefined;
-    const own = chosen[key(place)]?.trim();
-    if (own && candidates.includes(own)) return own;
-    if (selected) return selected;
-    return !candidates.length && own?.startsWith("/") ? own : undefined;
+    if (!now || program.fixed) return program.selected ?? undefined;
+    const path = now.path.trim();
+    const known = now.own
+      ? path.startsWith("/")
+      : optionsOf(program).includes(path);
+    return known ? path : undefined;
   };
   return {
     pathOf,
-    typed: (place) => chosen[key(place)] ?? "",
-    choose: (place, path) =>
-      setChosen((old) => ({ ...old, [key(place)]: path })),
+    edit,
+    choose: (place, to) => {
+      const { program } = place;
+      if (!program) return;
+      const keys = having(place).map((target) => keyOf(target, program));
+      setEdits((old) =>
+        Object.fromEntries([
+          ...Object.entries(old).filter(([key]) => !keys.includes(key)),
+          ...(to ? keys.map((key) => [key, to] as const) : []),
+        ]),
+      );
+    },
     ready: (place) =>
       !place.program || (!place.program.error && !!pathOf(place)),
+    changed: (place) => {
+      const path = pathOf(place);
+      return !!edit(place) && !!path && path !== place.program?.selected;
+    },
+    along: (place) => {
+      const targets = having(place);
+      return [
+        ...new Set(
+          uses.flatMap(({ target, entry, program }) =>
+            entry &&
+            entry !== place.entry &&
+            targets.includes(target) &&
+            !program?.fixed &&
+            program?.command === place.program?.command
+              ? [entry]
+              : [],
+          ),
+        ),
+      ];
+    },
     params: (place) => {
       const path = pathOf(place);
       return path && !place.program!.fixed ? { program_path: path } : {};
@@ -65,80 +125,153 @@ export function usePrograms(): Programs {
   };
 }
 
+const OWN = "own";
 /** Which program gets the secret, and with what: said in full before it is released. */
 export function ReleaseProgram({
   of: place,
   name,
   programs,
   busy,
+  released,
 }: {
-  of: Place;
+  of: Starts;
   /** The connection, to tell one field from another. */
   name: string;
   programs: Programs;
   busy: boolean;
+  /** It is released already: only which program it is, until that is changed. */
+  released?: boolean;
 }) {
+  const nameOf = useNames();
   const { program } = place;
   if (!program) return null;
-  const { args, candidates, error, fixed, selected } = program;
+  const { args, error, fixed, selected } = program;
   const command = oneLine(program.command);
+  const options = optionsOf(program);
+  const edit = programs.edit(place);
   const path = programs.pathOf(place);
-  const typed = programs.typed(place);
-  const choice = !error && !fixed && candidates.length > (selected ? 1 : 0);
-  const field = !error && !fixed && !selected && !candidates.length;
+  const open = !fixed && !error && (!!edit || !selected);
+  const others = programs.along(place).map((entry) => nameOf("mcp", entry));
+  // With nothing else to choose from there is only a path to fill in.
+  const choice = options.length > (selected ? 1 : 0);
+  const own = !choice || !!edit?.own;
   return (
     <div className="release-program">
-      {choice ? (
+      {!open && (
+        <div className="release-which">
+          <small>
+            交给：{path ? <PathText path={path} /> : <code>{command}</code>}
+          </small>
+          {!fixed && !error && (
+            <button
+              type="button"
+              aria-label={`${name} 换成别的程序`}
+              disabled={busy}
+              onClick={() =>
+                programs.choose(
+                  place,
+                  choice
+                    ? { path: selected!, own: false }
+                    : { path: "", own: true },
+                )
+              }
+            >
+              换成别的程序
+            </button>
+          )}
+        </div>
+      )}
+      {open && choice && (
         <label>
           交给哪个 {command}
           <select
             aria-label={`${name} 的密钥交给哪个 ${command}`}
-            value={path ?? ""}
+            value={own ? OWN : (edit?.path ?? "")}
             disabled={busy}
-            onChange={(event) => programs.choose(place, event.target.value)}
+            onChange={({ target: { value } }) =>
+              programs.choose(
+                place,
+                value === OWN
+                  ? { path: "", own: true }
+                  : { path: value, own: false },
+              )
+            }
           >
-            {!path && <option value="">这台电脑上有几个，选一个</option>}
-            {candidates.map((candidate) => (
-              <option key={candidate} value={candidate}>
-                {oneLine(candidate)}
+            {!edit && (
+              <option value="">
+                这台电脑上找到 {options.length} 个，选一个
+              </option>
+            )}
+            {options.map((option) => (
+              <option key={option} value={option}>
+                {oneLine(option)}
               </option>
             ))}
+            <option value={OWN}>都不是，自己填路径</option>
           </select>
         </label>
-      ) : field ? (
+      )}
+      {open && own && (
         <label>
-          这台电脑上没有找到 {command}，填它的完整路径
+          {options.length
+            ? `填 ${command} 的完整路径`
+            : `这台电脑上没有找到 ${command}，填它的完整路径`}
           <input
             aria-label={`${name} 要用的 ${command} 的完整路径`}
             placeholder={`以 / 开头，比如 /opt/tools/bin/${command}`}
-            value={typed}
+            value={edit?.path ?? ""}
             disabled={busy}
             spellCheck={false}
             autoComplete="off"
-            onChange={(event) => programs.choose(place, event.target.value)}
+            onChange={(event) =>
+              programs.choose(place, { path: event.target.value, own: true })
+            }
           />
-          {typed.trim() && !path && (
+          {edit?.path.trim() && !path && (
             <small className="warn-text">要写完整路径，以 / 开头。</small>
           )}
         </label>
-      ) : (
-        <small>
-          交给：{path ? <PathText path={path} /> : <code>{command}</code>}
+      )}
+      {open && others.length > 0 && (
+        <small className="warn-text">
+          这里的 {others.join("、")} 也用 {command}，会一起
+          {selected
+            ? "换成这一个。其中放行过的会失效，要再重新放行一次。"
+            : "用这一个。"}
         </small>
       )}
-      {args.length > 0 && (
-        <small className="release-args">
-          带的参数：
-          {args.map((arg, index) => (
-            <code key={index}>{oneLine(arg)}</code>
+      {open && selected && (
+        <div className="release-which">
+          <small>
+            现在用的是 <PathText path={selected} />
+          </small>
+          <button
+            type="button"
+            aria-label={`${name} 不换程序了`}
+            disabled={busy}
+            onClick={() => programs.choose(place, null)}
+          >
+            不换了
+          </button>
+        </div>
+      )}
+      {(!released || open) && (
+        <>
+          {args.length > 0 && (
+            <small className="release-args">
+              带的参数：
+              {args.map((arg, index) => (
+                <code key={index}>{oneLine(arg)}</code>
+              ))}
+            </small>
+          )}
+          {program.warnings.map((warning, index) => (
+            <small key={index} className="warn-text">
+              <Said text={warning} />
+            </small>
           ))}
-        </small>
+        </>
       )}
-      {program.warnings.map((warning, index) => (
-        <small key={index} className="warn-text">
-          <Said text={warning} />
-        </small>
-      ))}
       {error && (
         <small className="warn-text">
           现在不能放行：

@@ -36,7 +36,13 @@ export interface ReleaseRow {
 }
 /** The part of `secret.list` this is about. */
 export interface Releasable {
-  uses?: { id: string; entry?: string }[];
+  uses?: {
+    id: string;
+    target: string;
+    entry?: string;
+    with?: string[];
+    program?: LocalProgram | null;
+  }[];
   /** Releases that no longer hold and can be renewed with one confirmation. `new_value`: `null`
    * where nobody compared the values yet; the confirmation does. */
   again?: (ReleaseRow & { new_value: boolean | null })[];
@@ -66,7 +72,8 @@ const placeOf = ({ target, entry }: ReleaseRow) => `${target}\0${entry}`;
 /** Each place as it was last on screen: everything it said, and whether it was ticked. */
 type Looked = ReadonlyMap<string, { said: string; on: boolean }>;
 /** All of the row, so that nothing it says can become another without being ticked again. */
-const saidBy = (row: ReleaseRow) => JSON.stringify(row);
+const saidBy = (row: ReleaseRow, programs: Programs) =>
+  JSON.stringify([row, programs.pathOf(row)]);
 
 export const releaseItems = (rows: ReleaseRow[], programs: Programs) => ({
   items: rows.map((row) => ({
@@ -74,6 +81,23 @@ export const releaseItems = (rows: ReleaseRow[], programs: Programs) => ({
     ...programs.params(row),
   })),
 });
+
+/** The choices that were made with these rows are what is in use now. */
+export const settle = (
+  rows: ReleaseRow[],
+  { results }: Released,
+  programs: Programs,
+) =>
+  rows
+    .filter((row) =>
+      results.some(
+        (r) =>
+          r.target === row.target &&
+          r.entry === row.entry &&
+          r.status === "已放行",
+      ),
+    )
+    .forEach((row) => programs.choose(row, null));
 
 /** How a batch ended: how many were written, and for each other one why not. */
 export function useReleased() {
@@ -179,6 +203,7 @@ export function ReleaseMany({
     id: string;
     target: string;
     entry: string;
+    with?: string[];
     program?: LocalProgram | null;
   }) => void;
 }) {
@@ -199,13 +224,16 @@ export function ReleaseMany({
   const on = ({ row, tick }: (typeof rows)[number]) => {
     if (!programs.ready(row)) return false;
     const last = looked.get(placeOf(row));
-    return last ? last.on && last.said === saidBy(row) : tick;
+    return last ? last.on && last.said === saidBy(row, programs) : tick;
   };
   const picked = rows.filter(on);
   const open = rows.filter(({ row }) => programs.ready(row));
   const renews = picked.every(({ row }) => again.some((a) => a === row));
   const look = (item: (typeof rows)[number], ticked: boolean) =>
-    [placeOf(item.row), { said: saidBy(item.row), on: ticked }] as const;
+    [
+      placeOf(item.row),
+      { said: saidBy(item.row, programs), on: ticked },
+    ] as const;
   const choose = (which: typeof rows, value: boolean) =>
     setLooked(new Map([...looked, ...which.map((item) => look(item, value))]));
   // While it is read again nothing is listed; a place that is gone then is forgotten.
@@ -362,7 +390,7 @@ export function ReleaseMany({
                         disabled={busy || !programs.ready(row)}
                         onClick={() => {
                           const { target, entry, program } = row;
-                          one({ id, target, entry, program });
+                          one({ id, target, entry, with: row.with, program });
                         }}
                       >
                         {row.ids.length > 1

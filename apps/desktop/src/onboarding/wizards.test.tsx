@@ -500,6 +500,7 @@ const service: Record<string, (params: Json) => Answer> = {
     const targets = [target, ...GALLERY.with];
     return ok({ results: [{ target, entry, ids, targets, status: "已放行" }] });
   },
+  "secret.grant": () => ok({ targets: ["claude-code", "codex"] }),
   "recovery.create": () => {
     world.recipients = ["studio-mac"];
     return ok({});
@@ -1657,6 +1658,29 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
     },
   ]);
   expect(changes("secret.grant")).toHaveLength(0);
+
+  // It was the wrong one: another is taken from here too, for one that is released already.
+  world.program = { ...program, selected: "/b/npx", needs_choice: false };
+  await reopen();
+  await step("收尾");
+  const change = () =>
+    screen.findAllByRole("button", { name: "gallery 换成别的程序" });
+  await act(async () => fireEvent.click((await change())[0]));
+  expect(screen.queryAllByText("上次在这里放行过")).toHaveLength(0);
+  await act(async () =>
+    fireEvent.change(screen.getAllByLabelText(/^gallery 的密钥交给/)[0], {
+      target: { value: "/a/npx" },
+    }),
+  );
+  await act(async () =>
+    fireEvent.click(screen.getAllByRole("button", { name: "重新放行" })[0]),
+  );
+  await confirm();
+  await waitFor(() => expect(changes("secret.grant")).toHaveLength(1));
+  expect(changes("secret.grant")[0].params).toMatchObject({
+    program_path: "/a/npx",
+  });
+  expect(await screen.findAllByText("上次在这里放行过")).toHaveLength(2);
 });
 
 test("A value the layout lacks is set where the files are written, and what a sync leaves is told", async () => {

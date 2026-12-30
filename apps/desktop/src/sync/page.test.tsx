@@ -2593,6 +2593,7 @@ test("A connection that starts a program is released with the others, once it is
     within(within(part()).getByText(entry).closest("li")!);
   await click("重新放行", only("post"));
   await click("去确认");
+  await click("fold 换成别的程序", within(part()));
   await fill("fold 的密钥交给哪个 deno", "/a/deno");
   await click("重新放行", only("fold"));
   await click("去确认");
@@ -2610,6 +2611,157 @@ test("A connection that starts a program is released with the others, once it is
     ),
   );
   expect(panel()).not.toContain("programs.toml");
+});
+
+test("A wrong program can be changed at any time, before and after the release", async () => {
+  const WRONG = "/opt/wrong/npx";
+  const program = (more: object = {}) => ({
+    ...{ command: "npx", args: ["@paper/press"], warnings: ["会下载"] },
+    ...{ candidates: [WRONG], selected: WRONG, needs_choice: false },
+    ...{ fixed: false, error: null, ...more },
+  });
+  const use = (entry: string, status: string, more: object = {}) => ({
+    ...{ id: "github-token", entry, target: "codex", status },
+    ...{ with: ["codex/work"], program: program(), ...more },
+  });
+  const uses = [
+    use("press", "pending"),
+    use("kite", "granted"),
+    use("mirror", "granted"),
+    // Another command, a path of its own, and one of a landing that reads something else.
+    use("lamp", "granted", { program: program({ command: "uvx" }) }),
+    use("post", "granted", { program: program({ fixed: true }) }),
+    use("scan", "granted", { target: "hermes", with: [] }),
+  ];
+  answers["secret.list"] = {
+    ...{ published: ["github-token"], local_only: [], drafts: [] },
+    ...{ paused: false, again: [], alone: [], uses },
+    first: [
+      {
+        ...{ target: "codex", with: ["codex/work"], entry: "press" },
+        ...{ ids: ["github-token"], message: "没有放行它的记录" },
+        ...{ before: true, program: program() },
+      },
+    ],
+  };
+  answers["secret.grant"] = new Ask({ targets: ["codex"] });
+  await open();
+  await tab(/^设备与密钥/);
+  const part = () =>
+    within(screen.getByRole("region", { name: "要放行的连接" }));
+  const box = () =>
+    part().getByRole<HTMLInputElement>("checkbox", { name: /^press/ });
+  const PATH = "press 要用的 npx 的完整路径";
+  const type = (value: string, where = part(), label = PATH) =>
+    act(
+      async () =>
+        void fireEvent.change(where.getByLabelText(label), {
+          target: { value },
+        }),
+    );
+  expect(box().checked).toBe(true);
+  await click("press 换成别的程序", part());
+  // Nothing goes anywhere while it is open, and it says what goes along.
+  expect([box().checked, box().disabled]).toEqual([false, true]);
+  const said = box().closest("li")!.textContent!;
+  expect(said).toContain("这里的 kite、mirror 也用 npx，会一起换成这一个");
+  expect(said).toContain("要再重新放行一次");
+  expect(said).toContain(`现在用的是 ${WRONG}`);
+  await click("press 不换程序了", part());
+  expect(part().queryByLabelText(PATH)).toBeNull();
+  expect(box().closest("li")!.textContent).toContain(`交给：${WRONG}`);
+  // Back is not looked at again.
+  expect([box().checked, box().disabled]).toEqual([false, false]);
+  await click("press 换成别的程序", part());
+  await type("/opt/right/npx");
+  await act(async () => void fireEvent.click(box()));
+  expect(box().checked).toBe(true);
+  // Whoever ticked it has not seen another one.
+  await type("/opt/other/npx");
+  expect(box().checked).toBe(false);
+  await click("press 不换程序了", part());
+
+  // Released already: the same, and it is released again for the other one.
+  await click("放行和移除");
+  const row = (entry: string) =>
+    within(screen.getByText(entry, { selector: "small" }).closest("li")!);
+  expect(row("kite").queryByText("会下载")).toBeNull();
+  expect(row("kite").queryByRole("button", { name: "重新放行" })).toBeNull();
+  expect(
+    row("post").queryByRole("button", { name: /换成别的程序/ }),
+  ).toBeNull();
+  await click("kite 换成别的程序", row("kite"));
+  row("kite").getByText("会下载");
+  const again = () =>
+    row("kite").getByRole<HTMLButtonElement>("button", { name: "重新放行" });
+  expect(again().disabled).toBe(true);
+  await type(WRONG, row("kite"), "kite 要用的 npx 的完整路径");
+  expect(again().disabled).toBe(true);
+  await type("/opt/right/npx", row("kite"), "kite 要用的 npx 的完整路径");
+  await click("重新放行", row("kite"));
+  await click("去确认");
+  expect(confirmed("secret.grant")[0].params).toEqual({
+    ...{ id: "github-token", target: "codex", entry: "kite" },
+    program_path: "/opt/right/npx",
+  });
+  // What was chosen is what the service says from now on.
+  expect(row("kite").queryByLabelText(/完整路径/)).toBeNull();
+});
+
+test("Where several are found, another one or a path of one's own can still be taken", async () => {
+  const program = {
+    ...{ command: "npx", args: [], warnings: [], selected: "/a/npx" },
+    ...{ candidates: ["/a/npx", "/b/npx"], needs_choice: false },
+    ...{ fixed: false, error: null },
+  };
+  const row = {
+    ...{ target: "codex", with: [], entry: "press", ids: ["github-token"] },
+    ...{ message: "没有放行它的记录", before: false, program },
+  };
+  answers["secret.list"] = {
+    ...{ published: ["github-token"], local_only: [], drafts: [] },
+    ...{ paused: false, again: [], alone: [], uses: [], first: [row] },
+  };
+  answers["secret.grant_again"] = new Ask({
+    results: [{ ...row, status: "待配置", message: "没有写" }],
+  });
+  await open();
+  await tab(/^设备与密钥/);
+  await click("press 换成别的程序");
+  const which = () =>
+    screen.getByLabelText<HTMLSelectElement>("press 的密钥交给哪个 npx");
+  const pick = (value: string) =>
+    act(async () => void fireEvent.change(which(), { target: { value } }));
+  expect([...which().options].map((o) => o.text)).toEqual([
+    ...["/a/npx", "/b/npx", "都不是，自己填路径"],
+  ]);
+  await pick("/b/npx");
+  await act(
+    async () =>
+      void fireEvent.click(
+        screen.getByLabelText(/^press/, { selector: "[type=checkbox]" }),
+      ),
+  );
+  screen.getByRole("button", { name: "放行这 1 条" });
+  await pick("own");
+  screen.getByRole("button", { name: "先勾上要放行的" });
+  await type("press 要用的 npx 的完整路径", "/c/npx");
+  await act(
+    async () =>
+      void fireEvent.click(
+        screen.getByLabelText(/^press/, { selector: "[type=checkbox]" }),
+      ),
+  );
+  await click("放行这 1 条");
+  await click("去确认");
+  expect(confirmed("secret.grant_again")[0].params).toEqual({
+    items: [{ target: "codex", entry: "press", program_path: "/c/npx" }],
+  });
+  // It was not released, so what was filled in is still there.
+  expect(
+    screen.getByLabelText<HTMLInputElement>("press 要用的 npx 的完整路径")
+      .value,
+  ).toBe("/c/npx");
 });
 
 test("While something is not synced yet, the secrets offer to do that first", async () => {

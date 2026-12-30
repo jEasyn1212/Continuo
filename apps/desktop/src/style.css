@@ -393,6 +393,12 @@ main > * {
   display: grid;
   gap: 5px;
 }
+.release-which {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
 .release-args code + code {
   margin-left: 5px;
 }
