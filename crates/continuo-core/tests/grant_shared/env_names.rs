@@ -400,3 +400,67 @@ fn yc_forms_and_alias_in_place() {
         );
     }
 }
+
+#[test]
+fn yd_reclaim_refuses_a_pasted_reference_and_keeps_the_stored_one() {
+    let d = Device::new();
+    d.publish();
+    d.three_natives(["A", "B", "C"]);
+    let servers = json!({"mcpServers":{
+        "stdio":{"command":"fold","env":{"GITHUB_TOKEN":"${GITHUB_TOKEN}"}},
+        "web":{"url":"https://paper.invalid/mcp","headers":{"Authorization":"Bearer ${PAPER_AUTH}","X-API-Key":"${API_KEY}"}}
+    }});
+    fs::write(d.home.join(ACCOUNT), servers.to_string()).unwrap();
+    let found = d.call("import.batch_preview", sources()).unwrap();
+    commit(&d, select(&found, &["stdio", "web"]));
+    fs::remove_file(d.home.join(ACCOUNT)).unwrap();
+    let existing = "existingexample123";
+    let stored = "mcp/stdio.toml";
+    let text = fs::read_to_string(d.root().join(stored)).unwrap();
+    d.reviewed(
+        stored,
+        &text.replace("${env:GITHUB_TOKEN}", &format!("${{env:{existing}}}")),
+    );
+    let target = json!({"target":"claude-code"});
+    d.call("local.apply", target.clone()).unwrap();
+    assert_eq!(d.call("local.apply", target).unwrap()["writes"], 0);
+    let file = d.home.join(ACCOUNT);
+    let original = fs::read_to_string(&file).unwrap();
+    assert!(original.contains(&format!("${{{existing}}}")));
+    let head = d.head();
+    let pasted = "Hunter2fictional9081";
+    let person = Person::default();
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(person.clone()));
+    for (id, name) in [
+        ("stdio", existing),
+        ("web", "PAPER_AUTH"),
+        ("web", "API_KEY"),
+    ] {
+        let edited = original.replace(&format!("${{{name}}}"), &format!("${{{pasted}}}"));
+        assert_ne!(edited, original);
+        fs::write(&file, &edited).unwrap();
+        let p = json!({"target":"claude-code","path":file,"locator":format!("/mcpServers/{id}"),"action":"reclaim"});
+        let status = d.call("local.status", json!({})).unwrap();
+        assert!(!status.to_string().contains(pasted));
+        let r = status["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| t["regions"].as_array().unwrap())
+            .find(|r| r["region"]["locator"] == p["locator"])
+            .unwrap();
+        assert_eq!(r["status"], "edited");
+        assert_eq!(r["actions"], json!(["restore", "unmanage"]));
+        for method in ["local.reclaim_preview", "local.reclaim"] {
+            let e = d.svc.call(&caller, method, p.clone()).unwrap_err();
+            assert!(!format!("{e:?}").contains(pasted));
+            assert!(
+                e.message.contains(id) && e.message.contains("这里应填变量名，看着像填了值"),
+                "{method} {id}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+        assert_eq!(d.head(), head);
+    }
+    assert!(person.asked.lock().unwrap().is_empty());
+}

@@ -281,7 +281,7 @@ impl Batch<'_> {
                             } else if field == m.stdio.env.as_ref()
                                 || field == m.http.headers.as_ref()
                             {
-                                "这处变量引用看起来含有密钥。请移除密钥值，改用变量名"
+                                crate::v2::adapter::host::filter::PASTED_NAME
                             } else {
                                 continue;
                             };

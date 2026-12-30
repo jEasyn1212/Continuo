@@ -35,8 +35,8 @@ type Json = Record<string, any>;
 const CONFIG = ".codex/config.toml";
 const VALUE = "paper-crane-0123456789-value";
 
-/** The work profile has the connection; Codex itself and the personal one only read the file. */
-async function desk() {
+/** The connection of Codex and its secret are in the library, and still in its own file. */
+async function stored() {
   lab = new Lab();
   invoke.mockImplementation(lab.invoke);
   lab.codex();
@@ -65,6 +65,10 @@ async function desk() {
     ...params,
     preview: (await preview(params)).digest,
   });
+}
+/** The work profile has the connection; Codex itself and the personal one only read the file. */
+async function desk() {
+  await stored();
   lab.reviewed({
     "sets/personal.toml": 'title = "个人"\n',
     "layouts/default.toml":
@@ -285,6 +289,9 @@ test.runIf(ownerDouble())(
     await answer("去确认");
     await says(/work.* 用不了 crane 了/);
     expect(held()).toBe(1);
+    // The other connection has the same secret.
+    expect(page()).toMatch(/已经换回密钥的名字。[^。]*还留在文件里，没有动/);
+    expect(page()).not.toContain("配置文件里不再有它的密钥");
     within(await row("fold")).getByText("已放行");
 
     // Edited by hand: the page names the line, and only the secret is taken out.
@@ -303,5 +310,70 @@ test.runIf(ownerDouble())(
     await says(/备份里还有旧的密钥/);
     expect(held()).toBe(0);
     expect(lab.read(CONFIG)).toContain("--mine");
+  },
+);
+
+test.runIf(ownerDouble())(
+  "A release that was only noted down is forgotten without a word about the file",
+  async () => {
+    await desk();
+    const before = lab.read(CONFIG);
+    await click("放行", await row());
+    await answer("去确认");
+    await says(/现在没有改文件/);
+    const noted = await row();
+    within(noted).getByText("已记下");
+    await click("收回", noted);
+    await answer("去确认");
+    await says(/不再记着这次放行了，没有改文件/);
+    expect(page()).not.toMatch(
+      /不再有它的密钥|文件里没有它的密钥|还留在文件里/,
+    );
+    expect(lab.read(CONFIG)).toBe(before);
+  },
+);
+
+test.runIf(ownerDouble())(
+  "What a takeover given back put there may be the person's own, and stays",
+  async () => {
+    await stored();
+    lab.put(".codex/work.config.toml", 'model = "x"\n');
+    lab.reviewed({
+      "layouts/default.toml":
+        'title = "纸馆"\n\n[[targets]]\nid = "claude"\nagent = "claude-code"\nhome = "~/.claude"\n\n[[targets]]\nid = "codex"\nagent = "codex"\nhome = "~/.codex"\nnative_profiles = { work = "work" }\n',
+    });
+    lab.cli("sync");
+    const mine = lab.read(CONFIG);
+    const { plan, blockers } = lab.cli("call", "local.takeover_preview");
+    expect(blockers).toEqual([]);
+    const { batch_id: batch } = (await lab.confirmed("local.takeover", {
+      plan,
+    })) as Json;
+    expect(lab.read(CONFIG)).not.toContain(VALUE);
+    const codex = async () => {
+      const first = await row();
+      const list = first.parentElement!;
+      return within(list)
+        .getAllByText("fold", { selector: "small" })
+        .map((name) => name.closest("li")!)
+        .find((li) => /codex/i.test(li.textContent!))!;
+    };
+    await click("放行", await codex());
+    await answer("去确认");
+    await says(/codex.* 的 fold 用了/i);
+    expect(lab.read(CONFIG)).toContain(VALUE);
+    await lab.confirmed("local.takeover_revert", { batch });
+    expect(lab.read(CONFIG)).toBe(mine);
+
+    const back = await codex();
+    expect(back.textContent).toContain("可能是你自己原来写的");
+    await click("收回", back);
+    await answer("去确认");
+    await says(
+      /只取消了放行记录，没有改配置文件。[^。]*还留在文件里，没有动，以后不再提醒/,
+    );
+    expect(page()).not.toContain("配置文件里不再有它的密钥");
+    expect(lab.read(CONFIG)).toBe(mine);
+    expect((await codex()).textContent).not.toContain("可能是你自己原来写的");
   },
 );
