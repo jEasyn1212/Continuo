@@ -29,6 +29,7 @@ import {
 } from "../common";
 import { useChange, type Change } from "./change";
 import { Outcome, time, WritesOff } from "./parts";
+import { givenBack } from "./states";
 import type {
   MachineStatus,
   Reverted,
@@ -116,6 +117,10 @@ export function Takeover({
   // A later import may have brought in what an agent still has as files of its own.
   const more = `more ${which}`;
   const back = takeover?.given_back ?? [];
+  // Not written until they are taken over, also where the files are the library's already.
+  const due = (status?.targets ?? [])
+    .filter((row) => row.abandoned || givenBack(status, row.target))
+    .map((row) => row.target);
   const panel = useRef<HTMLDivElement>(null);
   const plan = active ? more : which;
   const asked = useRef(wanted);
@@ -236,7 +241,7 @@ export function Takeover({
         ) : can("local.takeover_preview") === "ready" ? (
           <>
             {toggle(back.length > 0 ? "预览重新接管" : "预览接管")}
-            {open && <Preview round={round} change={change} />}
+            {open && <Preview due={due} round={round} change={change} />}
           </>
         ) : (
           <WritesOff />
@@ -256,7 +261,9 @@ export function Takeover({
                 {opened === more ? "收起接管计划" : "再接管一次"}
               </button>
             </div>
-            {opened === more && <Preview again round={round} change={change} />}
+            {opened === more && (
+              <Preview again due={due} round={round} change={change} />
+            )}
           </>
         )}
       </Panel>
@@ -276,14 +283,18 @@ const Paths = ({ paths }: { paths: string[] }) => (
 
 function Preview({
   again,
+  due,
   round,
   change,
 }: {
   again?: boolean;
+  /** The landings nothing is written to until they are taken over. */
+  due: string[];
   round: number;
   change: Change;
 }) {
   const { can } = useConnection();
+  const title = useTitle();
   const [agents, setAgents] = useState<string[]>([]);
   const skip = { agents, set: setAgents };
   const choice = useLinkChoice();
@@ -311,7 +322,9 @@ function Preview({
       </>
     );
   if (!data) return null;
-  if (again && nothingToTake(data))
+  const same = nothingToTake(data);
+  const resumed = data.targets.filter((t) => due.includes(t.id));
+  if (again && same && !resumed.length)
     return (
       <>
         <p role="status">没有要换的，agent 的文件已经和知识库一致。</p>
@@ -321,6 +334,12 @@ function Preview({
   return (
     <>
       {links}
+      {same && resumed.length > 0 && (
+        <p role="status">
+          {resumed.map((t) => title(t.id)).join("、")}{" "}
+          的文件不用改，只是重新开始由 Continuo 管。
+        </p>
+      )}
       <TakeoverPlan
         plan={data}
         skip={skip}
