@@ -125,7 +125,7 @@ pub(super) fn url_values(text: &str, report: Report<'_>) -> bool {
     };
     let mut pair = |raw: &str, decoded: &str| {
         // Percent escapes can make a very short value look long.
-        if check_fragment(decoded) {
+        if check_fragment(decoded) && !name_only_word(decoded) {
             report(decoded);
             if raw != decoded {
                 report(raw);

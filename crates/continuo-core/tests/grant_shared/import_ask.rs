@@ -2698,3 +2698,67 @@ fn session_words_do_not_block_importing_codex_profiles() {
         assert!(!desk.d.root().join("mcp/alpha.toml").exists());
     }
 }
+
+#[test]
+fn url_passwords_and_queries_do_not_withhold_ordinary_words() {
+    let d = Device::new();
+    d.publish();
+    setup_device(&d);
+    d.put(
+        ".local/lib/node_modules/@openai/codex/package.json",
+        r#"{"name":"@openai/codex","version":"0.177.4"}"#,
+        0o644,
+    );
+    for (word, blocked) in [
+        ("postgres", false),
+        ("password", false),
+        ("tulip-anchor-771", true),
+    ] {
+        let auth = format!("postgres:{word}");
+        let url = format!("postgresql://{auth}@localhost:5432/app");
+        d.put(
+            ".codex/AGENTS.md",
+            &format!("Prefer {word} locally.\n"),
+            0o644,
+        );
+        d.put(
+            ".codex/skills/example/SKILL.md",
+            &format!("---\nname: example\ndescription: example\n---\nUse {word} here.\n"),
+            0o644,
+        );
+        for setting in [
+            format!("env = {{ DATABASE_URL = {url:?} }}"),
+            format!("args = [{url:?}]"),
+            format!("args = [\"https://paper.invalid/mcp?api_key={word}\"]"),
+        ] {
+            d.put(CONFIG, &format!(
+                "[mcp_servers.source]\ncommand = \"node\"\n{setting}\n\
+                 [mcp_servers.postgres]\ncommand = \"npx\"\nargs = [\"-y\", \"server-postgres\"]\n\
+                 [mcp_servers.vault]\ncommand = \"npx\"\nargs = [\"-y\", \"password-manager-mcp\"]\n"
+            ), 0o600);
+            let preview = d
+                .call(
+                    "import.batch_preview",
+                    json!({"sources":[{"agent":"codex","root":"~/.codex"}]}),
+                )
+                .unwrap();
+            assert!(!preview.to_string().contains(&url));
+            for id in ["postgres", "vault"] {
+                assert_eq!(find_item(&preview, id)["selectable"], true);
+            }
+            for kind in ["note", "skill"] {
+                let row = preview["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["kind"] == kind)
+                    .unwrap();
+                assert_eq!(row["selectable"], !blocked, "{row}");
+                if blocked {
+                    assert!(row["warnings"].to_string().contains("source"));
+                    assert!(!preview.to_string().contains(word));
+                }
+            }
+        }
+    }
+}
