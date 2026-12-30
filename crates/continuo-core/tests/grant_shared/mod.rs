@@ -79,6 +79,12 @@ struct Desk {
 impl Desk {
     /// Imported, taken over, nothing released.
     fn new() -> Self {
+        Self::with(None)
+    }
+
+    /// [`Self::new`], where `config` is all the person has in Codex's file, and Claude Code has
+    /// no connection.
+    fn with(config: Option<&str>) -> Self {
         let d = Device::new();
         d.publish();
         setup_device(&d);
@@ -108,6 +114,10 @@ impl Desk {
             &format!("# mine\nmodel = \"paper\"\n\n[mcp_servers.fold]\ncommand = \"fold-mcp\"\nargs = [\"--even\"]\n\n[mcp_servers.fold.env]\nPAPER_TOKEN = \"{PRIVATE}\"\n\n[history]\npersistence = \"none\"  # keep\n"),
             0o644,
         );
+        if let Some(config) = config {
+            d.put(ACCOUNT, "{\"oauthAccount\": \"paper\"}\n", 0o644);
+            d.put(CONFIG, config, 0o600);
+        }
         d.put("bin/fold", "#!/bin/sh\n", 0o700);
         let mut desk = Self {
             d,
@@ -146,7 +156,8 @@ impl Desk {
             }
         }
         let uses = desk.uses();
-        assert_eq!(uses.len(), 14, "{uses:?}");
+        let connections = if config.is_some() { 1 } else { 2 };
+        assert_eq!(uses.len(), 7 * connections, "{uses:?}");
         assert!(uses.values().all(|s| s == "pending"), "{uses:?}");
         desk
     }
