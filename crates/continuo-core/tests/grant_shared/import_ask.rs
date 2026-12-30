@@ -922,6 +922,8 @@ const CANARY: &str = "tulip-anchor-ninety";
 
 #[test]
 fn positional_fields_are_private_and_block_only_their_own_connection() {
+    // Not the text of the others: what a credential is copied to is refused as a whole.
+    const PASSWORD: &str = "maple-harbor-sixty";
     let desk = solo();
     let source = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
     let url =
@@ -957,10 +959,10 @@ args = {args:?}
 [mcp_servers.address]
 url = "{url}"
 [mcp_servers.login]
-url = "https://bob:{CANARY}@db.paper.invalid/mcp"
+url = "https://bob:{PASSWORD}@db.paper.invalid/mcp"
 [mcp_servers.host]
 command = "fold-mcp"
-args = ["--host", "postgres://bob:{CANARY}@db.paper.invalid/x"]
+args = ["--host", "postgres://bob:{PASSWORD}@db.paper.invalid/x"]
 [mcp_servers.attached]
 command = "fold-mcp"
 args = ["-pghp_0123456789abcdef0123456789abcdef0123"]
@@ -968,7 +970,14 @@ args = ["-pghp_0123456789abcdef0123456789abcdef0123"]
     );
     fs::write(desk.d.home.join(CONFIG), desk.text(CONFIG) + &body).unwrap();
     let check = |s: &str| {
-        for needle in [CANARY, "bob", "ghp_0123456789", "certs/a.pem", "--no-auth"] {
+        for needle in [
+            CANARY,
+            PASSWORD,
+            "bob",
+            "ghp_0123456789",
+            "certs/a.pem",
+            "--no-auth",
+        ] {
             assert!(!s.contains(needle));
         }
     };
