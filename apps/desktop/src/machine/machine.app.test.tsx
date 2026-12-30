@@ -351,6 +351,84 @@ test("A note that cannot be read is named with its day, and the landing can stil
   await screen.findByRole("button", { name: "写入到这个 agent" });
 });
 
+test("A damaged record offers a confirmed reapply even when file bytes already match", async () => {
+  status.targets = [];
+  status.unavailable = [
+    {
+      target: "claude-code",
+      error: {
+        code: "blocked",
+        message: "落点记录损坏",
+        details: { reapply: true },
+      },
+    },
+  ];
+  answers["local.plan"] = () =>
+    ok(
+      plan([], {
+        tier: "confirm",
+        effects: [{ kind: "takeover", detail: "先备份现有文件" }],
+      }),
+    );
+  answers["local.apply"] = () => needs("local.apply");
+  await open();
+  await screen.findByRole("button", { name: "重新应用到这个 agent" });
+  expect(text()).toContain("先备份现有文件");
+  expect(calls("local.apply")).toHaveLength(0);
+  await click("重新应用到这个 agent");
+  await click("取消", await screen.findByRole("dialog"));
+  expect(calls("local.apply", "api_confirm")).toHaveLength(0);
+  confirmed = () =>
+    ok({
+      receipt: "r",
+      writes: 1,
+      files: [],
+      backups: { "~/.claude/CLAUDE.md": "~/state/texts/old-original" },
+    });
+  await click("重新应用到这个 agent");
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText(/old-original/);
+});
+
+test("A damaged landing outside the layout can be abandoned without removing agent files", async () => {
+  status.unavailable = [
+    {
+      target: "old-agent",
+      error: {
+        code: "blocked",
+        message: "已移出布局",
+        details: { abandon: true },
+      },
+    },
+  ];
+  answers["local.plan"] = ({ action }) =>
+    ok(
+      action === "abandon"
+        ? plan([], {
+            binding: "out",
+            tier: "confirm",
+            manual_steps: ["原样保留文件，可能还有放行过的密钥"],
+          })
+        : plan([]),
+    );
+  answers["local.apply"] = () => needs("local.apply");
+  await open();
+  await screen.findByText(/原样保留文件/);
+  expect(calls("local.apply")).toHaveLength(0);
+  await click("放弃损坏记录");
+  await click("取消", await screen.findByRole("dialog"));
+  expect(calls("local.apply", "api_confirm")).toHaveLength(0);
+  confirmed = () => ok({ receipt: "a", writes: 0, files: [] });
+  await click("放弃损坏记录");
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText(/已放弃 old-agent/);
+  expect(calls("local.apply", "api_confirm")[0].params).toEqual({
+    target: "old-agent",
+    action: "abandon",
+    plan: "out",
+  });
+});
+
 test("What stays the agent's own is named where the library's can be put there", async () => {
   const why = ".claude/skills/crane 由 agent 自己管，没有动它";
   const place = {
@@ -1033,6 +1111,14 @@ test("Hidden characters in a difference and a path can be seen", async () => {
 test("Rolling back is previewed and bound to that preview", async () => {
   const receipts = [
     {
+      id: "r-4",
+      targets: ["claude-code"],
+      files: [{ path: "a", change: "modify" }],
+      kind: "apply",
+      latest: false,
+      unavailable: "落点 claude-code 的旧记录损坏，不能退回这一次",
+    },
+    {
       id: "r-3",
       targets: ["claude-code", "codex"],
       files: [{ path: "a", change: "modify" }],
@@ -1070,6 +1156,7 @@ test("Rolling back is previewed and bound to that preview", async () => {
       : no("plan_changed");
   await open();
   const history = await region_("回滚");
+  expect(history.textContent).toContain("旧记录损坏，不能退回这一次");
   expect(history.textContent).toContain("同时写了 codex");
   // A takeover is only undone as a whole.
   expect(history.textContent).toContain("要整批退回");
@@ -1980,6 +2067,42 @@ test("What was given back says so, and is applied or taken over again from there
   await click("去确认", await screen.findByRole("dialog"));
   await screen.findByText("本来就一致，没有写任何文件");
   await waitFor(() => expect(text()).not.toContain("已退回"));
+});
+
+test("An abandoned landing opens takeover directly and never offers an ordinary apply", async () => {
+  const reason = "这个落点已放弃过，要重新接管才会继续写。";
+  sync = {
+    last_error: {
+      at: 1,
+      code: "blocked",
+      message: "没有更新",
+      landings: [
+        {
+          target: "claude-code",
+          agent: "claude-code",
+          path: "~/.claude",
+          reason,
+        },
+      ],
+    },
+  };
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [],
+      abandoned: reason,
+    },
+  ];
+  answers["local.takeover_preview"] = () => no("internal_error");
+  await open();
+  const detail = await region_("Claude Code");
+  await within(detail).findByText(reason);
+  expect(calls("local.plan")).toHaveLength(0);
+  expect(calls("local.takeover_preview")).toHaveLength(0);
+  await click("重新接管", detail);
+  await waitFor(() => expect(calls("local.takeover_preview")).toHaveLength(1));
+  expect(calls("local.apply")).toHaveLength(0);
 });
 
 test("Reverting asks about each changed file: it stays, or goes back, only when chosen", async () => {

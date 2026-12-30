@@ -36,8 +36,8 @@ continuo join --repo PATH --device ID --remote URL
 continuo device setup --backend file|keychain
 continuo scan [--root PATH]...
 continuo import --agent ID --root PATH [--select ID]... (--preview | --digest SHA256)
-continuo plan [--target ID]
-continuo apply [--target ID] [--plan SHA256]
+continuo plan [--target ID [--action abandon]]
+continuo apply [--target ID [--action abandon]] [--plan SHA256]
 continuo rollback [--target ID] [--receipt ID] [--plan SHA256]
 continuo recover [--plan SHA256]
 continuo status
@@ -205,13 +205,21 @@ pub fn parse(args: &[String]) -> Result<Command> {
         }
         "plan" => (
             "local.plan",
-            flags(rest, &[("--target", "target", false)], &[])?,
+            flags(
+                rest,
+                &[("--target", "target", false), ("--action", "action", false)],
+                &[],
+            )?,
         ),
         "apply" => (
             "local.apply",
             flags(
                 rest,
-                &[("--target", "target", false), ("--plan", "plan", false)],
+                &[
+                    ("--target", "target", false),
+                    ("--action", "action", false),
+                    ("--plan", "plan", false),
+                ],
                 &[],
             )?,
         ),
@@ -1010,6 +1018,11 @@ mod tests {
             "r1"
         );
         assert_eq!(parse(&args("status")).unwrap().method, "local.status");
+        for verb in ["plan", "apply"] {
+            let cmd = parse(&args(&format!("{verb} --target old --action abandon"))).unwrap();
+            assert_eq!(cmd.method, format!("local.{verb}"));
+            assert_eq!(cmd.params, json!({"target":"old","action":"abandon"}));
+        }
         let c = parse(&args(
             "reclaim --target t --path ~/.claude/CLAUDE.md --action restore --locator m --plan abc",
         ))

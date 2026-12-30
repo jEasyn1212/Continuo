@@ -236,7 +236,7 @@ fn a_landing_recorded_with_a_version_of_old_goes_on_in_one_round() {
             landing.instance.version = version.map(str::to_owned);
             landing.instance.read_only = true;
         }
-        let change = loaded.ledger.change(env.paths(), &loaded.node).unwrap();
+        let change = loaded.ledger.change(&lock, &loaded.node).unwrap();
         let changes = Changeset {
             changes: vec![change],
             reverts: None,

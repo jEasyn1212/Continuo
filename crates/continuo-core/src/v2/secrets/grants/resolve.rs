@@ -409,7 +409,7 @@ impl Batch {
             let at = instance(&host, target);
             let live = &result.effective.ledger;
             match Standing::of(live, &takeover, &target.id, &at) {
-                Standing::GivenBack | Standing::NotStarted => {
+                Standing::GivenBack | Standing::NotStarted | Standing::Abandoned => {
                     result.asleep.insert(target.id.clone());
                 }
                 Standing::WrittenBack => {

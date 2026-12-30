@@ -8,19 +8,22 @@ use std::os::unix::fs::PermissionsExt;
 
 const MOST: usize = 32 * 1024 * 1024;
 
-fn bulky(id: &str, at: u64, bytes: usize) -> Record {
-    Record {
+fn bulky(id: &str, at: u64, bytes: usize) -> continuo_core::v2::effective::RecordIndex {
+    let row: continuo_core::v2::effective::RecordIndex = Record {
         id: id.into(),
         kind: RecordKind::Confirmed,
         at,
-        commit: Some("x".repeat(bytes)),
+        commit: Some("commit".into()),
         changes: vec![],
         files: vec![],
-        undo: None,
+        undo: Some("x".repeat(bytes)),
         left: vec![],
         order: BTreeMap::new(),
-        replaced: vec![],
+        replaced: Vec::new(),
     }
+    .into();
+    // Enlarge an index-only field. This synthetic row is never opened for undo.
+    serde_json::from_value(serde_json::to_value(row).unwrap()).unwrap()
 }
 
 /// Every file below `dir` with its bytes' digest.
@@ -59,9 +62,16 @@ impl Ctx<'_> {
             let small = bulky(&format!("small-{n}"), NOW, 0);
             now.ledger.records.push(small);
         }
-        let size = serde_json::to_vec(&now.ledger).unwrap().len();
+        let staged = now
+            .ledger
+            .stage(&self.d.paths, &now.node, &Default::default())
+            .unwrap();
+        let size = match &staged.change.after {
+            Some(NodeState::File { content, .. }) => content.len(),
+            _ => unreachable!(),
+        };
         now.ledger.records[0] = bulky("bulk", NOW, MOST - spare - size);
-        let change = now.ledger.change(&self.d.paths, &now.node).unwrap();
+        let change = now.ledger.change(&self.lock, &now.node).unwrap();
         self.write(change).unwrap();
     }
 }
@@ -75,7 +85,7 @@ fn a_ledger_that_could_not_be_read_again_is_not_written() {
     ledger.records.push(bulky("bulk", NOW, MOST));
     let before = files(d.paths.config_dir());
     let written = ledger
-        .change(&d.paths, &None)
+        .change(&ctx.lock, &None)
         .and_then(|change| ctx.write(change));
     match written {
         Ok(()) => assert_eq!(ctx.ledger().ledger, ledger),
@@ -157,7 +167,7 @@ fn a_ledger_that_is_too_large_already_is_read_and_may_get_smaller() {
     let loaded = ctx.ledger();
     assert_eq!(loaded.ledger, ledger);
     ledger.applied = Some("more".into());
-    let more = ledger.change(&d.paths, &loaded.node).unwrap_err();
+    let more = ledger.change(&ctx.lock, &loaded.node).unwrap_err();
     assert!(Code::TooLarge.is(&more), "{more:?}");
 
     fs::write(&path, &earlier).unwrap();
@@ -167,7 +177,7 @@ fn a_ledger_that_is_too_large_already_is_read_and_may_get_smaller() {
 
     ledger.records.clear();
     let less = Changeset {
-        changes: vec![ledger.change(&d.paths, &loaded.node).unwrap()],
+        changes: vec![ledger.change(&ctx.lock, &loaded.node).unwrap()],
         ..Default::default()
     };
     let done = ctx.writer.apply(&ctx.lock, &less).unwrap().unwrap();

@@ -536,7 +536,7 @@ impl<'a> Ctx<'a> {
             return;
         }
         ledger.started = Some(written);
-        let changes = vec![ledger.change(&self.d.paths, &loaded.node).unwrap()];
+        let changes = vec![ledger.change(&self.lock, &loaded.node).unwrap()];
         let changes = Changeset {
             changes,
             ..Default::default()
@@ -1275,7 +1275,10 @@ fn counterexamples_no_secret_values_local_paths_or_unreviewed_content_leak() {
     }
     // Ledger and reports never contain a secret value (only handles exist anywhere).
     let ledger = fs::read_to_string(b.paths.config_dir().join("effective.json")).unwrap();
-    assert!(ledger.contains("${secret:fold-token}"));
+    let loaded = Ledger::load(&b.paths, &ctx.writer).unwrap().ledger;
+    assert!(serde_json::to_string(&loaded)
+        .unwrap()
+        .contains("${secret:fold-token}"));
     let mode = {
         use std::os::unix::fs::PermissionsExt;
         fs::metadata(b.paths.config_dir().join("effective.json"))

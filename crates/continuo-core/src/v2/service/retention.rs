@@ -22,7 +22,8 @@ use super::{
 use crate::{
     v2::{
         contract::{
-            receipt::tightened, Caller, Fragment, FragmentSource, LocalPaths, Origin, Receipt,
+            receipt::tightened, Caller, Changeset, Fragment, FragmentSource, LocalPaths, Origin,
+            Receipt,
         },
         effective::{self, held, Ledger, KEEP_RECORDS},
         secrets::{grants, sealed::Confidential},
@@ -49,16 +50,62 @@ pub(super) fn after(env: &ServiceEnv, caller: &Caller, writes: bool) {
     let opened = || OPENED.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = env.paths().config_dir();
     let first = caller.origin() == Origin::App && !opened().contains(dir);
-    if (writes || first) && clear(env, now(), LIMIT).is_ok() && first {
-        opened().insert(dir.to_path_buf());
+    if writes || first {
+        match clear(env, now(), LIMIT) {
+            Ok(_) if first => {
+                opened().insert(dir.to_path_buf());
+            }
+            Err(e) if !crate::v2::contract::Code::Busy.is(&e) => {
+                // The operation is already complete. Never copy a path or raw I/O
+                // error from private storage into a status response.
+                if let Ok(_lock) = env.clone().with_lock_wait(Duration::ZERO).lock() {
+                    let path = env.paths().state().join("cleanup.txt");
+                    let _ = super::state::write_private(env, &path,
+                        "本机清理未完成，可能仍有过期的敏感内容。请检查本机记录、磁盘空间和权限后再同步。");
+                }
+            }
+            _ => {}
+        }
     }
+}
+
+/// Publishing a text precedes publishing its receipt. A crash may leave
+/// the only old file here, including after the last manifest was discarded.
+fn old_objects(env: &ServiceEnv, now: u64) -> Result<bool> {
+    for name in ["texts", "applies"] {
+        let dir = env.paths().state().join(name);
+        env.guard().verify(&dir)?;
+        let files = match std::fs::read_dir(dir) {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for file in files {
+            let file = file?;
+            let ty = file.file_type()?;
+            let archive =
+                ty.is_dir() && file.file_name().to_string_lossy().starts_with(".damaged-");
+            if !ty.is_file() && !archive {
+                continue;
+            }
+            let at = file
+                .metadata()?
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            if now.saturating_sub(at.as_secs()) >= effective::KEEP_SECS {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Remove up to `limit` expired copies. Nothing is locked or read until one is old enough.
 fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
     let paths = env.paths();
     let writer = Writer::new(paths);
-    if !paths.writer_state().exists() || !writer.any_aged(now)? {
+    if !writer.any_aged(now)? && !old_objects(env, now)? {
         return Ok(0);
     }
     let Some(library) = RepoState::load(env)? else {
@@ -72,18 +119,40 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
     if takeovers.pending.is_some() {
         return Ok(0);
     }
-    let left = writer.discard_leftovers(&lock, now, limit)?;
+    writer.settled()?;
+    let mut receipts = writer.receipts()?;
     let aged = writer.aged(now)?;
-    let receipts = writer.receipts()?;
     let mut batches = Vec::new();
     for batch in takeovers.batches.iter().filter(|b| b.revertible()) {
         let at = |id: &String| receipts.iter().position(|r| &r.id == id);
         match batch.receipt_id.as_ref().and_then(at) {
             Some(at) => batches.push(at),
-            None => return Ok(left),
+            None => {
+                return Err(
+                    crate::v2::contract::Code::Io.err("缺少接管批次的写入回执，不能清理备份")
+                )
+            }
         }
     }
     let switches = writer.switch_receipts()?;
+    let confidential = Confidential::load(&trusted_staging(env, &library));
+    let mut current = Ledger::load_among(paths, &writer, &receipts)?;
+    if current.ledger.expire(now, &confidential) {
+        let change = current
+            .ledger
+            .change_with(&lock, &current.node, &confidential)?;
+        current.node.clone_from(&change.after);
+        if let Some(r) = writer.apply(
+            &lock,
+            &Changeset {
+                changes: vec![change],
+                ..Default::default()
+            },
+        )? {
+            receipts.push(r);
+        }
+    }
+    let left = writer.discard_leftovers(&lock, now, limit)?;
     let records = records(paths);
     let ordinary: BTreeSet<&str> = candidates(&receipts, &library.repo, paths.config_dir())
         .filter(|r| switch_owner(&switches, &r.changeset).is_none())
@@ -101,19 +170,98 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
         records: &records,
     };
     let (mut out, old) = history.unneeded(&ordinary, &batches);
-    if !old.is_empty() {
-        let released = released(&receipts, &grants::record_path(paths));
-        let (mut first, old): (Vec<_>, Vec<_>) = (old.into_iter())
-            .partition(|(r, index, side)| released.contains(&(r.id.as_str(), *index, *side)));
-        let confidential = Confidential::load(&trusted_staging(env, &library));
-        // Not known now: the next operation asks again.
-        if !confidential.unknown() {
-            first.extend(history.encrypted(&writer, old, &confidential));
-        }
-        first.append(&mut out);
-        out = first;
+    // Classify both groups: even ordinary-age files may contain text
+    // encrypted after they were written.
+    let released = released(&receipts, &grants::record_path(paths));
+    let (mut first, old): (Vec<_>, Vec<_>) = (old.into_iter())
+        .partition(|(r, index, side)| released.contains(&(r.id.as_str(), *index, *side)));
+    let mut retiring = BTreeSet::new();
+    if !confidential.unknown() {
+        first.extend(history.encrypted(&writer, old, &confidential));
+        let mut sensitive = history.encrypted(&writer, out.clone(), &confidential);
+        sensitive.extend(first.iter().copied());
+        retiring = effective::retiring(paths, &writer, &sensitive, &confidential);
     }
-    Ok(left + writer.discard(&lock, out, limit - left)?)
+    first.append(&mut out);
+    let out = first;
+    let gone = left + writer.discard_expired(&lock, out, limit - left)?;
+    let warning = effective::collect(
+        &lock,
+        &writer,
+        &receipts,
+        current.node.as_ref(),
+        now,
+        &confidential,
+        &retiring,
+    )?;
+    let path = paths.state().join("cleanup.txt");
+    let prior = super::state::read_state(env, &path)?;
+    if prior != warning {
+        match warning {
+            Some(message) => super::state::write_private(env, &path, &message)?,
+            None => std::fs::remove_file(&path)?,
+        }
+    }
+    Ok(gone)
+}
+
+pub(super) fn warning(env: &ServiceEnv) -> Option<String> {
+    super::state::read_state(env, &env.paths().state().join("cleanup.txt"))
+        .ok()
+        .flatten()
+}
+
+/// Apply the same classification as retention before a copy gets a name.
+/// A recovery with an unreadable history errs on the side of a separate copy.
+pub(crate) fn apart(
+    lock: &crate::v2::contract::TxLock,
+    writer: &Writer,
+    receipt: &Receipt,
+    side: Side,
+) -> Result<BTreeSet<PathBuf>> {
+    let paths = lock.paths();
+    let paths_of = || receipt.entries.iter().map(|e| e.path.clone()).collect();
+    if !paths.staging().exists() {
+        return Ok(BTreeSet::new());
+    }
+    let mut receipts = match writer.receipts() {
+        Ok(r) => r,
+        Err(_) => return Ok(paths_of()),
+    };
+    if receipts.last().is_none_or(|r| r.id != receipt.id) {
+        receipts.push(receipt.clone());
+    }
+    let staged =
+        crate::v2::git::publish::Staging::new(paths, crate::v2::git::control::Git::default())
+            .with_guard(lock.guard().clone());
+    let confidential = Confidential::load(&staged);
+    let mut private = released(&receipts, &grants::record_path(paths));
+    let none = BTreeSet::new();
+    let ledger = effective::ledger_path(paths);
+    let history = History {
+        receipts: &receipts,
+        aged: &none,
+        stored: &none,
+        library: Path::new(""),
+        paths,
+        ledger: ledger.clone(),
+        records: &[],
+    };
+    private.extend(history.rendered(&confidential));
+    Ok(receipt
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            let hidden = private.contains(&(receipt.id.as_str(), i, side))
+                || held::entry_of(paths, &e.path).is_some_and(|entry| confidential.covers(&entry))
+                || e.path
+                    .ancestors()
+                    .filter_map(|root| e.path.strip_prefix(root).ok()?.to_str())
+                    .any(|file| confidential.covers_file(file));
+            hidden.then(|| e.path.clone())
+        })
+        .collect())
 }
 
 /// Copies of agents' files a released secret may be in: from the write that released one there
@@ -313,17 +461,25 @@ impl<'a> History<'a> {
                 Side::After => &e.after,
             };
             if e.path == self.ledger {
-                let quotes = || {
-                    let node = writer.copy(r, *index, *side);
-                    node.is_some_and(|n| match Ledger::parse(&Some(n)) {
-                        Ok(l) => l.quotes().iter().any(|(k, id)| confidential.holds(*k, id)),
-                        // Of no use to anyone, and nobody can tell what is in it.
-                        Err(_) => true,
-                    })
+                let key = digest.as_deref().unwrap_or_default();
+                if let Some(&known) = ledgers.get(key) {
+                    return known;
+                }
+                // A broken manifest tells us nothing about another copy with
+                // the same digest. Only cache answers from a readable ledger.
+                let Some(node) = writer.copy(r, *index, *side) else {
+                    return false;
                 };
-                return *ledgers
-                    .entry(digest.as_deref().unwrap_or_default())
-                    .or_insert_with(quotes);
+                let Ok(l) = Ledger::current(self.paths, &Some(node)) else {
+                    return false;
+                };
+                let encrypted = l.unavailable_private()
+                    || l.landings.values().any(|landing| {
+                        effective::store::landing_confidential(landing, confidential)
+                    })
+                    || l.quotes().iter().any(|(k, id)| confidential.holds(*k, id));
+                ledgers.insert(key, encrypted);
+                return encrypted;
             }
             if let Some(entry) = held::entry_of(self.paths, &e.path) {
                 return confidential.covers(&entry);
@@ -406,6 +562,7 @@ mod tests {
                     fragments,
                 }],
                 reverts: None,
+                rebuilt: None,
                 tightens: false,
             })
             .collect();
@@ -494,6 +651,7 @@ mod tests {
                     writes: 1,
                     entries: record.into_iter().chain([file]).collect(),
                     reverts: None,
+                    rebuilt: None,
                     tightens: false,
                 }
             })
@@ -606,6 +764,7 @@ mod tests {
                     })
                     .collect(),
                 reverts: None,
+                rebuilt: None,
                 tightens,
             })
             .collect();

@@ -227,6 +227,8 @@ pub enum Reason {
     /// The person gave the landing back with a takeover: only they write there. A preview says
     /// so; a round passes the landing over and holds nothing.
     GivenBack,
+    /// An abandoned landing must be taken over before it can be written again.
+    Abandoned,
     /// Nobody applied the landing or took it over on this machine yet. The same as above.
     NotStarted,
     /// A tool the landing was taken over from writes there again. The same as above.
@@ -273,6 +275,7 @@ impl Reason {
             | Reason::Asking
             | Reason::VersionUnknown
             | Reason::VersionUnsupported
+            | Reason::Abandoned
             | Reason::GivenBack
             | Reason::NotStarted
             | Reason::WrittenBack

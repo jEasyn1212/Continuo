@@ -31,6 +31,8 @@ pub enum Standing {
     Open,
     /// The person gave it back with a takeover and did not apply it since.
     GivenBack,
+    /// The person abandoned a damaged record. The old files were left in place.
+    Abandoned,
     /// Nobody applied it or took it over here yet.
     NotStarted,
     /// A tool it was taken over from wrote there again, and what it wrote is still there
@@ -75,7 +77,9 @@ impl Ledger {
     pub fn open_by_name(&self, target: &str, takeover: &TakeoverState) -> bool {
         let mut starts = self.started.iter().flatten();
         let mut back = takeover.given_back.iter();
-        starts.any(|(id, _)| id == target) && !back.any(|g| g.target == target && self.gave_back(g))
+        !self.abandoned.contains(target)
+            && starts.any(|(id, _)| id == target)
+            && !back.any(|g| g.target == target && self.gave_back(g))
     }
 
     /// Whether what `record` says was given back was not written again since.
@@ -119,9 +123,13 @@ impl Ledger {
 }
 
 impl Standing {
+    pub(crate) const ABANDONED: &str = "这个落点已放弃过，要重新接管才会继续写。";
+
     pub fn of(ledger: &Ledger, takeover: &TakeoverState, target: &str, at: &Instance) -> Self {
         if takeover.lost {
             Self::Lost
+        } else if ledger.abandoned.contains(target) {
+            Self::Abandoned
         } else if given_back(ledger, takeover, target, at).is_some() {
             Self::GivenBack
         } else if !ledger.started(target, at) {
@@ -137,6 +145,7 @@ impl Standing {
     pub fn check(self, target: &str) -> Result<()> {
         let why = match self {
             Self::Open => return Ok(()),
+            Self::Abandoned => Self::ABANDONED,
             Self::GivenBack => {
                 "你退回了这个落点的接管，这里先不自动写；要恢复，请对它重新应用或者重新接管"
             }
@@ -153,11 +162,13 @@ impl Standing {
         let reason = match self {
             Self::Open => return Ok(()),
             Self::GivenBack => "given_back",
+            Self::Abandoned => "abandoned",
             Self::NotStarted => "not_started",
             Self::WrittenBack => "written_back",
             Self::Lost => "takeover_lost",
         };
         let next = match self {
+            Self::Abandoned => "local.takeover_preview, then local.takeover",
             Self::Lost => "put state/takeover/state.json back from a backup, or local.takeover",
             Self::WrittenBack => {
                 "stop the earlier tool and take out what it wrote (takeover.alerts in local.status names both), then sync.run; or local.apply for this target"
@@ -253,11 +264,19 @@ fn versions(landing: &Landing) -> Result<BTreeSet<(String, String)>> {
 fn recorded(now: &Ledger, next: &Ledger) -> Result<BTreeSet<String>> {
     let starts = |l: &Ledger, id: &String| {
         let at = l.started.iter().flatten().find(|(t, _)| *t == id);
-        (at.map(|(_, i)| i.clone()), l.resumed.get(id).cloned())
+        (
+            at.map(|(_, i)| i.clone()),
+            l.resumed.get(id).cloned(),
+            l.abandoned.contains(id),
+        )
     };
     let all = [now, next].into_iter().flat_map(|l| {
         let started = l.started.iter().flatten().map(|(id, _)| id);
-        l.landings.keys().chain(started).chain(l.resumed.keys())
+        l.landings
+            .keys()
+            .chain(started)
+            .chain(l.resumed.keys())
+            .chain(l.abandoned.iter())
     });
     let mut out = BTreeSet::new();
     for id in all.collect::<BTreeSet<_>>() {
@@ -320,6 +339,17 @@ pub(in crate::v2) fn guard(lock: &TxLock, writer: &Writer, changes: &Changeset) 
 /// as such; the person confirms both. So are changes that only go on record: who a place belongs
 /// to, and what the ledger says of a landing.
 pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result<()> {
+    check_with(paths, writer, changes, None)
+}
+
+/// [`check`] with the planned next ledger already in memory, so a preview checks it without
+/// writing new landing texts to disk first.
+pub(crate) fn check_with(
+    paths: &LocalPaths,
+    writer: &Writer,
+    changes: &Changeset,
+    planned: Option<&Ledger>,
+) -> Result<()> {
     let config = paths.config_dir();
     let copies = held::root(paths);
     let native: Vec<&FileChange> = (changes.changes.iter())
@@ -329,7 +359,8 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
     if native.is_empty() && record.is_none_or(FileChange::is_noop) {
         return Ok(());
     }
-    let owned = writer.ownership()?;
+    let receipts = writer.receipts()?;
+    let owned = Writer::owned(receipts.iter().cloned());
     let regions: BTreeSet<(BTreeSet<&str>, bool)> = native
         .iter()
         .flat_map(|c| {
@@ -343,14 +374,24 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
     if regions.is_empty() && record.is_none_or(FileChange::is_noop) {
         return Ok(());
     }
-    let ledger = Ledger::load(paths, writer)?.ledger;
+    let ledger = Ledger::load_among(paths, writer, &receipts)?.ledger;
     let takeover = load_state(paths)?;
     // Where a landing is that this write brings along under a new name.
     let (next, stays) = match record {
         Some(change) => {
-            let next = Ledger::parse(&change.after)?;
-            keeps_closed(&ledger, &next, &takeover)?;
-            (next.landings, next.left)
+            let parsed;
+            let next = match planned {
+                Some(next) => next,
+                None => {
+                    parsed = Ledger::current(paths, &change.after)?;
+                    if parsed.kept.unavailable != ledger.kept.unavailable {
+                        return Err(Code::Blocked.err("落点需要的记录或正文丢失、损坏，什么都没写"));
+                    }
+                    &parsed
+                }
+            };
+            keeps_closed(&ledger, next, &takeover)?;
+            (next.landings.clone(), next.left.clone())
         }
         None => (BTreeMap::new(), ledger.left.clone()),
     };
@@ -366,6 +407,9 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
         !takeover.lost && (gone && has(&ledger.left) || !known && has(&stays))
     };
     for (readers, gone) in regions {
+        for id in &readers {
+            ledger.available(id)?;
+        }
         if readers.iter().any(|t| standing(t) == Standing::Open) {
             continue;
         }

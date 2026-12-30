@@ -228,7 +228,10 @@ impl Due {
         let (mut live, node) = match changes.iter().position(|c| c.path == at) {
             Some(n) => {
                 let change = changes.remove(n);
-                (effective::Ledger::parse(&change.after)?, change.before)
+                (
+                    effective::Ledger::parse(paths, &change.after)?,
+                    change.before,
+                )
             }
             None => {
                 let now = effective::Ledger::load(paths, &Writer::new(paths))?;
@@ -260,7 +263,7 @@ impl Due {
             let secrets = route.asks.slots.iter().map(|s| s.id.clone());
             traces::note(&mut live, paths, &route.path, secrets)?;
         }
-        changes.push(live.change(paths, &node)?);
+        changes.push(live.change(lock, &node)?);
         changes.extend(self.ledger.change()?);
         Ok(())
     }

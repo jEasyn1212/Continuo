@@ -6,7 +6,7 @@
 //! takeover is given back along, and which receipts belong to an apply record.
 //!
 //! The service decides what is still needed (`service/retention.rs`). Here only files a receipt
-//! lists and whose bytes match its digests are removed, and what a write that never got a
+//! lists under their exact names are removed, and what a write that never got a
 //! receipt left behind; one by one under the lock. Every one of them was already unneeded, so
 //! stopping anywhere in between leaves nothing half done.
 use super::{
@@ -29,6 +29,17 @@ pub enum Side {
     After,
 }
 
+/// Unknown nodes are not expired descriptors. The writer rechecks both
+/// kind and link count in the parent directory when removing a file.
+fn removable(path: &std::path::Path) -> Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Ok(false);
+    }
+    Ok(meta.is_file())
+}
+
 impl Writer {
     /// Whether anything stored is 30 days old: a copy of a receipt of [`Self::aged`], or what
     /// [`Self::discard_leftovers`] removes. A directory listing and the dates of a few files.
@@ -49,7 +60,11 @@ impl Writer {
     /// Receipts stored at least 30 days before `now`.
     pub fn aged(&self, now: u64) -> Result<BTreeSet<String>> {
         let mut aged = BTreeSet::new();
-        for (_, name) in self.receipt_files()? {
+        for (at, (seq, name)) in self.receipt_files()?.into_iter().enumerate() {
+            // Receipts are never pruned. A gap makes later copies unsafe to classify.
+            if seq != at as u64 + 1 {
+                return Err(super::state::corrupt());
+            }
             if self.old(&name, now)? {
                 aged.extend(receipt_id(&name).map(str::to_owned));
             }
@@ -108,13 +123,35 @@ impl Writer {
             Side::Before => (backup_name(&receipt.id, index), &entry.before),
             Side::After => (baseline_name(&receipt.id, index), &entry.after),
         };
-        let node: Option<NodeState> = self.load(&name).ok()?;
+        let node = self.load_copy(&name).ok()?;
         node.filter(|n| Some(n.sha256()) == *digest)
     }
 
     /// Remove up to `limit` of `copies` that are still stored; the count says how many went.
-    /// A copy that is not what its receipt recorded, or that is no plain file, is left alone.
+    /// Without proof of expiry, leave unreadable or replaced descriptors alone.
     pub fn discard<'a>(
+        &self,
+        lock: &TxLock,
+        copies: impl IntoIterator<Item = (&'a Receipt, usize, Side)>,
+        limit: usize,
+    ) -> Result<usize> {
+        let known =
+            copies.into_iter().filter(|&(r, i, side)| {
+                let name = match side {
+                    Side::Before => backup_name(&r.id, i),
+                    Side::After => baseline_name(&r.id, i),
+                };
+                self.copy(r, i, side).is_some()
+                    || self.retained_text(&name).ok().flatten().is_some_and(|id| {
+                        crate::v2::effective::texts::read(&self.paths, &id).is_err()
+                    })
+            });
+        self.discard_expired(lock, known, limit)
+    }
+
+    /// Retention already checked the age, ownership and live references.
+    /// The receipt identifies the descriptor even when it is truncated.
+    pub(crate) fn discard_expired<'a>(
         &self,
         lock: &TxLock,
         copies: impl IntoIterator<Item = (&'a Receipt, usize, Side)>,
@@ -132,10 +169,17 @@ impl Writer {
                 Side::Before => backup_name(&receipt.id, index),
                 Side::After => baseline_name(&receipt.id, index),
             };
-            if !stored.contains(OsStr::new(&name)) || self.copy(receipt, index, side).is_none() {
+            let entry = &receipt.entries[index];
+            let recorded = match side {
+                Side::Before => &entry.backup,
+                Side::After => &entry.baseline,
+            };
+            if recorded.as_ref() != Some(&name) || !stored.contains(OsStr::new(&name)) {
                 continue;
             }
-            if nodes::remove(&self.dir.join(&name)).is_ok() {
+            let file = self.dir.join(&name);
+            if removable(&file)? {
+                nodes::remove(&file)?;
                 removed += 1;
                 self.checkpoint("discard", "remove")?;
             }
@@ -149,8 +193,13 @@ impl Writer {
         self.check_lock(lock)?;
         self.settled()?;
         let mut removed = 0;
-        for name in self.leftovers(now)?.into_iter().take(limit) {
-            if nodes::remove(&self.dir.join(name)).is_ok() {
+        for name in self.leftovers(now)? {
+            if removed == limit {
+                break;
+            }
+            let path = self.dir.join(name);
+            if removable(&path)? {
+                nodes::remove(&path)?;
                 removed += 1;
                 self.checkpoint("discard", "leftover")?;
             }

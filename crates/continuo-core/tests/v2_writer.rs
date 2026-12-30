@@ -1251,3 +1251,248 @@ fn what_cannot_go_back_is_named_and_the_rest_goes_back() {
     assert!(report.kept.is_empty() && h.remains().is_empty());
     assert_eq!(fs::read(&stuck[1]).unwrap(), b"old");
 }
+
+#[test]
+fn a_baseline_and_the_next_backup_have_one_body_and_rollback_requires_that_body() {
+    let h = Home::new();
+    let first = h.apply(&h.batch(1));
+    let path = h.root.join("note-0");
+    let second = h.apply(&batch_of(vec![change(
+        path.clone(),
+        file("new"),
+        file("later"),
+    )]));
+    let reference = |name: &Option<String>| {
+        let bytes = fs::read(h.writer.dir().join(name.as_ref().unwrap())).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(manifest["data"].get("content").is_none());
+        manifest["data"]["text"].as_str().unwrap().to_owned()
+    };
+    let text = reference(&first.entries[0].baseline);
+    assert_eq!(text, reference(&second.entries[0].backup));
+    let body = h.paths.state().join("texts").join(text);
+    assert_eq!(fs::read(&body).unwrap(), b"new");
+    fs::write(&body, b"bad").unwrap();
+    assert!(h.rollback(&second.id).is_err());
+    assert_eq!(fs::read(&body).unwrap(), b"bad");
+    fs::remove_file(&body).unwrap();
+    assert!(h.rollback(&second.id).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"later");
+}
+
+#[test]
+fn recovery_uses_the_journal_even_when_the_text_store_disappeared() {
+    for (phase, step, hit) in [
+        ("node", "rename", 1),
+        ("node", "rename", 2),
+        ("baseline", "texts", 1),
+        ("receipt", "rename", 1),
+    ] {
+        let h = Home::new();
+        let work = h.batch(2);
+        interrupt(&h, phase, step, hit)
+            .apply(&h.lock, &work)
+            .unwrap_err();
+        let earlier = h.writer.earlier(&[h.root.join("note-0")]).unwrap();
+        let original = earlier[0].backup.as_ref().unwrap();
+        assert!(original.starts_with(h.paths.state().join("texts")));
+        assert_eq!(fs::read(original).unwrap(), b"old");
+        fs::remove_dir_all(h.paths.state().join("texts")).unwrap();
+        let restart = Writer::new(&h.paths);
+        restart.recover(&h.lock).unwrap();
+        restart.settled().unwrap();
+        if let Some(r) = restart.receipts().unwrap().first() {
+            assert_eq!(
+                restart.backed_up(&r.id, &h.root.join("note-0")).unwrap(),
+                file("old")
+            );
+            assert_eq!(
+                restart.baseline(&r.id, &h.root.join("note-0")).unwrap(),
+                file("new")
+            );
+            h.rollback(&r.id).unwrap();
+        }
+        assert_eq!(fs::read(h.root.join("note-0")).unwrap(), b"old");
+    }
+}
+
+#[test]
+fn three_hundred_writes_reuse_the_two_file_bodies() {
+    let h = Home::new();
+    let path = h.root.join("note");
+    let mut before = None;
+    let text = ["a".repeat(64 * 1024), "b".repeat(64 * 1024)];
+    for n in 0..300 {
+        let after = file(&text[n % 2]);
+        h.apply(&batch_of(vec![change(path.clone(), before, after.clone())]));
+        before = after;
+    }
+    let dir = h.paths.state().join("texts");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    let size = |dir: &Path| {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum::<u64>()
+    };
+    let total = size(&dir) + size(h.writer.dir());
+    eprintln!("300 writes, texts and writer files: {total} bytes");
+    assert!(total < 1024 * 1024);
+}
+
+#[test]
+fn damage_old_body_is_saved_and_the_journal_finishes() {
+    let h = Home::new();
+    let path = h.root.join("note");
+    h.apply(&batch_of(vec![change(path.clone(), None, file("one"))]));
+    h.apply(&batch_of(vec![change(
+        path.clone(),
+        file("one"),
+        file("two"),
+    )]));
+    let dir = h.paths.state().join("texts");
+    let body = dir.join(sha256_hex(b"one"));
+    fs::write(&body, b"on").unwrap();
+    let receipt = h.apply(&batch_of(vec![change(
+        path.clone(),
+        file("two"),
+        file("one"),
+    )]));
+    assert!(!h.journal().exists());
+    assert_eq!(fs::read(&body).unwrap(), b"one");
+    assert!(fs::read_dir(&dir).unwrap().any(|e| {
+        let saved = e.unwrap().path().join(body.file_name().unwrap());
+        fs::read(saved).is_ok_and(|b| b == b"on")
+    }));
+    let again = Writer::new(&h.paths);
+    again.recover(&h.lock).unwrap();
+    assert_eq!(again.baseline(&receipt.id, &path).unwrap(), file("one"));
+    h.apply(&batch_of(vec![change(
+        h.root.join("other"),
+        None,
+        file("x"),
+    )]));
+    h.rollback(&receipt.id).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"two");
+}
+
+#[test]
+fn damage_interrupted_write_repairs_copies_only_from_its_journal() {
+    let h = Home::new();
+    let work = h.batch(1);
+    interrupt(&h, "receipt", "rename", 1)
+        .apply(&h.lock, &work)
+        .unwrap_err();
+    let dir = h.paths.state().join("texts");
+    for word in ["old", "new"] {
+        let name = dir.join(sha256_hex(word.as_bytes()));
+        assert!(name.is_file());
+        fs::write(name, "damaged").unwrap();
+    }
+    let again = Writer::new(&h.paths);
+    again.recover(&h.lock).unwrap();
+    again.settled().unwrap();
+    let r = again.receipts().unwrap().pop().unwrap();
+    let path = h.root.join("note-0");
+    assert_eq!(again.backed_up(&r.id, &path).unwrap(), file("old"));
+    assert_eq!(again.baseline(&r.id, &path).unwrap(), file("new"));
+    h.rollback(&r.id).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+}
+
+/// Two processes write the same words at the same time, one of the copies damaged now
+/// and then between their writes.
+#[test]
+fn two_processes_write_the_same_words() {
+    const CHILD: &str = "CONTINUO_TEST_SHARED_WRITER";
+    const ROUNDS: usize = 60;
+    let words = [
+        "fold ".repeat(4000),
+        "crane ".repeat(4000),
+        "short".to_owned(),
+    ];
+    if let Ok(who) = std::env::var(CHILD) {
+        // SAFETY: as in `Home::new`.
+        unsafe { libc::umask(0o022) };
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        assert!(matches!(who.as_str(), "a" | "b"));
+        assert!(home.join("shared-writer-fixture").is_file());
+        let paths = LocalPaths::for_home(&home);
+        let path = home.join("fake-agent").join(&who);
+        let mut before = None;
+        for n in 0..ROUNDS {
+            let lock =
+                TxLock::acquire_within(&guard(&home), &paths, std::time::Duration::from_secs(60))
+                    .unwrap();
+            let writer = Writer::new(&paths);
+            writer.settled().unwrap();
+            let after = file(&words[n % 3]);
+            if n % 7 == 3 {
+                // What the other one is about to use, too.
+                let body = paths
+                    .state()
+                    .join("texts")
+                    .join(sha256_hex(words[n % 3].as_bytes()));
+                if body.exists() {
+                    fs::write(body, "damaged").unwrap();
+                }
+            }
+            let c = batch_of(vec![change(path.clone(), before.clone(), after.clone())]);
+            writer.apply(&lock, &c).unwrap().unwrap();
+            before = after;
+        }
+        return;
+    }
+    let h = Home::new();
+    fs::write(h._home.path().join("shared-writer-fixture"), []).unwrap();
+    drop(h.lock);
+    let exe = std::env::current_exe().unwrap();
+    let mut all: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|who| {
+            Command::new(&exe)
+                .args([
+                    "--exact",
+                    "two_processes_write_the_same_words",
+                    "--nocapture",
+                ])
+                .env("HOME", h._home.path())
+                .env(CHILD, who)
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    // A reader without the lock never sees half a text.
+    let mut seen = 0;
+    while all.iter_mut().any(|c| c.try_wait().unwrap().is_none()) {
+        for who in ["a", "b"] {
+            if let Ok(text) = fs::read_to_string(h.root.join(who)) {
+                assert!(words.contains(&text));
+            }
+        }
+        let _ = Writer::new(&h.paths).receipts().unwrap();
+        seen += 1;
+    }
+    assert!(all.iter_mut().all(|c| c.wait().unwrap().success()));
+    let lock = TxLock::acquire(&guard(h._home.path()), &h.paths).unwrap();
+    h.writer.recover(&lock).unwrap();
+    let receipts = h.writer.receipts().unwrap();
+    assert_eq!(receipts.len(), 2 * ROUNDS);
+    let mut good = 0;
+    for r in &receipts {
+        let path = &r.entries[0].path;
+        if h.writer.baseline(&r.id, path).is_ok() && h.writer.backed_up(&r.id, path).is_ok() {
+            good += 1;
+        }
+    }
+    let texts = h.paths.state().join("texts");
+    let names: Vec<_> = fs::read_dir(&texts)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let saved = names.iter().filter(|n| n.starts_with(".damaged-")).count();
+    assert!(seen > 0);
+    assert_eq!(good, 2 * ROUNDS);
+    assert!(saved > 0);
+    assert_eq!(names.len() - saved, 3);
+}

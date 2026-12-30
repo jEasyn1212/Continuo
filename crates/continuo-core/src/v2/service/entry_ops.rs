@@ -1474,6 +1474,7 @@ impl Impact<'_> {
         let standing = at.map(|at| Standing::of(&self.ledger, &taken, &r.id, at));
         let left_alone = match standing.unwrap_or(Standing::Open) {
             Standing::Open => None,
+            Standing::Abandoned => Some(Reason::Abandoned),
             Standing::GivenBack => Some(Reason::GivenBack),
             Standing::NotStarted => Some(Reason::NotStarted),
             Standing::WrittenBack => Some(Reason::WrittenBack),

@@ -698,7 +698,7 @@ fn release(
         }
         let secrets = route.asks.slots.iter().map(|s| s.id.clone());
         traces::note(&mut live.ledger, env.paths(), &route.path, secrets)?;
-        let known = live.ledger.change(env.paths(), &live.node)?;
+        let known = live.ledger.change(lock, &live.node)?;
         live.node.clone_from(&known.after);
         change.0.changes.push(known);
         Ok(Status::Granted)

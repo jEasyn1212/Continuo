@@ -142,7 +142,7 @@ pub struct Drift<'a> {
     pub records: Option<&'a Records>,
 }
 
-/// All receipts and what they say together, read once.
+/// Receipts needed to reconstruct current ownership and detachments.
 pub struct Records {
     pub receipts: Vec<Receipt>,
     pub owned: Ownership,
@@ -150,8 +150,8 @@ pub struct Records {
 }
 
 impl Records {
-    pub fn read(writer: &Writer, _: &TxLock) -> Result<Self> {
-        let receipts = writer.receipts()?;
+    pub fn read(writer: &Writer, lock: &TxLock) -> Result<Self> {
+        let receipts = writer.current_receipts(Some(lock), None)?;
         Ok(Self {
             owned: Writer::owned(receipts.iter().cloned()),
             latest: latest(receipts.iter().cloned()),

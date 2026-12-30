@@ -26,6 +26,7 @@ import { unfinished } from "./states";
 import type {
   LeftBehind,
   MachineStatus,
+  Plan,
   Receipt,
   Reclaimed,
   ReclaimPreview,
@@ -74,11 +75,23 @@ export function Left({
       files.some((f) => f.change !== "unchanged") &&
       !files.some((f) => f.change === "create"),
   );
-  if (!rows.length && !removed.length && !change.busy && !change.result)
+  const damaged =
+    status?.unavailable.filter((u) => u.error.details?.abandon) ?? [];
+  if (
+    !rows.length &&
+    !damaged.length &&
+    !removed.length &&
+    !change.busy &&
+    !change.result
+  )
     return null;
   return (
     <Panel title="离开布局后留下的内容">
       <Outcome change={change} />
+      {!stuck &&
+        damaged.map(({ target }) => (
+          <Abandon key={target} target={target} change={change} round={round} />
+        ))}
       {rows.length > 0 && (
         <p className="muted">
           这些内容是 Continuo
@@ -139,6 +152,53 @@ export function Left({
         </section>
       )}
     </Panel>
+  );
+}
+
+function Abandon({
+  target,
+  change,
+  round,
+}: {
+  target: string;
+  change: ReturnType<typeof useChange>;
+  round: number;
+}) {
+  const { can } = useConnection();
+  const args = { target, action: "abandon" };
+  const { data, error, reload } = useLoad(
+    can("local.plan") === "ready" ? `abandon:${target}#${round}` : null,
+    () => patient(() => call<Plan>("local.plan", args)),
+  );
+  return (
+    <section className="inset">
+      <h3>{target} 已移出布局，落点记录丢失或损坏</h3>
+      {!!error && <ErrorNotice error={error} retry={reload} />}
+      {data && <Listed title="放弃记录后的影响" items={data.manual_steps} />}
+      {can("local.apply") === "ready" ? (
+        <button
+          type="button"
+          disabled={!data || change.busy}
+          onClick={() =>
+            data &&
+            void change.run(
+              "local.apply",
+              { ...args, plan: data.binding },
+              () => (
+                <p>
+                  已放弃 {target}{" "}
+                  的损坏记录，文件和放行记录都保留了。请再同步一次。
+                </p>
+              ),
+            )
+          }
+        >
+          放弃损坏记录
+        </button>
+      ) : (
+        <WritesOff />
+      )}
+    </section>
   );
 }
 

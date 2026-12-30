@@ -8,6 +8,7 @@
 //! checked for them.
 #![cfg(unix)]
 
+use continuo_core::v2::{contract::LocalPaths, effective::Ledger, effects::Slot, writer::Writer};
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
@@ -800,13 +801,12 @@ fn effects_need_local_confirmation_and_apply_once_confirmed() {
     let written = fs::read_to_string(lab.claude_md()).unwrap();
     assert!(written.contains("Run !`make check` first."), "{written}");
     // The landing is recorded in the effective ledger in the same transaction.
-    let ledger: Value =
-        serde_json::from_slice(&fs::read(lab.config().join("effective.json")).unwrap()).unwrap();
-    assert!(
-        ledger["landings"]["claude-code"]["commits"]
-            .as_object()
-            .is_some_and(|c| !c.is_empty()),
-        "{ledger}"
+    let paths = LocalPaths::new(lab.config().canonicalize().unwrap());
+    let ledger = Ledger::load(&paths, &Writer::new(&paths)).unwrap().ledger;
+    let reviewed = git_ok(&lab.library(), &["rev-parse", "HEAD"]);
+    assert_eq!(
+        ledger.landings["claude-code"].commit_of(Slot::Always, "claude-code-instructions"),
+        Some(reviewed.as_str()),
     );
     lab.fail(&["rollback"], "needs_local_confirmation");
     let rolled = lab.run_tty(&["rollback"], "y\n").1["data"].clone();

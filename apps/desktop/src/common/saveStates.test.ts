@@ -70,6 +70,14 @@ test("Nothing written, partly written and unreadable are not called written", ()
   expect(saveStates(sync({ held: ["a"] })).written.tone).toBe("todo");
 });
 
+test("Abandoned landings need takeover even if the library checkout is current", () => {
+  const here = local([], ["clean"]);
+  here.targets[0].abandoned = "放弃过，要重新接管才会继续写";
+  const written = saveStates(sync(), here).written;
+  expect(written.tone).toBe("warn");
+  expect(written.text).toContain("重新接管");
+});
+
 test("A landing the library has nothing for was written all the same", () => {
   expect(saveStates(sync(), local([])).written).toEqual({
     tone: "done",

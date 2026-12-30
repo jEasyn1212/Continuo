@@ -1583,6 +1583,7 @@ fn contract_types_round_trip_through_json() {
             }],
         }],
         reverts: None,
+        rebuilt: None,
         tightens: false,
     });
     round(RepoChangeset {

@@ -26,6 +26,7 @@ use crate::{
             status::{Cause, Failure, Notice, Status, Stop},
             RecordKind,
         },
+        secrets::sealed::Confidential,
         writer::{refused_node, Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
     },
     Result,
@@ -164,6 +165,7 @@ impl Engine<'_> {
             let refusal = status.refusal(self.lock.guard().home());
             return Err(refusal.unwrap_or_else(|| Code::Internal.err("missing failure record")));
         }
+        let confidential = Confidential::load(self.staging);
         let mut revert = None;
         if let Some(inverse) = &p.inverse {
             // The size is known before the commit is: it takes no more than this.
@@ -171,7 +173,7 @@ impl Engine<'_> {
             if let Some(undo) = full.records.last_mut() {
                 undo.commit = Some("0".repeat(64));
             }
-            full.change(paths, &p.loaded)?;
+            full.stage(paths, &p.loaded, &confidential)?;
             let undo = p
                 .ledger
                 .records
@@ -181,7 +183,8 @@ impl Engine<'_> {
             revert = Some(self.staging.stage_inverse(self.lock, inverse)?);
             undo.commit = revert.clone();
         }
-        let ledger_change = p.ledger.change(paths, &p.loaded)?;
+        let staged = p.ledger.stage(paths, &p.loaded, &confidential)?;
+        let ledger_change = staged.change.clone();
         let ledger_path = ledger_change.path.clone();
         let mut changes = p.native.changes.clone();
         changes.push(ledger_change.clone());
@@ -214,6 +217,10 @@ impl Engine<'_> {
             self.settle(&mut status, &p)?;
             return Ok(report);
         }
+        staged
+            .texts
+            .write_with_fault(self.lock, &mut |step| self.hooks.fault(step))?;
+        self.fault("after_texts")?;
         let switch = Switch {
             id: uuid::Uuid::new_v4().to_string(),
             kind: p.method.to_owned(),

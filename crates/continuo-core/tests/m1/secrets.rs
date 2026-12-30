@@ -5,10 +5,13 @@ use crate::{
     record::{walk, Case, Node, Tree},
 };
 use continuo_core::v2::{
-    contract::{catalog, Caller, Confirm, Policy},
+    contract::{catalog, Caller, Confirm, NodeState, Policy},
+    effective::texts::TextId,
     git::control::Git,
+    takeover::store::load_state,
+    writer::Writer,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -60,6 +63,63 @@ fn read_everything(m: &Machine) {
     }
 }
 
+const CONFIGS: [&str; 4] = [
+    "~/.claude-personal/.claude.json",
+    "~/.claude.json",
+    "~/.hermes/config.yaml",
+    "~/.hermes/profiles/mambo/config.yaml",
+];
+
+/// Only a verified backup or baseline of one of these four native files may
+/// keep the credential. Other texts, including the ledger and notes, may not.
+fn connection_copies(m: &Machine, tree: &Tree) -> BTreeSet<String> {
+    let env = m.env();
+    let writer = Writer::new(env.paths());
+    let takeover = load_state(env.paths()).unwrap();
+    let first = takeover.batches.first().and_then(|b| b.receipt_id.as_ref());
+    let mut copies = BTreeSet::new();
+    for r in writer.receipts().unwrap() {
+        for e in r.entries {
+            if !CONFIGS.iter().any(|path| m.home.join(&path[2..]) == e.path) {
+                continue;
+            }
+            for (before, manifest) in [(true, e.backup), (false, e.baseline)] {
+                let Some(file) = manifest else { continue };
+                let manifest = format!("~/.config/continuo/state/writer/{file}");
+                let Some(Node::File(data, _)) = tree.get(&manifest) else {
+                    continue;
+                };
+                let data: Value = serde_json::from_slice(data).unwrap();
+                let id: TextId = serde_json::from_value(data["data"]["text"].clone()).unwrap();
+                let path = format!("~/.config/continuo/state/texts/{}", id.as_str());
+                let Some(Node::File(bytes, _)) = tree.get(&path) else {
+                    continue;
+                };
+                if !has(bytes, TOKEN) {
+                    continue;
+                }
+                let copy = if before {
+                    writer.backed_up(&r.id, &e.path)
+                } else {
+                    writer.baseline(&r.id, &e.path)
+                };
+                assert!(
+                    matches!(copy.unwrap(), Some(NodeState::File { content, .. }) if content == *bytes)
+                );
+                // The first machine already had this credential before takeover.
+                let original =
+                    before && first == Some(&r.id) && e.path == m.home.join(".claude.json");
+                assert!(
+                    original || id.is_apart(),
+                    "released credential in a shared text"
+                );
+                copies.insert(path);
+            }
+        }
+    }
+    copies
+}
+
 pub fn sweep(pair: &Pair) {
     let mut case = Case::new("G10");
     let (a, b) = (&pair.a, &pair.b);
@@ -82,6 +142,7 @@ pub fn sweep(pair: &Pair) {
         // and only this user can read them.
         let mut tree = Tree::new();
         walk(&m.home, &m.home, &mut tree);
+        let copies = connection_copies(m, &tree);
         let mut places = BTreeSet::new();
         for (path, node) in &tree {
             let Node::File(bytes, mode) = node else {
@@ -95,20 +156,19 @@ pub fn sweep(pair: &Pair) {
                 json!("600"),
                 json!(format!("{mode:o}")),
             );
-            places.insert(match path.strip_prefix("~/.config/continuo/state/") {
-                Some(rest) => format!("state/{}", rest.split('/').next().unwrap()),
-                None => path.clone(),
+            places.insert(if copies.contains(path) {
+                "verified connection copies".to_owned()
+            } else {
+                path.clone()
             });
         }
+        let expected: BTreeSet<_> = CONFIGS
+            .into_iter()
+            .chain(["verified connection copies"])
+            .collect();
         case.fact(
             &format!("{name}: nothing else has it"),
-            json!([
-                "state/writer",
-                "~/.claude-personal/.claude.json",
-                "~/.claude.json",
-                "~/.hermes/config.yaml",
-                "~/.hermes/profiles/mambo/config.yaml",
-            ]),
+            json!(expected),
             json!(places),
         );
     }

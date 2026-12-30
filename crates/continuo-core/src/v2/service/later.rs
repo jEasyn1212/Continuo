@@ -185,7 +185,12 @@ impl<'a> Writes<'a> {
         if let Some(SwitchOwner::Round(record)) = self.owner(r) {
             if let Some(record) = self.now.record(&record) {
                 let of = |item: &Option<Item>| item.as_ref().map(Item::version).transpose();
-                let changes = record.changes.iter();
+                let changes = record
+                    .changes
+                    .iter()
+                    .map(|c| c.resolve(self.ctx.env.paths()))
+                    .collect::<Result<Vec<_>>>()?;
+                let changes = changes.iter();
                 return changes
                     .map(|c| Ok((c.key.clone(), (of(&c.from)?, of(&c.to)?))))
                     .collect();
@@ -195,9 +200,10 @@ impl<'a> Writes<'a> {
         if !r.entries.iter().any(|e| e.written && e.path == path) {
             return Ok(BTreeMap::new());
         }
-        let before = Ledger::parse(&self.writer.backed_up(&r.id, &path)?)?;
+        let before = Ledger::current(self.ctx.env.paths(), &self.writer.backed_up(&r.id, &path)?)?;
         let after = ledger_after(&self.writer, &self.receipts, i, &path, &self.node)?;
-        let after = Ledger::parse(&after)?;
+        let after = Ledger::current(self.ctx.env.paths(), &after)?;
+        before.check_unavailable(&after)?;
         let has = |l: &Ledger, key: &EntryKey| {
             let landing = l.landings.get(&key.target)?;
             // The library code a connection runs is approved with it.

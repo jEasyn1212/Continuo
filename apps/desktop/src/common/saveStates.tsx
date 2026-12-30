@@ -67,6 +67,7 @@ export const cutShort = (method: string | undefined) => {
 };
 /** Why no sync writes a landing, by the reason a preview gives: the person starts it. */
 export const BY_HAND: Record<string, string> = {
+  abandoned: "你放弃过这个落点，要重新接管才会继续写",
   given_back: "你退回了它的接管，重新应用或重新接管以后才写",
   not_started: "还没有写进这个 agent，应用或接管以后才会自动更新",
   takeover_lost: "这台电脑的接管记录不见了，先不写任何落点",
@@ -118,6 +119,7 @@ export interface LocalStatus {
     given_back?: { batch_id: string; at: number };
     /** Nobody applied it or took it over on this computer yet, so nothing is written by itself. */
     not_started?: boolean;
+    abandoned?: string;
     /** Skills and notes whose version in the library cannot be read, so it is not written. */
     unreadable?: Unread[];
     /** Places where the agent has something of its own, which nothing replaces unasked. */
@@ -140,6 +142,10 @@ export interface LocalStatus {
         path?: string;
         reason?: string;
         missing_directory?: string;
+        /** A damaged local record can be rebuilt with a confirmed local.apply. */
+        reapply?: boolean;
+        /** Only after a damaged landing has left the current layout. */
+        abandon?: boolean;
       } | null;
     };
   }[];
@@ -287,6 +293,8 @@ function native(
   if (sync.damaged)
     return { tone: "warn", text: "有一份记录读不了，先不写新内容" };
   if (!local) {
+    if (sync.last_error?.landings.length)
+      return { tone: "warn", text: "有落点停着，没有写" };
     if (!sync.applied) return { tone: "unknown", text: "还没有写入记录" };
     return sync.applied === sync.head && !sync.held.length
       ? { tone: "done", text: "原生文件已写" }
@@ -300,6 +308,8 @@ function native(
       tone: "warn",
       text: `旧工具又写了 ${again} 个落点的文件，先不写它们`,
     };
+  if (local.targets.some((t) => t.abandoned))
+    return { tone: "warn", text: "有放弃过的落点，要重新接管才会继续写" };
   // What only the person writes, given back or never applied, is not waiting for anything.
   const targets = local.targets.filter((t) => !t.given_back && !t.not_started);
   if (local.targets.length && !targets.length)

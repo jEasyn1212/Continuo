@@ -20,8 +20,11 @@
 //! state of that path recovery knows and undoes. While the path is a link, what the change set
 //! lists below it does not exist and is never looked up through the link.
 //! Transaction order and recovery extracted from K/native.rs @ fb30d4a.
+mod copies;
+pub(crate) use copies::Rebuild;
 #[cfg(feature = "test-halfway")]
 mod halfway;
+mod index;
 #[cfg(unix)]
 mod nodes;
 #[cfg(not(unix))]
@@ -82,8 +85,10 @@ struct Step<'a> {
 
 #[derive(Debug, Clone)]
 pub struct Writer {
+    paths: LocalPaths,
     dir: PathBuf,
     fault: Option<fn(&str, &str) -> bool>,
+    rebuild: Option<Rebuild>,
 }
 
 impl Writer {
@@ -91,6 +96,8 @@ impl Writer {
     pub fn new(paths: &LocalPaths) -> Self {
         Self {
             dir: paths.writer_state(),
+            paths: paths.clone(),
+            rebuild: None,
             #[cfg(not(feature = "test-halfway"))]
             fault: None,
             #[cfg(feature = "test-halfway")]
@@ -110,7 +117,7 @@ impl Writer {
         self
     }
 
-    fn checkpoint(&self, phase: &str, step: &str) -> Result<()> {
+    pub(crate) fn checkpoint(&self, phase: &str, step: &str) -> Result<()> {
         if self.fault.is_some_and(|inject| inject(phase, step)) {
             return Err(Code::Io
                 .err(INTERRUPTED)
@@ -198,6 +205,11 @@ impl Writer {
             // What goes back was there, and nothing may be left halfway.
             if changes.reverts.is_none() {
                 limits::check(lock.paths(), c)?;
+                for node in [&c.before, &c.after] {
+                    if let Some(NodeState::File { content, .. }) = node {
+                        limits::TEXT.room(&c.path, content.len())?;
+                    }
+                }
             }
         }
         validate_tree(changes)?;
@@ -212,11 +224,13 @@ impl Writer {
                 make_receipt(Uuid::new_v4().to_string(), changes, changes.reverts.clone())?;
             let seq = self.next_seq()?;
             nodes::private_dir(&self.dir)?;
-            self.save_baselines(&receipt, changes)?;
+            self.save_baselines(lock, &receipt, changes)?;
             self.save("receipt", &receipt_name(seq, &receipt.id), &receipt)?;
             return Ok(Some(receipt));
         }
-        let receipt = make_receipt(Uuid::new_v4().to_string(), changes, changes.reverts.clone())?;
+        let mut receipt =
+            make_receipt(Uuid::new_v4().to_string(), changes, changes.reverts.clone())?;
+        receipt.rebuilt = self.rebuild.as_ref().map(|r| r.target.clone());
         let seq = self.next_seq()?;
         nodes::private_dir(&self.dir)?;
         let places = Places::of(&self.dir, changes)?;
@@ -226,7 +240,7 @@ impl Writer {
             changes: changes.clone(),
             places: None,
         };
-        self.prepare(&j, &places)?;
+        self.prepare(lock, &j, &places)?;
         let order = execution_order(changes);
         // The directories to be made or kept come first.
         let dirs = order.partition_point(|&i| is_dir(&changes.changes[i].after));
@@ -251,7 +265,7 @@ impl Writer {
         }
         verify(changes, false, &[])?;
         self.checkpoint("apply", "readback")?;
-        self.finish(&j, true)?;
+        self.finish(lock, &j, true)?;
         Ok(Some(j.receipt))
     }
 
@@ -462,7 +476,7 @@ impl Writer {
 
     /// Current ownership: for each path, the fragments of the newest receipt that lists it.
     pub fn ownership(&self) -> Result<Ownership> {
-        self.ownership_until(None)
+        Ok(Self::owned(self.current_receipts(None, None)?))
     }
 
     /// Ownership from receipts older than `stop` (all receipts when `None`).

@@ -153,6 +153,28 @@ pub(super) struct Live {
     pub pairs: Vec<(Instance, ResolvedTarget)>,
 }
 
+/// Membership in the reviewed layout, including disabled or undetectable
+/// agents. The checkout can lag behind that layout while a landing is paused.
+pub(super) fn selected_ids(env: &ServiceEnv, lock: &TxLock) -> Result<(String, BTreeSet<String>)> {
+    let (approved, back) = Approved::readable(env)?;
+    let (head, expansion) = if let Some(back) = back {
+        let state = &approved.active.state;
+        let staging = trusted_staging(env, state);
+        let entries = staging.approved_entries(&back.head)?;
+        let export = staging.export(lock, &back.head)?;
+        let library = Library::open(export.path())?;
+        if library.repo_id() != state.repo_id {
+            return Err(Code::RepoMismatch.err("那个提交是另一个知识库的"));
+        }
+        let view = library.reviewed(&entries)?;
+        (back.head, approved.expansion(env, &view)?)
+    } else {
+        let expansion = approved.expansion(env, &approved.view()?)?;
+        (approved.head, expansion)
+    };
+    Ok((head, expansion.landings.into_iter().map(|l| l.id).collect()))
+}
+
 impl Live {
     /// `None` unless the worktree is held back (see `state::HeldBack`).
     pub fn load(env: &ServiceEnv) -> Result<Option<Self>> {
@@ -315,7 +337,7 @@ pub(super) fn resolve(
     expansion: &Expansion,
     id: &str,
 ) -> Result<Resolved> {
-    resolve_among(env, view, expansion, id, &recorded(env)?)
+    resolve_among(env, view, expansion, id, &recorded(env)?, None)
 }
 
 fn recorded(env: &ServiceEnv) -> Result<Ownership> {
@@ -328,6 +350,7 @@ fn resolve_among(
     expansion: &Expansion,
     id: &str,
     owned: &Ownership,
+    ledger: Option<&Ledger>,
 ) -> Result<Resolved> {
     let landing = expansion
         .get(id)
@@ -348,7 +371,7 @@ fn resolve_among(
             .err("这个 agent 会改读另一个文件，不读 Continuo 写的那份；移走或清空它以前，这个落点先停着")
             .details(json!({"target": target.id, "shadowed_by": shown})));
     }
-    skills_place(env, expansion, id, &instance)?;
+    skills_place(env, expansion, id, &instance, ledger)?;
     places_open(env, id, &instance, owned)?;
     target.install = host.skill_install(&instance, landing.requested_install)?;
     let composed = compose::resolve(view, target, None, &expansion.vars)?;
@@ -424,10 +447,18 @@ fn skills_place(
     expansion: &Expansion,
     id: &str,
     instance: &Instance,
+    ledger: Option<&Ledger>,
 ) -> Result<()> {
     let host = env.adapters();
     host.own_skills(instance, env.guard())?;
-    let ledger = effective_ops::ledger(env)?;
+    let own;
+    let ledger = match ledger {
+        Some(l) => l,
+        None => {
+            own = effective_ops::ledger(env)?;
+            &own
+        }
+    };
     if let Some(approved) = ledger.landings.get(id) {
         // Nobody has written it yet, or it was given back and not applied since: the person
         // starts it where it is now.
@@ -636,14 +667,29 @@ pub(super) fn resolve_all(
     view: &Reviewed<'_>,
     expansion: &Expansion,
 ) -> (Vec<Resolved>, Vec<(String, crate::Error)>) {
+    resolve_recorded(
+        env,
+        view,
+        expansion,
+        recorded(env).as_ref().map_err(Clone::clone),
+        None,
+    )
+}
+
+pub(super) fn resolve_recorded(
+    env: &ServiceEnv,
+    view: &Reviewed<'_>,
+    expansion: &Expansion,
+    owned: Result<&Ownership>,
+    ledger: Option<&Ledger>,
+) -> (Vec<Resolved>, Vec<(String, crate::Error)>) {
     let mut ok = Vec::new();
     let mut failed = Vec::new();
-    let owned = recorded(env);
     for landing in &expansion.landings {
         let found = owned
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|owned| resolve_among(env, view, expansion, &landing.id, owned));
+            .and_then(|owned| resolve_among(env, view, expansion, &landing.id, owned, ledger));
         match found {
             Ok(r) => ok.push(r),
             Err(e) => failed.push((landing.id.clone(), e)),

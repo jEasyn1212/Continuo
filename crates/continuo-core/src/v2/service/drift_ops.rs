@@ -87,6 +87,10 @@ fn unread(ctx: &Ctx, ledger: &Ledger, key: &EntryKey, why: Option<&str>) -> Resu
 
 impl Inputs {
     fn load(ctx: &Ctx) -> Result<Self> {
+        Self::load_among(ctx, None)
+    }
+
+    fn load_among(ctx: &Ctx, read: Option<(&Records, &Ledger)>) -> Result<Self> {
         let host = ctx.env.adapters();
         let writer = Writer::new(ctx.env.paths());
         if let Some(live) = Live::load(ctx.env)? {
@@ -114,8 +118,24 @@ impl Inputs {
         let (pairs, unreadable, unavailable) = {
             let view = approved.opened(ctx.env)?;
             let expansion = approved.expansion(ctx.env, &view)?;
-            let (mut resolved, failed) = targets::resolve_all(ctx.env, &view, &expansion);
-            let ledger = effective_ops::ledger(ctx.env)?;
+            let (mut resolved, failed) = match read {
+                Some((records, ledger)) => targets::resolve_recorded(
+                    ctx.env,
+                    &view,
+                    &expansion,
+                    Ok(&records.owned),
+                    Some(ledger),
+                ),
+                None => targets::resolve_all(ctx.env, &view, &expansion),
+            };
+            let own;
+            let ledger = match read {
+                Some((_, ledger)) => ledger,
+                None => {
+                    own = effective_ops::ledger(ctx.env)?;
+                    &own
+                }
+            };
             let taken = load_state(ctx.env.paths())?;
             for r in &mut resolved {
                 let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
@@ -224,9 +244,34 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             e
         })?;
     }
-    let mut inputs = Inputs::load(ctx)?;
-    inputs.records = Some(Records::read(&inputs.writer, lock)?);
-    let ledger = effective_ops::ledger(ctx.env)?;
+    let writer = Writer::new(ctx.env.paths());
+    let records = Records::read(&writer, lock)?;
+    let ledger = Ledger::load_among(ctx.env.paths(), &writer, &records.receipts)?.ledger;
+    let mut inputs = Inputs::load_among(ctx, Some((&records, &ledger)))?;
+    let damaged = writer.damaged_baselines(&records.receipts, lock.guard(), None);
+    let selected = ledger
+        .unavailable()
+        .next()
+        .and_then(|_| targets::selected_ids(ctx.env, lock).ok());
+    inputs.records = Some(records);
+    for (id, reason) in ledger
+        .unavailable()
+        .filter(|(id, _)| !damaged.contains_key(*id))
+        .chain(&damaged)
+    {
+        inputs.pairs.retain(|(_, t)| &t.id != id);
+        inputs.unavailable.retain(|(target, _)| target != id);
+        let outside = ledger.available(id).is_err()
+            && selected.as_ref().is_some_and(|(_, ids)| !ids.contains(id));
+        let (why, action) = if outside {
+            (format!("{reason}。落点已移出布局，请在本机确认放弃损坏记录（local.apply，action 填 abandon），不会改动文件。"), json!({"abandon": true}))
+        } else {
+            (format!("{reason}。请在本机重新应用。如果 agent 目录已移除，请先把落点移出布局并同步，再放弃损坏记录。"), json!({"reapply":true}))
+        };
+        inputs
+            .unavailable
+            .push((id.clone(), Code::Blocked.err(why).details(action)));
+    }
     let behind = left::left(&ledger, &*inputs.ownership()?, &inputs.host);
     let takeover = load_state(ctx.env.paths())?;
     let releases = match ledger.nothing_released() {
@@ -286,6 +331,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
                 let g = takeover.given_back(&target.id, instance);
                 row["given_back"] = json!(g.map(|g| json!({"batch_id": g.batch_id, "at": g.at})));
             }
+            Standing::Abandoned => row["abandoned"] = json!(Standing::ABANDONED),
             Standing::NotStarted => row["not_started"] = json!(true),
         }
         if let Some(stopped) = targets::stopped(ctx.env, instance) {
@@ -661,7 +707,7 @@ fn requested<T>(
                 "items": items,
                 "next": format!(
                     "先恢复（local.reclaim 的 restore），{then}。恢复会换掉你手改的内容，想留着先自己另存一份；恢复以前的整个文件会备份在 {}",
-                    super::below_home(ctx.env.home(), &ctx.env.paths().writer_state())
+                    super::below_home(ctx.env.home(), &crate::v2::effective::texts::dir(ctx.env.paths()))
                 ),
             })));
     }
@@ -811,8 +857,8 @@ pub(super) fn reclaim_commit(
     let mut written = resolution.receipt.iter().flat_map(|r| &r.entries);
     let backup = written
         .find(|e| e.path == region.path)
-        .and_then(|e| e.backup.as_ref())
-        .map(|name| super::below_home(ctx.env.home(), &ctx.env.paths().writer_state().join(name)));
+        .and_then(|e| inputs.writer.original(e))
+        .map(|path| super::below_home(ctx.env.home(), &path));
     let mut out = json!({
         "action": plan.action,
         "target": region.target,

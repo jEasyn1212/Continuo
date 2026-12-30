@@ -35,12 +35,19 @@ pub(crate) const IMPORT: Limit = Limit {
     next: "这次少选一些内容，分几次导入",
     unread: KEEP,
 };
-/// Notes and connections of every landing as they are, and before and after every apply on record.
+/// Local index of approved landings, pins and applications.
 pub(crate) const LEDGER: Limit = Limit {
     most: 32 * MB,
     what: "生效账本",
     next: "这台电脑先不再写入新内容，已经写好的照常用，没写进去的也不会丢。\
-           账本里留着每次应用前后的全文，不在最近 50 次里的记录满 30 天以后，下一轮同步会清掉它们，再把没写进去的写好",
+           账本里留着每次应用的索引，不在最近 50 次里的记录满 30 天以后，下一轮同步会清掉它们，再把没写进去的写好",
+    unread: KEEP,
+};
+/// One file under `state/texts/`.
+pub(crate) const TEXT: Limit = Limit {
+    most: 64 * MB,
+    what: "一份正文的留底",
+    next: "把这份内容分成几份，或者去掉用不到的部分再试",
     unread: KEEP,
 };
 pub(crate) const GRANTS: Limit = Limit {

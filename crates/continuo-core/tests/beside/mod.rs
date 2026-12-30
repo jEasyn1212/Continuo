@@ -117,8 +117,9 @@ impl House {
         let mut old: Value =
             serde_json::from_slice(&fs::read(ledger_path(env.paths())).unwrap()).unwrap();
         change(&mut old);
+        let lock = env.lock().unwrap();
         let loaded = Ledger::load(env.paths(), &writer).unwrap();
-        let mut write = loaded.ledger.change(env.paths(), &loaded.node).unwrap();
+        let mut write = loaded.ledger.change(&lock, &loaded.node).unwrap();
         let bytes = serde_json::to_vec(&old).unwrap();
         write.after = Some(NodeState::file_mode(bytes, 0o600));
         let set = Changeset {
@@ -126,7 +127,7 @@ impl House {
             reverts: None,
             links: Vec::new(),
         };
-        writer.apply(&env.lock().unwrap(), &set).unwrap();
+        writer.apply(&lock, &set).unwrap();
     }
 }
 
@@ -243,10 +244,15 @@ fn a_library_stuck_between_two_landings_gets_out() {
             while let Some(item) = house.held().first() {
                 house.decide(item, "accept");
             }
-            let now = old(&ledger());
-            let version = |landing: &Value| {
-                let loaded: continuo_core::v2::effective::Landing =
-                    serde_json::from_value(landing.clone()).unwrap();
+            let now = {
+                let paths = house.service.env().paths();
+                continuo_core::v2::effective::Ledger::load(paths, &Writer::new(paths))
+                    .unwrap()
+                    .ledger
+                    .landings["codex"]
+                    .clone()
+            };
+            let version = |loaded: &continuo_core::v2::effective::Landing| {
                 let items = continuo_core::v2::effective::items(&loaded.target);
                 let extra = items.iter().find(|((_, id), _)| id == "extra");
                 extra.map(|(_, item)| item.version().unwrap())

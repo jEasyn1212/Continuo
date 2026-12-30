@@ -28,6 +28,7 @@ export interface Plan {
 }
 /** `local.apply`. No receipt: nothing changed, so nothing can be rolled back. */
 export interface Applied {
+  backups?: Record<string, string>;
   receipt: string | null;
   writes: number;
   files: FileSummary[];
@@ -39,6 +40,7 @@ export interface Applied {
 /** `local.receipts`: the newest first, only those that can still be rolled back. */
 export interface Receipt {
   id: string;
+  unavailable?: string;
   /** Whose apply it was. One listed for another landing wrote a file that one reads too. */
   targets: string[];
   files: { path: string; change: FileSummary["change"] }[];

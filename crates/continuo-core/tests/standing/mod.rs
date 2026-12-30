@@ -694,7 +694,7 @@ fn a_record_that_came_back_after_a_give_back_stops_no_round() {
     let (writer, env) = house.writer();
     let path = Ledger::path(env.paths());
     let loaded = Ledger::load(env.paths(), &writer).unwrap();
-    let was = Ledger::parse(&writer.backed_up(&receipt, &path).unwrap()).unwrap();
+    let was = Ledger::parse(env.paths(), &writer.backed_up(&receipt, &path).unwrap()).unwrap();
     let mut next = loaded.ledger.clone();
     let record = was.landings["claude-code"].clone();
     let empty = next.landings.insert("claude-code".into(), record.clone());
@@ -702,11 +702,18 @@ fn a_record_that_came_back_after_a_give_back_stops_no_round() {
     let mut set = writer
         .rollback_plan_except(&receipt, &|p| p == path)
         .unwrap();
-    set.changes
-        .push(next.change(env.paths(), &loaded.node).unwrap());
+    let staged = next
+        .stage(env.paths(), &loaded.node, &Default::default())
+        .unwrap();
+    let (change, texts) = (staged.change, staged.texts);
+    set.changes.push(change);
     // The service refuses to write this now, whoever asks.
-    let e = writer.apply(&env.lock().unwrap(), &set).unwrap_err();
-    assert_eq!(e.details.unwrap()["reason"], "given_back");
+    {
+        let lock = env.lock().unwrap();
+        texts.write(&lock).unwrap();
+        let e = writer.apply(&lock, &set).unwrap_err();
+        assert_eq!(e.details.unwrap()["reason"], "given_back");
+    }
     {
         let lock = TxLock::acquire(env.guard(), env.paths()).unwrap();
         writer.apply(&lock, &set).unwrap();

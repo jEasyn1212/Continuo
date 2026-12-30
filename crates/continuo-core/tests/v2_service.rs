@@ -342,9 +342,11 @@ fn reviewed_changes_still_need_an_approved_root_and_a_screened_note() {
     lab.init();
     lab.import();
     // The approved root is the landing identity in the effective ledger.
-    let ledger: Value =
-        serde_json::from_slice(&fs::read(lab.config().join("effective.json")).unwrap()).unwrap();
-    assert!(ledger["landings"]["claude-code"].is_object(), "{ledger}");
+    let paths = lab.service.env().paths();
+    let ledger = continuo_core::v2::effective::Ledger::load(paths, &Writer::new(paths))
+        .unwrap()
+        .ledger;
+    assert!(ledger.landings.contains_key("claude-code"), "{ledger:?}");
     // A reviewed layout that points somewhere this machine never approved.
     let layout = fs::read_to_string(lab.library().join("layouts/default.toml")).unwrap();
     let other = lab.home.join("other/.claude");
@@ -683,13 +685,13 @@ fn a_rendered_file_this_machine_cannot_read_back_is_never_written() {
     lab.fail("local.apply", json!({}), "too_large");
     assert_eq!(fs::read(lab.claude_md()).unwrap(), sized(over));
     // The import recorded the landing's identity; no apply recorded any entry.
-    let ledger: Value =
-        serde_json::from_slice(&fs::read(lab.config().join("effective.json")).unwrap()).unwrap();
+    let paths = lab.service.env().paths();
+    let ledger = continuo_core::v2::effective::Ledger::load(paths, &Writer::new(paths))
+        .unwrap()
+        .ledger;
     assert!(
-        ledger["landings"]["claude-code"]["commits"]
-            .as_object()
-            .is_none_or(|c| c.is_empty()),
-        "{ledger}"
+        ledger.landings["claude-code"].commits.is_empty(),
+        "{ledger:?}"
     );
 }
 

@@ -260,7 +260,7 @@ fn a_change_to_any_of_them_while_the_person_reads_refuses_all() {
         let caller = Caller::cli_interactive(Policy::FULL, Box::new(asked));
         let e = lab.service.call(&caller, "sync.decide", params);
         assert!(is_link(&edge));
-        let ledger: Value = serde_json::from_str(&text(&lab, LEDGER)).unwrap();
+        let ledger = super::one_code::ledger(&lab);
         for id in CODEX {
             let skill = &ledger["landings"][id]["target"]["skills"][0];
             assert_eq!(skill["install"], "symlink", "{id}: {skill}");

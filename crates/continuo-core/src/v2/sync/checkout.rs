@@ -377,7 +377,7 @@ impl Engine<'_> {
     pub(super) fn edited(&self) -> String {
         format!(
             "它在 agent 的文件里被手改过。这时只能先恢复成批准的那份（local.reclaim 的 restore），你改的内容会被换掉；想留着，先自己另存一份。恢复以前的整个文件会备份在 {}，恢复以后再来接受",
-            self.host.shown(&self.lock.paths().writer_state())
+            self.host.shown(&crate::v2::effective::texts::dir(self.lock.paths()))
         )
     }
 
@@ -402,6 +402,9 @@ impl Engine<'_> {
     /// where nobody writes any more, and no agent through a link of the person's.
     pub fn may_follow(&self, to: &str) -> Result<bool> {
         let l = Ledger::load(self.lock.paths(), self.writer)?.ledger;
+        if l.unavailable().next().is_some() {
+            return Ok(false);
+        }
         let owned = self.writer.ownership()?;
         if !self.unlike(&approved(&l), to)?.is_empty() {
             return Ok(false);

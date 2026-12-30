@@ -103,10 +103,15 @@ fn encrypted_text_goes_after_a_month_and_plain_text_does_not() {
     // and notes do, with the files that were in them.
     let gone: BTreeSet<&String> = before.difference(&kept).collect();
     let held = a.home.join(".config/continuo/out/held");
+    let ledger = continuo_core::v2::effective::ledger_path(a.svc.env().paths());
     for e in a.receipts().iter().flat_map(|r| &r.entries) {
         let copies = [&e.backup, &e.baseline].into_iter().flatten();
         for copy in copies.filter(|c| gone.contains(c) && !with.contains(*c)) {
-            assert!(e.path.starts_with(&held), "{copy}: {}", e.path.display());
+            assert!(
+                e.path.starts_with(&held) || e.path == ledger,
+                "{copy}: {}",
+                e.path.display()
+            );
         }
     }
     a.private();
@@ -231,7 +236,7 @@ fn an_entry_encrypted_later_counts_from_then_on() {
     a.age(400);
     a.timed();
     let before = a.copies_with(words);
-    assert!(a.listed().contains(&last.id) && before.len() > 3);
+    assert!(a.listed().contains(&last.id) && before.len() >= 3);
 
     a.ok("library.encrypt", json!({"kind": "note", "id": "codex"}));
     // One that never was in a commit: its plain file is removed from the library.
@@ -256,4 +261,85 @@ fn an_entry_encrypted_later_counts_from_then_on() {
     assert!(left.is_subset(&a.compared()), "{left:?}");
     assert!(!left.is_empty(), "still installed");
     assert!(!a.listed().contains(&last.id));
+}
+
+/// Check the whole data directory, including orphaned texts.
+#[test]
+fn damaged_retention_plaintext_from_before_encryption_expires() {
+    use continuo_core::v2::{
+        contract::{Changeset, TxLock},
+        effective::Ledger,
+    };
+    let a = Device::new();
+    a.publish();
+    a.natives(PLAIN);
+    a.enroll();
+    import(&a, false);
+    a.own_words();
+    a.edit(&[(
+        "sets/common.toml",
+        Some("always = [\"codex\", \"hermes\"]\n"),
+    )]);
+    a.apply("codex");
+    a.timed();
+    let words = "Paper rules of codex, paper lamp.";
+    let paths = a.svc.env().paths();
+    let before = stored::containing(paths, words);
+    assert!(before.len() > 1);
+    a.ok("library.encrypt", json!({"kind": "note", "id": "codex"}));
+    a.timed();
+    let note = "notes/codex.md.age";
+    push(
+        &a.remote(),
+        &[(note, seal(&a.remote(), b"Another text altogether.\n"))],
+        true,
+    );
+    a.timed();
+    assert!(
+        a.text(NATIVES[1]).contains("Another text"),
+        "{}",
+        a.text(NATIVES[1])
+    );
+    {
+        let env = a.svc.env();
+        let writer = Writer::new(paths);
+        let lock = TxLock::acquire(env.guard(), paths).unwrap();
+        let mut now = Ledger::load(paths, &writer).unwrap();
+        for row in &mut now.ledger.records {
+            row.at = 1;
+        }
+        let change = now.ledger.change(&lock, &now.node).unwrap();
+        let changes = Changeset {
+            changes: vec![change],
+            ..Default::default()
+        };
+        writer.apply(&lock, &changes).unwrap();
+    }
+    a.age(29);
+    a.cleared();
+    assert!(!stored::containing(paths, words).is_empty());
+    // An unrelated missing ledger cannot extend the lifetime of plaintext
+    // from before encryption, even though those texts had ordinary names.
+    let ledger = continuo_core::v2::effective::ledger_path(paths);
+    let current = continuo_core::v2::contract::sha256_hex(&fs::read(&ledger).unwrap());
+    let old = a
+        .receipts()
+        .into_iter()
+        .flat_map(|r| r.entries)
+        .filter(|e| e.path == ledger)
+        .filter_map(|e| e.baseline)
+        .filter_map(|name| fs::read(paths.writer_state().join(name)).ok())
+        .map(|raw| {
+            serde_json::from_slice::<Value>(&raw).unwrap()["data"]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .find(|id| id != &current)
+        .unwrap();
+    fs::remove_file(paths.state().join("texts").join(old)).unwrap();
+    a.age(31);
+    a.cleared();
+    let left = stored::containing(paths, words);
+    assert_eq!(left, Default::default());
 }

@@ -22,7 +22,7 @@ use crate::{
             StructFormat, TxLock,
         },
         diff::format_of,
-        effective::{standing::Standing, Ledger, Loaded, Record},
+        effective::{standing::Standing, Ledger, Loaded, RecordIndex as Record},
         secrets::grants,
         sync::Back,
         takeover::{store, verify},
@@ -178,8 +178,17 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                 };
                 let changes = record.changes.iter();
                 targets = changes.map(|c| c.key.target.clone()).collect();
-                if targets.iter().any(|t| open(t) == Some(false)) || !back.allows(record)? {
+                if targets.iter().any(|t| open(t) == Some(false)) {
                     continue;
+                }
+                // A paused target is absent from Back's approved set. That
+                // alone does not mean the round was superseded.
+                if targets.iter().all(|id| ledger.available(id).is_ok()) {
+                    match back.allows(ctx.env.paths(), record) {
+                        Ok(false) => continue,
+                        Err(e) => row["unavailable"] = json!(e.message),
+                        Ok(true) => {}
+                    }
                 }
                 row["kind"] = json!("round");
                 row["at"] = json!(record.at);
@@ -195,12 +204,23 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                 if !intact || cleared(r) {
                     continue;
                 }
-                // Whose apply it was, or who reads what it wrote when the record does not say. One
-                // whose backup is lost says so when it is opened; the others are none the worse.
+                // An unusable inverse belongs to this row, not the list. Use
+                // the authenticated receipt's readers when its ledger is gone.
                 let wrote = match applied(ctx, writer, &all, i, &node) {
-                    Err(e) if is_lost(&e) => None,
-                    of => of?,
+                    Err(e) => {
+                        row["unavailable"] = json!(e.message);
+                        None
+                    }
+                    Ok(of) => of,
                 };
+                if let Some(e) =
+                    native().find(|e| e.backup.is_some() && writer.original(e).is_none())
+                {
+                    row["unavailable"] = json!(format!(
+                        "{} 的备份丢失或损坏，不能退回这次写入。",
+                        super::below_home(ctx.env.home(), &e.path)
+                    ));
+                }
                 let closed = match &wrote {
                     Some(of) => of.iter().any(|t| open(t) != Some(true)),
                     None => {
@@ -211,7 +231,9 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                 // Where only secrets went in or out the record names the same sources after it.
                 // A release that was taken back does not come back, so these few are worked out.
                 let stays = || inverse(ctx, writer, &r.id).is_err_and(|e| !is_lost(&e));
-                if closed || (records.silent.contains(&i) && stays()) {
+                if row["unavailable"].is_null()
+                    && (closed || (records.silent.contains(&i) && stays()))
+                {
                     continue;
                 }
                 targets = wrote.unwrap_or_else(|| readers.clone());
@@ -224,6 +246,13 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
         let reads = |t: &str| row["kind"] == "apply" && readers.contains(t);
         if target.is_some_and(|t| !targets.contains(t) && !reads(t)) {
             continue;
+        }
+        // Takeover revert has its own complete backup and eligibility check.
+        if batch.is_none() {
+            if let Some(t) = targets.iter().find(|id| ledger.available(id).is_err()) {
+                row["unavailable"] =
+                    json!(format!("落点 {t} 的记录损坏或丢失，不能退回这次写入。"));
+            }
         }
         row["targets"] = json!(targets);
         rows.push(row);

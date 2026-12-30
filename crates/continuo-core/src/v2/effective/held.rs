@@ -526,6 +526,10 @@ pub(crate) fn collect(
     drivers: &[super::exec::MergeDriver],
     mut keep: BTreeSet<PathBuf>,
 ) -> Result<()> {
+    // An unreadable landing can still have a live command pinned to any of these copies.
+    if ledger.unavailable().next().is_some() {
+        return Ok(());
+    }
     let paths = lock.paths();
     // A local driver can pin a script in a different version from the
     // installed skill. Keep its resource until the driver is unregistered.

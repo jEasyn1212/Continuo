@@ -13,10 +13,12 @@ mod record;
 
 use continuo_core::v2::{
     contract::{
-        catalog, owner::testing::approve, Caller, Confirm, ConfirmationRequest, Decision,
-        LegacyDirs, LocalConfirmer, Policy,
+        catalog, owner::testing::approve, sha256_hex, Caller, Confirm, ConfirmationRequest,
+        Decision, LegacyDirs, LocalConfirmer, LocalPaths, NodeState, Policy,
     },
+    effective::held,
     service::{envelope, Service, ServiceEnv},
+    writer::Writer,
 };
 use record::{changed, walk, Case, Tree};
 use serde_json::{json, Value};
@@ -50,6 +52,8 @@ id = "hermes"
 agent = "hermes"
 home = "~/.hermes"
 "#;
+
+const SCRIPT: &str = "#!/bin/sh\necho fold\n";
 
 struct Lab {
     _tmp: TempDir,
@@ -272,6 +276,39 @@ os.waitpid(pid, 0)
         });
         tree
     }
+
+    fn assert_refused(&self, method: &str, before: &Tree) {
+        let after = self.everything();
+        let differences = changed(before, &after);
+        if differences.is_empty() {
+            return;
+        }
+        // Only sync.decide can stage this script ahead of the decision. Its
+        // baseline now lives outside state/writer. Never ignore an existing file.
+        assert_eq!(method, "sync.decide", "{differences:?}");
+        let text = format!(
+            "~/.config/continuo/state/texts/{}",
+            sha256_hex(SCRIPT.as_bytes())
+        );
+        assert_eq!(differences, [text.as_str()]);
+        assert!(!before.contains_key(&text));
+        assert!(
+            matches!(&after[&text], record::Node::File(bytes, 0o600) if bytes == SCRIPT.as_bytes())
+        );
+
+        let paths = LocalPaths::for_home(&self.home);
+        let writer = Writer::new(&paths);
+        let receipts = writer.receipts().unwrap();
+        let held_script = receipts.iter().any(|r| {
+            r.entries.iter().any(|e| {
+                held::entry_of(&paths, &e.path).as_deref() == Some("skills/fold")
+                    && e.path.ends_with("bin/fold.sh")
+                    && matches!(writer.baseline(&r.id, &e.path).unwrap(),
+                        Some(NodeState::File { content, .. }) if content == SCRIPT.as_bytes())
+            })
+        });
+        assert!(held_script, "only the held copy may have a new baseline");
+    }
 }
 
 /// The App's two confirmers: `Present` shows the request and declines, `Native` approves the
@@ -419,11 +456,7 @@ impl Entry<'_> {
             answer["error"]["code"], "needs_local_confirmation",
             "{answer}"
         );
-        assert_eq!(
-            changed(&before, &self.lab.everything()),
-            [""; 0],
-            "{method}"
-        );
+        self.lab.assert_refused(method, &before);
         self.answers.push((
             format!("{method}: what is asked"),
             answer["error"]["details"].clone(),
@@ -537,7 +570,7 @@ fn day(entry: &mut Entry) -> usize {
     entry.confirm(
         "library.write",
         json!({"kind": "skill", "id": "fold", "path": "bin/fold.sh", "executable": true,
-            "content": "#!/bin/sh\necho fold\n", "expected": skill["version"]}),
+            "content": SCRIPT, "expected": skill["version"]}),
     );
     let held = entry.call("sync.held", json!({}));
     for held in held["held"].as_array().unwrap() {

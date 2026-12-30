@@ -54,10 +54,14 @@ fn agents_md(lab: &Lab) -> String {
 
 /// What the effective ledger has on record about the landing of `agent`.
 fn recorded(lab: &Lab, agent: &str) -> Value {
-    let home = lab.home.canonicalize().unwrap();
-    let path = home.join(".config/continuo/effective.json");
-    let ledger: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    ledger["landings"][agent]["instance"].clone()
+    let paths = lab.service.env().paths();
+    let ledger = continuo_core::v2::effective::Ledger::load(
+        paths,
+        &continuo_core::v2::writer::Writer::new(paths),
+    )
+    .unwrap()
+    .ledger;
+    serde_json::to_value(&ledger.landings[agent].instance).unwrap()
 }
 
 fn accept(lab: &Lab, target: &str) -> (Result<Value, Error>, usize) {

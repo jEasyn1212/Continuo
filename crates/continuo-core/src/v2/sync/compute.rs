@@ -737,9 +737,16 @@ impl Back {
         })
     }
 
-    pub(crate) fn allows(&self, record: &Record) -> Result<bool> {
-        let placed = !record.replaced.is_empty();
-        for ch in &record.changes {
+    pub(crate) fn allows(
+        &self,
+        paths: &crate::v2::contract::LocalPaths,
+        record: &effective::RecordIndex,
+    ) -> Result<bool> {
+        record.verify(paths)?;
+        let placed = record.placed;
+        for movement in &record.changes {
+            let ch = movement.resolve(paths)?;
+            let ch = &ch;
             let (current, now) = self
                 .now
                 .get(&ch.key)
@@ -2129,13 +2136,19 @@ impl Engine<'_> {
         } = Ledger::load(paths, self.writer)?;
         let status = Status::load(paths)?;
         let head = self.staging.worktree_head(self.worktree)?;
-        let mut owned = self.writer.ownership()?;
+        let receipts = self.writer.current_receipts(None, None)?;
+        let damaged = self.writer.damaged_baselines(
+            &receipts,
+            self.lock.guard(),
+            (write && matches!(request, Request::Round { .. })).then_some(self.lock),
+        );
+        let mut owned = crate::v2::writer::Writer::owned(receipts);
         if let (Request::Round { .. }, Some(head)) = (request, &head) {
             self.as_it_runs(&mut l, head)?;
         }
         let approved = approved(&l);
         let mut approved_rendered = self.approved_rendered(&l)?;
-        let (commit, pairs) = match request {
+        let (commit, mut pairs) = match request {
             Request::Round { commit, .. } => (Some(commit.clone()), self.hooks.landings(commit)?),
             Request::Decide { .. } => {
                 let c = l
@@ -2147,6 +2160,24 @@ impl Engine<'_> {
             }
             Request::Undo { .. } => (None, Vec::new()),
         };
+        let broken: BTreeSet<String> = l
+            .unavailable()
+            .map(|(id, _)| id.clone())
+            .chain(damaged.keys().cloned())
+            .collect();
+        let mut outside = broken.clone();
+        for (_, t) in &pairs {
+            outside.remove(&t.id);
+        }
+        pairs.retain(|(_, t)| !broken.contains(&t.id));
+        if let Request::Decide { keys } = request {
+            for k in keys {
+                l.available(&k.target)?;
+                if let Some(why) = damaged.get(&k.target) {
+                    return Err(Code::Blocked.err(why.clone()));
+                }
+            }
+        }
         // Landings this decision writes, also at a place they left before.
         let decided: BTreeSet<String> = match request {
             Request::Decide { keys } => {
@@ -2198,11 +2229,23 @@ impl Engine<'_> {
             Some(c) => self.hooks.absent(c)?,
             None => Absent::new(),
         };
+        for id in &broken {
+            if absent.contains_key(id) {
+                outside.remove(id);
+            }
+            let home = l
+                .started
+                .as_ref()
+                .and_then(|s| s.get(id))
+                .map(|s| s.home.clone());
+            absent.insert(id.clone(), home);
+        }
         let missing: BTreeSet<String> = absent.keys().cloned().collect();
         // Given back by the person: not rendered, and nothing of theirs is anyone's to remove.
         // Never applied here: not rendered either, but nothing there is recorded as its own, so
         // it holds no other landing back.
         // Not while an earlier tool writes there either: the same as given back for as long.
+        let mut abandoned = BTreeSet::new();
         let (mut given_back, mut not_started) = (BTreeSet::new(), BTreeSet::new());
         let (mut written_back, mut lost) = (BTreeSet::new(), false);
         for (instance, id) in (l.landings.iter().map(|(id, a)| (&a.instance, id)))
@@ -2219,6 +2262,10 @@ impl Engine<'_> {
                     };
                     not_started.remove(id);
                 }
+                Standing::Abandoned => {
+                    absent.insert(id.clone(), Some(instance.home.clone()));
+                    abandoned.insert(id.clone());
+                }
                 Standing::NotStarted if given_back.contains(id) || written_back.contains(id) => {}
                 Standing::NotStarted => {
                     absent.entry(id.clone()).or_default();
@@ -2227,6 +2274,7 @@ impl Engine<'_> {
             }
         }
         let standing = |id: &str| match (given_back.contains(id), not_started.contains(id)) {
+            _ if abandoned.contains(id) => Standing::Abandoned,
             (true, _) if lost => Standing::Lost,
             (true, _) => Standing::GivenBack,
             (_, true) => Standing::NotStarted,
@@ -2235,6 +2283,7 @@ impl Engine<'_> {
         };
         let mut by_hand: BTreeSet<String> = given_back.union(&not_started).cloned().collect();
         by_hand.extend(written_back.iter().cloned());
+        by_hand.extend(abandoned.iter().cloned());
         let confidential = Confidential::load(self.staging);
         // Targets whose agent has no version Continuo writes for now: they wait, and what is on
         // record about them stays (a version nobody writes for would outlive the moment).
@@ -2345,6 +2394,12 @@ impl Engine<'_> {
                 let mut keys: BTreeSet<EntryKey> = approved.keys().cloned().collect();
                 keys.extend(desired.keys().chain(unreadable.keys()).cloned());
                 for k in keys.difference(later) {
+                    // A broken baseline leaves the approved entries readable but
+                    // deliberately excludes the landing from this round's render.
+                    // Keep its existing decisions, never propose deleting the lot.
+                    if broken.contains(&k.target) || abandoned.contains(&k.target) {
+                        continue;
+                    }
                     let a = approved.get(k);
                     let d = desired.get(k);
                     // The one thing of a landing left to the person that a round may not pass over: a
@@ -2662,13 +2717,16 @@ impl Engine<'_> {
                 let r = l
                     .record(record)
                     .ok_or_else(|| Code::NotFound.err("找不到这次应用的记录"))?;
+                r.check_time(self.now, &confidential)?;
                 if r.kind == RecordKind::Undo {
                     return Err(Code::Blocked.err("撤销不能再撤销，要恢复就把这一条重新应用一次"));
                 }
                 if r.undo.is_some() {
                     return Err(Code::AlreadyExists.err("这次应用已经撤销过了"));
                 }
+                let r = &r.read(self.lock.paths())?;
                 for change in &r.changes {
+                    l.available(&change.key.target)?;
                     standing(&change.key.target).check(&change.key.target)?;
                 }
                 // What goes with it is back with its file. A landing whose directory is not there
@@ -2838,6 +2896,10 @@ impl Engine<'_> {
             .collect();
         let back = decides.iter().filter(|_| undo).cloned().collect();
         let mut ways = self.ways(&commit, &head, &wanted, &back, undo, &mut holding)?;
+        // Unknown links may still read the last approved checkout.
+        if !broken.is_empty() {
+            ways.clear();
+        }
         // The orders a decision accepts, with the ones they replace. Any other stays out of it.
         let mut turned: BTreeMap<String, Turned> = BTreeMap::new();
         let mut stay = BTreeSet::new();
@@ -3683,6 +3745,12 @@ impl Engine<'_> {
                         unreachable: paused.then(place).flatten().cloned(),
                     });
                 }
+                held_list.extend(
+                    l.held
+                        .iter()
+                        .filter(|h| broken.contains(&h.key.target))
+                        .cloned(),
+                );
                 next.held = held_list.clone();
                 next.applied = Some(c.clone());
             }
@@ -3724,26 +3792,29 @@ impl Engine<'_> {
                     next.pins.push(pin);
                 }
             }
-            next.records.push(Record {
-                id: id.clone(),
-                kind,
-                at: self.now,
-                commit: commit.clone(),
-                changes: recorded,
-                files: rendered
-                    .native
-                    .effective()
-                    .filter(|c| !transforms::swap::swept(c))
-                    .map(|c| c.path.clone())
-                    .collect(),
-                undo: undo_of.clone(),
-                left,
-                order: turned.clone(),
-                replaced: (rendered.claimed.iter())
-                    .filter(|own| own.goes().is_some())
-                    .map(|own| own.place.clone())
-                    .collect(),
-            });
+            next.records.push(
+                Record {
+                    id: id.clone(),
+                    kind,
+                    at: self.now,
+                    commit: commit.clone(),
+                    changes: recorded,
+                    files: rendered
+                        .native
+                        .effective()
+                        .filter(|c| !transforms::swap::swept(c))
+                        .map(|c| c.path.clone())
+                        .collect(),
+                    undo: undo_of.clone(),
+                    left,
+                    order: turned.clone(),
+                    replaced: (rendered.claimed.iter())
+                        .filter(|own| own.goes().is_some())
+                        .map(|own| own.place.clone())
+                        .collect(),
+                }
+                .into(),
+            );
         }
         // One that is gone starts afresh if it ever comes back.
         for (id, at) in l.started.iter().flatten() {
@@ -3751,6 +3822,7 @@ impl Engine<'_> {
                 next.close(id);
             }
         }
+        next.expire(self.now, &confidential);
         next.prune(self.now);
 
         // Binding: everything the confirmation is about, without timestamps or record IDs.
@@ -3900,6 +3972,34 @@ impl Engine<'_> {
             all.any(|h| h.key.target == id && h.class == Class::Pause)
         };
         places.retain(|u| u.reason != TWICE || waits(&u.target));
+        for (at, t) in pairs.iter().filter(|(_, t)| abandoned.contains(&t.id)) {
+            places.push(Unreachable {
+                target: t.id.clone(),
+                agent: at.agent.clone(),
+                path: self.host.shown(&at.home),
+                reason: Standing::ABANDONED.into(),
+                library: false,
+            });
+        }
+        for (id, reason) in l
+            .unavailable()
+            .filter(|(id, _)| !damaged.contains_key(*id))
+            .chain(&damaged)
+        {
+            let at = l.started.as_ref().and_then(|s| s.get(id));
+            let hint = if outside.contains(id) && l.available(id).is_err() && commit.is_some() {
+                "落点已移出布局，请在本机放弃损坏记录（local.apply，action 填 abandon），文件不动"
+            } else {
+                "请在本机重新应用，已卸载的 agent 请先移出布局并同步，再放弃损坏记录"
+            };
+            places.push(Unreachable {
+                target: id.clone(),
+                agent: at.map(|i| i.agent.clone()).unwrap_or_default(),
+                path: at.map(|i| self.host.shown(&i.home)).unwrap_or_default(),
+                reason: format!("{reason}。{hint}"),
+                library: true,
+            });
+        }
         Ok(Planned {
             inverse,
             method,

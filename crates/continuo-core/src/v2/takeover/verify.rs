@@ -290,7 +290,7 @@ fn as_before(
 ) -> Result<bool> {
     let path = Ledger::path(paths);
     let mut then = match &backup.ledger_before {
-        None => Ledger::parse(&None)?,
+        None => Ledger::parse(paths, &None)?,
         before => {
             let receipts = writer.receipts()?;
             let wrote = receipts.iter().rev().find(|r| {
@@ -298,7 +298,7 @@ fn as_before(
                 all.any(|e| e.written && e.path == path && &e.before == before)
             });
             match wrote {
-                Some(receipt) => Ledger::parse(&writer.backed_up(&receipt.id, &path)?)?,
+                Some(receipt) => Ledger::parse(paths, &writer.backed_up(&receipt.id, &path)?)?,
                 None => return Ok(false),
             }
         }

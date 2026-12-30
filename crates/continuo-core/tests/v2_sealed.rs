@@ -346,6 +346,7 @@ impl Device {
                 ".config/continuo/state/writer/",
                 // The agents' own files as they were before a takeover.
                 ".config/continuo/state/takeover/",
+                ".config/continuo/state/texts/",
                 ".config/continuo/effective.json",
             ];
             assert!(
@@ -1034,6 +1035,7 @@ fn encrypted_entries_leave_the_agents_only_when_they_were_removed() {
     assert!(
         left.iter()
             .all(|p| p.starts_with(".config/continuo/state/writer/")
+                || p.starts_with(".config/continuo/state/texts/")
                 || p == ".config/continuo/effective.json"
                 || NATIVES.contains(&p.as_str())),
         "{left:?}"

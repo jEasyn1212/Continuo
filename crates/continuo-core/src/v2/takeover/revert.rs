@@ -657,7 +657,7 @@ impl Takeover<'_> {
             let Loaded { ledger, node: now } = Ledger::load(self.paths, self.writer)?;
             let mut after = self.earlier_ledger(backup)?;
             // What was released since stays on record, but for what this writes away itself.
-            let mut then = Ledger::parse(&after)?;
+            let mut then = Ledger::parse(self.paths, &after)?;
             let was = then.released_secrets.clone();
             grants::carry(&mut then, &ledger);
             let written = Changeset {
@@ -675,7 +675,7 @@ impl Takeover<'_> {
             if then.released_secrets.iter().flatten().next().is_some()
                 && then.released_secrets != was
             {
-                after = Some(then.node()?);
+                after = then.with_traces(self.paths, &after)?;
             }
             if node_sha256(&now) != node_sha256(&after) {
                 changes.push(FileChange {
@@ -1363,7 +1363,7 @@ impl Takeover<'_> {
         let replaced = entries.filter(|e| plan.replaced.contains(&e.path));
         let replaced = replaced.map(|e| Replaced {
             path: e.path.clone(),
-            backup: (e.backup.as_ref()).map(|name| self.paths.writer_state().join(name)),
+            backup: self.writer.original(e),
         });
         let replaced = replaced.collect();
         Ok(RevertReport {

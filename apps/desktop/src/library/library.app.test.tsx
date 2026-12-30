@@ -311,6 +311,31 @@ test("The impact follows the text, and only what was previewed can be saved", as
   expect(openPage).toHaveBeenCalledWith("sync");
 });
 
+test("Saving to the library does not promise an abandoned landing was updated", async () => {
+  reaches = [
+    landing("one", {
+      class: "pause",
+      reasons: [{ reason: "abandoned" }],
+      files: [],
+    }),
+  ];
+  await open();
+  await type("「规矩」的正文", "new\n");
+  answers["library.write"] = () =>
+    written({
+      apply: {
+        applied: [],
+        unreachable: [{ target: "one", reason: "要重新接管" }],
+      },
+    });
+  await save();
+  const receipt = (await toast("「规矩」改好了")).parentElement!;
+  expect(receipt.textContent).toContain("Desk · one 已放弃过，要重新接管");
+  expect(receipt.textContent).not.toContain("已写进 agent");
+  await click("看本机应用", receipt);
+  expect(openPage).toHaveBeenCalledWith("machine");
+});
+
 test("What waits, what failed to be written and what is not pushed are told apart", async () => {
   await open();
   await type("「规矩」的正文", "new\n");

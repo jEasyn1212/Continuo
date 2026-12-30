@@ -1867,6 +1867,15 @@ test("Conflicts nobody can see yet cannot be chosen blindly", async () => {
   expect(screen.queryByRole("button", { name: "按选好的合并" })).toBeNull();
 });
 
+test("Cleanup warns about a damaged landing and points to the local repair", async () => {
+  const warning =
+    "清理时发现落点 work 的记录读不了，仍保留它可能使用的敏感内容。";
+  answers["sync.status"] = status({ cleanup: warning });
+  await open();
+  expect(panel()).toContain(warning);
+  expect(screen.getByRole("button", { name: "去本机应用" })).toBeTruthy();
+});
+
 test("Summary, notices and disclosure stay until they are acknowledged", async () => {
   const full = status({
     summary: {
@@ -1967,6 +1976,25 @@ test("A pinned entry follows again after confirming", async () => {
   await click("去确认");
   expect(confirmed("sync.unpin")[0].params).toEqual({ item: HELD.item });
   expect(panel()).toContain("恢复跟随了");
+});
+
+test("An expired encrypted apply explains why undo is unavailable", async () => {
+  answers["sync.held"] = lists({
+    records: [
+      {
+        id: "expired",
+        kind: "auto",
+        at: 1_797_000_000,
+        commit: null,
+        entries: [HELD.item],
+        expired: true,
+      },
+    ],
+  });
+  await open();
+  await tab(/^记录/);
+  expect(panel()).toContain("满 30 天后不能再撤回");
+  expect(panel()).not.toContain("撤回…");
 });
 
 test("Undoing in the repository too is a choice of its own", async () => {

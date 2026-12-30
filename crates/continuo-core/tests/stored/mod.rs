@@ -1,6 +1,6 @@
 //! What the writer has stored, as if time had passed and more had been written.
 use continuo_core::v2::{
-    contract::{digest_json, LocalPaths, NodeState, Receipt, ReceiptEntry},
+    contract::{digest_json, LocalPaths, Receipt, ReceiptEntry},
     writer::Writer,
 };
 use serde_json::{json, Value};
@@ -36,6 +36,7 @@ pub fn applies(paths: &LocalPaths, home: &Path, count: usize) {
                 fragments: vec![],
             }],
             reverts: None,
+            rebuilt: None,
             tightens: false,
             id: id.clone(),
         };
@@ -63,12 +64,10 @@ pub fn with(paths: &LocalPaths, text: &str) -> BTreeSet<String> {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
         if name.starts_with("backup-") || name.starts_with("baseline-") {
-            let mut record: Value =
-                serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
-            if let Ok(NodeState::File { content, .. }) =
-                serde_json::from_value(record["data"].take())
-            {
-                if String::from_utf8(content).unwrap().contains(text) {
+            let record: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            if let Some(id) = record["data"]["text"].as_str() {
+                let bytes = fs::read(paths.state().join("texts").join(id)).unwrap();
+                if String::from_utf8_lossy(&bytes).contains(text) {
                     names.insert(name);
                 }
             }
@@ -86,4 +85,41 @@ pub fn compared(paths: &LocalPaths) -> BTreeSet<String> {
         newest.insert(e.path, e.baseline);
     }
     newest.into_values().flatten().collect()
+}
+
+/// Every regular file, including orphaned texts and journals. Skip native links.
+#[allow(dead_code)]
+pub fn containing(paths: &LocalPaths, text: &str) -> BTreeSet<std::path::PathBuf> {
+    // Look for base64 too, at each possible alignment.
+    use base64::Engine;
+    let mut all: Vec<Vec<u8>> = vec![text.into()];
+    for n in 0..3 {
+        let coded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{}{text}", "x".repeat(n)));
+        let start = if n == 0 { 0 } else { 4 };
+        if coded.len() > start + 4 {
+            all.push(coded[start..coded.len() - 4].into());
+        }
+    }
+    fn visit(dir: &Path, text: &[Vec<u8>], out: &mut BTreeSet<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            if ty.is_dir() {
+                visit(&entry.path(), text, out);
+            } else if ty.is_file()
+                && fs::read(entry.path())
+                    .map(|b| {
+                        text.iter()
+                            .any(|t| b.windows(t.len()).any(|w| w == t.as_slice()))
+                    })
+                    .unwrap()
+            {
+                out.insert(entry.path());
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    visit(paths.config_dir(), &all, &mut found);
+    found
 }

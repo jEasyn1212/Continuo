@@ -60,7 +60,7 @@ use crate::{
         },
         effective::{
             exec::MergeDriver, standing::Standing, status::Status, status::Summary,
-            status::Unreachable, Held, Landing, Ledger, Pin, Record, State,
+            status::Unreachable, Held, Landing, Ledger, Pin, RecordIndex, State,
         },
         effects::{AutoApply, Class, EntryKey, Reason, Slot, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
@@ -413,8 +413,17 @@ impl Engine<'_> {
     }
 
     /// Apply records, oldest first.
-    pub fn records(&self) -> Result<Vec<Record>> {
-        Ok(Ledger::load(self.lock.paths(), self.writer)?.ledger.records)
+    pub fn records(&self) -> Result<Vec<RecordIndex>> {
+        let mut ledger = Ledger::load(self.lock.paths(), self.writer)?.ledger;
+        // Listing can precede the first cleanup after the deadline.
+        if ledger
+            .records
+            .iter()
+            .any(|r| !r.expired && self.now.saturating_sub(r.at) >= crate::v2::effective::KEEP_SECS)
+        {
+            ledger.expire(self.now, &Confidential::load(self.staging));
+        }
+        Ok(ledger.records)
     }
 
     pub fn pins(&self) -> Result<Vec<Pin>> {
@@ -440,6 +449,9 @@ impl Engine<'_> {
 
     fn rounded(&self, commit: &str, fetched_at: Option<u64>, asked: bool) -> Result<Report> {
         let recovered = self.recover()?;
+        Ledger::load(self.lock.paths(), self.writer)?
+            .ledger
+            .repair(self.lock, self.staging, self.hooks)?;
         let request = Request::Round {
             commit: commit.to_owned(),
             fetched_at,
@@ -577,7 +589,8 @@ impl Engine<'_> {
         planned: compute::Planned,
     ) -> Result<Prepared> {
         // One that cannot be written is not offered.
-        (planned.ledger).change(self.lock.paths(), &planned.loaded)?;
+        let confidential = Confidential::load(self.staging);
+        (planned.ledger).stage(self.lock.paths(), &planned.loaded, &confidential)?;
         Ok(Prepared {
             method: planned.method,
             binding: planned.binding.digest()?,
@@ -672,7 +685,8 @@ impl Engine<'_> {
         l: &Ledger,
         before: &Option<crate::v2::contract::NodeState>,
     ) -> Result<()> {
-        let change = l.change(self.lock.paths(), before)?;
+        let confidential = Confidential::load(self.staging);
+        let change = l.change_with(self.lock, before, &confidential)?;
         self.writer.apply(
             self.lock,
             &crate::v2::contract::Changeset {

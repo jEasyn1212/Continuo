@@ -626,7 +626,7 @@ pub(super) fn approve_roots(
     writer.apply(
         &tx.lock,
         &Changeset {
-            changes: vec![next.change(paths, &loaded.node)?],
+            changes: vec![next.change(&tx.lock, &loaded.node)?],
             reverts: None,
             links: Vec::new(),
         },

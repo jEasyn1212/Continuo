@@ -480,7 +480,10 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
     let mut live: BTreeSet<(PathBuf, PathBuf)> = BTreeSet::new();
     for (instance, target) in back.ledger.rendered(env.paths())? {
         let standing = Standing::of(&back.ledger, &given_back, &target.id, &instance);
-        if matches!(standing, Standing::GivenBack | Standing::NotStarted) {
+        if matches!(
+            standing,
+            Standing::GivenBack | Standing::NotStarted | Standing::Abandoned
+        ) {
             continue;
         }
         let away = host.left_skills(&instance)?;
@@ -743,12 +746,95 @@ pub(super) struct Departure {
     pub connections: Vec<String>,
     pub stays: Vec<String>,
     /// The ledger without the places nothing is left at.
-    pub ledger: Option<FileChange>,
+    pub ledger: Option<crate::v2::effective::Staged>,
+}
+
+/// The selected layout no longer contains this landing. There is no trustworthy
+/// rendering to retire. Only release its ownership, including at missing paths.
+/// The per-file traces of issued credentials remain evidence for secret.revoke.
+fn abandon(ctx: &Ctx, target: &str) -> Result<Departure> {
+    let env = ctx.env;
+    let lock = ctx
+        .lock
+        .ok_or_else(|| Code::NotFound.err("没有这份落点记录"))?;
+    let writer = Writer::new(env.paths());
+    let loaded = Ledger::load(env.paths(), &writer)?;
+    let (head, ids) = targets::selected_ids(env, lock)?;
+    if ids.contains(target) || loaded.ledger.available(target).is_ok() {
+        return Err(Code::Blocked.err("只能放弃已移出当前布局、且丢失或损坏的落点记录"));
+    }
+    let owned = writer.ownership()?;
+    let mut changes = Changeset::default();
+    let mut effects = Effects::none();
+    let mut summary = vec![
+        format!("放弃落点 {target} 的损坏记录。以后 Continuo 不再替这个落点管理这些文件，现有文件和链接原样保留。"),
+        "如果把这个落点放回布局，要重新接管才会继续写。".to_owned(),
+        "文件里可能还有放行过的密钥。放行记录会保留，需要时请另行收回放行。".to_owned(),
+    ];
+    effects.push(EffectKind::Takeover, None, summary[0].clone());
+    for (path, current) in &owned {
+        let mut fragments = current.clone();
+        fragments.retain_mut(|f| {
+            let had = f.readers.iter().any(|r| r == target);
+            f.readers.retain(|r| r != target);
+            !had || !f.readers.is_empty()
+        });
+        if fragments == *current {
+            continue;
+        }
+        let node = crate::v2::takeover::verify::read_node(env.guard(), path)?;
+        summary.push(format!("保留 {}", path.display()));
+        changes.changes.push(FileChange {
+            path: path.clone(),
+            before: node.clone(),
+            after: node,
+            fragments,
+        });
+    }
+    native_ops::check_nodes(ctx, &changes)?;
+    let mut next = loaded.ledger;
+    next.rebuilding(target);
+    next.close(target);
+    next.resumed.remove(target);
+    next.abandoned.insert(target.to_owned());
+    next.left.retain(|l| l.target.id != target);
+    let staged = next.stage(env.paths(), &loaded.node, &native_ops::confidential(ctx)?)?;
+    let binding = ConfirmationBinding::new(
+        "local.apply",
+        vec![target.to_owned(), "abandon".into(), head],
+        native_ops::before_digest(&changes, &owned)?,
+        digest_json(&crate::v2::contract::node_sha256(&loaded.node))?,
+        changes.digest()?,
+    );
+    Ok(Departure {
+        preview: PlanPreview {
+            layout: String::new(),
+            targets: vec![target.to_owned()],
+            binding: binding.digest()?,
+            tier: effects.tier(),
+            effects,
+            degradations: Vec::new(),
+            budget: Default::default(),
+            manual_steps: summary.clone(),
+            kept_packages: Vec::new(),
+            files: Vec::new(),
+        },
+        binding,
+        changes,
+        connections: Vec::new(),
+        stays: summary,
+        ledger: Some(staged),
+    })
 }
 
 /// `None` when `params` name no such landing.
 pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
     let env = ctx.env;
+    if text(params, "action") == Some("abandon") {
+        let id =
+            text(params, "target").ok_or_else(|| Code::InvalidParams.err("请指定要放弃的落点"))?;
+        return abandon(ctx, id).map(Some);
+    }
     let Some(target) = text(params, "target") else {
         return Ok(None);
     };
@@ -796,11 +882,14 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
         digest_json(&at)?,
         changes.digest()?,
     );
-    let mut files = Differ::new(env.home(), confidential).files(&changes, &owned);
-    files.retain(|f| f.change != Change::Unchanged);
     let mut next = ledger.clone();
     let recorded = left::after(&owned, &changes);
     left::keep(&mut next, [], &recorded, &host);
+    let staged_ledger = (&next != ledger)
+        .then(|| next.stage(env.paths(), &loaded.node, &confidential))
+        .transpose()?;
+    let mut files = Differ::new(env.home(), confidential).files(&changes, &owned);
+    files.retain(|f| f.change != Change::Unchanged);
     let layout = places.first().map(|p| p.left.place.target.layout.clone());
     let steps: Vec<String> = places.iter().flat_map(Place::steps).collect();
     Ok(Some(Departure {
@@ -808,9 +897,7 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
             .flat_map(|p| p.retired.connections())
             .collect(),
         stays: steps.clone(),
-        ledger: (&next != ledger)
-            .then(|| next.change(env.paths(), &loaded.node))
-            .transpose()?,
+        ledger: staged_ledger,
         preview: PlanPreview {
             layout: layout.unwrap_or_default(),
             targets: vec![target.to_owned()],

@@ -142,7 +142,7 @@ fn writes_whose_backup_was_cleared_after_its_time_leave_the_list() {
 }
 
 /// What was stored before one write is gone, or only half of it is there. The list is read all
-/// the same: that write says so when somebody opens it, and the others go back as before.
+/// the same, except for the reasons on the two writes that use this copy of the ledger.
 #[test]
 fn a_lost_backup_stops_only_the_writes_that_need_it() {
     let lab = house();
@@ -164,23 +164,28 @@ fn a_lost_backup_stops_only_the_writes_that_need_it() {
         .map(|p| (p.clone(), fs::read(&p).unwrap()))
         .collect();
     assert!(!kept.is_empty());
-    for half in [false, true] {
+    for half in [true, false] {
         for (path, bytes) in &kept {
             match half {
                 true => fs::write(path, &bytes[..bytes.len() / 2]).unwrap(),
                 false => fs::remove_file(path).unwrap(),
             }
         }
-        // The same rows: nothing about the others is in doubt.
-        assert_eq!(listed(), all, "half {half}");
-        let open = json!({ "receipt": done[2] });
-        let e = lab.fail("local.rollback_preview", open.clone(), "io_error");
-        assert!(e.message.contains("备份丢了或者不完整"), "{e}");
-        assert!(e.message.contains("local.apply"), "{e}");
-        assert_eq!(e.details.unwrap()["reason"], "backup_lost");
-        let (refused, asked) = lab.confirmed("local.rollback", open);
-        assert_eq!(refused.unwrap_err().code, "io_error");
-        assert!(asked.is_empty(), "nobody is asked about it");
+        // The last write needs its before-image and the previous write needs that
+        // same ledger as its after-image. Only those two acquire a reason in the list.
+        let mut expected = all.clone();
+        for (row, id) in [&done[2], &done[1]].into_iter().enumerate() {
+            let open = json!({ "receipt": id });
+            let e = lab.fail("local.rollback_preview", open.clone(), "io_error");
+            assert!(e.message.contains("备份丢了或者不完整"), "{e}");
+            assert!(e.message.contains("local.apply"), "{e}");
+            assert_eq!(e.details.unwrap()["reason"], "backup_lost");
+            expected["receipts"][row]["unavailable"] = json!(e.message);
+            let (refused, asked) = lab.confirmed("local.rollback", open);
+            assert_eq!(refused.unwrap_err().code, "io_error");
+            assert!(asked.is_empty(), "nobody is asked about it");
+        }
+        assert_eq!(listed(), expected, "half {half}");
         lab.ok("local.rollback_preview", json!({ "receipt": done[0] }));
     }
     let first = json!({ "receipt": done[0] });

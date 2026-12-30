@@ -41,7 +41,7 @@ mod own_places;
 mod receipts;
 mod releases;
 mod repo_ops;
-mod retention;
+pub(crate) mod retention;
 mod round_ops;
 mod shared;
 mod state;
@@ -390,6 +390,14 @@ impl Service {
     pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value> {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
+        let allowed = operation(method).is_some_and(|op| permitted(op, caller));
+        let writes = allowed && Self::handler_kind(method) == Some(HandlerKind::Mutate);
+        let directory = || {
+            std::fs::symlink_metadata(env.paths().writer_state())
+                .ok()
+                .and_then(|m| unchanged::identity(&m))
+        };
+        let before = writes.then(directory);
         let result = super::contract::cancel::scope(caller.cancel(), || {
             serving(&env, caller, || {
                 super::git::control::reading(|| {
@@ -402,9 +410,18 @@ impl Service {
             })
         });
         // The operation is over, whatever came of it; its result stands as it is.
-        if operation(method).is_some_and(|op| permitted(op, caller)) {
-            let writes = Self::handler_kind(method) == Some(HandlerKind::Mutate);
+        if allowed {
             retention::after(&self.env, caller, writes);
+        }
+        // Refresh after a write (including a sync round), so ordinary status
+        // reads leave the machine untouched. A lost cache can be rebuilt later.
+        if before.is_some_and(|was| was != directory()) {
+            if let Ok(lock) = self.env.clone().with_lock_wait(Duration::ZERO).lock() {
+                let writer = Writer::new(lock.paths());
+                if writer.settled().is_ok() {
+                    let _ = writer.current_receipts(Some(&lock), None);
+                }
+            }
         }
         result
     }
@@ -889,7 +906,7 @@ fn end_each(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
             .collect();
         let way = interrupted::way_out(env, lock)?;
         let mut next = format!(
-            "两种办法。一是在这台电脑上处理这次中断的写入（命令行是 {way}）：这些文件留着现在的样子，那次写入的其余部分退回去。二是先另存你要的内容，再把它们改回那次写入以前的样子，权限也要一样，别的内容不行，然后再试一次。`before` 里写着以前是什么：`nothing` 是原来没有，把现在的挪走；`file` 的内容在 `backup` 的 `data.content` 里（base64），`link` 原来指到哪里在 `data.target` 里。在那以前什么都不会再写"
+            "两种办法。一是在这台电脑上处理这次中断的写入（命令行是 {way}）：这些文件留着现在的样子，那次写入的其余部分退回去。二是先另存你要的内容，再把它们改回那次写入以前的样子，权限也要一样，别的内容不行，然后再试一次。`before` 里写着以前是什么：`nothing` 是原来没有，把现在的挪走；`file` 的 `backup` 直接指向原文文件，`link` 的 `backup` 里用 `data.target` 记录原来的链接目标。在那以前什么都不会再写"
         );
         let mut details = json!({
             "journal": writer.journal,

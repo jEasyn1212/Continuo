@@ -88,8 +88,9 @@ export function LandingDetail({
   const nameOf = useNames();
   const itemName = useItemName();
   const { id } = landing;
+  const row = status?.targets.find((t) => t.target === id);
   // What others wrote to a file it shares is not its own yet.
-  const fresh = notStarted(status, id);
+  const fresh = !!row?.abandoned || notStarted(status, id);
   const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
   const sorted = byWaiting(waits?.held, waits?.code_changes);
@@ -109,26 +110,26 @@ export function LandingDetail({
   const stopped = stoppedOf(status, id);
   // Nothing can be told or done about its files before that.
   const edits = stopped ? [] : editsOf(regions, held);
-  const kept = status?.targets.find((t) => t.target === id)?.kept_packages;
+  const kept = row?.kept_packages;
   const exposed =
     status?.readable_by_others?.paths.filter((path) =>
       regions.some((r) => r.region.path === path),
     ) ?? [];
-  const row = status?.targets.find((t) => t.target === id);
   const change = useChange(reread, status && [row, held, exposed]);
   const unavailable = status?.unavailable.find((u) => u.target === id);
-  const steps =
-    status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
+  const repair = unavailable?.error.details?.reapply === true;
+  const steps = row?.manual_steps ?? [];
   const stuck = unfinished(status);
-  const back = !stuck && givenBack(status, id);
+  const back = !stuck && (!!row?.abandoned || givenBack(status, id));
   const writable =
     status &&
     !stuck &&
+    !row?.abandoned &&
     landing.status.state === "ready" &&
-    !unavailable &&
+    (!unavailable || repair) &&
     !stopped &&
     !edits.length &&
-    (fresh || !held.length);
+    (repair || fresh || !held.length);
 
   return (
     <>
@@ -231,8 +232,9 @@ export function LandingDetail({
         {writable && (
           <WritePlan
             target={id}
-            back={back}
+            back={back || repair}
             settled={
+              !repair &&
               !back &&
               !fresh &&
               regions.every((r) => ["clean", "kept"].includes(r.status))
@@ -519,6 +521,11 @@ function AppliedReceipt({
       {done.recovery != null && (
         <p>{removing ? "移除" : "写入"}前，先处理好了上次中断的写入。</p>
       )}
+      {Object.entries(done.backups ?? {}).map(([path, backup]) => (
+        <p key={path}>
+          <PathText path={path} /> 的完整备份在 <PathText path={backup} />
+        </p>
+      ))}
       {!!done.kept?.length && (
         <p>
           这些文件那时被其他程序改过，留着没动：

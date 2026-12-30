@@ -388,6 +388,8 @@ function Todos({
       "去核对",
       () => openTab("devices"),
     ]);
+  if (status.cleanup)
+    rows.push([status.cleanup, "去本机应用", () => openPage("machine")]);
   if (status.notices.length)
     rows.push([
       `自动应用了 ${status.notices.length} 次改动，你还没看过`,

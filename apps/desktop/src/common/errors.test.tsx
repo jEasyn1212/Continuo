@@ -138,16 +138,18 @@ test("A file changed after it was written says what to put back, and where that 
   const said = (before: object[]) =>
     describeError(new ServiceError("journal_pending", "raw", { before }));
   const kept = "~/.config/continuo/state/writer/backup-1.json";
+  const body = `~/.config/continuo/state/texts/${"a".repeat(64)}`;
   const { title, next } = said([
-    { path: "~/my notes/a.md", was: "file", mode: "0644", backup: kept },
+    { path: "~/my notes/a.md", was: "file", mode: "0644", backup: body },
     { path: "~/b", was: "link", backup: kept },
     { path: "~/c", was: "nothing" },
   ]);
   expect(title).toContain("后来又被改过");
   expect(next).toContain("到「本机应用」页最上面处理：改过的留着，其余的退回");
   expect(next).toContain("那次写入之前的样子");
-  expect(next).toContain(`raw -o - ${kept} | base64 -D > ~/'my notes/a.md'；`);
-  expect(next).toContain("（权限 0644）用终端放回");
+  expect(next).toContain(`~/my notes/a.md 的原文在 ${body}`);
+  expect(next).toContain("复制回去后将权限恢复为 0644");
+  expect(next).not.toContain("base64");
   expect(next).toContain(`~/b 那时是一个链接，指向哪里写在 ${kept}`);
   expect(next).toContain("~/c 那时还没有，把现在的移走");
 });
@@ -315,6 +317,7 @@ test("Why a landing is not written has its own words, and what to do", () => {
   const standing = read("crates/continuo-core/src/v2/effective/standing.rs");
   for (const reason of [
     "given_back",
+    "abandoned",
     "not_started",
     "takeover_lost",
     "takeover_record",

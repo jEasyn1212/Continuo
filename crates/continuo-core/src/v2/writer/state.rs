@@ -1,6 +1,6 @@
 //! Local, immutable backups and receipts. The journal carries its own copies
 //! of both states, so a restart does not depend on a fresh render.
-use super::{changed, nodes, places::Places, Code, NodeState, Receipt, Result, Writer};
+use super::{changed, nodes, places::Places, Code, NodeState, Receipt, Result, TxLock, Writer};
 use crate::v2::contract::{
     digest_json,
     plan::{dir_mode_changed, node_sha256},
@@ -18,7 +18,7 @@ struct Checked<T> {
     data: T,
 }
 
-fn corrupt() -> crate::Error {
+pub(super) fn corrupt() -> crate::Error {
     Code::Io.err("写入的记录不完整或者坏了，请留着记录和备份")
 }
 
@@ -74,7 +74,7 @@ pub struct Earlier {
     pub was: &'static str,
     /// Its permissions, which have to be the same as well.
     pub mode: Option<u32>,
-    /// Where that is kept: a [`NodeState`] as JSON below `data`.
+    /// For a file, the verified original bytes in the local text store.
     pub backup: Option<PathBuf>,
 }
 
@@ -92,10 +92,8 @@ pub(super) fn copy_of(name: &str) -> Option<&str> {
     let rest = name
         .strip_prefix("backup-")
         .or_else(|| name.strip_prefix("baseline-"))?;
-    rest.strip_suffix(".json")?
-        .rsplit_once('-')
-        .map(|(id, _)| id)
-        .filter(|id| valid_id(id))
+    let (id, index) = rest.strip_suffix(".json")?.rsplit_once('-')?;
+    (valid_id(id) && index.parse::<usize>().ok()?.to_string() == index).then_some(id)
 }
 
 /// The name [`Writer::save`] gives a file before it is moved into place.
@@ -145,6 +143,7 @@ pub(super) fn make_receipt(
         })
         .collect();
     Ok(Receipt {
+        rebuilt: None,
         changeset: changes.digest()?,
         id,
         writes: changes.effective().count(),
@@ -221,6 +220,7 @@ impl Writer {
         };
         let r = &j.receipt;
         let mut made = make_receipt(r.id.clone(), &j.changes, r.reverts.clone())?;
+        made.rebuilt.clone_from(&r.rebuilt);
         // An earlier version did not mark these.
         made.tightens &= r.tightens;
         // An earlier version kept no permissions of directories.
@@ -236,51 +236,61 @@ impl Writer {
         Ok(Some(j))
     }
 
-    pub(super) fn prepare(&self, j: &Journal, places: &Places) -> Result<()> {
-        for (entry, change) in j.receipt.entries.iter().zip(&j.changes.changes) {
-            if let (Some(name), Some(before)) = (&entry.backup, &change.before) {
-                self.save("backup", name, before)?;
-            }
-        }
+    pub(super) fn prepare(&self, lock: &TxLock, j: &Journal, places: &Places) -> Result<()> {
+        self.verify_backups(lock, j)?;
         self.start_progress(j)?;
         self.save_places(j, places)?;
         self.save("journal", "journal.json", j)
     }
 
-    pub(super) fn verify_backups(&self, j: &Journal) -> Result<()> {
-        for (entry, change) in j.receipt.entries.iter().zip(&j.changes.changes) {
-            if let (Some(name), Some(before)) = (&entry.backup, &change.before) {
-                match self.load::<NodeState>(name)? {
-                    Some(node) if Some(node.sha256()) == entry.before => {}
-                    // The journal is still authoritative. Repair a missing copy,
-                    // but never overwrite an unexpected one.
-                    None => self.save("backup", name, before)?,
-                    Some(_) => return Err(corrupt()),
-                }
-            }
-        }
-        Ok(())
+    pub(super) fn verify_backups(&self, lock: &TxLock, j: &Journal) -> Result<()> {
+        let apart =
+            crate::v2::service::retention::apart(lock, self, &j.receipt, super::Side::Before)?;
+        let nodes =
+            j.receipt
+                .entries
+                .iter()
+                .zip(&j.changes.changes)
+                .filter_map(|(entry, change)| {
+                    Some((
+                        entry.backup.as_deref()?,
+                        change.before.as_ref()?,
+                        apart.contains(&entry.path),
+                        self.rebuild
+                            .as_ref()
+                            .and_then(|r| r.backups.get(&entry.path)),
+                    ))
+                });
+        self.store_copies(lock, "backup", nodes)
     }
 
-    /// Store the `after` node of every file entry once; an existing copy must match.
-    pub(super) fn save_baselines(&self, receipt: &Receipt, changes: &Changeset) -> Result<()> {
-        for (entry, change) in receipt.entries.iter().zip(&changes.changes) {
-            if let (Some(name), Some(after)) = (&entry.baseline, &change.after) {
-                match self.load::<NodeState>(name)? {
-                    Some(node) if node == *after => {}
-                    None => self.save("baseline", name, after)?,
-                    Some(_) => return Err(corrupt()),
-                }
-            }
-        }
-        Ok(())
+    pub(super) fn save_baselines(
+        &self,
+        lock: &TxLock,
+        receipt: &Receipt,
+        changes: &Changeset,
+    ) -> Result<()> {
+        let apart = crate::v2::service::retention::apart(lock, self, receipt, super::Side::After)?;
+        let nodes = receipt
+            .entries
+            .iter()
+            .zip(&changes.changes)
+            .filter_map(|(entry, change)| {
+                Some((
+                    entry.baseline.as_deref()?,
+                    change.after.as_ref()?,
+                    apart.contains(&entry.path),
+                    None,
+                ))
+            });
+        self.store_copies(lock, "baseline", nodes)
     }
 
     pub(super) fn stored_baseline(&self, entry: &ReceiptEntry) -> Result<Option<NodeState>> {
         let Some(name) = &entry.baseline else {
             return Ok(None);
         };
-        let node: Option<NodeState> = self.load(name)?;
+        let node = self.load_copy(name)?;
         if node_sha256(&node) != entry.after {
             return Err(corrupt());
         }
@@ -298,7 +308,7 @@ impl Writer {
             return Err(corrupt());
         }
         let node = match expected {
-            Some(name) => match self.load(&name).map_err(|_| lost())? {
+            Some(name) => match self.load_copy(&name).map_err(|_| lost())? {
                 Some(node) => Some(node),
                 // Cleared after its time (`retain`), or gone some other way before that.
                 None if self.stored_at()?.get(id).is_some_and(|at| past(*at)) => {
@@ -353,7 +363,7 @@ impl Writer {
                     Some(NodeState::File { mode, .. } | NodeState::DirMode { mode }) => Some(*mode),
                     _ => None,
                 },
-                backup: entry.backup.as_ref().map(|name| self.dir.join(name)),
+                backup: self.original(entry),
             })
             .collect())
     }
@@ -411,7 +421,7 @@ impl Writer {
             .collect()
     }
 
-    pub(super) fn finish(&self, j: &Journal, complete: bool) -> Result<()> {
+    pub(super) fn finish(&self, lock: &TxLock, j: &Journal, complete: bool) -> Result<()> {
         let name = receipt_name(j.seq, &j.receipt.id);
         let existing: Option<Receipt> = self.load(&name)?;
         if let Some(r) = existing {
@@ -419,13 +429,14 @@ impl Writer {
                 return Err(changed());
             }
             if complete {
+                self.save_baselines(lock, &j.receipt, &j.changes)?;
                 nodes::sync_parent(&self.dir.join(&name))?;
             } else {
                 let path = self.dir.join(name);
                 self.replace("withdraw", &path, &encoded(&r)?, &None, "", None)?;
             }
         } else if complete {
-            self.save_baselines(&j.receipt, &j.changes)?;
+            self.save_baselines(lock, &j.receipt, &j.changes)?;
             self.save("receipt", &name, &j.receipt)?;
         }
         self.clear(j)

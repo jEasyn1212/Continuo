@@ -1968,6 +1968,7 @@ impl Takeover<'_> {
                     },
                 });
             }
+            next_ledger.abandoned.remove(tid);
             next_ledger.open(tid, &landing.instance, &takeover);
             let old = next_ledger.landings.insert(tid.clone(), landing.clone());
             let old = old.filter(|old| old.moved_to(&landing.instance));
@@ -1984,26 +1985,31 @@ impl Takeover<'_> {
             &native_changeset,
         );
         left::keep(&mut next_ledger, moved, &recorded, self.host);
-        next_ledger.records.push(Record {
-            // The batch by name: an apply in the same second looks the same otherwise.
-            id: active_batch_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToOwned::to_owned),
-            kind: RecordKind::Confirmed,
-            at: self.now,
-            commit: Some(commit.clone()),
-            changes: ledger_changes,
-            files: native_changeset
-                .changes
-                .iter()
-                .map(|c| c.path.clone())
-                .collect(),
-            undo: None,
-            left: Vec::new(),
-            order: BTreeMap::new(),
-            replaced: Vec::new(),
-        });
+        next_ledger.records.push(
+            Record {
+                // The batch by name: an apply in the same second looks the same otherwise.
+                id: active_batch_id
+                    .map_or_else(|| uuid::Uuid::new_v4().to_string(), ToOwned::to_owned),
+                kind: RecordKind::Confirmed,
+                at: self.now,
+                commit: Some(commit.clone()),
+                changes: ledger_changes,
+                files: native_changeset
+                    .changes
+                    .iter()
+                    .map(|c| c.path.clone())
+                    .collect(),
+                undo: None,
+                left: Vec::new(),
+                order: BTreeMap::new(),
+                replaced: Vec::new(),
+            }
+            .into(),
+        );
+        next_ledger.expire(self.now, &confidential);
         next_ledger.prune(self.now);
         // Said before anything is paused or backed up.
-        next_ledger.change(self.paths, &loaded_ledger.node)?;
+        next_ledger.stage(self.paths, &loaded_ledger.node, &confidential)?;
 
         // Build preview summaries, links, ownership, and backed nodes.
         let mut resources = Vec::with_capacity(native_changeset.changes.len());
