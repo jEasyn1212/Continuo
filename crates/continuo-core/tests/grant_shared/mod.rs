@@ -174,7 +174,13 @@ impl Desk {
             };
             let mut secrets = json!({});
             for field in row["secrets"].as_array().unwrap() {
-                secrets[field["key"].as_str().unwrap()] = json!("encrypted");
+                // The fixture's --even argument is intentionally public.
+                secrets[field["key"].as_str().unwrap()] = if field["uncertain"] == true {
+                    assert_eq!(field["field"], "第 1 个参数");
+                    json!("plain")
+                } else {
+                    json!("encrypted")
+                };
             }
             choices[row["key"].as_str().unwrap()] = json!({
                 "id": id, "set": "common", "encrypt": false, "secrets": secrets});

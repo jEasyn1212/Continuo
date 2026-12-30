@@ -113,7 +113,10 @@ fn match_string(held: &str, found: &str, ledger: &SecretLedger, used_secret: &mu
         let mut h_idx = 0usize;
         for f_pair in f_query.split('&') {
             let Some((fk, fv)) = f_pair.split_once('=') else {
-                if h_pairs.get(h_idx) != Some(&f_pair) {
+                if !h_pairs
+                    .get(h_idx)
+                    .is_some_and(|h| match_plain_string(h, f_pair, ledger, used_secret))
+                {
                     return false;
                 }
                 h_idx += 1;

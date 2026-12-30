@@ -14,6 +14,11 @@
 mod rules;
 pub(crate) use rules::{known, mask_local_paths};
 
+/// Catch the same credential shapes at import, while the offending connection is still known.
+pub(crate) fn secret_value(text: &str) -> bool {
+    rules::text_rules(text, true, &[]).contains(&rules::SECRET)
+}
+
 use crate::{
     format_v1::{self, SkillMetadata, Slip},
     v2::{

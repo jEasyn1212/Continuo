@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::v2::{
-    adapter::host::{filter::filter_structured_file_with_uncertain, SecretLedger},
+    adapter::host::{filter::filter_for_grant, SecretLedger},
     contract::paths::{not_a_file, InTheWay},
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
@@ -1136,8 +1136,7 @@ impl Batch {
         if !expected.is_empty() {
             let mut ledger = SecretLedger::new();
             let prefix = format!("{}/", route.pointer);
-            let filtered =
-                filter_structured_file_with_uncertain(&route.asks.rule, content, &mut ledger);
+            let filtered = filter_for_grant(&route.asks.rule, content, &mut ledger);
             let filtered = filtered.and_then(|f| {
                 // Every released value inside this connection must not appear anywhere outside
                 // it, including inside another connection's unrecognized header/env/arg.

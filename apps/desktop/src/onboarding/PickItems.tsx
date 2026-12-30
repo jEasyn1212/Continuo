@@ -639,6 +639,9 @@ function Row({
   const effects = effectNames(item.effects);
   const detectedSecrets = item.secrets.filter((s) => !s.uncertain);
   const uncertainSecrets = item.secrets.filter((s) => s.uncertain);
+  const remaining = uncertainSecrets.filter(
+    (s) => s.options.includes("plain") && !pick.secrets?.[s.key],
+  );
   // What needs a decision is often the name; do not hide it.
   const [open, setOpen] = useState(item.column.column === "attention");
   const vendor = item.sources.some((s) => s.origin === "vendor");
@@ -846,6 +849,26 @@ function Row({
                   }
                 >
                   全部选加密
+                </button>
+              </div>
+            )}
+            {remaining.length > 0 && (
+              <div className="actions">
+                <button
+                  type="button"
+                  aria-label={`${item.id} 这一条剩下的都不是密钥`}
+                  onClick={() =>
+                    set({
+                      secrets: {
+                        ...pick.secrets,
+                        ...Object.fromEntries(
+                          remaining.map((s) => [s.key, "plain" as const]),
+                        ),
+                      },
+                    })
+                  }
+                >
+                  这一条剩下的都不是密钥
                 </button>
               </div>
             )}

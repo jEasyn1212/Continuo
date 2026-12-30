@@ -69,14 +69,14 @@ fn unrecognized_header_env_url_and_args_require_choice_and_never_leak_values() {
          X-Other = \"{PRIVATE}\"\n\n\
          [mcp_servers.kept-env]\n\
          command = \"fold-mcp\"\n\
-         args = [\"--even\"]\n\
+         args = [\"--quiet\"]\n\
          [mcp_servers.kept-env.env]\n\
          CUSTOM_VAR = \"{PRIVATE}\"\n\n\
          [mcp_servers.kept-url]\n\
          url = \"https://kept.paper.invalid/mcp?x={PRIVATE}\"\n\n\
          [mcp_servers.kept-args-secret]\n\
          command = \"fold-mcp\"\n\
-         args = [\"--api-key\", \"{PRIVATE}\"]\n\n\
+         args = [\"--api-key=ghp_0123456789abcdef0123456789abcdef0123\"]\n\n\
          [mcp_servers.kept-args]\n\
          command = \"fold-mcp\"\n\
          args = [\"--other={PRIVATE}\", \"--flag\", \"{PRIVATE}\", \"{positional}\"]\n",
@@ -87,6 +87,7 @@ fn unrecognized_header_env_url_and_args_require_choice_and_never_leak_values() {
     let params = json!({ "sources": [{"agent": "codex", "root": "~/.codex"}] });
     let found = desk.ok("import.batch_preview", params.clone());
     let serialized = serde_json::to_string(&found).unwrap();
+    assert!(!serialized.contains("ghp_0123456789"));
     assert!(!serialized.contains(PRIVATE), "{serialized}");
     assert!(!serialized.contains(positional), "{serialized}");
 
@@ -127,7 +128,7 @@ fn unrecognized_header_env_url_and_args_require_choice_and_never_leak_values() {
     assert_eq!(args_secret["selectable"], false, "{args_secret:#}");
     let secret_arg_fields = args_secret["secrets"].as_array().unwrap();
     assert_eq!(secret_arg_fields.len(), 1, "{secret_arg_fields:#?}");
-    assert_eq!(secret_arg_fields[0]["field"], "/args/1 (api-key)");
+    assert_eq!(secret_arg_fields[0]["field"], "第 1 个参数");
     assert!(secret_arg_fields[0].get("uncertain").is_none());
     assert_eq!(secret_arg_fields[0]["options"], json!([]));
 
@@ -136,18 +137,13 @@ fn unrecognized_header_env_url_and_args_require_choice_and_never_leak_values() {
     let args = find_item(&found, "kept-args");
     assert_eq!(args["selectable"], true, "{args:#}");
     let arg_fields = args["secrets"].as_array().unwrap();
-    assert_eq!(arg_fields.len(), 3, "{arg_fields:#?}");
-    assert_eq!(arg_fields[0]["field"], "/args/0 (other)");
-    assert_eq!(arg_fields[0]["uncertain"], true);
-    assert_eq!(arg_fields[0]["options"], json!(["plain"]));
-    assert!(arg_fields[0]["notice"]
-        .as_str()
-        .unwrap()
-        .contains("会明文进库"));
-    assert_eq!(arg_fields[1]["field"], "/args/2 (flag)");
-    assert_eq!(arg_fields[1]["uncertain"], true);
-    assert_eq!(arg_fields[2]["field"], "/args/3");
-    assert_eq!(arg_fields[2]["uncertain"], true);
+    assert_eq!(arg_fields.len(), 4);
+    for (i, arg) in arg_fields.iter().enumerate() {
+        assert_eq!(arg["field"], format!("第 {} 个参数", i + 1));
+        assert_eq!(arg["uncertain"], true);
+        assert_eq!(arg["options"], json!(["plain"]));
+        assert!(arg["notice"].as_str().unwrap().contains("会明文进库"));
+    }
 
     // Without choices, preview refuses and nothing enters the library or remote.
     let head_before = desk.ok("sync.status", json!({}))["head"].clone();
@@ -196,7 +192,10 @@ fn unrecognized_header_env_url_and_args_require_choice_and_never_leak_values() {
     });
     let err = desk.call("import.batch_preview", enc_args).unwrap_err();
     assert_eq!(err.code, "blocked", "{err}");
-    assert!(err.message.contains("args"), "{err}");
+    assert!(
+        err.message.contains("环境变量") && err.message.contains("第 1 个参数"),
+        "{err}"
+    );
     assert_eq!(desk.ok("sync.status", json!({}))["head"], head_before);
 }
 
@@ -215,7 +214,7 @@ fn encrypt_all_secrets_leaves_zero_plaintext_in_repo_backups_preview_and_prompts
          X-Other = \"{SECRET_HDR}\"\n\n\
          [mcp_servers.kept-env]\n\
          command = \"fold-mcp\"\n\
-         args = [\"--custom\"]\n\
+         args = [\"--quiet\"]\n\
          [mcp_servers.kept-env.env]\n\
          CUSTOM_VAR = \"{SECRET_ENV}\"\n\n\
          [mcp_servers.kept-url]\n\
@@ -394,7 +393,7 @@ fn plain_choice_confirms_and_second_import_does_not_reask() {
          X-Other = \"{hdr_val}\"\n\n\
          [mcp_servers.kept-env]\n\
          command = \"fold-mcp\"\n\
-         args = [\"--even\"]\n\
+         args = [\"--quiet\"]\n\
          [mcp_servers.kept-env.env]\n\
          CUSTOM_VAR = \"{env_val}\"\n\n\
          [mcp_servers.kept-url]\n\
@@ -449,7 +448,7 @@ fn plain_choice_confirms_and_second_import_does_not_reask() {
         "kept-url",
         "/url?x",
         "kept-args",
-        "/args/0 (other)",
+        "第 1 个参数",
         "已选照旧明文，会明文进库",
     ] {
         assert!(
@@ -682,7 +681,7 @@ fn harmless_allowlist_is_not_asked_but_suspect_values_are_still_caught() {
          User-Agent = \"paper-client/1.0\"\n\n\
          [mcp_servers.harmless-cli]\n\
          command = \"fold-mcp\"\n\
-         args = [\"-y\", \"demo-mcp\", \"--mode\", \"readonly\", \"--port=3000\", \"--even\"]\n\
+         args = [\"-y\", \"--yes\", \"--quiet\"]\n\
          [mcp_servers.harmless-cli.env]\n\
          LANG = \"en_US.UTF-8\"\n\
          LC_ALL = \"en_US.UTF-8\"\n\
@@ -783,4 +782,283 @@ fn non_interactive_callers_only_get_needs_local_confirmation() {
     }
     assert!(!desk.d.root().join("mcp/kept-hdr.toml").exists());
     assert_eq!(desk.ok("sync.status", json!({}))["head"], head_before);
+}
+
+/// Run unchanged against 5a7773ad as well. Neither an approved argument nor a neighbour
+/// we do not own can turn another connection into a blocked one.
+#[test]
+fn ordinary_flags_in_existing_and_unmanaged_connections_leave_grants_alone() {
+    let desk = solo();
+    desk.d.reviewed("mcp/ordinary.toml",
+        "transport = \"stdio\"\ncommand = \"fold-mcp\"\nargs = [\"--max-tokens\", \"4096\", \"--auth\", \"fold\"]\n");
+    desk.d.reviewed(
+        "sets/solo.toml",
+        "title = \"Solo\"\nmcp = [\"press\", \"ordinary\"]\n",
+    );
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    assert!(desk.text(CONFIG).contains("4096"));
+    let clean = || {
+        let status = desk.ok("local.status", json!({}));
+        for target in status["targets"].as_array().unwrap() {
+            for region in target["regions"].as_array().unwrap() {
+                assert_eq!(region["status"], "clean", "{region}");
+            }
+        }
+    };
+    clean();
+    let mine = "\n[mcp_servers.mine]\ncommand = \"mine\"\nargs = [\"--max-tokens\", \"1\", \"--auth\", \"fold\"]\n";
+    fs::write(desk.d.home.join(CONFIG), desk.text(CONFIG) + mine).unwrap();
+    clean();
+    desk.release("codex/work", "press");
+    desk.settled(&CODEX);
+    assert!(desk.text(CONFIG).contains(mine.trim()));
+    let preview = desk.ok(
+        "import.batch_preview",
+        json!({"sources":[{"agent":"codex", "root":"~/.codex"}]}),
+    );
+    assert_eq!(
+        preview["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(
+                |row| row["reason"] == "managed" && row["path"].as_str().unwrap().ends_with(CONFIG)
+            )
+            .count(),
+        3
+    );
+    assert_eq!(preview["items"].as_array().unwrap().len(), 1);
+    assert!(preview["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == "mine"));
+}
+
+const CANARY: &str = "tulip-anchor-ninety";
+
+#[test]
+fn positional_fields_are_private_and_block_only_their_own_connection() {
+    let desk = solo();
+    let source = json!({"sources":[{"agent":"codex","root":"~/.codex"}]});
+    let url = format!("https://zz.paper.invalid/s/{CANARY}/mcp?lang=zh&{CANARY}");
+    let args = [
+        format!("-p{CANARY}"),
+        format!("--pin:{CANARY}"),
+        format!("-HX-Site: {CANARY}"),
+        "-y".into(),
+        CANARY.into(),
+        "--yes".into(),
+        CANARY.into(),
+        "-m".into(),
+        CANARY.into(),
+        "--max-tokens".into(),
+        "1".into(),
+        "--max-tokens".into(),
+        "4096".into(),
+        "--auth".into(),
+        "none".into(),
+        "--no-auth".into(),
+        "server".into(),
+        "--auth".into(),
+        "fold".into(),
+        "--key-file".into(),
+        "certs/a.pem".into(),
+    ];
+    let body = format!(
+        r#"
+[mcp_servers.inline]
+command = "fold-mcp --pin {CANARY}"
+args = {args:?}
+[mcp_servers.address]
+url = "{url}"
+[mcp_servers.login]
+url = "https://bob:{CANARY}@db.paper.invalid/mcp"
+[mcp_servers.host]
+command = "fold-mcp"
+args = ["--host", "postgres://bob:{CANARY}@db.paper.invalid/x"]
+[mcp_servers.attached]
+command = "fold-mcp"
+args = ["-pghp_0123456789abcdef0123456789abcdef0123"]
+"#
+    );
+    fs::write(desk.d.home.join(CONFIG), desk.text(CONFIG) + &body).unwrap();
+    let check = |s: &str| {
+        for needle in [CANARY, "bob", "ghp_0123456789", "certs/a.pem", "--no-auth"] {
+            assert!(!s.contains(needle));
+        }
+    };
+    let found = desk.ok("import.batch_preview", source.clone());
+    check(&found.to_string());
+    for (id, position) in [
+        ("login", "用户名或密码"),
+        ("host", "第 2 个参数"),
+        ("attached", "第 1 个参数"),
+    ] {
+        let row = find_item(&found, id);
+        assert_eq!(row["selectable"], false);
+        let msg = row["warnings"].to_string();
+        assert!(msg.contains(position) && msg.contains(id), "{msg}");
+        let mut invalid = source.clone();
+        invalid["choices"] = json!({row["key"].as_str().unwrap(): {"id":id, "set":"solo"}});
+        let err = desk.call("import.batch_preview", invalid).unwrap_err();
+        assert!(err.message.contains(id) && err.message.contains(position));
+        check(&format!("{err:?}"));
+    }
+    let mut choices = json!({});
+    for id in ["inline", "address"] {
+        let row = find_item(&found, id);
+        let fields = row["secrets"].as_array().unwrap();
+        let positions: BTreeSet<_> = fields
+            .iter()
+            .map(|f| f["field"].as_str().unwrap().to_owned())
+            .collect();
+        let expected: BTreeSet<String> = if id == "inline" {
+            (1..=args.len())
+                .filter(|n| !matches!(n, 4 | 6))
+                .map(|n| format!("第 {n} 个参数"))
+                .chain(["启动命令".to_owned()])
+                .collect()
+        } else {
+            ["网址路径第 1 段", "网址路径第 2 段", "网址第 2 个查询参数"]
+                .map(String::from)
+                .into()
+        };
+        assert_eq!(positions, expected);
+        let key = row["key"].as_str().unwrap();
+        let mut missing = source.clone();
+        missing["choices"] = json!({key: {"id":id, "set":"solo"}});
+        let err = desk.call("import.batch_preview", missing).unwrap_err();
+        check(&format!("{err:?}"));
+        for position in positions {
+            assert!(err.message.contains(&position));
+        }
+        assert!(!desk.d.root().join(format!("mcp/{id}.toml")).exists());
+        let mut answers = json!({});
+        for f in fields {
+            assert_eq!(f["options"], json!(["plain"]));
+            answers[f["key"].as_str().unwrap()] = json!("plain");
+        }
+        choices[key] = json!({"id":id,"set":"solo","secrets":answers});
+    }
+    let mut params = source.clone();
+    params["choices"] = choices;
+    let preview = desk.ok("import.batch_preview", params.clone());
+    check(&preview.to_string());
+    params["preview"] = preview["digest"].clone();
+    desk.asked();
+    let done = desk.ok("import.batch_commit", params);
+    check(&done.to_string());
+    assert_eq!(done["published"], true);
+    let asked = desk.asked();
+    check(&format!("{asked:?}"));
+    let summary = asked[0].summary.join("\n");
+    for label in [
+        "启动命令",
+        "第 1 个参数",
+        "网址路径第 2 段",
+        "网址第 2 个查询参数",
+        "会明文进库",
+    ] {
+        assert!(summary.contains(label));
+    }
+    for id in ["login", "host", "attached"] {
+        assert!(!desk.d.root().join(format!("mcp/{id}.toml")).exists());
+    }
+    let read = |id: &str| -> Value {
+        toml::from_str(&fs::read_to_string(desk.d.root().join(format!("mcp/{id}.toml"))).unwrap())
+            .unwrap()
+    };
+    assert_eq!(read("inline")["args"], json!(args));
+    assert_eq!(
+        read("inline")["command"],
+        format!("fold-mcp --pin {CANARY}")
+    );
+    assert_eq!(read("address")["url"], url);
+    let again = desk.ok("import.batch_preview", source);
+    check(&again.to_string());
+    for id in ["inline", "address"] {
+        assert!(
+            again["existing"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == id),
+            "{again}"
+        );
+    }
+}
+
+#[test]
+fn reclaim_refuses_unreviewed_native_values_before_confirmation() {
+    let desk = solo();
+    desk.d.reviewed(
+        "mcp/zu.toml",
+        "transport = \"http\"\nurl = \"https://zu.paper.invalid/mcp\"\n",
+    );
+    desk.d.reviewed(
+        "mcp/zz.toml",
+        "transport = \"stdio\"\ncommand = \"fold-mcp\"\nargs = [\"--pin\", \"1\"]\n",
+    );
+    desk.d.reviewed(
+        "sets/solo.toml",
+        "title = \"Solo\"\nmcp = [\"press\", \"zu\", \"zz\"]\n",
+    );
+    desk.d.timed().unwrap();
+    desk.accept_all();
+    let path = desk.d.home.join(CONFIG);
+    let original = desk.text(CONFIG);
+    desk.asked();
+    for (id, before, after, position) in [
+        (
+            "zu",
+            "zu.paper.invalid/mcp",
+            format!("zu.paper.invalid/mcp?x={CANARY}"),
+            "/url?x",
+        ),
+        (
+            "zu",
+            "zu.paper.invalid/mcp",
+            format!("zu.paper.invalid/{CANARY}"),
+            "网址路径第 1 段",
+        ),
+        (
+            "zz",
+            "\"--pin\", \"1\"",
+            format!("\"--pin\", \"{CANARY}\""),
+            "第 2 个参数",
+        ),
+        (
+            "zz",
+            "fold-mcp",
+            format!("fold-mcp --pin {CANARY}"),
+            "启动命令",
+        ),
+    ] {
+        let text = original.replace(before, &after);
+        assert_ne!(text, original);
+        fs::write(&path, text).unwrap();
+        let params = json!({"target":"codex/work","path":path,"locator":format!("/mcp_servers/{id}"),"action":"reclaim"});
+        for method in ["local.reclaim_preview", "local.reclaim"] {
+            let err = desk.call(method, params.clone()).unwrap_err();
+            assert!(!format!("{err:?}").contains(CANARY));
+            assert!(
+                err.message.contains(id)
+                    && err.message.contains(position)
+                    && err.message.contains("导入页"),
+                "{err}"
+            );
+        }
+        assert!(desk.asked().is_empty());
+    }
+    let paths = desk.d.svc.env().paths();
+    for repo in [paths.staging().to_path_buf(), desk.d.remote()] {
+        assert!(!contains_bytes(&git_all_objects(&repo), CANARY.as_bytes()));
+    }
+    assert_absent_in_tree(
+        paths.config_dir(),
+        CANARY.as_bytes(),
+        "local config and logs",
+    );
 }

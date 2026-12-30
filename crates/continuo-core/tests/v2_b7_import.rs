@@ -741,6 +741,71 @@ fn stdio_and_http_servers_from_three_agents_hide_values_and_preserve_native_file
     }
 }
 
+/// The same host rules apply before a JSON, TOML or YAML adapter sees the native file.
+#[test]
+fn positional_import_decisions_stay_private_across_all_three_formats() {
+    let mut m = Museum::new();
+    m.source("codex", "cx", None, None);
+    m.source("hermes", "hm", None, None);
+    let values = [
+        "3f9a1c7be2d04586a7c1e9b2d4f60813",
+        "7d1f0a52-93bc-4e18-b6a4-20c9e5d7f381",
+        "tulip-anchor-ninety",
+    ];
+    for (index, value) in values.iter().enumerate() {
+        let url = format!("https://museum.invalid/api/v1/{value}/mcp?{value}");
+        let arg = format!("-p{value}");
+        let command = format!("list --pin {value}");
+        let native = serde_json::json!({
+            "tour": {"url": url},
+            "book": {"command": command, "args": [arg]},
+            "refused": {"command": "list", "args": ["${secret:unsupported}"]},
+        });
+        let doc = serde_json::json!({"mcp_servers": native});
+        match index {
+            0 => m.write(
+                "desk/.claude.json",
+                &serde_json::json!({"mcpServers": native}).to_string(),
+            ),
+            1 => m.write("cx/config.toml", &toml_edit::ser::to_string(&doc).unwrap()),
+            _ => m.write("hm/config.yaml", &serde_yaml::to_string(&doc).unwrap()),
+        }
+    }
+    let view = m.checked();
+    let batch = m.batch(&view);
+    let preview = batch.preview(&Selection::new()).unwrap();
+    let shown = serde_json::to_string(&preview).unwrap();
+    assert!(!shown.contains("unsupported") && values.iter().all(|v| !shown.contains(v)));
+    let mut selected = Selection::new();
+    for (n, row) in preview.items.iter().enumerate() {
+        if row.id == "refused" {
+            assert!(!row.selectable);
+            assert!(row.warnings.join(" ").contains("第 1 个参数"));
+            continue;
+        }
+        assert!(row.selectable);
+        let id = format!("{}-{n}", row.id);
+        let mut choices = choose(row, &id, "common");
+        assert_eq!(row.secrets.len(), 2);
+        for field in &row.secrets {
+            assert_eq!(field.options, [Destination::Plain]);
+            let error = batch.preview(&choices).unwrap_err();
+            assert!(error.message.contains(&field.field));
+            assert!(values.iter().all(|v| !error.message.contains(v)));
+            choices
+                .get_mut(&row.key)
+                .unwrap()
+                .secrets
+                .insert(field.key.clone(), Destination::Plain);
+        }
+        selected.extend(choices);
+    }
+    assert_eq!(selected.len(), 6);
+    assert_eq!(m.staging.head().unwrap(), Some(m.parent.clone()));
+    let ready = batch.preview(&selected).unwrap();
+    assert!(m.commit(&batch, &selected, &ready).published);
+}
+
 #[test]
 fn ownership_tracks_the_installed_link_even_after_the_package_changed() {
     let mut m = Museum::new();

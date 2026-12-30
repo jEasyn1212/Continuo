@@ -175,6 +175,9 @@ impl Batch<'_> {
                     None => return Err(invalid()),
                 }
                 let id = &choice.id;
+                if !row.selectable && row.kind == EntryKind::Mcp && !row.warnings.is_empty() {
+                    return Err(Code::InvalidParams.err(row.warnings.join(" ")));
+                }
                 if !row.selectable
                     || !is_id(id)
                     || !is_id(&choice.set)

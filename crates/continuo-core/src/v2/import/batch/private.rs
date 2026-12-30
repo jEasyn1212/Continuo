@@ -2,7 +2,7 @@
 //! The service can pass the approved values directly to C2's private LocalInput.
 use super::*;
 use crate::v2::{
-    adapter::transforms::mcp::find_secret_handles,
+    adapter::{host::filter::field_label, transforms::mcp::find_secret_handles},
     secrets::envelope::{LocalInput, Secret},
 };
 use age::secrecy::SecretString;
@@ -60,22 +60,9 @@ impl LocalInput for PrivateInputs {
 
 const UNCERTAIN_NOTICE: &str = "认不出是不是密钥；不加密的话会明文进库";
 const UNCERTAIN_ARG_NOTICE: &str =
-    "认不出是不是密钥；不加密会明文进库。命令行参数 args 不支持密钥引用：如果是密钥请先取消勾选并改放到环境变量 env，确认不是密钥再选照旧明文";
-
-fn field_label(pointer_tail: &str, key_hint: &str) -> String {
-    if pointer_tail.starts_with("/args/")
-        && !pointer_tail.contains('?')
-        && !key_hint.is_empty()
-        && !key_hint.starts_with("args[")
-        && key_hint
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        format!("{pointer_tail} ({key_hint})")
-    } else {
-        pointer_tail.to_owned()
-    }
-}
+    "命令和参数不支持密钥引用。是密钥请先改放到环境变量 env，确认不是密钥再选照旧明文，会明文进库。";
+const UNCERTAIN_URL_NOTICE: &str =
+    "这里不支持密钥引用。是密钥请先改放到请求头或带名称的查询参数，确认不是密钥再选照旧明文，会明文进库。";
 
 pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger) -> Result<()> {
     let location = &row.sources[0].source;
@@ -87,6 +74,18 @@ pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger
         .keys()
         .cloned()
         .collect();
+    if let Some(index) = fields
+        .get("args")
+        .and_then(Value::as_array)
+        .and_then(|args| args.iter().position(|v| !v.is_string()))
+    {
+        row.selectable = false;
+        row.warnings.push(format!(
+            "连接「{}」的第 {} 个参数不是文字，请改成文字再导入。",
+            row.id,
+            index + 1
+        ));
+    }
     for handle in find_secret_handles(fields) {
         // An existing symbolic reference must not borrow a handle issued for
         // another server in this document.
@@ -98,7 +97,10 @@ pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger
                     .is_some_and(|s| s.starts_with('/'))
         }) else {
             row.selectable = false;
-            row.warnings.push("未解析的密钥引用，需本机重新配置".into());
+            row.warnings.push(format!(
+                "连接「{}」有未解析的密钥引用，请在本机重新配置后再导入。",
+                row.id
+            ));
             continue;
         };
         let tail = &record.pointer[parent.len()..];
@@ -107,8 +109,9 @@ pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger
             "import-{}",
             &digest_json(&(&row.key, tail, row.secrets.len()))?[..24]
         );
-        let in_args = tail.starts_with("/args/");
-        let options = match (record.uncertain, in_args) {
+        let command = tail.starts_with("/args/") || tail == "/command";
+        let literal = command || tail == "/url" || tail.starts_with("/url/");
+        let options = match (record.uncertain, literal) {
             (false, false) => vec![
                 Destination::Encrypted,
                 Destination::LocalOnly,
@@ -116,9 +119,14 @@ pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger
             ],
             (false, true) => {
                 row.selectable = false;
+                let advice = if command {
+                    "命令和参数不能含密钥，请先改放到环境变量 env"
+                } else {
+                    "请移除网址中的账号、密码或片段，将密钥改放到请求头或带名称的查询参数"
+                };
                 row.warnings.push(format!(
-                    "命令行参数 {} 含有密钥，不能直接导入：Continuo 不允许在 args 里引用密钥，请先改放到环境变量 env 后再导入",
-                    field
+                    "连接「{}」的{field}不能直接导入。{advice}，再重新导入。",
+                    row.id
                 ));
                 vec![]
             }
@@ -132,8 +140,10 @@ pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger
         };
         let notice = if !record.uncertain {
             None
-        } else if in_args {
+        } else if command {
             Some(UNCERTAIN_ARG_NOTICE)
+        } else if literal {
+            Some(UNCERTAIN_URL_NOTICE)
         } else {
             Some(UNCERTAIN_NOTICE)
         };
@@ -154,18 +164,14 @@ pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger
         {
             row.encryption_prompt = Some(encrypt::preview(true));
         }
-        let has_blocked_arg = row
-            .secrets
-            .iter()
-            .any(|s| !s.uncertain && s.options.is_empty());
         let has_detected = row.secrets.iter().any(|s| !s.uncertain);
         let has_uncertain = row.secrets.iter().any(|s| s.uncertain);
-        row.column = attention(if has_blocked_arg {
-            "命令行参数里含有密钥，不能直接导入，请先改放到环境变量 env"
+        row.column = attention(if !row.selectable {
+            "这条连接有不能直接导入的字段，请按提示修改后再导入"
         } else {
             match (has_detected, has_uncertain) {
                 (true, true) => "有密钥和认不出来的字段，需逐项选加密或明文（不加密会明文进库）",
-                (false, true) => "有认不出来的字段，不加密会明文进库，需逐项选择或全选加密",
+                (false, true) => "有认不出来的字段，需逐项确认，选照旧明文会明文进库",
                 (true, false) => "每个密钥须选择加密同步、只留本机或丢弃",
                 (false, false) => unreachable!(),
             }
@@ -251,7 +257,10 @@ pub(super) fn connection(
         .keys()
         .any(|k| !known_keys.contains(k.as_str()))
     {
-        return Err(invalid());
+        return Err(Code::InvalidParams.err(format!(
+            "连接「{}」的待确认字段已变化，请重新预览并选择。",
+            choice.id
+        )));
     }
     let missing: Vec<&str> = row
         .secrets
@@ -261,7 +270,7 @@ pub(super) fn connection(
         .collect();
     if !missing.is_empty() {
         return Err(Code::InvalidParams.err(format!(
-            "连接「{}」还有未选择的字段（{}）：请逐项选择加密或明文，或全选加密；未选择不会写入知识库",
+            "连接「{}」还有未选择的字段（{}）：请按每项支持的方式确认，未选择不会写入知识库",
             choice.id,
             missing.join("、")
         )));
@@ -271,15 +280,14 @@ pub(super) fn connection(
     for (handle, field) in handles.into_iter().zip(&row.secrets) {
         let route = choice.route_for(field).ok_or_else(invalid)?;
         if !field.options.contains(&route) {
-            if field.field.starts_with("/args/")
-                && matches!(route, Destination::Encrypted | Destination::LocalOnly)
-            {
-                return Err(Code::Blocked.err(format!(
-                    "连接「{}」的命令行参数 {} 不支持密钥引用：Continuo 不允许在 args 里放密钥，请先改放到环境变量 env，或确认不是密钥后显式选 plain",
-                    choice.id, field.field
-                )));
-            }
-            return Err(invalid());
+            return Err(Code::Blocked.err(format!(
+                "连接「{}」的{}不支持该选项。{}",
+                choice.id,
+                field.field,
+                field
+                    .notice
+                    .unwrap_or("请为密钥选择加密同步、只留本机或丢弃。")
+            )));
         }
         let token = format!("${{secret:{}}}", handle.0);
         // Reject a literal look-alike reference, even inside the same server.
@@ -311,10 +319,13 @@ pub(super) fn connection(
         if protected_values.contains(value.as_bytes())
             || redact::suspect(value.as_bytes()).is_some()
         {
-            return Err(blocked());
+            return Err(Code::Blocked.err(format!(
+                "连接「{}」的{}含有受保护的值，请改为加密或移除后重新导入。",
+                choice.id, field.field
+            )));
         }
         let text_val = std::str::from_utf8(value.as_bytes()).map_err(|_| blocked())?;
-        let replacement = if field.field.contains('?') {
+        let replacement = if field.field.starts_with("/url?") {
             encode_query_value(text_val)
         } else {
             text_val.to_owned()

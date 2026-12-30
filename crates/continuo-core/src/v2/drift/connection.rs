@@ -98,6 +98,9 @@ impl Drift<'_> {
         region: &Region,
         edit: Edit,
     ) -> Result<(RepoChangeset, Effects)> {
+        for (key, old, new) in &edit.fields {
+            crate::v2::adapter::host::filter::review_edit(&edit.id, key, old, new)?;
+        }
         let parent = self.staging.head()?.ok_or_else(stale)?;
         let path = format!("mcp/{}.toml", edit.id);
         let bytes = self.staging.show(&parent, &path)?.ok_or_else(stale)?;

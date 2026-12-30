@@ -534,10 +534,7 @@ impl DeclarativeAdapter {
                 for k in self.spec.mcp_x.field_names() {
                     portable.push(format!("/{table}/*/{k}"));
                 }
-                let mut secret = vec![
-                    format!("/{table}/*/{}", mcp.codec.http.url),
-                    format!("/{table}/*/{}", mcp.codec.stdio.args),
-                ];
+                let mut secret = vec![format!("/{table}/*/{}", mcp.codec.http.url)];
                 if let Some(h) = &mcp.codec.http.headers {
                     secret.push(format!("/{table}/*/{h}/*"));
                 }

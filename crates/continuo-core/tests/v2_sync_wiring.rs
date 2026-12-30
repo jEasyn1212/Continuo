@@ -1222,7 +1222,7 @@ fn a_reclaimed_hand_edit_syncs_without_repair_or_holds() {
 fn reclaimed_connection(a: &Device) -> (PathBuf, String, String) {
     a.reviewed(
         SERVER,
-        "transport = \"http\"\nurl = \"https://desk.invalid/old\"\n",
+        "transport = \"http\"\nurl = \"https://desk.invalid/mcp\"\n",
     );
     a.reviewed(
         "sets/common.toml",
@@ -1235,7 +1235,9 @@ fn reclaimed_connection(a: &Device) -> (PathBuf, String, String) {
 
     let file = a.home.join(".claude.json");
     let old = fs::read_to_string(&file).unwrap();
-    let mine = old.replace("invalid/old", "invalid/new");
+    // A change of endpoint with no unreviewed path values.
+    let mine = old.replace("desk.invalid/mcp", "desk.invalid/sse");
+    assert_ne!(old, mine);
     fs::write(&file, &mine).unwrap();
     a.call("local.reclaim", a.edited("reclaim")).unwrap();
     a.reviewed(PAPER, UPDATED);
