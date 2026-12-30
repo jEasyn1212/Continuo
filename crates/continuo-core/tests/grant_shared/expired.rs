@@ -842,6 +842,45 @@ fn a_first_takeover_given_back_keeps_what_was_released_since() {
     assert_eq!(traced(&desk), BTreeSet::new());
 }
 
+/// The person had the value in their own file before the takeover, and has it again now that the
+/// takeover is given back, whatever the agent writes there since. Nobody tells them to delete it.
+/// A copy that comes later is none of theirs.
+#[test]
+fn what_a_takeover_given_back_leaves_is_the_persons_own() {
+    let desk = Desk::new();
+    desk.release(TARGET, "fold");
+    desk.release("claude-code-work", "press");
+    desk.ok("local.takeover_revert", json!({"batch": desk.batch}));
+    let told = || {
+        let list = desk.ok("secret.list", json!({}));
+        let mut all = Vec::new();
+        for row in list["uses"].as_array().unwrap() {
+            let said = row["manual_steps"].to_string();
+            if row["status"] != "pending" || said != "[]" {
+                all.push(format!("{} {} {said}", row["target"], row["entry"]));
+            }
+        }
+        all.join("\n")
+    };
+    assert_eq!(told(), "");
+    for (file, more) in [(CONFIG, "\n[tui]\ntheme = \"dark\"\n"), (ACCOUNT, "\n")] {
+        let text = desk.text(file);
+        assert!(text.contains(PRIVATE));
+        fs::write(desk.d.home.join(file), text + more).unwrap();
+    }
+    desk.d.timed().unwrap();
+    assert_eq!(told(), "");
+    assert_eq!(
+        traced(&desk),
+        BTreeSet::from([desk.press.clone(), desk.fold.clone()])
+    );
+
+    let text = desk.text(CONFIG) + "\n[notes]\ncopy = \"" + PRIVATE + "\"\n";
+    fs::write(desk.d.home.join(CONFIG), &text).unwrap();
+    let line = text.lines().count();
+    says(&told(), &["codex", "config.toml", &format!("第 {line} 行")]);
+}
+
 /// The file is away for a round, or another one without the value is in its place, and it comes
 /// back as it was.
 #[test]

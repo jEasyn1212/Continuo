@@ -404,7 +404,7 @@ fn written(op: &FileOp, node: Option<&NodeState>) -> private::Pairs {
     }
 }
 
-fn text(node: Option<&NodeState>) -> Option<Zeroizing<String>> {
+pub(super) fn text(node: Option<&NodeState>) -> Option<Zeroizing<String>> {
     let Some(NodeState::File { content, .. }) = node else {
         return None;
     };
