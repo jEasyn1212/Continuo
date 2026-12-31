@@ -170,8 +170,8 @@ export function StaysBack({
 }) {
   if (!back?.next || (back.links?.length && !back.items.length)) return null;
   return (
-    <section className="notice" aria-label="知识库文件夹停在旧的一版">
-      <strong>知识库文件夹还停在这台电脑同意过的那一版</strong>
+    <section className="notice" aria-label="库里的文件夹停在旧的一版">
+      <strong>库里的文件夹还停在你同意过的那一版</strong>
       <p>
         <Said text={back.next} />。
       </p>

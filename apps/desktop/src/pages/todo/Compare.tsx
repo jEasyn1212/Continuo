@@ -72,8 +72,15 @@ function Lines({
         {mine.unavailable ? UNAVAILABLE[mine.unavailable] : "读不到文件内容"}
       </p>
     );
+  // 只给了开头一段的，不能让人以为看全了。
+  const part = mine.unavailable && <p>{UNAVAILABLE[mine.unavailable]}</p>;
   if (other?.text === undefined)
-    return <p className="diffs">{visible(mine.text) || "空文件"}</p>;
+    return (
+      <>
+        <p className="diffs">{visible(mine.text) || "空文件"}</p>
+        {part}
+      </>
+    );
   const blocks =
     side === "local"
       ? compare(mine.text, other.text)
@@ -107,6 +114,7 @@ function Lines({
               ];
         return <p key={i}>{visible(show.join("\n"))}</p>;
       })}
+      {part}
     </>
   );
 }

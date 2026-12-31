@@ -8,6 +8,7 @@ import {
   outcomeUnknown,
   saveStates,
   ServiceError,
+  StaysBack,
   Unknown,
   UnreachedLandings,
   useConnection,
@@ -469,6 +470,15 @@ function Overview({ status }: { status: Status }) {
           有链接挡着更新，去处理
         </a>
       )}
+      <Reused>
+        <StaysBack back={machine.data?.held_back}>
+          {items.some((item) => item.kind === "change") && (
+            <a href={to("todo")} className="link">
+              去待处理
+            </a>
+          )}
+        </StaysBack>
+      </Reused>
       {unattended && !failure && (
         <Reused>
           <p>
