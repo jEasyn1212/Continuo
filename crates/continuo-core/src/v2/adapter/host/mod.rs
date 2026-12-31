@@ -373,7 +373,7 @@ impl AdapterHost {
             })?;
             if ledger.leaks_into(&encoded) {
                 return Err(Code::Blocked
-                    .err("导入内容含有无法定位的受保护值，请先移除重复的明文或跳过这个来源。"));
+                    .err("要收进来的内容里有受保护的值，没法确定它在哪里。请先移除重复的明文或跳过这个来源。"));
             }
         }
 

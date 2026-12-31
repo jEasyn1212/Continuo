@@ -242,7 +242,7 @@ impl Ledger {
         let lost = |_| {
             Code::Blocked
                 .err(format!(
-                    "放行记录 {} 读不了：它不是普通文件，或者这个账户读不到它。先把它移走，再试一次",
+                    "密钥使用许可记录 {} 读不了：它不是普通文件，或者这个账户读不到它。先把它移走，再试一次",
                     path.display()
                 ))
                 .details(json!({"reason": "grant_ledger", "path": path}))
@@ -272,7 +272,8 @@ impl Ledger {
 
     /// What a person is told about a record that is lost.
     pub fn lost(&self) -> Option<String> {
-        let said = "放行记录丢了或者坏了，从这次起重新记；以前放行过的其他连接要各自重新放行一次";
+        let said =
+            "密钥使用许可记录丢了或坏了，从这次起重新记。以前允许过的其他连接要各自再允许一次";
         self.afresh.then(|| match self.aside() {
             Some(aside) => format!("{said}。坏的那份另存为 {}", aside.display()),
             None => said.to_owned(),
@@ -629,7 +630,7 @@ fn unlike(path: &Path, was: &Fragment, why: &str) -> crate::Error {
     let shown = path.display();
     Code::Blocked
         .err(format!(
-            "撤回要把 {shown} 里的 {at} 放回当时的样子。那次写入动过密钥的放行，所以要照知识库现在的内容核对，{why}，没有撤回，什么都没改。先把知识库里这一处改回当时的内容，再撤回；只想用知识库现在的内容，就重新应用这个落点"
+            "撤回要把 {shown} 里的 {at} 放回当时的样子。那次写入动过密钥使用许可，所以要照知识库现在的内容核对，{why}，没有撤回，什么都没改。先把知识库里这一处改回当时的内容，再撤回；只想用知识库现在的内容，就重新写入这份配置"
         ))
         .details(json!({"reason": "source_changed", "path": path, "at": at}))
 }

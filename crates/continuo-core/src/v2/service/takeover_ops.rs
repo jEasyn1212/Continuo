@@ -100,33 +100,33 @@ fn stopped(landing: &targets::Failed, name: &str) -> String {
     if let Some(files) = details.map(|d| list(&d["shadowed_by"])) {
         if !files.is_empty() {
             return format!(
-                "落点 `{id}` 停着：{name} 会改读 {files}，不读 Continuo 写的那份。先清空或移走它，再重新预览"
+                "配置 `{id}` 暂停写入：{name} 会改读 {files}，不读 Continuo 写的那份。先清空或移走它，再重新预览"
             );
         }
     }
     if let Some(missing) = details.map(|d| list(&d["status"]["missing"])) {
         if !missing.is_empty() {
             return format!(
-                "落点 `{id}` 用到的变量在这台电脑上还没有值：{missing}。先在本机应用页的「布局变量」里填好"
+                "配置 `{id}` 用到的文件夹在这台电脑上还没填：{missing}。先到设置里的「这台电脑用什么」填好"
             );
         }
     }
     if let Some(dir) = targets::missing_directory(&landing.error) {
         return format!(
-            "这台电脑上有 {name}，但落点 `{id}` 的目录 {dir} 现在不在。移走了的，放回来；还没用过的，先运行一次 {name}；配置在别处的，到知识库改布局里的目录。再重新预览"
+            "这台电脑上有 {name}，但配置 `{id}` 的目录 {dir} 现在不在。移走了的，放回来；还没用过的，先运行一次 {name}；配置在别处的，到知识库改这套配置里的目录。再重新预览"
         );
     }
     if Code::NotFound.is(&landing.error) {
         return format!(
-            "这台电脑上有 {name}，但落点 `{id}` 的目录里没有它的配置。先运行一次 {name}，再重新预览；配置在别处的，到知识库改布局里的目录"
+            "这台电脑上有 {name}，但配置 `{id}` 的目录里没有它的配置。先运行一次 {name}，再重新预览；配置在别处的，到知识库改这套配置里的目录"
         );
     }
     let reason = match details.and_then(|d| d["status"]["reason"].as_str()) {
         Some(reason) => reason,
-        None if landing.disabled => "已在本机停用。要接管，先重新启用它",
+        None if landing.disabled => "这台电脑已停用它。要交给 Continuo，请先重新启用",
         None => &landing.error.message,
     };
-    format!("落点 `{id}`（{name}）现在接管不了：{reason}")
+    format!("配置 `{id}`（{name}）现在无法交接：{reason}")
 }
 
 impl takeover::Hooks for ServiceHooks<'_> {
@@ -239,7 +239,7 @@ impl takeover::Hooks for ServiceHooks<'_> {
             [] => Without::Blocked {
                 target: None,
                 detail: format!(
-                    "缺少必需的 agent 落点：{agent}。这台电脑上有 {name}，布局里还没有接它。先在知识库页「再导入」，把它接进布局，再重新预览"
+                    "缺少必要的 agent 配置：{agent}。这台电脑上有 {name}，还没接进这套配置。先在 Agent 页选「接上新装的 agent」，接进来后再预览"
                 ),
                 leftover,
             },
@@ -422,7 +422,7 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         binding,
         effects: preview.effects,
         summary: preview.summary,
-        details: [format!("接管用的提交 {}", preview.commit)]
+        details: [format!("交接用的提交 {}", preview.commit)]
             .into_iter()
             .chain(preview.resources.iter().flat_map(repeats))
             .collect(),
@@ -534,7 +534,7 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         let e = match preview.only_unwritable() {
             Some(e) => e,
             None => {
-                Code::ExternalChange.err("接管以后有文件被改过，怕丢改动，什么都没写，先处理它们")
+                Code::ExternalChange.err("交接以后有文件被改过，怕丢改动，什么都没写，先处理它们")
             }
         };
         return Err(e
@@ -547,7 +547,7 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 "restorable": preview.restorable,
                 "edited_copies": preview.edited_copies,
                 "summary": preview.summary,
-                "next": "把这些文件换回接管前或者刚接管完的样子，写不了的先解开；也可以对它选「留现在的」（写进 keep），列在 restorable 里的还可以选换回接管前的（写进 restore）。edited_copies 里的每一份，在 copies 里写明它的链接用改过的还是原来的。再看一次退回预览（local.takeover_revert_preview）",
+                "next": "先把这些文件恢复成交接前或刚交接完的样子，写不了的先解开。也可以选「保留现状」（写进 keep），列在 restorable 里的还可选「先备份，再恢复到交接前」（写进 restore）。edited_copies 里的每一份，在 copies 里写明它的链接用改过的还是原来的。再看一次还原预览（local.takeover_revert_preview）",
             })));
     }
     let binding = preview
@@ -568,7 +568,7 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .iter()
             .map(|p| format!("恢复 {}", p.display()))
             .chain([
-                format!("接管批次 {batch}"),
+                format!("交接批次 {batch}"),
                 format!("备份 {}", preview.backup_path.display()),
             ])
             .collect(),
@@ -584,7 +584,7 @@ pub(super) fn revert_commit(
 ) -> Result<Value> {
     let Batch { id, keep, chosen } = downcast(prepared)?;
     let proof = confirmation
-        .ok_or_else(|| Code::NeedsLocalConfirmation.err("退回接管要在这台电脑上确认"))?;
+        .ok_or_else(|| Code::NeedsLocalConfirmation.err("全部还原到交接前要在这台电脑上确认"))?;
     let mut out = with_choices(ctx.env, &tx.lock, chosen, |t| {
         Ok(serde_json::to_value(
             t.revert(&tx.lock, &id, &keep, &proof)?,

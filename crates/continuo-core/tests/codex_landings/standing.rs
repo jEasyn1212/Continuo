@@ -166,7 +166,7 @@ fn another_order_waits_when_something_would_act_in_it() {
     assert!(says(&shown), "{shown:?}");
     let summary = shown[0].summary.join("\n");
     for id in ["codex", "codex/personal", "codex/work"] {
-        let line = format!("落点 {id} 里文字的先后改成：plans、house");
+        let line = format!("配置 {id} 里文字的先后改成：plans、house");
         assert!(summary.contains(&line), "{summary}");
     }
     let agents = text(&lab, ".codex/AGENTS.md");

@@ -280,7 +280,9 @@ fn stale() -> crate::Error {
     Code::PlanChanged.err("import changed since review; preview again")
 }
 fn blocked() -> crate::Error {
-    Code::Blocked.err("导入内容未通过安全检查，无法定位到具体条目。请核对来源文件并移除明文密钥或本机路径后重试。")
+    Code::Blocked.err(
+        "安全检查没通过，没能定位到具体条目。请核对来源文件，移除明文密钥或本机路径后再收进来。",
+    )
 }
 fn attention(reason: &str) -> Column {
     Column::Attention {
@@ -451,10 +453,9 @@ impl Inventory {
                 }
                 if existing.row.load != item.row.load {
                     existing.row.column = attention("相同内容有不同加载方式，需确认");
-                    existing
-                        .row
-                        .warnings
-                        .push("常驻和按需来源相同，默认按需".into());
+                    existing.row.warnings.push(
+                        "同一来源既选了「每次对话都读」，又选了「用到再读」，默认用后者".into(),
+                    );
                     existing.row.load = Some(LoadMode::OnDemand);
                 }
                 existing.row.sources.extend(item.row.sources);

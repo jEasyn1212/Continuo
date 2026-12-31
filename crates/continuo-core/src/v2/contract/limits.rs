@@ -31,8 +31,8 @@ pub(crate) const SETTINGS: Limit = Limit {
 /// `state/import/pending.toml`: some 150 bytes for every file an import takes in.
 pub(crate) const IMPORT: Limit = Limit {
     most: 16 * MB,
-    what: "导入的进度记录",
-    next: "这次少选一些内容，分几次导入",
+    what: "收取进度记录",
+    next: "这次少选一些，分几次收进来",
     unread: KEEP,
 };
 /// Local index of approved landings, pins and applications.
@@ -40,7 +40,7 @@ pub(crate) const LEDGER: Limit = Limit {
     most: 32 * MB,
     what: "生效账本",
     next: "这台电脑先不再写入新内容，已经写好的照常用，没写进去的也不会丢。\
-           账本里留着每次应用的索引，不在最近 50 次里的记录满 30 天以后，下一轮同步会清掉它们，再把没写进去的写好",
+           每次写入都留有记录。最近 50 次以外的记录满 30 天后，下次同步会清掉它们，再补上没写进去的内容",
     unread: KEEP,
 };
 /// One file under `state/texts/`.
@@ -52,8 +52,8 @@ pub(crate) const TEXT: Limit = Limit {
 };
 pub(crate) const GRANTS: Limit = Limit {
     most: crate::v2::secrets::MAX as u64,
-    what: "密钥放行记录",
-    next: "先收回用不到的放行再试",
+    what: "密钥使用许可记录",
+    next: "先取消不再需要的密钥使用许可，再试一次",
     unread: KEEP,
 };
 pub(crate) const STATUS: Limit = Limit {
@@ -64,14 +64,14 @@ pub(crate) const STATUS: Limit = Limit {
 };
 pub(crate) const TAKEOVER: Limit = Limit {
     most: 16 * MB,
-    what: "接管记录",
+    what: "交接记录",
     next: PLAIN,
     unread: KEEP,
 };
 pub(crate) const TAKEOVER_BACKUP: Limit = Limit {
     most: 64 * MB,
-    what: "接管前的留底",
-    next: "接管要改的文件太大；把 agent 目录里用不到的大文件移走，重新预览再接管",
+    what: "交接前的备份",
+    next: "交接要改的文件太大。把 agent 目录里用不到的大文件移走，重新预览再换过去",
     unread: KEEP,
 };
 
@@ -200,6 +200,6 @@ mod tests {
             bytes(TAKEOVER.most + 1),
         )
         .unwrap();
-        refused(store::load_state(&at).map(|_| ()), "接管记录有 16.0 MB");
+        refused(store::load_state(&at).map(|_| ()), "交接记录有 16.0 MB");
     }
 }

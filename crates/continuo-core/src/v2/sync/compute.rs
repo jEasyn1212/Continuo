@@ -1509,18 +1509,18 @@ impl Engine<'_> {
                 }
                 let (message, reason, next) = if by == id {
                     (
-                        "这台电脑现在没法判断这个落点，它的文件都不动",
+                        "这台电脑现在没法判断这份配置，它的文件都不动",
                         format!(
-                            "这个落点停用了，或者找不到它的 agent。恢复以后同步一次，再来决定；真的不用了，把它移出布局，再把它的目录 {} 挪走或者删掉，同步一次，就能接受移除",
+                            "这份配置停用了，或者找不到它的 agent。恢复以后同步一次，再来决定；真的不用了，把它从这套配置中移除，再把它的目录 {} 挪走或者删掉，同步一次，就能接受移除",
                             self.host.shown(old)
                         ),
-                        "让它的 agent 恢复正常，或者重新启用这个落点（缺什么看 adapter.list 和 layout.list），运行一次同步（sync.run），再决定一次；真的不用了，先移出布局，再把它的目录挪走",
+                        "让它的 agent 恢复正常，或者重新启用这份配置（缺什么看 adapter.list 和 layout.list），运行一次同步（sync.run），再决定一次；真的不用了，先从这套配置中移除，再把它的目录挪走",
                     )
                 } else {
                     (
-                        "布局里另一个落点用同一个目录，它在这台电脑上还没准备好，所以文件都不动",
-                        format!("落点 {by} 和它用同一个目录，现在停着；{by} 恢复以后，再来决定"),
-                        "先启用那个落点，或者解决它停着的原因（看 layout.list），再决定一次",
+                        "同一套里的另一份配置用同一个目录。它在这台电脑上还没准备好，所以文件都不动",
+                        format!("配置 {by} 和它用同一个目录，现在暂停写入。等 {by} 恢复以后，再来决定"),
+                        "先启用那份配置，或解决它暂停写入的原因（看 layout.list），再决定一次",
                     )
                 };
                 return Err(Code::Blocked.err(message).details(serde_json::json!({
@@ -1963,7 +1963,7 @@ impl Engine<'_> {
                 f.sha256 = Some(after.sha256());
             }
             r.steps.push(format!(
-                "{} 没有落点在用了，它指向知识库的检出；现在改为指向一份固定副本，读到的内容不变，以后同步也不会改变它",
+                "{} 已没有配置在用，链接指向库里正在用的版本。现在改为指向一份固定副本，读到的内容不变，以后同步也不会改变它",
                 path.display()
             ));
             let change = FileChange {
@@ -2052,7 +2052,7 @@ impl Engine<'_> {
             for p in paths {
                 if let Some(rel) = under(&p, self.worktree) {
                     if touches(&changed, &rel) {
-                        hold(&p, "一个现在写不了的落点还在读它");
+                        hold(&p, "一份现在写不了的配置还在读它");
                     }
                 }
             }
@@ -2110,7 +2110,7 @@ impl Engine<'_> {
             if let Some((slot, first)) = first {
                 let first = key_of(&id, slot, &first);
                 reason += &format!(
-                    "。落点 {id} 已经移出布局：先单独接受移除它（例如 {first}），再接受其余的"
+                    "。配置 {id} 已经从这套配置中移除：先单独接受移除它（例如 {first}），再接受其余的"
                 );
             }
             out.push(Holding {
@@ -2343,7 +2343,7 @@ impl Engine<'_> {
             kind: EffectKind::LayoutChange,
             path: None,
             entry: Some(k.id.clone()),
-            detail: "这个落点换了目录：写到新的目录，这里的移除".into(),
+            detail: "这份配置换了目录：写到新的目录，这里的移除".into(),
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
         // The library has it no more, or the layout the landing: not one that is only missing now
@@ -2642,9 +2642,8 @@ impl Engine<'_> {
                         let unread = matches!(hand.keys.get(k), Some(Reason::Effect { .. }));
                         let why = why.or(unread.then_some(UNREAD));
                         let mut details = which();
-                        details["reason"] = serde_json::json!(
-                            why.unwrap_or("现在判断不了这次改动会带来什么，先停着")
-                        );
+                        details["reason"] =
+                            serde_json::json!(why.unwrap_or("这次改动的影响还不清楚，先不写入"));
                         return Err(Code::Blocked.err(UNDETERMINED).details(details));
                     }
                     if let Some(why) = unopened.get(&k.target) {
@@ -2693,7 +2692,7 @@ impl Engine<'_> {
                                     kind: EffectKind::SecretDestination,
                                     path: None,
                                     entry: Some(k.id.clone()),
-                                    detail: "用到的密钥还没在这台电脑上放行，放行前连接先不写入"
+                                    detail: "这台电脑还没允许这条连接用密钥，允许前先不写入连接"
                                         .into(),
                                 });
                             }
@@ -2716,13 +2715,13 @@ impl Engine<'_> {
                 method = "sync.undo_apply";
                 let r = l
                     .record(record)
-                    .ok_or_else(|| Code::NotFound.err("找不到这次应用的记录"))?;
+                    .ok_or_else(|| Code::NotFound.err("找不到这次写入的记录"))?;
                 r.check_time(self.now, &confidential)?;
                 if r.kind == RecordKind::Undo {
-                    return Err(Code::Blocked.err("撤销不能再撤销，要恢复就把这一条重新应用一次"));
+                    return Err(Code::Blocked.err("撤回不能再撤回。要恢复就把这一条重新写入一次"));
                 }
                 if r.undo.is_some() {
-                    return Err(Code::AlreadyExists.err("这次应用已经撤销过了"));
+                    return Err(Code::AlreadyExists.err("这次写入已经撤回过了"));
                 }
                 let r = &r.read(self.lock.paths())?;
                 for change in &r.changes {
@@ -2787,7 +2786,7 @@ impl Engine<'_> {
                             EffectKind::LayoutChange,
                             None,
                             format!(
-                                "落点 {} 会回到这台电脑上，以后知识库里的文字改动又会自动写进去",
+                                "配置 {} 会回到这台电脑上，以后知识库里的文字改动又会自动写进去",
                                 ch.key.target
                             ),
                         );
@@ -3199,7 +3198,7 @@ impl Engine<'_> {
                                 Some(o) => self.host.words(o),
                                 None => unopened.get(t)?.clone(),
                             };
-                            Some((t, format!("和 {t} 共用同一个位置，它现在停着：{why}")))
+                            Some((t, format!("和 {t} 共用同一个位置，它现在暂停写入：{why}")))
                         });
                         for k in hit {
                             let Some((with, why)) = &waits else {
@@ -3252,7 +3251,7 @@ impl Engine<'_> {
                 }) {
                     return Err(left.error.clone());
                 } else if !rendered.conflicts.is_empty() {
-                    let mut said = "几个落点对同一个位置的要求不一样，什么都没写".to_owned();
+                    let mut said = "几份配置对同一个位置的要求不一样，什么都没写".to_owned();
                     let mut details = serde_json::json!({ "conflicts": rendered.conflicts });
                     if let Request::Decide { .. } = request {
                         let listed = |t: &str| pairs.iter().any(|(_, r)| r.id == t);
@@ -3265,7 +3264,7 @@ impl Engine<'_> {
                             }
                         });
                         if !others.is_empty() {
-                            let mut next = "这几个落点用同一个位置，想放的内容却不一样：给它们同一个版本、同一种装法，或者先决定它们各自在等的改动".to_owned();
+                            let mut next = "这几份配置用同一个位置，想放的内容却不一样：给它们同一个版本、同一种装法，或者先决定它们各自在等的改动".to_owned();
                             // Whoever said no is named, and how to take that back.
                             let kept = others.iter().filter(|o| o["state"] == "kept");
                             let kept: Vec<_> = kept.filter_map(|o| o["item"].as_str()).collect();
@@ -3273,8 +3272,9 @@ impl Engine<'_> {
                                 let back = follow_again(&kept);
                                 let kept = kept.join("、");
                                 said = format!("你在这台电脑上选过不要 {kept} 的改动，它和这一项用同一个位置，只能一起换。什么都没写");
-                                next =
-                                    format!("先对 {kept} 恢复跟随，同步一次，再接受这一项。{back}");
+                                next = format!(
+                                    "先让 {kept} 重新跟着更新，同步一次，再接受这一项。{back}"
+                                );
                             }
                             details["others"] = serde_json::json!(others);
                             details["next"] = next.into();
@@ -3298,7 +3298,7 @@ impl Engine<'_> {
                     return Err(match released.unsure(&owned, &read, moves) {
                         Some(unsure) => unsure.refuses(details),
                         None => Code::ExternalChange
-                            .err("agent 的文件被手工改过，先处理那处手改，再应用")
+                            .err("agent 的文件被手工改过，先处理那处手改，再写入")
                             .details(details),
                     });
                 } else if !rendered.blocked.is_empty()
@@ -3306,7 +3306,7 @@ impl Engine<'_> {
                         .iter()
                         .any(|k| rendered.blocked.contains(&k.target))
                 {
-                    return Err(Code::Blocked.err("这个落点的 agent 现在用不了，先停在这里"));
+                    return Err(Code::Blocked.err("这份配置的 agent 现在用不了，先停在这里"));
                 } else {
                     let all = matches!(request, Request::Decide { .. });
                     for (k, list) in &beside {
@@ -3516,7 +3516,7 @@ impl Engine<'_> {
             effects.push(
                 EffectKind::McpConnection,
                 path.to_str().map(str::to_owned),
-                "收回放行过的密钥，文件里换回密钥的名字",
+                "不再允许用密钥，文件里把密钥换回它的名字",
             );
         }
         for own in &rendered.claimed {
@@ -3877,7 +3877,7 @@ impl Engine<'_> {
             if landings.iter().any(|t| keys.iter().all(|k| k.target != *t)) {
                 let all: Vec<&str> = landings.into_iter().collect();
                 summary.push(format!(
-                    "这几个落点用的是同一处，一起接受：{}",
+                    "这几份配置用的是同一处，一起接受：{}",
                     all.join("、")
                 ));
             }
@@ -3897,7 +3897,7 @@ impl Engine<'_> {
             let landing = next.landings.get(t);
             let ids = landing.map_or_else(Vec::new, |l| order::notes(&l.target));
             let ids: Vec<&str> = ids.iter().map(|(_, id)| id.as_str()).collect();
-            summary.push(format!("落点 {t} 里文字的先后改成：{}", ids.join("、")));
+            summary.push(format!("配置 {t} 里文字的先后改成：{}", ids.join("、")));
         }
         // Several that were chosen: one line for an entry, however many landings have it.
         let several = matches!(request, Request::Decide { keys } if keys.len() > 1);
@@ -3988,9 +3988,9 @@ impl Engine<'_> {
         {
             let at = l.started.as_ref().and_then(|s| s.get(id));
             let hint = if outside.contains(id) && l.available(id).is_err() && commit.is_some() {
-                "落点已移出布局，请在本机放弃损坏记录（local.apply，action 填 abandon），文件不动"
+                "配置已从这套配置中移除，请在本机放弃损坏记录（local.apply，action 填 abandon），文件不动"
             } else {
-                "请在本机重新应用，已卸载的 agent 请先移出布局并同步，再放弃损坏记录"
+                "请在本机重新写入，已卸载的 agent 请先从这套配置中移除并同步，再放弃损坏记录"
             };
             places.push(Unreachable {
                 target: id.clone(),

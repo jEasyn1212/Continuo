@@ -215,13 +215,13 @@ pub(super) fn pick(expansion: &Expansion, requested: Option<&str>) -> Result<Str
         return expansion
             .get(id)
             .map(|l| l.id.clone())
-            .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"));
+            .ok_or_else(|| Code::NotFound.err("这一份不在这台电脑现在用的配置里"));
     }
     let ids: Vec<&str> = expansion.landings.iter().map(|l| l.id.as_str()).collect();
     match ids.as_slice() {
         [only] => Ok((*only).to_owned()),
         _ => Err(Code::InvalidParams
-            .err("这个布局有好几个落点，请指明是哪一个（target）")
+            .err("这套里有好几份配置，请指明是哪一份（target）")
             .details(json!({"targets": ids}))),
     }
 }
@@ -234,9 +234,9 @@ fn ready(landing: &Landing) -> Result<ResolvedTarget> {
             .target
             .clone()
             .ok_or_else(|| Code::Internal.err("a ready landing without a target")),
-        Status::Disabled => Err(Code::Blocked.err("这个落点在这台电脑上停用了，什么都没写")),
+        Status::Disabled => Err(Code::Blocked.err("这份配置在这台电脑上停用了，什么都没写")),
         other => Err(Code::Blocked
-            .err("这个落点在这台电脑上还没准备好")
+            .err("这份配置在这台电脑上还没准备好")
             .details(json!({"target": landing.id, "status": other}))),
     }
 }
@@ -250,7 +250,7 @@ pub(super) fn compose_landing(
 ) -> Result<Composition> {
     let landing = expansion
         .get(id)
-        .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
+        .ok_or_else(|| Code::NotFound.err("这一份不在这台电脑现在用的配置里"))?;
     compose::resolve_at(
         view,
         ready(landing)?,
@@ -361,7 +361,7 @@ fn resolve_among(
 ) -> Result<Resolved> {
     let landing = expansion
         .get(id)
-        .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
+        .ok_or_else(|| Code::NotFound.err("这一份不在这台电脑现在用的配置里"))?;
     let mut target = ready(landing)?;
     root_open(env, id, &target.agent, &target.home, owned)?;
     checked(env, &target.home)?;
@@ -375,7 +375,7 @@ fn resolve_among(
     if !shadowed.is_empty() {
         let shown: Vec<String> = shadowed.iter().map(|p| portable(env.home(), p)).collect();
         return Err(Code::Blocked
-            .err("这个 agent 会改读另一个文件，不读 Continuo 写的那份；移走或清空它以前，这个落点先停着")
+            .err("这个 agent 会改读另一个文件，不读 Continuo 写的那份；移走或清空它以前，这份配置先不写入")
             .details(json!({"target": target.id, "shadowed_by": shown})));
     }
     skills_place(env, expansion, id, &instance, ledger)?;
@@ -400,7 +400,7 @@ fn nothing_at(env: &ServiceEnv, id: &str, root: &Path) -> crate::Error {
     let shown = portable(env.home(), root);
     Code::NotFound
         .err(format!(
-            "目录 {shown} 现在不在，这个落点先停着。移走了的，放回来；还没有的，先运行一次这个 agent，让它建好。然后同步一次就继续"
+            "目录 {shown} 现在不在，这份配置先不写入。移走了的，放回来；还没有的，先运行一次这个 agent，让它建好。然后同步一次就继续"
         ))
         .details(json!({ "target": id, "missing_directory": shown }))
 }
@@ -487,12 +487,12 @@ fn skills_place(
     }
     let shown = portable(env.home(), home);
     Err(Code::Blocked
-        .err("这个落点的技能目录是另一个配置目录的，那个目录这里没有在写")
+        .err("这份配置用的是另一份配置的技能目录，那个目录在这里没有写入")
         .details(json!({
             "target": id,
             "path": portable(env.home(), &instance.home),
             "shares": shown,
-            "reason": format!("它和 {shown} 共用技能目录，把那个也加进布局；停用了的话先启用"),
+            "reason": format!("它和 {shown} 共用技能目录，把那个也加进这套配置；停用了的话先启用"),
         })))
 }
 
@@ -514,12 +514,12 @@ pub(super) fn same_skills(
         None => "它自己的技能目录".to_owned(),
     };
     Err(Code::Blocked
-        .err("这个落点的技能目录和确认时不是同一个了，先停在这里")
+        .err("这份配置的技能目录和确认时不是同一个了，先停在这里")
         .details(json!({
             "target": id,
             "path": portable(env.home(), &approved.home),
             "reason": format!(
-                "它原来用的是{}，现在是{}。没有跟着改，原来那边的技能也没有动。改回原来的样子就会继续；要换成现在这样，先把这个落点移出布局，再加回来",
+                "它原来用的是{}，现在是{}。没有跟着改，原来那边的技能也没有动。改回原来的样子就会继续；要换成现在这样，先从这套配置中移除它，再加回来",
                 shown(approved),
                 shown(now),
             ),
@@ -660,7 +660,7 @@ pub(super) fn wanted(
 ) -> Result<ResolvedTarget> {
     let landing = expansion.get(id).and_then(|l| Some((l, l.target.clone()?)));
     let (landing, mut target) =
-        landing.ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
+        landing.ok_or_else(|| Code::NotFound.err("这一份不在这台电脑现在用的配置里"))?;
     target.install = env
         .adapters()
         .skill_install(instance, landing.requested_install)?;

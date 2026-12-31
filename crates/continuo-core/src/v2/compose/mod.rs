@@ -222,7 +222,7 @@ pub(crate) fn resolve_at(
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| {
                             Code::InvalidFormat.err(format!(
-                                "笔记「{id}」按需读，但没说什么时候读：在它的开头写上说明（description），或者在组合「{set_id}」里给它写 when"
+                                "提示词「{id}」用到再读，但还没说什么时候读。在开头加上说明（description），或在分组「{set_id}」里写明 when"
                             ))
                         })?,
                 )

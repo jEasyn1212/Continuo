@@ -167,7 +167,7 @@ impl Writer {
                 {
                     damaged.entry(id.clone()).or_insert_with(|| {
                         let path = path.display();
-                        format!("{path} 的留底损坏，当前文件也无法用来补回。请核对后在本机重新应用落点 {id}")
+                        format!("{path} 的留底损坏，当前文件也无法用来补回。请核对后在本机重新写入配置 {id}")
                     });
                 }
             }

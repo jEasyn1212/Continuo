@@ -64,7 +64,7 @@ fn a_takeover_writes_what_was_released_while_nothing_was_managed() {
     let asked = desk.record("codex", "fold");
     says(
         &asked.summary.join("\n"),
-        &["只记下放行，不改它的文件", "环境变量 PAPER_TOKEN", CONFIG],
+        &["只记下许可，不改文件", "环境变量 PAPER_TOKEN", CONFIG],
     );
     assert!(asked
         .effects
@@ -87,7 +87,10 @@ fn a_takeover_writes_what_was_released_while_nothing_was_managed() {
     let effects = preview["effects"].to_string();
     says(
         &effects,
-        &["放行过的密钥", "一起写进连接「fold」的环境变量 PAPER_TOKEN"],
+        &[
+            "允许使用的密钥",
+            "一起写进连接「fold」的环境变量 PAPER_TOKEN",
+        ],
     );
     // What names the connection waits for a release: those of the places nothing goes into.
     let waits = |entry: &str, path: &str| {
@@ -107,12 +110,12 @@ fn a_takeover_writes_what_was_released_while_nothing_was_managed() {
     assert!(waits("press", CONFIG), "{:#}", preview["effects"]);
     // Nobody released those: nothing about them changed since.
     let steps = preview["manual_steps"].to_string();
-    assert!(!steps.contains("放行过的密钥这次不写"), "{steps}");
+    assert!(!steps.contains("用的密钥这次不写"), "{steps}");
     let done = desk.ok("local.takeover", json!({"plan": preview["plan"]}));
     says(
         &desk.said(),
         &[
-            "这次一起写进放行过的密钥",
+            "这次一起写进已允许使用的密钥",
             "放在环境变量 PAPER_TOKEN；密钥写进",
             CONFIG,
             "连接「press」，去向 https://press.paper.invalid/mcp",
@@ -143,7 +146,7 @@ fn a_takeover_writes_what_was_released_while_nothing_was_managed() {
     assert_eq!(desk.status("codex", "fold"), "pending");
     let again = desk.ok("local.takeover_preview", json!({}));
     desk.ok("local.takeover", json!({"plan": again["plan"]}));
-    assert!(!desk.said().contains("放行过的密钥"));
+    assert!(!desk.said().contains("允许使用的密钥"));
     assert_eq!((desk.values(CONFIG), desk.values(ACCOUNT)), (0, 0));
     desk.release_all();
 }
@@ -159,7 +162,7 @@ fn landings_of_one_file_are_applied_one_by_one() {
         (desk.said(), done)
     };
     let (said, _) = apply("codex");
-    says(&said, &["这次一起写进放行过的密钥", CONFIG]);
+    says(&said, &["这次一起写进已允许使用的密钥", CONFIG]);
     assert_eq!(desk.values(CONFIG), 1);
     assert_eq!(desk.has("fold"), all(&["codex"]));
     assert_eq!(desk.status(WORK, "fold"), "recorded");
@@ -199,9 +202,9 @@ fn a_recorded_release_is_for_what_was_confirmed() {
     let target = json!({"target": "claude-code-work"});
     let plan = desk.ok("local.plan", target.clone());
     let words = [
-        "连接「press」放行过的密钥这次不写进",
+        "已允许连接「press」用的密钥这次不写进",
         "变了",
-        "重新放行一次",
+        "再允许一次",
     ];
     says(&plan["manual_steps"].to_string(), &words);
     desk.ok("local.apply", target);
@@ -249,7 +252,7 @@ fn a_recorded_release_can_be_taken_back() {
     desk.ok("secret.revoke", revoke);
     says(
         &desk.said(),
-        &["取消为落点 codex 记下的放行", "不改 agent 的文件"],
+        &["不再允许配置 codex 用密钥", "不改 agent 的文件"],
     );
     assert_eq!(desk.found(), before);
     assert_eq!(desk.status(WORK, "fold"), "pending");

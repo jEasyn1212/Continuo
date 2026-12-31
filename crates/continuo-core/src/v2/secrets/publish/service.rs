@@ -72,7 +72,7 @@ fn setup_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .into(),
         ],
         details: vec![
-            format!("知识库编号 {}", v.repo.repo_id),
+            format!("库的标识 {}", v.repo.repo_id),
             format!("钥匙的位置 {}", backend.reference()),
         ],
         state: Box::new(backend),
@@ -252,7 +252,7 @@ pub(crate) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         ),
         "secret.set" => format!("填写密钥「{id}」；先存在这台电脑上，发布后别的设备才用得到"),
         "secret.publish" => format!(
-            "把 {} 个密钥加密后推送到私有仓：{}",
+            "把 {} 个密钥加密后推送到私有仓库：{}",
             v.state.drafts.len(),
             v.state
                 .drafts
@@ -261,12 +261,15 @@ pub(crate) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 .collect::<Vec<_>>()
                 .join("、")
         ),
-        "secret.forget" => format!("移除密钥「{id}」，并推送到私有仓"),
-        "device.request" => format!("让这台电脑「{}」申请加入设备名单", v.repo.device),
+        "secret.forget" => format!("移除密钥「{id}」，并推送到私有仓库"),
+        "device.request" => format!(
+            "让这台电脑「{}」申请加入能打开密钥的电脑名单",
+            v.repo.device
+        ),
         "device.approve" => format!("批准设备「{id}」加入；它以后能解开全部密钥和加密内容"),
         "device.revoke" => format!("撤销设备「{id}」，再为剩下的设备重新加密全部密钥和加密内容"),
         "device.confirm_recipient" => {
-            "确认新的设备名单；以后密钥和加密内容都按这份名单加密".to_owned()
+            "确认哪些电脑能打开密钥，以后密钥和加密内容都按这份名单加密".to_owned()
         }
         _ => format!("创建或更换恢复口令，在这台电脑「{}」上输入", v.repo.device),
     }];
@@ -283,10 +286,10 @@ pub(crate) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             if anchor != head && v.list(&anchor)?.is_some() {
                 target = anchor;
                 summary.push(
-                    "按私有仓上核验过的版本办理加入；这台电脑上没推送的改动会留着，加入后再同步时才推送"
+                    "按私有仓库上核验过的版本办理加入；这台电脑上没推送的改动会留着，加入后再同步时才推送"
                         .into(),
                 );
-                details.push(format!("私有仓上核验过的提交 {target}"));
+                details.push(format!("私有仓库上核验过的提交 {target}"));
                 details.push(format!("本机的提交 {head}"));
             }
         }
@@ -340,7 +343,7 @@ pub(crate) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             let path = format!("secrets/pending/{id}.toml");
             let pending: Pending = parse(&v.bytes(&head, &path)?)?;
             summary.push(format!(
-                "配对码 {}，和「{id}」屏幕上显示的一样才批准",
+                "两边的码应为 {}，核对「{id}」屏幕上显示的码，一样才批准",
                 pending.code(&v.repo.repo_id)?
             ));
             details.push(format!(

@@ -129,15 +129,15 @@ fn said(mut e: crate::Error, target: &str, id: &str) -> crate::Error {
     };
     let (message, next) = match (why(&e), of("why").as_str()) {
         ("no_route", "not_here") => (
-            format!("落点 {target} 不在这台电脑现在用的布局里，或者在这里停用了，没有要放行的连接"),
+            format!("这台电脑没选配置 {target}，或者停用了它，没有要允许用密钥的连接"),
             "sync.status",
         ),
         ("no_route", _) => (
-            format!("落点 {target} 没有用到密钥「{id}」的{connection}，不用放行"),
+            format!("配置 {target} 没有用到密钥「{id}」的{connection}，不用允许"),
             "secret.list",
         ),
         ("unsafe_url" | "variable_url" | "program_invalid" | "program_not_mapped", _) => (
-            format!("落点 {target} 的{connection}没有放行：{}", of("says")),
+            format!("配置 {target} 的{connection}没允许用密钥：{}", of("says")),
             "secret.grant",
         ),
         ("native_mode", _) => {
@@ -145,19 +145,19 @@ fn said(mut e: crate::Error, target: &str, id: &str) -> crate::Error {
                 words if words.is_empty() => "它的配置文件现在读不了，或者不能写".to_owned(),
                 words => words,
             };
-            let message = format!("落点 {target} 的{connection}没有放行：{words}");
+            let message = format!("配置 {target} 的{connection}没允许用密钥：{words}");
             (message, "secret.grant")
         }
         (_, "own") => (
-            format!("落点 {target} 的{connection}没有放行：{path} 里已经有一条同名的，不是 Continuo 写的。先接管，把它交给 Continuo，再放行"),
+            format!("配置 {target} 的{connection}还不能用密钥：{path} 里已有一条同名的，原来不是 Continuo 写的。先把它交给 Continuo，再允许用密钥"),
             "local.takeover_preview",
         ),
         (_, "not_applied") => (
-            format!("落点 {target} 的{connection}没有放行：还没有对这个落点应用过这条连接。先应用，再放行"),
+            format!("配置 {target} 的{connection}还不能用密钥：这条连接还没写进这份配置。先写入，再允许用密钥"),
             "local.apply for this target",
         ),
         _ => (
-            format!("落点 {target} 的{connection}没有放行：{path} 里这一条被改过，和 Continuo 上次写的不一样。先选好留哪一份，再放行"),
+            format!("配置 {target} 的{connection}没允许用密钥：{path} 里这一条被改过，和 Continuo 上次写的不一样。先选好留哪一份，再允许用密钥"),
             "local.reclaim_preview for this target and path",
         ),
     };
@@ -188,7 +188,7 @@ fn diagnostic(e: crate::Error) -> crate::Error {
 
 /// Something this release rests on is no longer what was confirmed a moment ago.
 fn changed(_: crate::Error) -> crate::Error {
-    Code::PlanChanged.err("确认以后，这次放行依据的内容又变了，什么都没写，请重新预览")
+    Code::PlanChanged.err("确认以后，这次允许用密钥所依据的内容又变了，什么都没写，请重新预览")
 }
 
 /// Trusted process-local adapter registry and environment *names*. The
@@ -576,13 +576,13 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         EffectKind::McpConnection,
         None,
         match ahead {
-            true => "现在不写 agent 的配置：连接用到的密钥都放行以后，应用或接管这个落点时一起写",
-            false => "连接用到的密钥都放行以后，才写进 agent 的配置",
+            true => "现在不写 agent 的配置。等连接用的密钥都得到允许，写入或交接这份配置时再一起写",
+            false => "连接用的密钥都得到允许后，才写进 agent 的配置",
         },
     );
     let mut summary = vec![
         format!(
-            "把密钥「{id}」交给落点 {target} 的 MCP 连接「{}」使用",
+            "把密钥「{id}」交给配置 {target} 的 MCP 连接「{}」使用",
             route.server
         ),
         format!("去向：{}", route.display),
@@ -590,37 +590,37 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if ahead {
         summary.insert(
             0,
-            format!("落点 {target} 还没有写进 agent：这次只记下放行，不改它的文件。应用或接管它的时候再写，那时的确认里会列出来；在那以前内容或位置变了，要重新放行"),
+            format!("配置 {target} 还没写进 agent。这次只记下许可，不改文件。以后写入或交接时才会写，那时的确认里会列出来。在那以前内容或位置变了，要再允许一次"),
         );
     }
     summary.extend(route.placed(&slots));
     if !route.by_hand.is_empty() {
         let lines = found::numbers(&route.by_hand.iter().copied().collect());
         let draft = match route.draft {
-            true => "，不是你存好、还没发布的新值。要用新值，先发布再放行",
+            true => "，不是你存好、还没发布的新值。要用新值，先发布再允许用密钥",
             false => "",
         };
         summary.push(format!(
-            "{config} 第 {lines} 行现在是手写的密钥，这一条的其他内容没有变；放行以后密钥用知识库里现在的值{draft}"
+            "{config} 第 {lines} 行现在是手写的密钥，这一条的其他内容没有变；允许后密钥用知识库里现在的值{draft}"
         ));
     }
     if !route.elsewhere.is_empty() {
         let lines = found::numbers(&route.elsewhere.iter().copied().collect());
         summary.push(format!(
-            "{config} 第 {lines} 行另有一份这个密钥，不在这个连接里，放行不动它；不需要就打开这个文件，把那一份删掉"
+            "{config} 第 {lines} 行另有一份这个密钥，不在这个连接里，允许用密钥时不动它；不需要就打开这个文件，把那一份删掉"
         ));
     }
     let users = route.recorded();
     if users.len() > 1 {
         summary.push(format!(
-            "这几个落点都有这个连接，也都读 {config}，放行后都能用：{}",
+            "这几份配置都有这个连接，也都读 {config}。允许后都能用：{}",
             users.join("、")
         ));
     }
     let only = only_read(route);
     if !only.is_empty() {
         summary.push(format!(
-            "这几个落点没有这个连接，但也读 {config}，同样读得到密钥：{}",
+            "这几份配置没有这个连接，但也读 {config}，同样读得到密钥：{}",
             only.join("、")
         ));
     }
@@ -638,8 +638,8 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             arguments::display(&route.asks.entry)
         ),
         format!("在配置里的位置 {}", route.pointer),
-        format!("设备名单第 {} 代", batch.generation),
-        format!("放行指纹 {}", route.fingerprint),
+        format!("能打开密钥的电脑名单，第 {} 代", batch.generation),
+        format!("许可指纹 {}", route.fingerprint),
     ];
     if let Some(mode) = loose(route) {
         summary.push(format!("写入时把这个文件的权限从 {mode:04o} 收紧到 0600"));

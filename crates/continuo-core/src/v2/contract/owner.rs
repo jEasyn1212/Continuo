@@ -473,16 +473,16 @@ mod tests {
         effects.push(EffectKind::LayoutChange, None, "layout");
         let request = ConfirmationRequest {
             method: "local.takeover".into(),
-            title: "接管".into(),
+            title: "换过去".into(),
             details: Vec::new(),
             binding: "3f9a1c2e".to_owned() + &"0".repeat(56),
-            summary: vec!["接管 3 个 agent".into(), "second".into()],
+            summary: vec!["交接 3 个 agent".into(), "second".into()],
             effects,
             assurance: Default::default(),
         };
         assert_eq!(
             reason(&request),
-            "确认「接管」（确认码 3F9A-1C2E）：接管 3 个 agent；需要机主验证：可执行内容 5、MCP 连接 4、接管"
+            "确认「换过去」（确认码 3F9A-1C2E）：交接 3 个 agent；需要机主验证：可执行内容 5、MCP 连接 4、交接"
         );
         let long = ConfirmationRequest {
             summary: vec!["x".repeat(500)],

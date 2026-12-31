@@ -99,7 +99,7 @@ impl Away {
             false => "文字",
         };
         let after = match self.directory {
-            true => "哪天放回来，它们还在里面，「本机应用」页会列出来，在那里拿掉",
+            true => "以后放回来时，要是还在里面，到「待处理」里拿掉",
             false => "哪天放回来，它们还在里面，Continuo 不再管，要你自己删",
         };
         let ids = self.keys.iter().filter(|k| loads(k)).map(|k| k.id.as_str());
@@ -357,7 +357,7 @@ impl Engine<'_> {
                 };
                 let after = match &place.at == path {
                     true => "Continuo 不再管，要你自己删",
-                    false => "「本机应用」页会列出来，在那里拿掉",
+                    false => "到「待处理」里拿掉",
                 };
                 out.entry(path).or_insert_with(|| {
                     format!(
@@ -393,7 +393,7 @@ impl Engine<'_> {
             .details(serde_json::json!({
                 "item": away.iter().find_map(|a| a.keys.first()).map(EntryKey::to_string),
                 "holding": holding,
-                "next": "放回来再试一次；真的不用这个 agent 了，就把它的落点移出布局，同步一次，再接受移除（sync.held、sync.decide）；原来的文件已经没有了，用 local.reclaim 的 restore 新建一个，里面只有知识库的内容；里面本来就没有知识库的内容，就自己建一个空文件",
+                "next": "放回来再试一次；真的不用这个 agent 了，就把它的配置从这套配置中移除，同步一次，再接受移除（sync.held、sync.decide）；原来的文件已经没有了，用 local.reclaim 的 restore 新建一个，里面只有知识库的内容；里面本来就没有知识库的内容，就自己建一个空文件",
             }))
     }
 

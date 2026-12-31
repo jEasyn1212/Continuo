@@ -222,7 +222,7 @@ pub(super) fn load_note(paths: &LocalPaths, n: StoredNote) -> Result<ResolvedNot
     })
 }
 pub(super) fn load_on_demand(paths: &LocalPaths, n: StoredOnDemand) -> Result<ResolvedOnDemand> {
-    let body = read_utf8(paths, "按需笔记正文", &n.body)?;
+    let body = read_utf8(paths, "用到再读的提示词正文", &n.body)?;
     Ok(ResolvedOnDemand {
         id: n.id,
         layer: n.layer,
@@ -351,9 +351,9 @@ pub(super) fn load_skill(paths: &LocalPaths, stored: StoredSkill) -> Result<Reso
 }
 
 pub(crate) fn load_landing(paths: &LocalPaths, id: &TextId) -> Result<Landing> {
-    let bytes = texts::read(paths, id).map_err(|lost| lost_err("落点记录", id, lost))?;
+    let bytes = texts::read(paths, id).map_err(|lost| lost_err("配置记录", id, lost))?;
     let stored: StoredLanding = serde_json::from_slice(&bytes)
-        .map_err(|_| Code::Io.err(format!("落点记录（{}）损坏", id.as_str())))?;
+        .map_err(|_| Code::Io.err(format!("配置记录（{}）损坏", id.as_str())))?;
     let t = stored.target;
     let always = t
         .always

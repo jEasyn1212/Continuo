@@ -96,7 +96,7 @@ fn a_new_device_list_is_confirmed_once_for_all_of_them() {
         assert_eq!(row["because"], json!(["device_list"]), "{row}");
         // It was encrypted again, and is the one in the file.
         assert_eq!(row["new_value"], false, "{row}");
-        says(row["message"].as_str().unwrap(), &["设备名单变了"]);
+        says(row["message"].as_str().unwrap(), &["能打开密钥的电脑变了"]);
         let entry = row["entry"].as_str().unwrap();
         assert_eq!(row["ids"], json!([desk.secret(entry)]));
     }
@@ -120,7 +120,10 @@ fn a_new_device_list_is_confirmed_once_for_all_of_them() {
     for ((target, entry), line) in THREE.iter().zip(&lines[1..]) {
         let secret = format!("密钥「{}」", desk.secret(entry));
         let connection = format!("连接「{entry}」");
-        says(line, &[&secret, &connection, target, "设备名单变了"]);
+        says(
+            line,
+            &[&secret, &connection, target, "能打开密钥的电脑变了"],
+        );
     }
     says(&lines[2], &["codex/work", CONFIG, "bin/fold"]);
     says(&lines[3], &["https://press.paper.invalid/mcp"]);
@@ -132,7 +135,7 @@ fn a_new_device_list_is_confirmed_once_for_all_of_them() {
     desk.settled(&["codex", "claude-code-work"]);
     let e = desk.call("secret.grant_again", json!({})).unwrap_err();
     assert_eq!(e.code, "blocked", "{e}");
-    says(&e.message, &["都还算数"]);
+    says(&e.message, &["都还有效"]);
 
     // The person takes some of them only.
     new_list(&desk);
@@ -149,7 +152,7 @@ fn a_new_device_list_is_confirmed_once_for_all_of_them() {
     let items = json!({"items": [
         {"target": "codex", "entry": "fold"}, {"target": "codex", "entry": "press"}]});
     let e = desk.call("secret.grant_again", items).unwrap_err();
-    says(&e.message, &["codex", "「press」", "现在就算数"]);
+    says(&e.message, &["codex", "「press」", "许可还有效"]);
     let details = e.details.unwrap();
     assert_eq!(details["reason"], "not_lapsed");
     assert_eq!(details["target"], "codex");
@@ -400,7 +403,7 @@ fn each_of_them_says_why_it_does_not_count() {
     says(
         &shown,
         &[
-            "布局变了",
+            "这台电脑用的那套配置变了",
             "agent 版本变了",
             "0644 收紧到 0600",
             "这条连接没变",
@@ -430,7 +433,10 @@ fn what_is_not_the_same_any_more_is_released_alone() {
     let (results, shown) = again(&desk, json!({}));
     assert_eq!(names(&results), THREE[2..]);
     granted(&results);
-    let left: Vec<&str> = shown.lines().filter(|l| l.contains("不在这一批")).collect();
+    let left: Vec<&str> = shown
+        .lines()
+        .filter(|l| l.contains("这次不包括它"))
+        .collect();
     assert_eq!(left.len(), 2, "{shown}");
     says(
         left[0],
@@ -444,7 +450,7 @@ fn what_is_not_the_same_any_more_is_released_alone() {
     says(left[1], &["「fold」", "codex/work", "程序"]);
     assert_eq!(desk.text(ACCOUNT), by_hand);
     let e = desk.call("secret.grant_again", json!({})).unwrap_err();
-    says(&e.message, &["要单独放行", "手写的新值"]);
+    says(&e.message, &["请逐条允许用密钥", "手写的新值"]);
     let details = e.details.unwrap();
     assert_eq!(details["reason"], "none_together");
     assert_eq!(alone(details["alone"].as_array().unwrap()), alone(&rest));

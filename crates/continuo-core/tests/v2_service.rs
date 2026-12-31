@@ -386,7 +386,7 @@ fn hand_edits_inside_a_managed_block_are_never_overwritten() {
     assert!(
         steps
             .iter()
-            .any(|s| s.as_str().unwrap().contains("原文仍在，接管前会出现重复")),
+            .any(|s| s.as_str().unwrap().contains("原文仍在，交接前会出现重复")),
         "{steps:?}"
     );
     assert_eq!(lab.first_apply()["writes"], 1);
@@ -1303,7 +1303,7 @@ fn a_record_that_cannot_be_read_does_not_close_the_overview() {
         ("writer/journal.json", "不要删"),
         ("writer/switch.json", "不要删"),
         ("writer/places.json", "不要删"),
-        ("takeover/state.json", "重新接管"),
+        ("takeover/state.json", "重新交给 Continuo"),
     ] {
         let text = lab.native("CLAUDE.md");
         lab.dies_after(1, &[("CLAUDE.md", "new\n"), ("last.md", "new\n")]);

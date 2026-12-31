@@ -471,10 +471,10 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             ),
             effects: Effects::none(),
             summary: vec![format!(
-                "接着做完上次中断的导入（{agent} 的 {}）",
+                "接着收完上次中断的内容（{agent} 的 {}）",
                 record.root.display()
             )],
-            details: vec![format!("那次导入的提交 {head}")],
+            details: vec![format!("那次收进库时的提交 {head}")],
             state: Box::new(ImportPlan {
                 changes: None,
                 head,
@@ -502,7 +502,7 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .details(json!({"paths": conflicts})));
     }
     let mut summary = vec![format!(
-        "从 {agent} 的 {} 导入 {} 个文件到知识库，agent 自己的文件不变",
+        "从 {agent} 的 {} 收进 {} 个文件，agent 自己的文件不变",
         source.instance.home.display(),
         paths.len()
     )];

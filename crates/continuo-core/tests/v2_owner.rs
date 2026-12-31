@@ -137,7 +137,7 @@ fn presence_never_asks_macos_and_owner_asks_once_per_confirmation() {
     assert_eq!(request.assurance, Assurance::Owner);
     let shown = take_shown();
     assert_eq!(shown.len(), 1);
-    assert!(shown[0].contains("应用到本机"), "{shown:?}");
+    assert!(shown[0].contains("写进 agent"), "{shown:?}");
     assert!(shown[0].contains(&request.code()), "{shown:?}");
     assert!(shown[0].contains("adds a dynamic command"), "{shown:?}");
     // The pass counted once: the same binding confirmed again asks macOS again.

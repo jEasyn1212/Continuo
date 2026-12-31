@@ -217,7 +217,7 @@ fn what_stayed_for_a_file_of_the_person_goes_once_it_is_moved_away() {
     let (result, shown) = lab.confirmed("local.apply", params);
     let done = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     assert!(
-        told(&json!(shown[0].summary), &["移除落点 hermes 离开以后"]),
+        told(&json!(shown[0].summary), &["移除配置 hermes 离开以后"]),
         "{:?}",
         shown[0].summary
     );
@@ -235,7 +235,7 @@ fn what_stayed_for_a_file_of_the_person_goes_once_it_is_moved_away() {
     result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     let effects = format!("{:?}", shown[0].effects);
     assert!(
-        effects.contains("把落点 hermes 离开时留下的内容放回去"),
+        effects.contains("放回配置 hermes 移除时留下的内容"),
         "{effects}"
     );
     assert_eq!(natives(&lab), full);

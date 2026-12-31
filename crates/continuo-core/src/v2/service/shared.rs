@@ -387,22 +387,22 @@ pub(super) fn settle(
         let targets: Names = refused.iter().flat_map(|k| k.targets.clone()).collect();
         let paths: Vec<PathBuf> = refused.into_iter().map(|k| k.path).collect();
         return Err(Code::Blocked
-            .err("别的落点还在用那次写的内容，不能单独退回")
+            .err("别的配置还在用那次写的内容，不能单独退回")
             .details(json!({
                 "targets": targets,
                 "paths": paths,
                 "items": names(&items),
-                "next": "先退回这些落点后来的写入，或者改知识库里的内容再应用",
+                "next": "先退回这些配置后来的写入，或者改知识库里的内容再写入",
             })));
     }
     let (conflicts, items) = reinstalled(&out, owned, now, &back);
     if !conflicts.is_empty() {
         return Err(Code::Blocked
-            .err("那次以后，别的落点换了这个技能的装法，不能单独退回")
+            .err("那次以后，别的配置换了这个技能的装法，不能单独退回")
             .details(json!({
                 "conflicts": conflicts,
                 "items": names(&items),
-                "next": "先退回这些落点后来的写入，或者给它们改成同一种装法再应用",
+                "next": "先退回这些配置后来的写入，或者给它们改成同一种装法再写入",
             })));
     }
     let mut effects = Effects::none();

@@ -46,14 +46,14 @@ fn forget(
     effects.push(
         EffectKind::McpConnection,
         None,
-        "取消记下的放行，应用或接管时不再写密钥",
+        "取消已记下的许可，写入或交接时不再写密钥",
     );
     let mut summary = vec![
-        format!("取消为落点 {target} 记下的放行：密钥「{id}」"),
+        format!("不再允许配置 {target} 用密钥「{id}」，取消已记下的许可"),
         "它还没写进任何文件，这次也不改 agent 的文件".to_owned(),
     ];
     if *readers > 1 {
-        summary.push("读同一处的其他落点，记下的也一起取消".into());
+        summary.push("读同一处的其他配置，记下的也一起取消".into());
     }
     let (at, target) = (at.clone(), target.to_owned());
     Ok(Prepared {
@@ -109,7 +109,7 @@ fn elsewhere(
     let mut out = Elsewhere::default();
     for (trace, moved) in records {
         let (at, names) = (trace.at.display(), quoted(&trace.secrets));
-        let was = format!("以前放行过的密钥{names}写在原来的 {at} 里");
+        let was = format!("以前允许使用的密钥{names}写在原来的 {at} 里");
         let words = match moved {
             None => continue,
             Some(Moved::Lost) => {
@@ -118,7 +118,7 @@ fn elsewhere(
                     false => String::new(),
                 };
                 format!(
-                    "{was}。那个目录已经不在原处{other}。只找了它原来的旁边有没有改了名的，和落点在用的目录，都不是；这台电脑上别的地方没有找。是你自己挪走的，先去那里把旧密钥删掉，再来确认。确认以后就当作已经处理，以后不再提醒"
+                    "{was}。那个目录已经不在原处{other}。只找了它原来的旁边有没有改了名的，和配置在用的目录，都不是；这台电脑上别的地方没有找。是你自己挪走的，先去那里把旧密钥删掉，再来确认。确认以后就当作已经处理，以后不再提醒"
                 )
             }
             Some(Moved::To(to)) => {
@@ -159,7 +159,7 @@ fn elsewhere(
     out
 }
 
-const BACKUPS: &str = "Continuo 的备份里还有旧的密钥，只有这个账户能读，满 30 天清掉；接管时留的备份不会自动删。要彻底作废，得去服务那边换一个新密钥";
+const BACKUPS: &str = "Continuo 的备份里还有旧的密钥，只有这个账户能读，满 30 天清掉；交接时留的备份不会自动删。要彻底作废，得去服务那边换一个新密钥";
 
 fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let id = params["id"].as_str().ok_or_else(pending)?;
@@ -201,7 +201,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         named.then_some(name)
     };
     if landing.is_none() && !places.iter().any(|(path, f)| mine(path, f).is_some()) {
-        return Err(Code::NotFound.err("这台电脑上没有这个落点"));
+        return Err(Code::NotFound.err("这台电脑上没有这份配置"));
     }
     let on_record = |path: &Path, f: &Fragment| {
         let mut places = places.iter();
@@ -217,7 +217,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // A value goes even when no record can be kept: releasing it again says what is wrong.
     let ledger = Ledger::or_afresh(ctx.env).ok();
     if all.is_empty() {
-        return Err(Code::NotFound.err("这个落点没有连接在文件里用这个密钥"));
+        return Err(Code::NotFound.err("这份配置没有连接在文件里用这个密钥"));
     }
     if all.len() > 1 {
         // Where nothing was released there is nothing to take back.
@@ -254,7 +254,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         (first, none)
     };
     let Some((path, f, name)) = all.iter().min_by_key(rank).cloned() else {
-        return Err(Code::NotFound.err("这个密钥没有放行给这个落点"));
+        return Err(Code::NotFound.err("还没允许这份配置用这个密钥"));
     };
     let pointer = f.locator.clone().unwrap_or_default();
     let readers = Readers::live(&host, live).of(path, Some(f));
@@ -303,7 +303,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             closed = rest.closed;
             remaining = Some(released.anywhere(path, f, after.as_ref(), &[(&op.op, node)]));
             let rest = match (apart.is_empty(), closed) {
-                (true, true) => "只换放行时写的那一处".to_owned(),
+                (true, true) => "只换允许时写的那一处".to_owned(),
                 (true, false) => "密钥不再留在这个文件里".to_owned(),
                 (false, _) => apart.join("；"),
             };
@@ -315,7 +315,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
         // It may only be away for now: that it is not there says nothing.
         (None, _) if evidence && missing => {
-            let said = format!("现在没有 {written} 这个文件，只取消放行记录");
+            let said = format!("现在没有 {written} 这个文件，只取消许可记录");
             (None, None, said)
         }
         (None, Found::Unsure(unsure)) => match (unsure.asks(), unsure.named()) {
@@ -342,8 +342,8 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         (None, Found::Nothing(rest)) if evidence => {
             apart = rest.words();
             let said = match apart.is_empty() {
-                true => format!("{written} 里已经没有这个密钥，只取消放行记录"),
-                false => format!("只取消放行记录，不改 {written}；{}", apart.join("；")),
+                true => format!("{written} 里已经没有这个密钥，只取消许可记录"),
+                false => format!("只取消许可记录，不改 {written}；{}", apart.join("；")),
             };
             (None, None, said)
         }
@@ -374,7 +374,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
     });
     if change.is_none() && !evidence && !ledger.as_ref().is_some_and(|l| l.has(path, &pointer)) {
-        return Err(Code::NotFound.err("这个密钥没有放行给这个连接"));
+        return Err(Code::NotFound.err("还没允许这个连接用这个密钥"));
     }
 
     // Where the value is in another file too, that release is not over.
@@ -397,7 +397,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let users: BTreeSet<String> = f.readers.iter().cloned().collect();
     let all: Vec<&str> = users.iter().map(String::as_str).collect();
     let mut summary = vec![
-        format!("收回落点 {target} 的 MCP 连接「{name}」的密钥"),
+        format!("收回配置 {target} 的 MCP 连接「{name}」的密钥"),
         said.clone(),
     ];
     if !others.is_empty() {
@@ -430,15 +430,15 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if missing && !here.is_empty() {
         let all = quoted(&here.iter().flat_map(|t| t.secrets.clone()).collect());
         summary.push(format!(
-            "以前放行过的密钥{all}写在 {written} 里，这个文件现在不在。它要是只是挪开了，先放回来再收回；确认已经处理掉它里面的密钥，以后不再提醒"
+            "以前允许使用的密钥{all}写在 {written} 里，这个文件现在不在。它要是只是挪开了，先放回来再收回；确认已经处理掉它里面的密钥，以后不再提醒"
         ));
     } else if (closed || asked) && !names.is_empty() {
         summary.push(format!(
-            "以前放行进这个文件的密钥{names}也说不准还在不在里面。确认以后就当作已经没有，以后不再提醒"
+            "以前写进这个文件的密钥{names}也说不准还在不在里面。确认以后就当作已经没有，以后不再提醒"
         ));
     } else if !names.is_empty() {
         summary.push(format!(
-            "以前放行进这个文件的密钥{names}，{written} 里也查过了，以后不再找"
+            "以前写进这个文件的密钥{names}，{written} 里也查过了，以后不再找"
         ));
     }
     let elsewhere = elsewhere(ctx.env.guard(), &released, path, &records);
@@ -463,7 +463,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
     if takes(&name) && !behind {
         summary.push(format!(
-            "重新放行以前，这几个落点用不了这个连接：{}",
+            "再次允许用密钥之前，这几份配置用不了这个连接：{}",
             all.join("、")
         ));
     }
@@ -482,7 +482,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     effects.push(
         EffectKind::McpConnection,
         path.to_str().map(str::to_owned),
-        "收回放行过的密钥，文件里换回密钥的名字",
+        "不再允许用密钥，文件里把密钥换回它的名字",
     );
     let binding = ConfirmationBinding::new(
         "secret.revoke",

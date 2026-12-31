@@ -75,11 +75,11 @@ impl Live {
                     None => "",
                 };
                 self.paused.insert(format!(
-                    "落点 {target} 的记录丢失或损坏{kept}。请在本机重新应用，已移出布局的落点请放弃损坏记录，再同步。"
+                    "配置 {target} 的记录丢失或损坏{kept}。请在本机重新写入。如果已从这套配置中移除，请放弃损坏记录，再同步。"
                 ));
             } else {
                 self.issues.insert(format!(
-                    "旧账本中的落点 {target} 读不了，依赖它的退回不可用。"
+                    "旧记录里的配置 {target} 读不了，依赖它的写入无法退回。"
                 ));
             }
         }
@@ -100,7 +100,7 @@ impl Live {
                         Err(_) => {
                             self.unknown_shared = true;
                             self.issues.insert(format!(
-                                "应用 {} 的版本丢失或损坏，无法撤回这次应用。",
+                                "写入 {} 的版本丢失或损坏，无法撤回这次写入。",
                                 row.id
                             ));
                         }

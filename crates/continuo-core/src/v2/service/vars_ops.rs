@@ -211,14 +211,14 @@ fn summary(
         let name = &new.name;
         let was = match (&old.local, &old.default) {
             (Some(v), _) => format!("原来是 {v}"),
-            (None, Some(v)) => format!("原来用布局里的默认值 {v}"),
+            (None, Some(v)) => format!("原来用这套配置里的默认值 {v}"),
             (None, None) => "原来没有值".into(),
         };
         out.push(match (&new.local, &new.default) {
-            (local, _) if *local == old.local => format!("变量「{name}」不变"),
-            (Some(v), _) => format!("这台电脑的变量「{name}」设成 {v}，{was}"),
-            (None, Some(v)) => format!("变量「{name}」改回布局里的默认值 {v}，{was}"),
-            (None, None) => format!("去掉变量「{name}」，以后没有值，{was}"),
+            (local, _) if *local == old.local => format!("文件夹「{name}」不变"),
+            (Some(v), _) => format!("这台电脑的文件夹「{name}」设成 {v}，{was}"),
+            (None, Some(v)) => format!("文件夹「{name}」改回这套配置里的默认值 {v}，{was}"),
+            (None, None) => format!("清除文件夹「{name}」的设置，以后没有值，{was}"),
         });
     }
     let mut touched = false;
@@ -229,10 +229,10 @@ fn summary(
         };
         match (home(&r.before), home(&r.after)) {
             (Some(from), Some(to)) if from != to => out.push(format!(
-                "落点 {} 改到 {to}；原来 {from} 里由 Continuo 写的内容，应用时会移除",
+                "配置 {} 改到 {to}；原来 {from} 里由 Continuo 写的内容，写入时会移除",
                 r.id
             )),
-            (None, Some(to)) => out.push(format!("落点 {} 可以写了，位置是 {to}", r.id)),
+            (None, Some(to)) => out.push(format!("配置 {} 可以写了，位置是 {to}", r.id)),
             _ => {}
         }
         let mcp: Vec<&str> = r
@@ -243,7 +243,7 @@ fn summary(
             .collect();
         if !mcp.is_empty() {
             out.push(format!(
-                "落点 {} 里会变的 MCP 连接：{}",
+                "配置 {} 里会变的 MCP 连接：{}",
                 r.id,
                 mcp.join("、")
             ));
@@ -257,19 +257,19 @@ fn summary(
         out.push(match (stops.contains(&u.target), missing) {
             (true, Some(name)) => {
                 format!(
-                    "落点 {} 会停下，已有的文件先留着：变量「{name}」没有能用的值",
+                    "配置 {} 暂停写入，已有文件先保留。文件夹「{name}」没有能用的值",
                     u.target
                 )
             }
-            (true, None) => format!("落点 {} 会停下，已有的文件先留着：{}", u.target, u.message),
-            (false, Some(name)) => format!("落点 {} 还写不了：缺变量「{name}」", u.target),
-            (false, None) => format!("落点 {} 现在就写不了：{}", u.target, u.message),
+            (true, None) => format!("配置 {} 会停下，已有的文件先留着：{}", u.target, u.message),
+            (false, Some(name)) => format!("配置 {} 还写不了，没填文件夹「{name}」", u.target),
+            (false, None) => format!("配置 {} 现在就写不了：{}", u.target, u.message),
         });
     }
     if !touched && stops.is_empty() {
-        out.push("这台电脑上没有落点受影响".into());
+        out.push("这台电脑上没有配置受影响".into());
     }
-    out.push("现在只改这个设置；agent 的文件要到下次应用时才会变".into());
+    out.push("现在只改这个设置；agent 的文件要到下次写入时才会变".into());
     out
 }
 

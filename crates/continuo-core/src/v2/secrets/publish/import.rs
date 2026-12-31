@@ -58,9 +58,9 @@ impl Vault<'_> {
         let mut public = None;
         let mut local = BTreeMap::new();
         if !inputs.is_empty() {
-            let list = self
-                .list(parent)?
-                .ok_or_else(|| Code::Blocked.err("请先在本机创建恢复密钥或加入设备名单"))?;
+            let list = self.list(parent)?.ok_or_else(|| {
+                Code::Blocked.err("请先在本机创建恢复密钥，或把这台电脑加到能打开密钥的电脑名单里")
+            })?;
             let key = self.key(lock, false)?;
             self.require_trust(parent, &key)?;
             public = Some(key.to_public().to_string());
@@ -92,7 +92,8 @@ impl Vault<'_> {
                 }
                 if route == Destination::LocalOnly {
                     if self.backend != Backend::Keychain {
-                        return Err(Code::Blocked.err("仅本机密钥需要设备钥匙串，未提交本次导入"));
+                        return Err(Code::Blocked
+                            .err("只留本机的密钥需要这台电脑的钥匙串。这次收进来的内容没有提交"));
                     }
                     // Keep only a device-encrypted pending value until the remote
                     // is verified. Retry of the same keychain insertion is safe.

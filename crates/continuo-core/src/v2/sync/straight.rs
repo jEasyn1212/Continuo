@@ -190,7 +190,7 @@ impl Engine<'_> {
             Ok(Some((place, links))) => {
                 let mut details = e.details.unwrap_or_default();
                 let ways = format!(
-                    "把 {place} 移到别处，再接受；或者先移开链接 {links}，同步一次，再到「本机应用」接管一次"
+                    "先把 {place} 移到别处，再接受。也可以先移开链接 {links}，同步一次，再到设置的「交接和还原」里换过去"
                 );
                 details["holding"] = json!([{
                     "path": place,

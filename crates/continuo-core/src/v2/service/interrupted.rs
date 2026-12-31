@@ -149,9 +149,9 @@ fn unreadable(env: &ServiceEnv, e: &Error) -> Value {
     if load_state(env.paths()).is_err() {
         let file = named(&state_file(env.paths()));
         return json!({
-            "message": format!("这台电脑的接管记录读不了：{file}。它读得了以前，不会再往 agent 的文件里写新内容"),
+            "message": format!("这台电脑的交接记录读不了：{file}。能读到它以前，不会再往 agent 的文件里写新内容"),
             "file": file,
-            "next": "先看它的权限，应该只有你自己能读写（chmod 600）。内容坏了的，从备份放回这个文件。没有备份，就把它移到别的文件夹，再重新接管一次",
+            "next": "先看它的权限，应该只有你自己能读写（chmod 600）。内容坏了的，从备份放回这个文件。没有备份，就把它移到别的文件夹，再重新交给 Continuo",
         });
     }
     let Some(file) = Writer::new(env.paths()).damaged() else {

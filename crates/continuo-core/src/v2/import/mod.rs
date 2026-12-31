@@ -208,7 +208,7 @@ fn review_note(
     if !item.secrets.is_empty() || !item.effects.is_empty() {
         if !matches!(row.column, Column::Attention { .. }) {
             row.column = Column::Attention {
-                reason: "里面有密钥，或有这一步导入不了的内容".into(),
+                reason: "里面有密钥，或有这一步收不了的内容".into(),
             };
         }
         preview.items.push(row);

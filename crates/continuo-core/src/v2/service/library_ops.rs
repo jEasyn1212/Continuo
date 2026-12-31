@@ -100,7 +100,7 @@ pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
     let mut out = json!({"layouts": layouts});
     if let Some(back) = held_back {
         let links = leaving::holding(ctx.env, &back)?;
-        let meanwhile = "在那以前，布局按这台电脑确认过的版本列出，暂时不能换";
+        let meanwhile = "在那以前，只列出这台电脑已确认的配置方案，暂时不能换";
         out["held_back"] = back.told(ctx.env, &links, meanwhile);
     }
     Ok(out)
@@ -179,7 +179,7 @@ pub(in crate::v2) fn released_again(
     let places = Vec::from_iter(places).join("、");
     (!over.is_empty()).then(|| {
         format!(
-            "{first}有 {} 处密钥要重新放行：{places}。在那之前，agent 用的还是文件里现在的值",
+            "{first}有 {} 处密钥要再允许一次：{places}。在那之前，agent 用的还是文件里现在的值",
             over.len()
         )
     })
@@ -217,12 +217,12 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let (text, change, first) = match local {
         Some(local) => (
             select_in_local(&local.text, to)?,
-            format!("这台电脑改用布局「{to}」，原来用「{}」", local.layout),
+            format!("这台电脑改用「{to}」这套配置，原来用「{}」", local.layout),
             None,
         ),
         None => (
             local_toml(&approved.active.state, to)?,
-            format!("这台电脑开始用布局「{to}」，之前没有选过"),
+            format!("这台电脑开始用「{to}」这套配置，之前没有选过"),
             Some((approved.active.state.clone(), approved.head.clone())),
         ),
     };
@@ -240,15 +240,15 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
     };
     row(
-        "新增的落点",
+        "新增的配置",
         preview.added.iter().map(|t| t.id.as_str()).collect(),
     );
     row(
-        "不再写入的落点，已有的文件先留着",
+        "不再写入的配置，已有的文件先留着",
         preview.removed.iter().map(String::as_str).collect(),
     );
     row(
-        "暂时写不了的落点",
+        "暂时写不了的配置",
         preview.paused.iter().map(|t| t.id.as_str()).collect(),
     );
     let from = local.map(|l| l.layout.as_str());
@@ -264,7 +264,7 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         let over: Vec<_> = now.difference(&then).filter(|(id, _)| kept(id)).collect();
         if !over.is_empty() {
             summary.push(format!(
-                "切换以后有 {} 处密钥要重新放行：{}。在那之前，agent 文件里原来的密钥还在",
+                "切换以后有 {} 处密钥要再允许一次：{}。在那之前，agent 文件里原来的密钥还在",
                 over.len(),
                 names(&over),
             ));
@@ -272,13 +272,13 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         let back: Vec<_> = then.difference(&now).collect();
         if !back.is_empty() {
             summary.push(format!(
-                "以前给布局「{to}」放行过的 {} 处密钥会重新算数，不用再放行：{}",
+                "「{to}」这套配置以前有 {} 处允许用密钥，这些许可将恢复，不用再允许：{}",
                 back.len(),
                 names(&back),
             ));
         }
     }
-    summary.push("现在只改这个选择；agent 的文件要到下次应用时才会变".into());
+    summary.push("现在只改这个选择；agent 的文件要到下次写入时才会变".into());
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "layout.select",

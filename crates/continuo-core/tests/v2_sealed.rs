@@ -868,7 +868,7 @@ fn rollback_and_takeover_give_back_the_original_files() {
     shown();
     a.ok("local.takeover_revert", batch);
     let asked = shown();
-    let line = asked.lines().find(|l| l.contains("接管前的明文"));
+    let line = asked.lines().find(|l| l.contains("交接前的明文"));
     let line = line.unwrap_or_else(|| panic!("{asked}"));
     for file in NATIVES {
         let plain = format!("~/{file}（0644）");

@@ -354,13 +354,13 @@ impl Place {
         let first = match self.pinned.is_empty() {
             true => "，".to_owned(),
             false => format!(
-                "。它撤销以后停在以前的版本，先让落点 {} 的连接「{}」恢复跟随，再",
+                "。它撤回后停在以前的版本，先让配置 {} 的连接「{}」重新跟着更新。然后",
                 self.pinned.join("、"),
                 self.server
             ),
         };
         format!(
-            "连接「{}」写在 {}，{why}；密钥先收回{first}对落点 {} 的连接「{}」重新放行一次以后 {} 才能用",
+            "连接「{}」写在 {}，{why}；密钥先收回{first}给配置 {} 的连接「{}」再允许一次，{} 才能用",
             self.server,
             self.path.display(),
             self.taker,
@@ -506,7 +506,7 @@ impl Keep<'_> {
             let was = self.released.op(path, old).ok_or_else(pending)?;
             let asks = matches!(&op.op, FileOp::StructKey { value: Some(value), .. }
                 if !mcp_codec::find_secret_handles(value).is_empty());
-            let why = "它的地址、命令或设置变了，原来的放行不算数";
+            let why = "它的地址、命令或设置变了，原来的许可已失效";
             let why = asks.then_some(why);
             return self.taken(&place, old, &was, c.before.clone(), why, c, kept);
         }
@@ -586,7 +586,7 @@ impl Keep<'_> {
             }
             let ids: Vec<&str> = strangers.iter().map(String::as_str).collect();
             let message = format!(
-                "落点 {} 也要读 {}，放行密钥时还没有它，所以先不让它加进来。{}",
+                "配置 {} 也要读 {}，上次允许用密钥时还没有它，所以先不让它加进来。{}",
                 ids.join("、"),
                 path.display(),
                 error.message
@@ -775,8 +775,8 @@ impl Keep<'_> {
             for f in records.filter(|f| f.sha256.is_some() && &f.locator == at) {
                 let there = match self.released.found(path, f, &(self.read)(path)) {
                     Found::Nothing(_) => continue,
-                    Found::Standing(_) => "放行过的密钥还在里面",
-                    Found::Unsure(_) => "里面可能还有放行过的密钥",
+                    Found::Standing(_) => "允许使用的密钥还在里面",
+                    Found::Unsure(_) => "里面可能还有允许使用的密钥",
                 };
                 kept.steps.insert(format!(
                     "{} 里的连接「{}」没能拿掉，{there}；手工删掉这一条以前，读这个文件的 agent 还能用它",
@@ -901,7 +901,7 @@ impl Keep<'_> {
             let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
             let servers: Vec<String> = servers.into_iter().collect();
             kept.steps.insert(format!(
-                "{} 第 {} 行还有和连接「{}」的密钥同样的内容，放行以前就在那里，是你自己的，所以不动；落点 {} 也读得到",
+                "{} 第 {} 行还有和连接「{}」的密钥同样的内容，允许使用密钥以前就在那里，是你自己的，所以不动；配置 {} 也读得到",
                 path.display(),
                 numbers(&own),
                 servers.join("」「"),
@@ -912,13 +912,13 @@ impl Keep<'_> {
 }
 
 fn stranger(ids: &[&str]) -> String {
-    format!("落点 {} 也要读它，放行密钥时还没有它", ids.join("、"))
+    format!("配置 {} 也要读它，上次允许用密钥时还没有它", ids.join("、"))
 }
 
 fn open_to_others(path: &Path, mode: u32, servers: &[String]) -> String {
     let path = path.display();
     format!(
-        "{path} 里有（或可能有）放行过的密钥（连接「{}」），但它的权限是 {mode:04o}，别的账户也能读；这个文件这次不写。先把权限改成 0600（终端里 chmod 600 {path}），再看这些连接要不要重新放行",
+        "{path} 里有（或可能有）允许使用的密钥（连接「{}」），但它的权限是 {mode:04o}，别的账户也能读；这个文件这次不写。先把权限改成 0600（终端里 chmod 600 {path}），再看这些连接要不要再允许一次",
         servers.join("」「")
     )
 }
@@ -943,7 +943,7 @@ pub(super) fn remains(path: &Path, server: &str, rest: &Rest) -> crate::Error {
     if rest.lines.is_empty() {
         return Code::Blocked
             .err(format!(
-                "连接「{server}」写在 {file}。{CLOSED}。等能解开了再试一次；或者自己打开这个文件，确认没有以后收回放行（命令行是 secret.revoke）"
+                "连接「{server}」写在 {file}。{CLOSED}。等能解开了再试一次；或者自己打开这个文件，确认没有以后取消密钥使用许可（命令行是 secret.revoke）"
             ))
             .details(details);
     }

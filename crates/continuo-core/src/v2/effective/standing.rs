@@ -123,7 +123,7 @@ impl Ledger {
 }
 
 impl Standing {
-    pub(crate) const ABANDONED: &str = "这个落点已放弃过，要重新接管才会继续写。";
+    pub(crate) const ABANDONED: &str = "你已放弃这份配置的记录，重新交给 Continuo 后才会继续写。";
 
     pub fn of(ledger: &Ledger, takeover: &TakeoverState, target: &str, at: &Instance) -> Self {
         if takeover.lost {
@@ -147,16 +147,16 @@ impl Standing {
             Self::Open => return Ok(()),
             Self::Abandoned => Self::ABANDONED,
             Self::GivenBack => {
-                "你退回了这个落点的接管，这里先不自动写；要恢复，请对它重新应用或者重新接管"
+                "这份配置已经还原到交接前，先不自动写入。要恢复自动更新，请再写入一次，或重新交给 Continuo"
             }
             Self::NotStarted => {
-                "还没有写进这个 agent；先应用到这个落点，或者接管，以后才会自动更新"
+                "这个 agent 还没写入过。先写入这份配置，或把它交给 Continuo，以后才会自动更新"
             }
             Self::WrittenBack => {
-                "旧工具又写了这个落点的文件，这里先不写，免得和它来回覆盖；停掉旧工具，删掉它写的内容，就会自己恢复"
+                "旧工具又写了这份配置的文件，这里先不写，免得和它来回覆盖；停掉旧工具，删掉它写的内容，就会自己恢复"
             }
             Self::Lost => {
-                "这台电脑接管过，但接管记录不见了，分不清哪些落点已经退回，所以先不写任何落点；从备份放回这个文件，或者重新接管"
+                "这台电脑交接过，但交接记录不见了，分不清哪些配置已还原，所有配置都先不写。请从备份放回这个文件，或重新交给 Continuo"
             }
         };
         let reason = match self {
@@ -385,7 +385,7 @@ pub(crate) fn check_with(
                 None => {
                     parsed = Ledger::current(paths, &change.after)?;
                     if parsed.kept.unavailable != ledger.kept.unavailable {
-                        return Err(Code::Blocked.err("落点需要的记录或正文丢失、损坏，什么都没写"));
+                        return Err(Code::Blocked.err("配置需要的记录或正文丢失、损坏，什么都没写"));
                     }
                     &parsed
                 }

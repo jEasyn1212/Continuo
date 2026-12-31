@@ -901,7 +901,7 @@ fn managed_blocks_errors_and_usage_through_the_cli() {
     assert!(plan["manual_steps"][0]
         .as_str()
         .unwrap()
-        .contains("原文仍在，接管前会出现重复"));
+        .contains("原文仍在，交接前会出现重复"));
     assert!(lab.printed.borrow().contains("原文仍在"));
     assert_eq!(lab.first_apply(&["apply"])["writes"], 1);
     let written = fs::read_to_string(lab.claude_md()).unwrap();

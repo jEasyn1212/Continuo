@@ -483,7 +483,7 @@ fn what_one_agent_has_is_suggested_for_that_agent_only() {
     assert_eq!(reach("hermes-soul")["targets"], json!([]));
     for line in [
         "，只给 claude-code；来自 ",
-        "「hermes-soul」在这台电脑上没有会装它的落点，只存进知识库",
+        "「hermes-soul」在这台电脑上没有配置要装它，只存进库里",
     ] {
         assert!(
             asked[0].summary.iter().any(|l| l.contains(line)),
@@ -655,7 +655,7 @@ fn a_batch_confirmed_for_this_computer_is_not_pushed_after_a_first_push_meanwhil
     assert_eq!(house.pushed("origin.git"), head);
 
     let (said, done) = house.again(&params);
-    assert!(said.contains("并推送到私有仓"), "{said}");
+    assert!(said.contains("并推送到私有仓库"), "{said}");
     assert_eq!(done["published"], true);
     assert_eq!(house.pushed("origin.git"), house.staging.head().unwrap());
 }
@@ -670,7 +670,7 @@ fn a_batch_confirmed_for_the_private_repository_is_not_kept_here_after_it_change
     let said = house.refused_after(&params, move |other| {
         other.ok("repo.remote", json!({"remote": second}));
     });
-    assert!(said.contains("并推送到私有仓"), "{said}");
+    assert!(said.contains("并推送到私有仓库"), "{said}");
     assert_eq!(house.pushed("origin.git"), head);
 
     let (said, done) = house.again(&params);
@@ -707,7 +707,7 @@ fn a_batch_is_confirmed_for_one_repository_and_its_verified_commit() {
     let said = house.refused_after(&params, |other| {
         assert_eq!(other.ok("sync.run", json!({}))["pushed"], true);
     });
-    assert!(said.contains("并推送到私有仓"), "{said}");
+    assert!(said.contains("并推送到私有仓库"), "{said}");
     assert_eq!(house.pushed("origin.git"), head);
     assert_eq!(house.again(&params).1["published"], true);
     assert_eq!(house.pushed("origin.git"), house.staging.head().unwrap());
@@ -968,7 +968,7 @@ fn a_new_agent_is_connected_without_importing_anything() {
     let (done, asked) = house.asked("import.batch_commit", params);
     assert_eq!(done.unwrap()["layout"]["targets"], json!(["codex"]));
     assert!(
-        asked[0].summary[0].starts_with("不导入内容"),
+        asked[0].summary[0].starts_with("不收内容"),
         "{:?}",
         asked[0].summary
     );
@@ -978,7 +978,7 @@ fn a_new_agent_is_connected_without_importing_anything() {
     let effects = plan["effects"].as_array().unwrap();
     assert_eq!(effects.len(), 1, "{plan}");
     let detail = effects[0]["detail"].as_str().unwrap();
-    assert!(detail.starts_with("第一次写进落点 codex"), "{plan}");
+    assert!(detail.starts_with("第一次写入配置 codex"), "{plan}");
 }
 
 /// A connection that came with a secret is recognised without looking at the value.

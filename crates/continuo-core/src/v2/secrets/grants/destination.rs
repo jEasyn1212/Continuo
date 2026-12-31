@@ -109,7 +109,7 @@ fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
     check_query(raw, slots).map_err(|e| {
         if why(&e) == "unsafe_destination" {
             url_problem(
-                "网址或查询参数不符合放行要求。请移除账号、密码和片段，并使用不重复的有名参数",
+                "这个网址或查询参数还不能用密钥。请移除账号、密码和片段，并使用名字不重复的有名参数",
             )
         } else {
             e
@@ -132,7 +132,7 @@ fn check_query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
         return Err(about(
             reason("variable_url"),
             "says",
-            json!("网址含变量引用，无法确定密钥会交给谁。请把连接的网址改成固定地址，再放行"),
+            json!("网址含变量引用，无法确定密钥会交给谁。请把连接的网址改成固定地址，再允许用密钥"),
         ));
     }
     let url = Url::parse(raw).map_err(|_| pending())?;
@@ -175,7 +175,7 @@ fn check_query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
             }
             if !names.insert(name.to_ascii_lowercase()) {
                 return Err(url_problem(
-                    "网址里有重名的查询参数，请改成不同的名字再放行",
+                    "网址里有重名的查询参数，请改成不同的名字再允许用密钥",
                 ));
             }
             if let Some(id) = handle(value) {
@@ -216,7 +216,7 @@ fn explanation(error: &crate::Error) -> &str {
         .details
         .as_ref()
         .and_then(|d| d["says"].as_str())
-        .unwrap_or("网址或请求头不符合放行要求，请检查变量引用和密钥位置")
+        .unwrap_or("这个网址或请求头还不能用密钥，请检查变量引用和密钥位置")
 }
 
 /// Only report positions. This also runs over unconfirmed native input.

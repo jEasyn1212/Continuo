@@ -296,7 +296,7 @@ pub fn plan<'a>(
     )?;
     if !outcome.conflicts.is_empty() {
         return Err(Code::Blocked
-            .err("几个落点对同一个位置的要求不一样，什么都没写")
+            .err("几份配置对同一个位置的要求不一样，什么都没写")
             .details(json!({ "conflicts": outcome.conflicts })));
     }
     Ok(outcome.merged.expect("no conflicts implies a merged plan"))
@@ -611,7 +611,7 @@ pub fn inspect<'a>(
                     conflicts.push(PlanConflict::InstallMode {
                         path: path.clone(),
                         targets: tgts,
-                        detail: "几个落点共用这个位置，一个要软链，一个要副本，要先选同一种装法"
+                        detail: "几份配置共用这个位置，一个要软链，一个要副本，要先选同一种装法"
                             .into(),
                     });
                 } else {
@@ -619,7 +619,7 @@ pub fn inspect<'a>(
                         path: path.clone(),
                         locator: None,
                         targets: tgts,
-                        detail: "几个落点都写这个位置，内容却不一样".into(),
+                        detail: "几份配置都写这个位置，内容却不一样".into(),
                     });
                 }
                 continue;
@@ -689,7 +689,7 @@ pub fn inspect<'a>(
                         path: path.clone(),
                         locator: Some(loc),
                         targets: authors.into_iter().collect(),
-                        detail: "几个落点都写这一处，内容却不一样".into(),
+                        detail: "几份配置都写这一处，内容却不一样".into(),
                     });
                     path_conflict = true;
                     continue;
@@ -886,7 +886,7 @@ fn check_visibility_expansion(
                 path: Some(path.display().to_string()),
                 entry: Some(src.id.clone()),
                 detail: format!(
-                    "「{}」写在共用的位置，这些落点也会读到：{}",
+                    "「{}」写在共用的位置，这些配置也会读到：{}",
                     src.id,
                     extra_readers.join("、")
                 ),

@@ -90,7 +90,7 @@ const TAKEN: [&str; 5] = [
     "连接「press」",
     "codex/spare 也要读它",
     "密钥先收回",
-    "对落点 codex/work 的连接「press」重新放行",
+    "给配置 codex/work 的连接「press」再允许一次",
     "config.toml",
 ];
 
@@ -104,8 +104,8 @@ fn waits(desk: &Desk) {
     assert_eq!(done["targets"], json!(["codex/work"]));
     let asked = desk.asked().pop().unwrap().summary.join("\n");
     let others = "同样读得到密钥：codex、codex/personal、codex/spare";
-    says(&asked, &["这几个落点没有这个连接", others]);
-    assert!(!asked.contains("放行后都能用"), "{asked}");
+    says(&asked, &["这几份配置没有这个连接", others]);
+    assert!(!asked.contains("允许后都能用"), "{asked}");
     assert_eq!(press(desk), ("granted".to_owned(), with.to_vec()));
     assert_eq!(desk.text(CONFIG).matches(PRIVATE).count(), 1);
     desk.settled(&FOUR);
@@ -208,7 +208,7 @@ fn readers_under_another_name_wait_when_they_are_accepted() {
     let all: Vec<_> = asked.iter().flat_map(|a| a.summary.clone()).collect();
     says(
         &all.join("\n"),
-        &["连接「press」", "密钥先收回", "重新放行"],
+        &["连接「press」", "密钥先收回", "再允许一次"],
     );
     assert!(!desk.text(CONFIG).contains(PRIVATE));
     assert_eq!(status(&desk, "paper/work", "press"), "pending");
@@ -226,7 +226,7 @@ fn undoing_an_apply_does_not_bring_a_value_back() {
     let spare = json!({"target": "codex/spare"});
     let applied = desk.ok("local.apply", spare);
     let back = json!({"receipt": applied["receipt"]});
-    let words = ["连接「press」", "不会把密钥也带回来", "重新放行"];
+    let words = ["连接「press」", "不会把密钥也带回来", "再允许一次"];
     let preview = desk.ok("local.rollback_preview", back.clone());
     says(&preview["manual_steps"].to_string(), &words);
     let done = desk.ok("local.rollback", back);
@@ -255,10 +255,10 @@ fn a_lapsed_release_says_so_until_it_is_taken_back() {
     let words = [
         "「fold」",
         CONFIG,
-        "以前的放行已经不算数",
-        "组合里关于它的写法变过",
-        "重新放行",
-        "收回放行",
+        "原来的许可已失效",
+        "分组里关于它的写法变过",
+        "再允许一次",
+        "取消密钥使用许可",
     ];
     says(&row(&desk, "codex/work", "fold").1, &words);
     says(&steps(&desk, "codex/work"), &words);
@@ -374,7 +374,7 @@ fn a_second_takeover_leaves_out_one_file_others_can_read() {
     };
     let steps = again();
     says(&steps[0], &["0644", "chmod 600", "这次不写"]);
-    let changed = ["它的地址、命令或设置变了", "连接「press」", "重新放行"];
+    let changed = ["它的地址、命令或设置变了", "连接「press」", "再允许一次"];
     says(&steps[2], &changed);
     says(&steps[3], &changed);
     assert_eq!(desk.text(ACCOUNT), before);

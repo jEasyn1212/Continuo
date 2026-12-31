@@ -192,7 +192,7 @@ fn reviewed_target(
                 return Err(ctx.env.adapters().refusal(&stopped));
             }
             return Err(Code::Blocked
-                .err("布局里已经没有这个落点，把它移出去还在等你决定")
+                .err("这套配置里已没有这一份，要不要从这台电脑移除还在等你决定")
                 .details(json!({
                     "items": ledger.waiting(Some(id)),
                     "next": "先运行一次同步（sync.run），再接受那个改动（sync.decide）",
@@ -236,7 +236,7 @@ fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Re
                 [only] => (*only).clone(),
                 _ => {
                     return Err(Code::InvalidParams
-                        .err("这台电脑上有好几个落点，请指明是哪一个（target）")
+                        .err("这台电脑上有好几份配置，请指明是哪一个（target）")
                         .details(json!({"targets": ids})))
                 }
             }
@@ -302,16 +302,16 @@ fn refuse_waiting(ctx: &Ctx, ledger: &Ledger, target: &str) -> Result<()> {
     let only_kept = ledger.held.iter().all(|h| h.key.target != target);
     let next = match changes.is_empty() {
         true if only_kept => format!(
-            "这几条你在这台电脑上选过保持不变。先恢复跟随，同步一次，再应用；同步以后又列在「等你处理」里的，先接受。{}",
+            "这几条你在这台电脑上选过保持不变。先重新跟着更新，同步一次，再写入；同步以后又列在「待处理」里的，先接受。{}",
             follow_again(&waiting)
         ),
         true => ledger.settle(Some(target)).to_owned(),
         false => {
-            "`code_changes` 里是同一处代码改动停下的，别的落点也有：带上那些 `items` 一次接受或拒绝（sync.decide）；其余的先看等着决定的改动（sync.held），逐条决定".to_owned()
+            "`code_changes` 里是同一处代码改动停下的，别的配置也有：带上那些 `items` 一次接受或拒绝（sync.decide）；其余的先看等着决定的改动（sync.held），逐条决定".to_owned()
         }
     };
     Err(Code::Blocked
-        .err("这个落点还有改动在等你决定，什么都没写")
+        .err("这份配置还有改动在等你决定，什么都没写")
         .details(json!({ "items": waiting, "code_changes": changes, "next": next })))
 }
 
@@ -486,7 +486,7 @@ fn bind_skill_dirs(
                         .details(json!({"mcp": m.id, "skill": id}));
                 }
                 Code::Blocked
-                    .err("有个连接要用的技能没有装给这个落点，什么都没写")
+                    .err("有个连接要用的技能没有装给这份配置，什么都没写")
                     .details(json!({"mcp": m.id, "skill": id}))
             })?;
             list.push(effective::Bound {
@@ -602,13 +602,13 @@ fn duplicate_steps(
             // What a takeover does not take away: it only removes whole lines, and not what the
             // person may have written themselves.
             let after = |copies: usize, short: bool| match (copies, short) {
-                (0, _) => "接管也不会删它：它和别的字写在同一行，不要的话自己删",
-                (_, true) => "它太短，分不清是不是你自己写的，接管也不会删；不要的话自己删",
-                _ => "接管以后就只剩一份",
+                (0, _) => "交接时也不会删它。它和别的字写在同一行，不要的话请自己删",
+                (_, true) => "它太短，分不清是不是你自己写的，交接时也不会删。不要的话请自己删",
+                _ => "交接后只留一份",
             };
             if !body.is_empty() && outside.contains(body) {
                 steps.push(format!(
-                    "原文仍在，接管前会出现重复：{} 里还有「{}」的原文，在 Continuo 管的那一段外面，agent 会读到两遍；{}",
+                    "原文仍在，交接前会出现重复。{} 里还有「{}」的原文，在 Continuo 管的那一段外面，agent 会读到两遍；{}",
                     c.path.display(),
                     note.id,
                     after(places(&outside, body).len(), false)
@@ -629,7 +629,7 @@ fn duplicate_steps(
             past.sort_by_key(|(short, copies, _)| (*short, *copies == 0));
             if let Some((short, copies, _)) = past.first() {
                 steps.push(format!(
-                    "原文仍在，接管前会出现重复：{} 里还有「{}」以前的原文，在 Continuo 管的那一段外面，agent 会同时读到新旧两份；{}",
+                    "原文仍在，交接前会出现重复。{} 里还有「{}」以前的原文，在 Continuo 管的那一段外面，agent 会同时读到新旧两份；{}",
                     c.path.display(),
                     note.id,
                     after(*copies, *short)
@@ -647,7 +647,7 @@ pub(super) fn retired_steps(retired: &Retired) -> Vec<String> {
             None => path.display().to_string(),
         };
         format!(
-            "{at} 已不在这个落点的组合里，但被手改过，这次不动。要移除就选「恢复成知识库的样子」，要自己留着就选「不再管理这一处」（命令行是 local.reclaim 的 restore 和 unmanage）"
+            "{at} 已不再给这份配置用，但被手改过，这次不动。要移除就选「恢复成知识库的样子」，要自己留着就选「不再管理这一处」（命令行是 local.reclaim 的 restore 和 unmanage）"
         )
     });
     let folders = retired.folders.iter().map(|path| {
@@ -851,8 +851,8 @@ fn materialize(
     transforms::check_owned(&plan, &changes, &checked).map_err(|mut e| {
         if let Some(id) = missing_reader(ledger, &owned, &e) {
             let hint =
-                format!("请先另存手改内容，手动把共用段落改回上次写入的原文，再重新应用落点 {id}");
-            e.message = format!("这段文字由多个落点共用，落点 {id} 的记录读不了。{hint}");
+                format!("请先另存手改内容，手动把共用段落改回上次写入的原文，再重新写入配置 {id}");
+            e.message = format!("这段文字由多份配置共用，配置 {id} 的记录读不了。{hint}");
             if let Some(details) = &mut e.details {
                 details["reason"] = json!("shared_record_missing");
                 details["next"] = json!(hint);
@@ -1283,7 +1283,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             EffectKind::Takeover,
             Some(target.home.display().to_string()),
             format!(
-                "落点 {} 的记录损坏或丢失，先备份现有文件，再按当前知识库重新应用",
+                "配置 {} 的记录损坏或丢失，先备份现有文件，再按库里当前的内容重新写入",
                 target.id
             ),
         );
@@ -1293,7 +1293,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             EffectKind::LayoutChange,
             Some(target.home.display().to_string()),
             format!(
-                "落点 {} 在这台电脑上是新的，或者换了目录、agent 或选项",
+                "配置 {} 在这台电脑上是新的，或者换了目录、agent 或选项",
                 target.id
             ),
         );
@@ -1303,7 +1303,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             EffectKind::LayoutChange,
             Some(target.home.display().to_string()),
             format!(
-                "你退回过落点 {} 的接管：这次应用成功以后，它恢复自动写入",
+                "配置 {} 已还原到交接前。这次写入成功后，它会恢复自动更新",
                 target.id
             ),
         );
@@ -1312,7 +1312,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             EffectKind::LayoutChange,
             Some(target.home.display().to_string()),
             format!(
-                "第一次写进落点 {}：这次应用成功以后，知识库里的文字改动会自动写进去",
+                "第一次写入配置 {}。写入成功后，库里的文字改动会自动写进去",
                 target.id
             ),
         );
@@ -1321,7 +1321,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         effects.push(
             EffectKind::LayoutChange,
             Some(path.display().to_string()),
-            format!("旧工具（{tool}）又写了这里，会和 Continuo 来回覆盖。先停掉它：{stop}。它写的内容还在时，这个落点只在你点「应用」时才写"),
+            format!("旧工具（{tool}）又写了这里，会和 Continuo 来回覆盖。先停掉它：{stop}。它写的内容还在时，这份配置只在你点「写进去」时才写"),
         );
     }
     for own in &claimed {
@@ -1354,7 +1354,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     scope.extend(replaced.iter().map(|id| format!("replaces:{id}")));
     manual_steps.extend(replaced.iter().map(|id| {
         format!(
-            "布局里不再有落点 {id}，它的文件由 {} 接手，多出来的一并移除",
+            "这套配置里已没有 {id}，它的文件由 {} 接手，多出来的一并移除",
             target.id
         )
     }));
@@ -1475,7 +1475,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             Vec::new()
         } else {
             summary_lines(
-                &format!("移除落点 {target} 离开以后留在这台电脑上的内容"),
+                &format!("移除配置 {target} 离开以后留在这台电脑上的内容"),
                 &left.preview.files,
             )
         };
@@ -1518,13 +1518,13 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     check_shown(params, &planned.preview)?;
     let target = &planned.resolved.target.id;
     let mut summary = summary_lines(
-        &format!("把知识库的内容写进落点 {target}"),
+        &format!("把库里的内容写进配置 {target}"),
         &planned.preview.files,
     );
     if planned.repairing {
         summary.insert(
             0,
-            "落点记录损坏或丢失。先备份现有文件，再按知识库当前内容重建。".to_owned(),
+            "配置记录损坏或丢失。先备份现有文件，再按知识库当前内容重建。".to_owned(),
         );
         if planned.overwrites_edit {
             summary.insert(1, "文件里有不是 Continuo 写的内容，会被换掉。".to_owned());
@@ -1570,7 +1570,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .and_then(|p| p.rebuild.as_ref());
         let lock = ctx
             .lock
-            .ok_or_else(|| Code::NotFound.err("没有这份落点记录"))?;
+            .ok_or_else(|| Code::NotFound.err("没有这份配置记录"))?;
         let rebuild = writer(ctx).rebuild_plan(lock, target, &changes, previous)?;
         for (file, text) in &rebuild.backups {
             summary.push(format!(
@@ -1777,7 +1777,7 @@ fn rebased_ledger(
     }
     let wrote = ledger_after(writer, &receipts, at, &path, &loaded.node)?;
     if wrote.as_ref().map(NodeState::sha256) != entry.after {
-        return Err(Code::ExternalChange.err("这台电脑的生效记录和那次应用对不上，什么都没退回"));
+        return Err(Code::ExternalChange.err("这台电脑的生效记录和那次写入对不上，什么都没退回"));
     }
     let before = Ledger::current(paths, &writer.backed_up(id, &path)?)?;
     let after = Ledger::current(paths, &wrote)?;
@@ -1881,7 +1881,7 @@ fn latest_rollbackable(
 /// here would bypass the record and the pins, and move the ledger back with them.
 fn undo_round(ctx: &Ctx, record: &str) -> Result<Prepared> {
     if record.is_empty() {
-        return Err(Code::NotFound.err("那次同步没有应用任何内容，没有可以撤销的"));
+        return Err(Code::NotFound.err("那次同步没有写入任何内容，没有可撤回的改动"));
     }
     effective_ops::undo_record(ctx, record)
 }
@@ -1945,11 +1945,11 @@ fn expired(ctx: &Ctx, writer: &Writer, receipts: &[Receipt], r: &Receipt) -> cra
     let secret = entries.any(|(index, e)| {
         !writer.has_backup(e) && released.contains(&(r.id.as_str(), index, Side::Before))
     });
-    let again = "重新应用这个落点（命令行是 local.apply）";
+    let again = "重新写入这份配置（命令行是 local.apply）";
     let (why, next) = match secret {
         true => (
             format!(
-                "那次写的文件里放行过密钥，这样的备份只留 30 天。要把密钥从文件里拿掉，收回放行\
+                "那次写入的文件里有允许使用的密钥。这样的备份只留 30 天。要把密钥从文件里拿掉，请取消许可\
                  （命令行是 secret.revoke）；要让文件回到知识库里的内容，{again}"
             ),
             "take the release back with secret.revoke, or write the landing with local.apply",
@@ -2005,7 +2005,7 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
         }
         if r.tightens {
             return Err(
-                Code::NotFound.err("那次只收紧了文件的权限，没有改内容；回滚不会把权限放宽")
+                Code::NotFound.err("那次只收紧了文件的权限，没有改内容；退回不会把权限放宽")
             );
         }
         match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
@@ -2016,7 +2016,9 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
                 })
             }
             Some(SwitchOwner::Takeover) => {
-                return Err(Code::NotFound.err("那次是接管，要整批退回（local.takeover_revert）"))
+                return Err(
+                    Code::NotFound.err("那次是交接，要全部还原到交接前（local.takeover_revert）")
+                )
             }
             None => {}
         }
@@ -2032,7 +2034,7 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
             readers.peek().is_some() && readers.all(|reader| reader == t)
         });
         if !owned {
-            return Err(Code::NotFound.err("那次写入不全是这个落点的"));
+            return Err(Code::NotFound.err("那次写入不全是这份配置的"));
         }
     }
     if let Some(r) = named.filter(|r| cleared(r)) {
@@ -2379,7 +2381,7 @@ fn returning(ctx: &Ctx, inverse: &Inverse, confidential: &Confidential) -> Resul
         rest.push(
             EffectKind::LayoutChange,
             None,
-            format!("把落点 {id} 离开时留下的内容放回去；它已经不在这台电脑的布局里"),
+            format!("放回配置 {id} 移除时留下的内容。这台电脑当前用的这套配置里已没有它"),
         );
     }
     // What only goes on record is a decision like any other: the next round writes by it.
@@ -2392,8 +2394,8 @@ fn returning(ctx: &Ctx, inverse: &Inverse, confidential: &Confidential) -> Resul
         let (is, then) = standings(now, after, &takeover, &id);
         let closes = is == Standing::Open && then != Standing::Open;
         let said = match (closes, written.contains(&id)) {
-            (true, _) => format!("落点 {id} 回到应用以前，以后不再自动写进去"),
-            (_, false) => format!("落点 {id} 的文件不变，只把它的记录退回那次应用以前"),
+            (true, _) => format!("配置 {id} 回到写入以前，以后不再自动写进去"),
+            (_, false) => format!("配置 {id} 的文件不变，只把它的记录退回那次写入以前"),
             _ => continue,
         };
         rest.push(EffectKind::LayoutChange, None, said);
@@ -2428,27 +2430,27 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str, asked: Option<&str>) -
             EffectKind::LayoutChange,
             None,
             format!(
-                "最近一次写 {asked} 所用文件的是落点 {whose} 的应用：退回的是那一次，不是 {asked} 自己的"
+                "{asked} 用的文件最近一次由配置 {whose} 写入。要退回的是那一次，和 {asked} 自己的写入无关"
             ),
         );
     }
     let changes = settled.changes;
     let files = native_files(ctx, &changes, &owned, confidential);
-    let mut details = vec![format!("那次写入的编号 {id}")];
+    let mut details = vec![format!("那次写入的标识 {id}")];
     details.extend(settled.kept.iter().map(|k| {
         let targets: Vec<&str> = k.targets.iter().map(String::as_str).collect();
         let name = k.path.strip_prefix(ctx.env.home()).unwrap_or(&k.path);
         format!(
-            "{} 留着不动，还在用的落点：{}",
+            "{} 留着不动，还在用的配置：{}",
             name.display(),
             targets.join("、")
         )
     }));
     let back = match files.iter().any(|f| f.change != Change::Unchanged) {
-        true => "文件恢复成应用以前的样子",
+        true => "文件恢复成写入以前的样子",
         false => "只退回这台电脑上的记录",
     };
-    let mut summary = summary_lines(&format!("把落点 {whose} 那次应用退回去，{back}"), &files);
+    let mut summary = summary_lines(&format!("退回配置 {whose} 的那次写入，{back}"), &files);
     summary.extend(changes.linked(ctx.env.home()));
     summary.extend(settled.stays.iter().cloned());
     // Exclude the serialized ledger bytes from the confirmation digest: apart texts pick a random

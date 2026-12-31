@@ -144,7 +144,7 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
             return Err(refusal);
         }
         return Err(Code::Blocked
-            .err("知识库的新内容还没写到这台电脑上。先同步一次，或者把停下的导入再做一次；还是没写成时，同步的结果会写明卡在哪里")
+            .err("库里的新内容还没写到这台电脑上。先同步一次，或接着收完上次中断的内容。还是没写成时，同步结果会写明卡在哪里")
             .details(json!({"commit": head, "reason": BEHIND})));
     }
     Ok(head)
@@ -168,7 +168,7 @@ impl HeldBack {
         let mut details = self.told(
             env,
             &links,
-            "别的内容照常能看、能应用（local.status、local.plan、local.reclaim）",
+            "别的内容照常能看、能写入（local.status、local.plan、local.reclaim）",
         );
         details["commit"] = json!(self.head);
         details["checkout"] = json!(self.checkout);
@@ -261,7 +261,7 @@ impl HeldBack {
             Standing::of(&self.ledger, &takeover, id, &l.instance) == Standing::WrittenBack
         };
         self.ledger.landings.iter().any(stopped).then(|| {
-            "旧工具又写了 agent 的文件，那里先停着：先停掉旧工具，删掉它写的内容（是哪个工具、怎么停，写在 local.status 的 `takeover.alerts`），再同步一次（sync.run）".to_owned()
+            "旧工具又写了 agent 的文件，那里先不写。请停掉旧工具，删掉它写的内容（是哪个工具、怎么停，写在 local.status 的 `takeover.alerts`），再同步一次（sync.run）".to_owned()
         })
     }
 
@@ -295,19 +295,19 @@ impl HeldBack {
         steps.extend(match why.asks.len() {
             0 => None,
             1 => Some(format!(
-                "`items` 里有一个连接跑的是知识库文件夹里的代码，新代码在等你决定：在同步页接受或者不要（sync.held、sync.decide），{then}"
+                "`items` 里有一个连接跑的是知识库文件夹里的代码，新代码在等你决定：在「待处理」里接受或者不要（sync.held、sync.decide），{then}"
             )),
             n => Some(format!(
-                "`items` 里有 {n} 个连接跑的是知识库文件夹里的同一份代码，新代码在等你决定：在同步页一起接受，或者一起不要（sync.held 的 `code_changes`、sync.decide），{then}"
+                "`items` 里有 {n} 个连接跑的是知识库文件夹里的同一份代码，新代码在等你决定：在「待处理」里一起接受，或者一起不要（sync.held 的 `code_changes`、sync.decide），{then}"
             )),
         });
         steps.extend(match why.refused.len() {
             0 => None,
             1 => Some(format!(
-                "你不要或者撤回过知识库文件夹里的新代码：在同步页「等你处理」的「还在用旧代码」里点「重新决定」（sync.held 的 `declined`、sync.unpin），就会再来问你，{then}"
+                "你不要或者撤回过知识库文件夹里的新代码：到同步记录里点「重新决定」（sync.held 的 `declined`、sync.unpin），就会再来问你，{then}"
             )),
             n => Some(format!(
-                "你不要或者撤回过知识库文件夹里的新代码，`items` 里有 {n} 个连接跑的是那同一份：在同步页「等你处理」的「还在用旧代码」里点「重新决定」，它们会一起再来问你（sync.held 的 `declined`、sync.unpin），{then}"
+                "你不要或者撤回过知识库文件夹里的新代码，`items` 里有 {n} 个连接跑的是那同一份：到同步记录里点「重新决定」，它们会一起再来问你（sync.held 的 `declined`、sync.unpin），{then}"
             )),
         });
         if !why.places.is_empty() {
@@ -360,10 +360,10 @@ impl HeldBack {
         );
         let mut out = Vec::new();
         if !why.asks.is_empty() || !told && held {
-            out.push("这台电脑还有改动在等你决定，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们有了决定才应用（命令行是 sync.held 和 sync.decide）".to_owned());
+            out.push("你决定之前还用旧的。这次按你已经同意的版本写入，库和这套配置后来的改动要等你决定后才写入（命令行是 sync.held 和 sync.decide）".to_owned());
         }
         if !why.refused.is_empty() || !told && !held {
-            out.push("有改动你在这台电脑上选了「不要」，还留着旧版本，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们恢复跟随才应用（命令行是 sync.held 和 sync.unpin）".to_owned());
+            out.push("这次按已经批准的版本写入。你在这台电脑上选了「不要」的内容还在用旧版本，库和这套配置后来的改动要等它们重新跟着更新才写入（命令行是 sync.held 和 sync.unpin）".to_owned());
         }
         for agent in &why.agents {
             let (what, next) = (said(agent, "what"), said(agent, "next"));
@@ -815,7 +815,7 @@ impl Active {
         let local = self
             .local
             .as_ref()
-            .ok_or_else(|| Code::NotFound.err("这台电脑还没有选布局，先导入"))?;
+            .ok_or_else(|| Code::NotFound.err("这台电脑还没选用哪一套配置，请先把内容收进来"))?;
         if local.unsupported {
             return Err(Code::Blocked.err("local.toml 里有这个版本还不支持的设置，什么都没写"));
         }

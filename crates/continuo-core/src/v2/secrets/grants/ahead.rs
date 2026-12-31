@@ -19,7 +19,7 @@ pub struct Due {
     steps: BTreeSet<String>,
 }
 
-const CHANGED: &str = "放行以后，它的内容、要写的地方或读它的落点变了";
+const CHANGED: &str = "允许后，它的内容、要写的地方或读它的配置变了";
 
 /// Whether something is recorded for one of `opening`. Unreadable: nothing in it counts, and a
 /// release would say so.
@@ -55,8 +55,8 @@ pub fn due(env: &ServiceEnv, opening: &BTreeSet<String>) -> Result<Option<Due>> 
                     let new = ledger.newcomers(route)?;
                     steps.insert(match (more.contains(&true), new.is_empty()) {
                         (_, false) => route
-                            .not_now(&format!("放行以后多了也读这个文件的：{}", new.join("、"))),
-                        (true, _) => route.not_now("它还有别的密钥没放行"),
+                            .not_now(&format!("允许以后，读这个文件的又多了：{}", new.join("、"))),
+                        (true, _) => route.not_now("它还有别的密钥没得到允许"),
                         (false, _) => route.not_now(CHANGED),
                     });
                 }
@@ -68,7 +68,7 @@ pub fn due(env: &ServiceEnv, opening: &BTreeSet<String>) -> Result<Option<Due>> 
                     .filter(|(s, _)| recorded(&stopped.target, s))
                 {
                     steps.insert(format!(
-                        "连接「{server}」放行过的密钥这次不写：现在核对不了它的去向。先写密钥的名字，写完以后重新放行一次"
+                        "这次不写已允许连接「{server}」用的密钥。现在无法核对它的去向，先写密钥的名字，写完后请再允许一次"
                     ));
                 }
             }
@@ -76,7 +76,7 @@ pub fn due(env: &ServiceEnv, opening: &BTreeSet<String>) -> Result<Option<Due>> 
         }
         None => {
             steps.insert(
-                "有放行过、还没写的密钥，但现在核对不了（知识库还没同步完，或这台电脑的密钥没设好），这次只写密钥的名字；写完以后重新放行一次"
+                "有些密钥已允许使用，还没写入。库还没同步完或本机密钥没设好，现在无法核对，这次只写密钥的名字，写完后请再允许一次"
                     .to_owned(),
             );
         }
@@ -98,7 +98,7 @@ fn takes(route: &Route, opening: &BTreeSet<String>) -> bool {
 impl Route {
     fn not_now(&self, why: &str) -> String {
         format!(
-            "连接「{}」放行过的密钥这次不写进 {}：{why}。先写密钥的名字，写完以后重新放行一次",
+            "已允许连接「{}」用的密钥这次不写进 {}：{why}。先写密钥的名字，写完后请再允许一次",
             self.server,
             self.path.display()
         )
@@ -157,7 +157,7 @@ impl Due {
             for id in slots.iter().map(|s| &s.id).collect::<BTreeSet<_>>() {
                 let mine: Vec<usize> = (0..slots.len()).filter(|n| &slots[*n].id == id).collect();
                 out.push(format!(
-                    "这次一起写进放行过的密钥「{id}」：连接「{}」，去向 {}",
+                    "这次一起写进已允许使用的密钥「{id}」：连接「{}」，去向 {}",
                     route.server, route.display
                 ));
                 out.extend(route.placed(&mine));
@@ -165,7 +165,7 @@ impl Due {
             let readers: Vec<&str> = readers.iter().map(String::as_str).collect();
             if readers.len() > 1 {
                 out.push(format!(
-                    "这几个落点都读 {}，都用得到上面的密钥：{}",
+                    "这几份配置都读 {}，都用得到上面的密钥：{}",
                     route.path.display(),
                     readers.join("、")
                 ));
@@ -193,7 +193,7 @@ impl Due {
                     EffectKind::SecretDestination,
                     route.path.to_str().map(str::to_owned),
                     format!(
-                        "放行过的密钥「{}」一起写进连接「{}」的{}",
+                        "已允许使用的密钥「{}」一起写进连接「{}」的{}",
                         slot.id,
                         route.server,
                         slot.words()

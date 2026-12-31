@@ -451,7 +451,7 @@ pub fn effect(path: &Path, name: &str, seen: &Seen, entry: Option<String>) -> Ef
         kind: EffectKind::VisibilityExpansion,
         path: path.to_str().map(str::to_owned),
         entry,
-        detail: format!("会有更多落点读到这一处：{name}。{how}"),
+        detail: format!("会有更多配置读到这一处：{name}。{how}"),
     }
 }
 

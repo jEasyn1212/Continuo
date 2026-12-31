@@ -204,7 +204,7 @@ fn what_was_refused_is_refused_for_both() {
         assert!(!house.has(&format!("{MINE}/run.sh")) && !house.has(&format!("{CLAUDE}/run.sh")));
     }
     let next = house.ok("local.status", json!({}))["held_back"]["next"].clone();
-    assert!(next.as_str().unwrap().contains("恢复跟随"), "{next}");
+    assert!(next.as_str().unwrap().contains("重新跟着更新"), "{next}");
     // Asked again, and accepted.
     house.ok("sync.unpin", json!({"item": ITEM}));
     house.round();
@@ -242,7 +242,7 @@ fn a_landing_written_back_lets_nothing_through() {
             let back = house.ok("local.status", json!({}))["held_back"].clone();
             let next = back["next"].as_str().unwrap();
             assert_eq!(next.starts_with("旧工具又写了"), first, "{next}");
-            assert_eq!(next.contains("先停掉旧工具"), first, "{next}");
+            assert_eq!(next.contains("请停掉旧工具"), first, "{next}");
             assert_eq!(next.contains("就会跟上"), !first, "{next}");
         };
         neither("written back");

@@ -264,9 +264,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         let outside = ledger.available(id).is_err()
             && selected.as_ref().is_some_and(|(_, ids)| !ids.contains(id));
         let (why, action) = if outside {
-            (format!("{reason}。落点已移出布局，请在本机确认放弃损坏记录（local.apply，action 填 abandon），不会改动文件。"), json!({"abandon": true}))
+            (format!("{reason}。配置已从这套配置中移除，请在本机确认放弃损坏记录（local.apply，action 填 abandon），不会改动文件。"), json!({"abandon": true}))
         } else {
-            (format!("{reason}。请在本机重新应用。如果 agent 目录已移除，请先把落点移出布局并同步，再放弃损坏记录。"), json!({"reapply":true}))
+            (format!("{reason}。请在这台电脑上重新写入。如果 agent 目录已移除，请先从这套配置中移除它并同步，再放弃损坏记录。"), json!({"reapply":true}))
         };
         inputs
             .unavailable
@@ -381,7 +381,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     if !exposed.is_empty() {
         out["readable_by_others"] = json!({
             "paths": exposed,
-            "next": "这些文件里有加密内容，现在别的账户也能读；下一次应用（local.apply）会改回只有自己能读",
+            "next": "这些文件里有加密内容，现在别的账户也能读；下一次写入（local.apply）会改回只有自己能读",
         });
     }
     if let Some(back) = &inputs.held_back {
@@ -432,7 +432,7 @@ fn left_rows(
                 }
                 if edited {
                     steps.push(format!(
-                        "{} 被手改过，要先恢复成批准过的样子，才能接受这个落点的移除（命令行是 local.reclaim 的 restore，再 sync.decide）",
+                        "{} 被手改过，要先恢复成批准过的样子，才能接受这份配置的移除（命令行是 local.reclaim 的 restore，再 sync.decide）",
                         r.region.path.display()
                     ));
                 }
@@ -539,7 +539,7 @@ impl LettingGo {
     /// as it was: the release has to go first. A takeover is not named: it would put
     /// the library's text there instead.
     fn next(&self) -> String {
-        let gone = "记录去掉了，文件没有动；这个落点回来以后也不会写那里";
+        let gone = "记录去掉了，文件没有动；这份配置回来以后也不会写那里";
         let undo = "命令行是 local.rollback，只写 receipt，不写 target";
         let Some(entry) = self.released.first() else {
             return format!("{gone}，除非退回这一次（{undo}）");
@@ -549,7 +549,7 @@ impl LettingGo {
             _ => "，每条各收回一次",
         };
         format!(
-            "{gone}。那里有放行过的密钥（连接{}），所以不能直接退回这一次。想让它恢复：等文件又看得到，先收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {entry}{more}），再退回（{undo}），最后重新放行",
+            "{gone}。那里有允许使用的密钥（连接{}），所以不能直接退回这一次。想让它恢复：等文件又看得到，先取消密钥使用许可（命令行是 secret.revoke，target 填 {}，entry 填 {entry}{more}），再退回（{undo}），最后再允许一次",
             leaving::quoted(&self.released),
             self.target
         )
@@ -584,7 +584,7 @@ fn addressed(ctx: &Ctx, drift: &Drift<'_>, params: &Value) -> Result<Review> {
         .collect();
     match matches.len() {
         1 => Ok(matches.into_iter().next().expect("one")),
-        0 => Err(Code::NotFound.err("这个落点在那个位置没有 Continuo 写的内容")),
+        0 => Err(Code::NotFound.err("这份配置在那个位置没有 Continuo 写的内容")),
         _ => Err(Code::InvalidParams
             .err("那个文件里有好几处 Continuo 写的内容，请指明是哪一处（locator）")
             .details(
@@ -865,7 +865,7 @@ pub(super) fn reclaim_commit(
         "commit": resolution.commit,
         "receipt": resolution.receipt.as_ref().map(|r| &r.id),
         "backup": backup,
-        "next": "收回的内容已经按这台电脑的规则应用，下一次同步才会推送",
+        "next": "收进来的内容已按这台电脑的规则写入，下一次同步才会推送",
     });
     // Review B M2: the confirmed reclaim commit goes through C4 in the same transaction, so
     // the effective ledger, the ownership record and the active worktree move with it. The

@@ -200,7 +200,7 @@ fn seven_landings_old_blocks_and_profiles_do_not_collapse_by_name() {
         .items
         .iter()
         .flat_map(|r| &r.sources)
-        .all(|s| s.takeover.unwrap().contains("接管")));
+        .all(|s| s.takeover.unwrap().contains("交接")));
     // Two profiles call their own text by the same name: told apart by persona, not left open.
     let profiles = all
         .items

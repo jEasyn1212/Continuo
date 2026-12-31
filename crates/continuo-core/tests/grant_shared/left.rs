@@ -75,7 +75,10 @@ fn stays_behind(file: &str, target: &str, named: &str, gone: &[&str]) {
     // Where the directory is, the value is: that is said, and nothing is settled.
     let (state, said) = row(&desk, target, "press");
     assert_eq!(state, "unknown");
-    says(&said, &["「press」", "现在读不到", "可能还有放行过的密钥"]);
+    says(
+        &said,
+        &["「press」", "现在读不到", "可能还有允许使用的密钥"],
+    );
     let e = revoke(&desk, target).0.unwrap_err();
     let name = path.file_name().unwrap().to_str().unwrap();
     let there = format!("aside/{name}，{}还有密钥", at(&whole, PRIVATE).trim_end());
@@ -87,10 +90,10 @@ fn stays_behind(file: &str, target: &str, named: &str, gone: &[&str]) {
     let way = [
         "「press」".to_owned(),
         at(&whole, PRIVATE),
-        "已经没有落点用它".to_owned(),
-        "可以直接收回放行".to_owned(),
+        "已经没有配置用它".to_owned(),
+        "可以直接取消密钥使用许可".to_owned(),
         format!("secret.revoke，target 填 {named}，entry 填 press"),
-        format!("对落点 {named} 再写入一次"),
+        format!("对配置 {named} 再写入一次"),
     ];
     let way: Vec<&str> = way.iter().map(String::as_str).collect();
     let (state, said) = row(&desk, target, "press");
@@ -186,8 +189,8 @@ fn a_value_at_the_directory_before_is_in_nobodys_way() {
 
     fs::rename(&aside, &root).unwrap();
     let way = [
-        "已经没有落点用它",
-        "可以直接收回放行",
+        "已经没有配置用它",
+        "可以直接取消密钥使用许可",
         "target 填 claude-code-personal",
     ];
     let (state, said) = row(&desk, PERSONAL, "press");
@@ -195,7 +198,7 @@ fn a_value_at_the_directory_before_is_in_nobodys_way() {
     says(&said, &way);
     says(&left(&desk)[PERSONAL], &way);
     let mine = steps(&desk, PERSONAL);
-    assert!(!mine.contains("已经没有落点用它"), "{mine}");
+    assert!(!mine.contains("已经没有配置用它"), "{mine}");
     // First where nobody uses it.
     let (done, said) = revoke(&desk, PERSONAL);
     done.unwrap();
@@ -275,7 +278,7 @@ fn a_write_that_dies_at_the_directory_before_is_no_edit() {
     assert!(!said.contains("中途停了"), "{said}");
     says(
         &said,
-        &["「press」", "已经没有落点用它", "可以直接收回放行"],
+        &["「press」", "已经没有配置用它", "可以直接取消密钥使用许可"],
     );
     revoke(&desk, PERSONAL).0.unwrap();
     assert!(!desk.text(FILES[1]).contains(PRIVATE));
@@ -312,7 +315,7 @@ fn who_left_is_not_asked_to_be_released_again() {
     desk.asked();
     desk.ok("local.apply", json!({ "target": new }));
     let asked = desk.asked().pop().unwrap().summary.join("\n");
-    let way = format!("对落点 {new} 的连接「press」重新放行一次以后 {new} 才能用");
+    let way = format!("给配置 {new} 的连接「press」再允许一次，{new} 才能用");
     says(&asked, &[&way]);
     assert!(!desk.text(FILES[1]).contains(PRIVATE));
 }
@@ -330,7 +333,7 @@ fn letting_go_of_what_is_away_names_the_secret() {
         "可能还留着",
         ".claude-personal/.claude.json 里的连接「press」",
         "CLAUDE.md 里 Continuo 写的指令",
-        "可能还有放行给连接「press」的密钥",
+        "可能还有允许连接「press」用的密钥",
         &desk.press,
         "换一个新密钥",
     ];
@@ -351,7 +354,7 @@ fn letting_go_of_what_is_away_names_the_secret() {
 
     fs::rename(&aside, &root).unwrap();
     let whole = desk.text(FILES[1]);
-    let way = [&at(&whole, PRIVATE), "可以直接收回放行"];
+    let way = [&at(&whole, PRIVATE), "可以直接取消密钥使用许可"];
     says(&row(&desk, PERSONAL, "press").1, &way);
     says(&steps(&desk, PERSONAL), &way);
     let (done, asked) = revoke(&desk, PERSONAL);
@@ -378,20 +381,23 @@ fn comes_back_once_it_is_revoked(target: &str, dir: &str, gone: &[&str], file: &
     let params = json!({"target": target, "path": format!("~/{dir}"), "action": "unmanage"});
     let done = desk.ok("local.reclaim", params);
     let asked = desk.asked().pop().unwrap().summary.join("\n");
-    says(&asked, &["不能直接退回", "先收回", "「press」"]);
+    says(
+        &asked,
+        &["不能直接退回", "先取消连接「press」的密钥使用许可"],
+    );
     let next = done["next"].as_str().unwrap();
     let entry = format!("target 填 {target}，entry 填 press");
     let way = [
-        "放行过的密钥",
+        "允许使用的密钥",
         "不能直接退回",
         "secret.revoke",
         &entry,
         "local.rollback",
         "只写 receipt",
-        "重新放行",
+        "再允许一次",
     ];
     says(next, &way);
-    assert!(!next.contains("接管"), "{next}");
+    assert!(!next.contains("交接"), "{next}");
 
     // Undone right away it is refused, and nothing changes.
     let undo = json!({"receipt": done["receipt"]});

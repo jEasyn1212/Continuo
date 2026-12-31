@@ -71,7 +71,7 @@ fn way_back(case: Case, as_well: impl Fn(&Path, &Path), one_place: bool) {
         assert_eq!(desk.ok("sync.held", json!({}))["held"], json!([]));
         let (state, said) = row(&desk, target, "press");
         assert_eq!(state, "lapsed");
-        says(&said, &["换了布局", "重新放行一次"]);
+        says(&said, &["换了配置", "再允许一次"]);
     }
     desk.release(target, "press");
     let granted = ("granted".into(), String::new());
@@ -125,7 +125,7 @@ fn a_directory_whose_old_name_was_made_again_is_told_and_goes_back() {
     let way = [
         &format!("原来的目录 ~/{old} 里已经没有 Continuo 写的内容"),
         &format!("~/{new}"),
-        &format!("先把现在的 ~/{old} 挪开，再把目录和布局都改回 ~/{old} 就能继续"),
+        &format!("先把现在的 ~/{old} 挪开，再把目录名和这套配置里的路径都改回 ~/{old} 就能继续"),
         "手改",
     ];
     says(&e.message, &way);

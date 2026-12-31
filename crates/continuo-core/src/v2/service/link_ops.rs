@@ -507,8 +507,8 @@ pub(super) fn adding<'a>(ctx: &Ctx<'a>, params: &Value, stored: bool) -> Result<
         if !ids.insert(id.clone()) {
             return Err(told(
                 Code::AlreadyExists,
-                format!("选中的技能里有两个编号都是「{id}」"),
-                "给其中一个换个编号",
+                format!("选中的技能里有两个英文名都是「{id}」"),
+                "给其中一个换个英文名",
             ));
         }
         room = room.checked_sub(skill.size).ok_or_else(crowded)?;
@@ -585,10 +585,10 @@ impl Adding<'_> {
                 return Err(told(
                     Code::AlreadyExists,
                     match deleted {
-                        true => format!("知识库里删除过叫「{id}」的技能，这个编号不能再用"),
+                        true => format!("知识库里删除过叫「{id}」的技能，这个英文名不能再用"),
                         false => format!("知识库里已经有叫「{id}」的技能"),
                     },
-                    "给它换一个编号",
+                    "给它换一个英文名",
                 ));
             }
             let sources = std::slice::from_ref(checkout);
@@ -647,9 +647,9 @@ impl Adding<'_> {
             }
         }
         summary.push(match (&self.set, self.only.as_slice()) {
-            (None, _) => "先不放进任何组合，还没有 agent 会用到".to_owned(),
-            (Some(set), []) => format!("放进组合「{set}」，给用这个组合的所有 agent"),
-            (Some(set), only) => format!("放进组合「{set}」，只给 {}", only.join("、")),
+            (None, _) => "先不放进任何分组，还没有 agent 会用到".to_owned(),
+            (Some(set), []) => format!("放进分组「{set}」，给用这个分组的所有 agent"),
+            (Some(set), only) => format!("放进分组「{set}」，只给 {}", only.join("、")),
         });
         summary.push(match &self.from.branch {
             Some(name) => format!("以后看新版本跟来源的「{name}」分支"),
