@@ -282,6 +282,10 @@
     flex: none;
   }
 
+  .strip.top {
+    align-items: flex-start;
+  }
+
   /* 底部操作条 */
   .foot-bar {
     border-top: 1px solid var(--line);
@@ -300,6 +304,10 @@
   }
   .foot-bar .msg.on {
     color: var(--ink);
+  }
+  .foot-bar .link {
+    flex: none;
+    white-space: nowrap;
   }
   .steps-in {
     display: inline-flex;

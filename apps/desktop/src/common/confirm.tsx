@@ -151,7 +151,7 @@ export function LocalConfirmation({ children }: { children: ReactNode }) {
     <ConfirmContext.Provider value={run}>
       {children}
       {view && (
-        <div className="ui">
+        <div className="ui asking">
           <ConfirmDialog
             key={`${view.kind}-${view.step}`}
             view={view}

@@ -169,6 +169,7 @@ body {
     max-width: var(--w-form);
   }
   .scroll {
+    position: relative; /* 里面只给读屏的字不撑高整个窗口 */
     overflow: auto;
     scrollbar-width: thin;
     scrollbar-color: var(--edge) transparent;

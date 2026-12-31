@@ -23,16 +23,16 @@
 
 ## 共用的文件，不要改
 
-| 文件                                                                                   | 管什么                                                               |
-| -------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `src/design/**`                                                                        | 变量、组件、版式。页面只从 `../../design` 拿                         |
-| `src/data/**`                                                                          | 几页都要读的东西。页面只从 `../../data` 拿                           |
-| `src/shell/**`                                                                         | 侧栏、地址、⌘K、旧界面入口、假后端 `fake.testing.ts`                 |
-| `src/pages/entry/**`                                                                   | 三类条目共用的：给谁用、改名、加密、删掉、存好以后的几步、两份选一份 |
-| `src/api.ts`、`src/operations.ts`、`src/common/**`                                     | 确认、没保存就离开、出错说明、存到哪一步、等决定的怎么分组           |
-| `src/App.tsx`、`src/Navigation.tsx`、`src/style.css`、`old-pages.ts`、`vite.config.ts` | 旧界面还要用                                                         |
-| `src/library/**`、`src/machine/**`、`src/sync/**`、`src/onboarding/**`                 | 旧页面。里面算东西的函数可以引，页面和组件不动                       |
-| `package.json`、`src/main.tsx`、`docs/interface-design.md`                             |                                                                      |
+| 文件                                                                                   | 管什么                                                     |
+| -------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `src/design/**`                                                                        | 变量、组件、版式。页面只从 `../../design` 拿               |
+| `src/data/**`                                                                          | 几页都要读的东西。页面只从 `../../data` 拿                 |
+| `src/shell/**`                                                                         | 侧栏、地址、⌘K、旧界面入口、假后端 `fake.testing.ts`       |
+| `src/pages/entry/**`                                                                   | 三类条目共用的，见下面「条目页共用的」                     |
+| `src/api.ts`、`src/operations.ts`、`src/common/**`                                     | 确认、没保存就离开、出错说明、存到哪一步、等决定的怎么分组 |
+| `src/App.tsx`、`src/Navigation.tsx`、`src/style.css`、`old-pages.ts`、`vite.config.ts` | 旧界面还要用                                               |
+| `src/library/**`、`src/machine/**`、`src/sync/**`、`src/onboarding/**`                 | 旧页面。里面算东西的函数可以引，页面和组件不动             |
+| `package.json`、`src/main.tsx`、`docs/interface-design.md`                             |                                                            |
 
 `src/pages/<目录>/*.css` 里已经有样稿同名的样式，是照着样稿来的，可以直接用、也可以改。
 
@@ -55,6 +55,23 @@
 
 自己独有的（一次预览、一份历史）用 `useLoad` 或 `library/reading.ts` 的 `useKept`。改东西一律
 `useLocalAction()`：它负责弹核对、到 App 里确认、作废以后重来，一步都不要自己绕开。
+
+## 条目页共用的
+
+从 `../entry` 拿。用法看 `prompts/Prompt.tsx`（看和写）和 `prompts/New.tsx`（新建）。
+
+| 用                                                               | 做什么                                                                                                         |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `<Who row locked editable onSaved>`                              | 名字下面那句「给谁用」，点开改。`locked`：正文没存，先不让改                                                   |
+| `<WhoDraft kind value onChange>` `placedNew()` `changesOf()`     | 新建时选给谁用；存的时候用 `placing(kind, id, changesOf(grid, { kind, sets: [] }, placed))`                    |
+| `useEditing({ draft, edit, before, gone, label })` `<EditorBar>` | 改一段内容从写到存：影响算好才能存、确认、存完到哪了、撤销、放弃先问。`draft` 是 `library/Editor` 的 `useText` |
+| `<Choose draft>`                                                 | 两边都改了（`editing.torn`），并排选一份                                                                       |
+| `<Rename>` `<Remove>` `<Encrypt>` `<Locked>`                     | 改英文名、删掉、加密的弹窗，加密过的条目页                                                                     |
+| `useSaving(about)`                                               | 上面都不合用时：`save([步骤])` 一步一步存，`act(方法, 参数)` 做别的。没做成的话画 `<Trouble saving>`           |
+| `<EntryBar after busy …>`                                        | 只有「存完到哪了」、没有编辑器的页。`After` 就是 `{ what, saved, head, undo }`                                 |
+| `<ImpactState>` `<ImpactOf>` `reachText()` `refusal()`           | 影响：算不出或填错、展开的全部、一句话、本机服务不收的原因                                                     |
+| `marksOf(grid, row)` 和 `data` 的 `groupsOf(grid, rows)`         | 列表里「谁在用」那几格，按给谁用分组                                                                           |
+| `useView(can)` `<ViewSwitch>`                                    | 看还是写，记着上次的，⌘E                                                                                       |
 
 ## 换页
 

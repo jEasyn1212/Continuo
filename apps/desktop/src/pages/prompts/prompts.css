@@ -18,4 +18,11 @@
     font-size: var(--t1);
     white-space: nowrap;
   }
+
+  .none-hit {
+    padding: var(--s3) var(--s2);
+  }
+  .doc > .about {
+    padding-bottom: var(--s4);
+  }
 }
