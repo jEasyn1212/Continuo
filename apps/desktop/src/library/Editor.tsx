@@ -26,8 +26,8 @@ export interface Draft {
   /** Back to the version in the library. */
   reset: () => void;
   keepMine: () => void;
-  /** `also`: what else of the entry is different now. */
-  saved: (version: string | null, also?: Partial<Entry>) => void;
+  /** `also`: what else of the entry is different now. `now`: the text, when it was put back. */
+  saved: (version: string | null, also?: Partial<Entry>, now?: string) => void;
 }
 /**
  * The text being edited, against the version it started from. Reading the entry again never
@@ -70,16 +70,18 @@ export function useText(read: Entry | undefined): Draft {
       setBase(theirs);
       setTheirs(null);
     },
-    saved: (version, also) =>
+    saved(version, also, now = text) {
+      setText(now);
       setBase(
         (old) =>
           old && {
             ...old,
             ...also,
-            content: text,
+            content: now,
             version: version ?? old.version,
           },
-      ),
+      );
+    },
   };
 }
 

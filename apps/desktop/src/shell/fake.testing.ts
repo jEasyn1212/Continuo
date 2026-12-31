@@ -114,6 +114,9 @@ export class Fake {
   /** 覆盖或补上某个操作的回答；答 `undefined` 就还用默认的。 */
   answers: Record<string, (params: Params) => Answer | undefined> = {};
 
+  /** 先不答的操作；去掉以后才答。 */
+  slow = new Set<string>();
+
   calls = (method: string) => this.sent.filter((s) => s.method === method);
 
   private usesOf({ kind, id }: Stored): Row["sets"] {
@@ -334,6 +337,8 @@ export class Fake {
     if (command === "last_check" || command === "drafts") return null;
     const { method, params } = args;
     this.sent.push({ command, method, params });
+    while (this.slow.has(method))
+      await new Promise((resolve) => setTimeout(resolve, 5));
     let answer: Answer;
     if (command === "api_confirm")
       answer =

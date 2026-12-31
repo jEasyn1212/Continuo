@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { Row } from "../library/types";
 import { configsOf } from "./configs";
 import {
@@ -7,7 +7,9 @@ import {
   givenCells,
   givenText,
   gridOf,
+  groupsOf,
   planSets,
+  sketchOf,
   toggled,
   type Config,
   type Grid,
@@ -95,8 +97,17 @@ it("去掉一家里的一种用途，要拆成两份来写", () => {
   // a 只剩工作：共用的里去掉 a，工作的里给 a。
   const given = cells("a:work", "b:", "b:work", "b:personal", "c:");
   expect(plan(row(always("common")), given)).toEqual([
-    { set: "common", place: { use: "always", when: "", only: ["b", "c"] } },
+    // 先给后拿：反过来的话，中间那一刻 a 的工作配置会少读到它。
     { set: "work", place: { use: "always", when: "", only: ["a"] } },
+    { set: "common", place: { use: "always", when: "", only: ["b", "c"] } },
+  ]);
+});
+
+it("「自己复制着用」的，没给谁就不动它；给了就换成要给的读法", () => {
+  const from = row({ id: "common", use: "manual" });
+  expect(plan(from, cells())).toEqual([]);
+  expect(plan(from, all)).toEqual([
+    { set: "common", place: { use: "always", when: "", only: null } },
   ]);
 });
 
@@ -228,4 +239,49 @@ it("一处落点是一份配置，名字里带用途", () => {
     "CLAUDE-CODE · 工作（cw2）",
   ]);
   expect(cellId("a", null)).toBe("a:");
+});
+
+describe("列表怎么分组", () => {
+  const rows = [
+    { ...row(always("common")), id: "a" },
+    { ...row(always("common", ["b"])), id: "b" },
+    { ...row(always("work")), id: "c" },
+    { ...row(always("work"), always("personal")), id: "d" },
+    { ...row(always("personal", ["a"])), id: "e" },
+    { ...row({ id: "common", use: "manual" }), id: "f" },
+    { ...row(always("trip")), id: "g" },
+    { ...row(), id: "h", required_by: ["x"] },
+  ];
+  const named = (one: Grid | null) =>
+    groupsOf(one, rows).map((g) => [g.title, g.rows.map((r) => r.id).join("")]);
+  const groups = [
+    ["工作和个人都用", "abd"],
+    ["只在工作用", "c"],
+    ["只在个人用", "e"],
+    ["跟着别的技能装", "h"],
+    ["只在别的电脑用", "g"],
+    ["没给 agent", "f"],
+  ];
+
+  it("都用的在前，没给的在后", () => {
+    expect(named(grid)).toEqual(groups);
+  });
+  it("还没读到配置时，照列表自己说的分，分出来一样", () => {
+    const set = (id: string, ...layouts: string[]) => ({
+      ...{ id, layouts, common: id === "common" },
+    });
+    const sets = [
+      set("common", "home"),
+      set("personal", "home"),
+      set("work", "home"),
+      set("trip", "away"),
+    ];
+    const outline = sketchOf(sets, rows, "home", titleOf, ["work", "personal"]);
+    expect(named(outline!)).toEqual(groups);
+    // 没记住先后：说还不知道，不猜。
+    expect(sketchOf(sets, rows, "home", titleOf)).toBeUndefined();
+  });
+  it("这台电脑没选用哪一套时不分", () => {
+    expect(named(null)).toEqual([["全部", "abcdefgh"]]);
+  });
 });

@@ -3,6 +3,7 @@
  * 页面不自己再读这几样；自己独有的（一条的正文、一次预览）还是自己读。
  *
  * 什么时候重读：库动了、`refresh()`、App 在后台同步完一次。重读期间旧的还在屏幕上。
+ * 先读列表和打开的那一条，慢的排在后面（order.ts），后到的后补。
  */
 import {
   createContext,
@@ -34,8 +35,9 @@ import { stoppedWrite } from "../machine/states";
 import type { MachineStatus } from "../machine/types";
 import type { DeviceList, HeldList, SecretList } from "../sync/model";
 import { configsOf, type Written } from "./configs";
+import { readFirst, readLater } from "./order";
 import { todosOf, type Todo } from "./todo";
-import { gridOf, type Config, type Grid } from "./who";
+import { gridOf, sketchOf, type Config, type Grid } from "./who";
 
 export * from "./configs";
 export * from "./todo";
@@ -48,7 +50,8 @@ interface Data {
   refresh: () => void;
   refreshing: boolean;
   list: Loaded<Listing>;
-  written: Written[];
+  /** 布局里写的那几行；`null`：还没读到。 */
+  written: Written[] | null;
   machine: Loaded<MachineStatus>;
   held: Loaded<HeldList>;
   devices: Loaded<DeviceList>;
@@ -73,7 +76,7 @@ export function DataProvider({
   children,
 }: {
   list: Loaded<Listing>;
-  /** 手动刷新和后台同步各加一。 */
+  /** 每问到一次库的状态加一：手动刷新、改完东西、后台同步完，都会问。 */
   round: number;
   children: ReactNode;
 }) {
@@ -86,26 +89,26 @@ export function DataProvider({
   const id = layout?.id ?? null;
 
   const plan = useKept(id, when, () =>
-    call<Entry>("library.read", { kind: "layout", id }),
+    readFirst(() => call<Entry>("library.read", { kind: "layout", id })),
   );
   const status = useKept(
     can("local.status") === "ready" ? id : null,
     when,
-    () => call<MachineStatus>("local.status"),
+    () => readLater(() => call<MachineStatus>("local.status")),
   );
   const held = useKept(can("sync.held") === "ready" ? "held" : null, when, () =>
-    call<HeldList>("sync.held"),
+    readLater(() => call<HeldList>("sync.held")),
   );
   const devices = useKept(
     can("device.list") === "ready" ? "devices" : null,
     when,
-    () => call<DeviceList>("device.list"),
+    () => readLater(() => call<DeviceList>("device.list")),
   );
   const secrets = useKept("secrets", when, () =>
-    call<SecretList>("secret.list"),
+    readLater(() => call<SecretList>("secret.list")),
   );
   const composition = useKept(composing ? id : null, when, () =>
-    call<Composition>("compose.preview"),
+    readLater(() => call<Composition>("compose.preview")),
   );
   // 有写入没收好时，本机服务不说各份配置怎么样，只说停在哪里。
   const machine = useMemo(
@@ -114,8 +117,13 @@ export function DataProvider({
   );
   const targets = plan.data?.fields?.targets;
   const written = useMemo(
-    () => (Array.isArray(targets) ? (targets as Written[]) : []),
-    [targets],
+    () =>
+      Array.isArray(targets)
+        ? (targets as Written[])
+        : plan.data || plan.error
+          ? []
+          : null,
+    [targets, plan.data, plan.error],
   );
   const compose = useCallback(() => setComposing(true), []);
   const busy =
@@ -136,7 +144,12 @@ export function DataProvider({
     compose,
     texts,
   };
-  return <DataContext.Provider value={data}>{children}</DataContext.Provider>;
+  return (
+    <DataContext.Provider value={data}>
+      <KeepOrder />
+      {children}
+    </DataContext.Provider>
+  );
 }
 
 /** `when` 变了就重读；`refresh()` 把这里的都重读一遍，`busy` 时正在读。 */
@@ -164,14 +177,40 @@ export function useLibrary() {
   return { ...sorted, ready: data !== undefined, error, loading, reload };
 }
 
+const ORDER = "continuo.uses";
+function lastOrder(): string[] {
+  try {
+    const kept: unknown = JSON.parse(localStorage.getItem(ORDER) ?? "[]");
+    return Array.isArray(kept) ? kept.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+/** 记住几种用途怎么排，下次打开时列表先照它画，配置读到以后组的先后不变。 */
+function KeepOrder() {
+  const { grid } = useConfigs();
+  const order =
+    grid && JSON.stringify(grid.columns.flatMap((c) => c.set ?? []));
+  useEffect(() => {
+    try {
+      if (order) localStorage.setItem(ORDER, order);
+    } catch {
+      /* 记不住就算了，只是第一眼可能换一次先后。 */
+    }
+  }, [order]);
+  return null;
+}
+
 /**
- * 这台电脑上的每一份配置，和「给谁用」要的格子。`layout` 没有：这台电脑还没选用哪一套，
- * 那时改动只存进库里，不写给 agent。
+ * 这台电脑上的每一份配置，和「给谁用」要的格子。`known` 以前还没读到，别当成没有；`known` 以后
+ * `grid` 还是 `null`：这台电脑没选用哪一套，改动只存进库里，不写给 agent。
+ * `outline` 给列表分组用：`known` 以前先照列表自己说的分，读到了多半一样，行不会跳；`undefined`：
+ * 还不知道怎么排，列表先画灰条。
  */
 export function useConfigs() {
   const { written } = useData();
-  const { layout, personas } = useAgents();
-  const { sets } = useLibrary();
+  const { layout, layouts, layoutsError, loading, personas } = useAgents();
+  const { sets, entries } = useLibrary();
   const titleOf = useCallback(
     (set: string) => oneLine(sets.find((s) => s.id === set)?.title ?? set),
     [sets],
@@ -181,7 +220,7 @@ export function useConfigs() {
     const configs = configsOf(
       layout?.targets ?? [],
       personas,
-      written,
+      written ?? [],
       titleOf,
       agentName,
     );
@@ -189,8 +228,19 @@ export function useConfigs() {
       common && configs.some((c) => !c.off)
         ? gridOf(configs, common, titleOf)
         : null;
-    return { configs, grid, titleOf };
-  }, [layout, personas, written, titleOf, common]);
+    const known = layout
+      ? written !== null || personas.size > 0
+      : layouts.length > 0 || !!layoutsError || !loading;
+    return known
+      ? { configs, grid, titleOf, known, outline: grid }
+      : {
+          ...{ configs: [], grid: null, titleOf, known },
+          outline: sketchOf(sets, entries, layout?.id, titleOf, lastOrder()),
+        };
+  }, [
+    ...[layout, layouts, layoutsError, loading, personas],
+    ...[written, titleOf, common, sets, entries],
+  ]);
 }
 /** 一份配置叫什么：「Claude Code · 工作」。不在这一套里的用本机服务给的名字。 */
 export function useConfigName() {
@@ -271,7 +321,7 @@ export function useTodos(): Todos {
 export function useEntry(kind: string, id: string | null) {
   const { when } = useData();
   return useKept(id && `${kind}/${id}`, when, () =>
-    call<Entry>("library.read", { kind, id }),
+    readFirst(() => call<Entry>("library.read", { kind, id })),
   );
 }
 

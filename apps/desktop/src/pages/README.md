@@ -23,16 +23,16 @@
 
 ## 共用的文件，不要改
 
-| 文件                                                                                   | 管什么                                                               |
-| -------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `src/design/**`                                                                        | 变量、组件、版式。页面只从 `../../design` 拿                         |
-| `src/data/**`                                                                          | 几页都要读的东西。页面只从 `../../data` 拿                           |
-| `src/shell/**`                                                                         | 侧栏、地址、⌘K、旧界面入口、假后端 `fake.testing.ts`                 |
-| `src/pages/entry/**`                                                                   | 三类条目共用的：给谁用、改名、加密、删掉、存好以后的几步、两份选一份 |
-| `src/api.ts`、`src/operations.ts`、`src/common/**`                                     | 确认、没保存就离开、出错说明、存到哪一步、等决定的怎么分组           |
-| `src/App.tsx`、`src/Navigation.tsx`、`src/style.css`、`old-pages.ts`、`vite.config.ts` | 旧界面还要用                                                         |
-| `src/library/**`、`src/machine/**`、`src/sync/**`、`src/onboarding/**`                 | 旧页面。里面算东西的函数可以引，页面和组件不动                       |
-| `package.json`、`src/main.tsx`、`docs/interface-design.md`                             |                                                                      |
+| 文件                                                                                   | 管什么                                                     |
+| -------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `src/design/**`                                                                        | 变量、组件、版式。页面只从 `../../design` 拿               |
+| `src/data/**`                                                                          | 几页都要读的东西。页面只从 `../../data` 拿                 |
+| `src/shell/**`                                                                         | 侧栏、地址、⌘K、旧界面入口、假后端 `fake.testing.ts`       |
+| `src/pages/entry/**`                                                                   | 三类条目共用的，见下面「条目页共用的」                     |
+| `src/api.ts`、`src/operations.ts`、`src/common/**`                                     | 确认、没保存就离开、出错说明、存到哪一步、等决定的怎么分组 |
+| `src/App.tsx`、`src/Navigation.tsx`、`src/style.css`、`old-pages.ts`、`vite.config.ts` | 旧界面还要用                                               |
+| `src/library/**`、`src/machine/**`、`src/sync/**`、`src/onboarding/**`                 | 旧页面。里面算东西的函数可以引，页面和组件不动             |
+| `package.json`、`src/main.tsx`、`docs/interface-design.md`                             |                                                            |
 
 `src/pages/<目录>/*.css` 里已经有样稿同名的样式，是照着样稿来的，可以直接用、也可以改。
 
@@ -40,21 +40,47 @@
 
 不要自己读下面这些，几页读的是同一份，保存以后一起更新。
 
-| 用                                                       | 得到                                                                              |
-| -------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `useLibrary()`                                           | `notes` `skills` `connections` `sets`，`ready` 以前不要当成空的                   |
-| `useConfigs()`                                           | `configs`（一份配置一行）、`grid`（给谁用的格子，`null`：这台电脑还没选用哪一套） |
-| `useConfigName()`                                        | 一份配置叫什么：「Claude Code · 工作」                                            |
-| `useTodos()`                                             | `items`、`count`（没读全时是 `null`）、`unread`（哪几样没读到）                   |
-| `useMachine()` `useHeld()` `useDevices()` `useSecrets()` | `local.status` `sync.held` `device.list` `secret.list`                            |
-| `useComposition()`                                       | 每份配置读到哪些，用到才读                                                        |
-| `useEntry(kind, id)`                                     | 一条的全部内容                                                                    |
-| `useTexts(rows, wanted)`                                 | 搜正文时才逐条读                                                                  |
-| `useRefresh()`                                           | `refresh()` 全部重读；`when` 交给 `useKept`、`useImpact`                          |
-| `useShell()`                                             | `sync`（`sync.status`）和它的错误                                                 |
+| 用                                                       | 得到                                                                                                           |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `useLibrary()`                                           | `notes` `skills` `connections` `sets`，`ready` 以前不要当成空的                                                |
+| `useConfigs()`                                           | `configs`（一份配置一行）、`grid`（给谁用的格子，`null`：这台电脑还没选用哪一套）、`known` `outline`（见下面） |
+| `useConfigName()`                                        | 一份配置叫什么：「Claude Code · 工作」                                                                         |
+| `useTodos()`                                             | `items`、`count`（没读全时是 `null`）、`unread`（哪几样没读到）                                                |
+| `useMachine()` `useHeld()` `useDevices()` `useSecrets()` | `local.status` `sync.held` `device.list` `secret.list`                                                         |
+| `useComposition()`                                       | 每份配置读到哪些，用到才读                                                                                     |
+| `useEntry(kind, id)`                                     | 一条的全部内容                                                                                                 |
+| `useTexts(rows, wanted)`                                 | 搜正文时才逐条读                                                                                               |
+| `useRefresh()`                                           | `refresh()` 全部重读；`when` 交给 `useKept`、`useImpact`                                                       |
+| `useShell()`                                             | `sync`（`sync.status`）和它的错误                                                                              |
+
+**先画快的，慢的后补。** 列表和打开的那一条先读（`library.list`、`library.read`），`local.status`
+`sync.held` `adapter.list` `device.list` `secret.list` 排在后面，上面这些读法已经排好，页面只要做到：
+
+- 列表 `useLibrary().ready` 就画，不等配置。要按给谁用分组的，用 `groupsOf(outline, rows)`；`outline` 是
+  `undefined` 时（只有第一次打开）先画灰条。读到配置以后组和行的先后不变。
+- `known` 以前 `grid` 是 `null` 不代表没有：不说「没给」，改给谁用的按钮先不能点。
+- 后到的（谁在用的图标、数字、状态）给它留好位置，补上时行高不变。
+- 自己独有的慢请求用 `data/order` 的 `readLater(() => call(…))` 包一层。
 
 自己独有的（一次预览、一份历史）用 `useLoad` 或 `library/reading.ts` 的 `useKept`。改东西一律
 `useLocalAction()`：它负责弹核对、到 App 里确认、作废以后重来，一步都不要自己绕开。
+
+## 条目页共用的
+
+从 `../entry` 拿。用法看 `prompts/Prompt.tsx`（看和写）和 `prompts/New.tsx`（新建）。
+
+| 用                                                               | 做什么                                                                                                         |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `<Who row locked editable onSaved>`                              | 名字下面那句「给谁用」，点开改。`locked`：正文没存，先不让改                                                   |
+| `<WhoDraft kind value onChange>` `placedNew()` `changesOf()`     | 新建时选给谁用；存的时候用 `placing(kind, id, changesOf(grid, { kind, sets: [] }, placed))`                    |
+| `useEditing({ draft, edit, before, gone, label })` `<EditorBar>` | 改一段内容从写到存：影响算好才能存、确认、存完到哪了、撤销、放弃先问。`draft` 是 `library/Editor` 的 `useText` |
+| `<Choose draft>`                                                 | 两边都改了（`editing.torn`），并排选一份                                                                       |
+| `<Rename>` `<Remove>` `<Encrypt>` `<Locked>`                     | 改英文名、删掉、加密的弹窗，加密过的条目页                                                                     |
+| `useSaving(about)`                                               | 上面都不合用时：`save([步骤])` 一步一步存，`act(方法, 参数)` 做别的。没做成的话画 `<Trouble saving>`           |
+| `<EntryBar after busy …>`                                        | 只有「存完到哪了」、没有编辑器的页。`After` 就是 `{ what, saved, head, undo }`                                 |
+| `<ImpactState>` `<ImpactOf>` `reachText()` `refusal()`           | 影响：算不出或填错、展开的全部、一句话、本机服务不收的原因                                                     |
+| `marksOf(grid, row)` 和 `data` 的 `groupsOf(grid, rows)`         | 列表里「谁在用」那几格，按给谁用分组                                                                           |
+| `useView(can)` `<ViewSwitch>`                                    | 看还是写，记着上次的，⌘E                                                                                       |
 
 ## 换页
 

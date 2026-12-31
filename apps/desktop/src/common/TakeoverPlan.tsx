@@ -202,6 +202,7 @@ export function TakeoverPlan({
   skip,
   retry,
   why,
+  renderEffects = (effects) => <Effects effects={effects} />,
 }: {
   plan: TakeoverPreview;
   skip: Skip;
@@ -209,6 +210,8 @@ export function TakeoverPlan({
   retry: ReactNode;
   /** More about the blockers. */
   why?: ReactNode;
+  /** Draws the effects that are left in their place, e.g. grouped by landing. */
+  renderEffects?: (effects: Effect[]) => ReactNode;
 }) {
   const reopen = useReopen();
   const replaced = plan.replaced_links ?? [];
@@ -395,9 +398,9 @@ export function TakeoverPlan({
         文件里不归 Continuo
         管的设置原样保留。已经导入的原文会换成受管的那一份，不会出现两遍。
       </p>
-      {plan.ready && (effects.length > 0 || !plan.effects.length) && (
-        <Effects effects={effects} />
-      )}
+      {plan.ready &&
+        (effects.length > 0 || !plan.effects.length) &&
+        renderEffects(effects)}
       {waiting.length > 0 && (
         <>
           <p className="warn-text">

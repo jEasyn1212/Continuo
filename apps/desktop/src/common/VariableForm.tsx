@@ -6,6 +6,7 @@ import { describeError, ErrorNotice } from "./errors";
 import { PathText } from "./PathText";
 import { patient } from "./patient";
 import { useLoad } from "./requests";
+import { useDraft } from "./drafts";
 import { BY_HAND } from "./saveStates";
 import { UnresolvedList, type Unresolved } from "./unresolved";
 import { oneLine } from "./visible";
@@ -50,6 +51,7 @@ export function VariableForm({
   stamp,
   busy,
   locked = false,
+  draftLabel,
   onLook,
   onSet,
 }: {
@@ -59,6 +61,8 @@ export function VariableForm({
   busy: boolean;
   /** Only for looking: nothing can be typed or set. */
   locked?: boolean;
+  /** Asks before what is typed here is left behind, and calls it this. */
+  draftLabel?: string;
   /** A preview was asked for. */
   onLook?: () => void;
   /** Confirms and sets them; `done` empties the fields. */
@@ -82,6 +86,7 @@ export function VariableForm({
   const { data } = preview;
   return (
     <>
+      {draftLabel && <Typed dirty={wanted !== "{}"} label={draftLabel} />}
       <ul className="rows layout-vars">
         {rows.map((row) => (
           <li key={row.name}>
@@ -177,6 +182,11 @@ export function VariableForm({
       )}
     </>
   );
+}
+
+function Typed({ dirty, label }: { dirty: boolean; label: string }) {
+  useDraft(dirty, label);
+  return null;
 }
 
 function VariableImpact({ preview }: { preview: Preview }) {
