@@ -6,7 +6,7 @@
     min-height: 36px;
   }
   .picks {
-    max-height: 260px;
+    max-height: 360px;
     padding: 0 0 var(--s3) calc(2 * var(--s7) + var(--s1));
   }
   .picks label {
@@ -25,5 +25,146 @@
   .first-ask > h2 {
     font-size: var(--t3);
     line-height: var(--l3);
+  }
+  .leave {
+    margin-left: auto;
+  }
+  .under {
+    margin-top: var(--s2);
+  }
+  .dots {
+    padding-left: var(--s4);
+    list-style: disc;
+  }
+  /* 刚才那一下的结果，在按钮上面，不挡住内容 */
+  .bot > section {
+    max-width: 760px;
+    max-height: 40dvh;
+    margin: 0 auto;
+    padding: var(--s3) var(--s5) 0;
+  }
+
+  .first-ask > ul {
+    display: grid;
+    gap: var(--s3);
+  }
+
+  /* 直接拿来用的那几块，没话说时不占地方 */
+  .stack > .reused:empty {
+    display: none;
+  }
+  .pair-code {
+    font-size: var(--t5);
+    line-height: var(--l5);
+    font-weight: var(--w3);
+    letter-spacing: 0.06em;
+  }
+
+  /* 完成页还有要说的，就从上往下排 */
+  .hello-more > .hello {
+    height: auto;
+    min-height: 100%;
+    padding: var(--s7) var(--s5);
+  }
+  .hello-about {
+    width: 520px;
+    max-width: 100%;
+  }
+
+  /* 找到的配置 */
+  .scan .tr {
+    height: auto;
+    padding-top: var(--s2);
+    padding-bottom: var(--s2);
+    align-items: start;
+  }
+  .tr.off .config > .line,
+  .rows > li.off {
+    color: var(--ink-3);
+  }
+  .scan .tr > .num,
+  .scan .tr > span > .sub,
+  .config > .line {
+    min-height: var(--ctl);
+    line-height: var(--ctl);
+  }
+  .scan .tr > .box {
+    margin-top: calc(var(--s1) + var(--nudge));
+  }
+  .config {
+    min-width: 0;
+  }
+  .notes {
+    display: grid;
+    gap: var(--s1);
+  }
+  .at-name {
+    grid-column: 2 / -1;
+  }
+
+  /* 三类内容和逐条 */
+  .kinds > li {
+    display: block;
+  }
+  .kinds .kind {
+    width: 72px;
+  }
+  .kinds .count {
+    width: 32px;
+  }
+  .pick-row {
+    padding: var(--s1) 0;
+  }
+  .pick-row > .about {
+    display: grid;
+    gap: var(--s1);
+    padding-left: var(--s5);
+  }
+  .pick-row > .about:empty {
+    display: none;
+  }
+  .pick-row .more {
+    padding: var(--s2) 0 var(--s3);
+  }
+  .pick-row .title {
+    flex: none;
+    max-width: 60%;
+  }
+  .sides {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--s3);
+  }
+  .sides pre,
+  .quoted {
+    max-height: 200px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    padding: var(--s2);
+    background: var(--well);
+  }
+  .rows .secret {
+    width: 180px;
+  }
+
+  /* 计划 */
+  .at {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--s4);
+  }
+  .agent {
+    width: 190px;
+    flex: none;
+    display: grid;
+  }
+  .tall,
+  .files-list {
+    max-height: 320px;
+  }
+  .rows > li.one {
+    display: grid;
+    gap: var(--s2);
   }
 }

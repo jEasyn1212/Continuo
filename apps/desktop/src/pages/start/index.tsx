@@ -1,8 +1,16 @@
 /**
- * 第一次打开、再收一批进来、从仓库恢复。它占整个窗口，没有侧栏。
- * `ready` 是假的时候，外壳放的是旧的引导（`src/onboarding`）。
+ * 第一次打开、再收一批进来、从仓库恢复。它占整个窗口，没有侧栏。做到哪一步每次都问本机服务，
+ * 记在这台电脑上的只有人填的和选的（`onboarding/progress`），所以关掉再打开还在没做完的那一步。
  */
-export const ready = false;
+import { useEffect } from "react";
+import { useShell } from "../../common";
+import { to, useGo } from "../../shell/route";
+import { Import, More } from "./Import";
+import { Door, Frame, Hello } from "./parts";
+import { Restore } from "./Restore";
+import "./start.css";
+
+export const ready = true;
 
 export interface StartProps {
   /** `null`：两个入口都还没选。地址是 `#/start/import`、`#/start/import_more`、`#/start/restore`。 */
@@ -10,6 +18,50 @@ export interface StartProps {
   /** 都做完了：重新读一遍，进到主界面。 */
   onDone: () => void;
 }
-export function Page(_: StartProps) {
-  return null;
+const VIEWS = { import: Import, import_more: More, restore: Restore };
+
+export function Page({ entry, onDone }: StartProps) {
+  useEffect(() => {
+    document.title = "开始使用 · Continuo";
+  }, []);
+  if (!entry) return <Choose />;
+  const View = VIEWS[entry];
+  return <View key={entry} onDone={onDone} />;
+}
+
+function Choose() {
+  const { sync } = useShell();
+  const go = useGo();
+  return (
+    <Frame leave="关掉" onLeave={sync ? () => void go(to("todo")) : undefined}>
+      <Hello
+        title="写一次，每个 agent 都用上"
+        about={
+          <>
+            你写给 agent 的提示词、技能和 MCP 连接，
+            <br />
+            放在自己的私有仓库里，由 Continuo 写进每一份配置。
+          </>
+        }
+        doors={
+          <>
+            <Door
+              icon="computer"
+              title="从这台电脑开始"
+              onClick={() => void go(to("start", "import"))}
+            >
+              这里已经有配好的 agent，把它们收进来
+            </Door>
+            <Door
+              icon="fetch"
+              title="从私有仓库恢复"
+              onClick={() => void go(to("start", "restore"))}
+            >
+              别的电脑用过 Continuo，把内容取回来
+            </Door>
+          </>
+        }
+      />
+    </Frame>
+  );
 }
