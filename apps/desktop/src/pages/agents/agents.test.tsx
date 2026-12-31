@@ -310,13 +310,13 @@ it("重复文件名标明父目录，两份配置的密钥数各自计算", asyn
           targets: [target],
           files: ["work", "private"].map((folder) => ({
             ...file,
-            path: folder + "/SKILL.md",
+            path: folder + "/guide/SKILL.md",
           })),
         },
       ],
     });
   open(target, "history");
-  await screen.findByText("work/SKILL.md、private/SKILL.md");
+  await screen.findByText("work/guide/SKILL.md、private/guide/SKILL.md");
   fireEvent.click(screen.getByRole("radio", { name: /还没写进去/ }));
   await screen.findByText(/wiki 要用密钥/);
   expect(screen.queryByText("other 要用密钥")).toBeNull();

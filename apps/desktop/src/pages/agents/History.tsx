@@ -24,6 +24,20 @@ interface Props {
   profile: Profile;
   change: Change;
 }
+// 不同配置常有同名的技能文件，向上显示到第一个不同的目录。
+function shortPath(path: string, files: string[]) {
+  const parts = path.split("/");
+  let name = parts.pop()!;
+  while (
+    parts.length &&
+    files.some(
+      (other) =>
+        other !== path && (other === name || other.endsWith("/" + name)),
+    )
+  )
+    name = parts.pop() + "/" + name;
+  return name;
+}
 const kinds = { round: "同步后写的", apply: "本机写入", takeover: "交接" };
 export function History({ profile: r, view: v, change }: Props) {
   const { data, error, loading, reload } = useReceipts(r.id);
@@ -63,15 +77,10 @@ export function History({ profile: r, view: v, change }: Props) {
           const files = rec.files
             .filter((f) => f.change !== "unchanged")
             .map((f) => oneLine(f.path));
-          const names = files.map((p) => p.split("/").at(-1));
           const description =
             files
               .slice(0, 2)
-              .map((p, i) =>
-                names.indexOf(names[i]) !== names.lastIndexOf(names[i])
-                  ? p.split("/").slice(-2).join("/")
-                  : names[i],
-              )
+              .map((p) => shortPath(p, files))
               .join("、") +
             (files.length > 2 ? ` 等 ${files.length} 个文件` : "");
           const back = () => show(null);
