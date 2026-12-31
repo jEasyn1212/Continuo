@@ -80,6 +80,24 @@ it("总览按家分组，读到什么有顺序、出处、文件和不写入的�
   expect(screen.getByText("旧模板").closest("a")?.hash).toBe("#/prompts/draft");
   expect(screen.getByText(/管理 1 处/)).toBeTruthy();
 });
+it("库里有新代码等着决定时读不到内容，说清去哪决定，不当成出错", async () => {
+  fake.answers["compose.preview"] = () =>
+    no("blocked", {
+      checkout: "a",
+      commit: "b",
+      items: ["claude-work:mcp:wiki"],
+      next: "新代码在等你决定（sync.decide）",
+    });
+  open();
+  const link = await screen.findByRole("link", { name: "去待处理" });
+  expect(link.getAttribute("href")).toBe("#/todo");
+  expect(screen.queryByText(/没有做任何改动/)).toBeNull();
+  expect(screen.queryByText(/数量按库里安排的内容算/)).toBeNull();
+  fireEvent.click(screen.getByTitle("Claude Code · 工作"));
+  await screen.findByRole("heading", { name: "Claude Code · 工作" });
+  expect(screen.getByRole("link", { name: "去待处理" })).toBeTruthy();
+  expect(screen.queryByText(/下面是库里安排的内容/)).toBeNull();
+});
 it("接上新装的 agent 进入再导入", async () => {
   open();
   await click("接上新装的 agent");

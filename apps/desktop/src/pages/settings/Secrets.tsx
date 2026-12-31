@@ -197,7 +197,8 @@ function Keys({ list, stale }: { list: SecretList; stale: boolean }) {
                     {named(id).replace("导入的密钥 · 用在 ", "收进来的 · ")}
                   </button>
                   <span className="clip" title={users}>
-                    {uses?.length === 1 && uses[0].entry ? (
+                    {uses?.[0]?.entry &&
+                    uses.every((u) => u.entry === uses[0].entry) ? (
                       <a
                         className="link"
                         href={to("connections", uses[0].entry)}
