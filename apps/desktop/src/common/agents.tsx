@@ -107,15 +107,20 @@ interface Named {
 export function AgentRegistry({
   library,
   listing,
+  later = (load) => load(),
   children,
 }: {
   library: boolean;
   listing?: Pick<Loaded<Named>, "data" | "reload">;
+  /** Holds back the slow questions, to agents, until what is on screen has been read. */
+  later?: <T>(load: () => Promise<T>) => Promise<T>;
   children: ReactNode;
 }) {
   const { can } = useConnection();
   const scan = useLoad(can("local.scan") === "ready" ? "scan" : null, () =>
-    call<{ instances: Instance[]; unreachable?: Unseen[] }>("local.scan"),
+    later(() =>
+      call<{ instances: Instance[]; unreachable?: Unseen[] }>("local.scan"),
+    ),
   );
   const list = useLoad(library ? "layouts" : null, () =>
     call<{ layouts: Layout[] }>("layout.list"),
@@ -123,8 +128,10 @@ export function AgentRegistry({
   const names = useLoad(
     library && can("adapter.list") === "ready" ? "titles" : null,
     () =>
-      patient(() =>
-        call<{ adapters: { landings: Bound[] }[] }>("adapter.list"),
+      later(() =>
+        patient(() =>
+          call<{ adapters: { landings: Bound[] }[] }>("adapter.list"),
+        ),
       ),
   );
   const own = useLoad(library && !listing ? "entries" : null, () =>

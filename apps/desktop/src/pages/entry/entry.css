@@ -1,0 +1,68 @@
+/* 三类条目共用的几处：改给谁用、会改到哪、存完到哪了、两份选一份。 */
+:where(.ui) {
+  .who-form .under {
+    padding: var(--s1) 0 0 var(--s5);
+    display: grid;
+    gap: var(--s1);
+  }
+  .who-form .fold > div {
+    padding-left: var(--s2);
+  }
+
+  /* 一份配置一行：图标、名字和原因、会怎样 */
+  .reached {
+    display: grid;
+    grid-template-columns: 14px minmax(0, 1fr) auto;
+    column-gap: var(--s2);
+    padding: var(--s1) 0;
+  }
+  .reached > .ag,
+  .reached > .i {
+    margin-top: var(--nudge);
+  }
+  .reached > span:not(.ag) .small {
+    display: block;
+  }
+  .impact > ul:not(.bullets) + ul {
+    border-top: 1px solid var(--line);
+    padding-top: var(--s2);
+  }
+
+  .after {
+    display: grid;
+    gap: var(--s2);
+  }
+
+  /* 两边都改过：并排摆着，各滚各的 */
+  .choose {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--s4);
+    padding: var(--s5);
+  }
+  .choose > .sides {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--s4);
+  }
+  .choose section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+    min-height: 0;
+  }
+  .choose pre {
+    flex: 1;
+    min-height: 0;
+    padding: var(--s3) var(--s4);
+    background: var(--well);
+    border-radius: var(--r1);
+  }
+  .src.plain {
+    font: 400 var(--t2) / var(--l3) var(--ui);
+  }
+}

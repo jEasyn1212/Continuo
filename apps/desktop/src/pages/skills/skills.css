@@ -1,8 +1,57 @@
-:where(.ui) .skills {
-  --cols: 196px minmax(0, 1fr) 190px max-content;
+:where(.ui) {
+  .skills {
+    --cols: 196px minmax(0, 1fr) 190px max-content;
+  }
+  .find-skills {
+    gap: var(--s4);
+  }
+  .find-skills > .search {
+    width: 300px;
+  }
+  .none-found {
+    padding: var(--s5) 0;
+  }
+
+  /* 从 GitHub 添加：左边是里面有的技能，右边是选中的那个 */
+  .with-tree.offers {
+    grid-template-columns: minmax(0, 1fr) 400px;
+    border-top: 1px solid var(--line);
+  }
+  .offers > .found {
+    padding: var(--s3) var(--s4);
+  }
+  .offers > .chosen {
+    border-left: 1px solid var(--line);
+    padding: var(--s4) var(--s5);
+    display: grid;
+    gap: var(--s5);
+    align-content: start;
+  }
+  .offers .box {
+    margin-top: var(--s0);
+  }
+  .offers .kv {
+    grid-template-columns: 72px minmax(0, 1fr);
+  }
+  .from-address {
+    margin-top: var(--s3);
+    max-width: var(--w-read);
+  }
+  .tree .note {
+    margin-left: auto;
+    flex: none;
+  }
 }
 @media (max-width: 1100px) {
-  :where(.ui) .skills {
-    --cols: 160px minmax(0, 1fr) 140px max-content;
+  :where(.ui) {
+    .skills {
+      --cols: 160px minmax(0, 1fr) 140px max-content;
+    }
+    .find-skills > .search {
+      width: 220px;
+    }
+    .with-tree.offers {
+      grid-template-columns: minmax(0, 1fr) 344px;
+    }
   }
 }

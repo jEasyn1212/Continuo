@@ -159,6 +159,8 @@ export function planSets(grid: Grid, row: Used, wanted: Wanted): SetChange[] {
     ]);
     for (const set of sets) {
       const old = row.sets.find((s) => s.id === set);
+      // 「自己复制着用」的本来就没给谁，还是谁都不给时不用动。
+      if (old?.use === "manual" && !given.size && !wanted.others) continue;
       const here =
         set === grid.common || grid.columns.some((c) => c.set === set);
       const place = here
@@ -194,7 +196,17 @@ export function planSets(grid: Grid, row: Used, wanted: Wanted): SetChange[] {
       };
     }
   }
-  return best ?? [];
+  return (best ?? []).sort((a, b) => taken(a) - taken(b));
+
+  // 一份一份存，所以先给、后拿：中间那一刻也没有谁少读到什么。
+  function taken({ set, place }: SetChange) {
+    if (!place) return 2;
+    const old = row.sets.find((s) => s.id === set);
+    const now = place.only;
+    return Number(
+      !!old && !!now && (old.only?.some((a) => !now.includes(a)) ?? true),
+    );
+  }
 }
 function product<T>(lists: T[][]): T[][] {
   return lists.reduce<T[][]>(
@@ -258,4 +270,83 @@ export function givenText(
             .join("、")}）`,
       ),
   ].join("、")}`;
+}
+
+/** 上次读到的有哪几格：哪一家、哪种用途，照那时排的先后。 */
+export type Seen = Pick<Cell, "agent" | "set">[];
+/**
+ * 还没读到这台电脑有哪几份配置时，先照上次的画，只给列表分组、排列用。真的读到以后通常一样，行和列
+ * 都不会跳。没有上次，或者里面的组合已经不在了，是 `undefined`：先别画，等读到。
+ */
+export function sketchOf(
+  sets: Pick<Row, "id" | "common">[],
+  titleOf: (set: string) => string,
+  seen: Seen,
+): Grid | null | undefined {
+  const common = sets.find((s) => s.common)?.id;
+  if (!common) return null;
+  if (
+    !seen.length ||
+    seen.some((c) => c.set && !sets.some((s) => s.id === c.set))
+  )
+    return undefined;
+  return gridOf(
+    seen.map((cell) => ({ ...cell, id: "", use: "", name: "" })),
+    common,
+    titleOf,
+  );
+}
+
+export interface GroupOf<T> {
+  id: string;
+  title: string;
+  rows: T[];
+}
+/** 列表按给谁用分组：都用的在前，再是只有一种用途用的，最后是没给 agent 的。空的组不出现。 */
+export function groupsOf<T extends Pick<Row, "sets" | "required_by">>(
+  grid: Grid | null,
+  rows: T[],
+): GroupOf<T>[] {
+  if (!grid) return rows.length ? [{ id: "all", title: "全部", rows }] : [];
+  const named = grid.columns.filter((c) => c.set !== null);
+  const list = (columns: Grid["columns"]) =>
+    columns.map((c) => c.title).join("、");
+  const both =
+    named.length === 2
+      ? `${named[0].title}和${named[1].title}都用`
+      : named.length > 2
+        ? `${list(named)}都用`
+        : "给了 agent";
+  const groups = new Map<string, GroupOf<T> & { rank: number }>();
+  for (const row of rows) {
+    const given = givenCells(grid, row);
+    const uses = grid.columns.filter((c) =>
+      grid.cells.some((cell) => cell.set === c.set && given.has(cell.id)),
+    );
+    const [id, title, rank] = (() => {
+      if (!uses.length) {
+        if (row.required_by?.length) return ["with", "跟着别的技能装", 200];
+        const away = row.sets.some(
+          (s) =>
+            s.use !== "manual" && !grid.columns.some((c) => c.set === s.id),
+        );
+        return away
+          ? (["away", "只在别的电脑用", 300] as const)
+          : (["none", "没给 agent", 400] as const);
+      }
+      if (uses[0].set === null || uses.length === named.length)
+        return ["both", both, 0] as const;
+      // 用途少的在后：先「工作、个人」，再「只在工作」。
+      const at = grid.columns.indexOf(uses[0]);
+      return [
+        uses.map((c) => c.set).join(),
+        `只在${list(uses)}用`,
+        100 - uses.length * 10 + at,
+      ] as const;
+    })();
+    const group = groups.get(id) ?? { id, title, rank, rows: [] };
+    group.rows.push(row);
+    groups.set(id, group);
+  }
+  return [...groups.values()].sort((a, b) => a.rank - b.rank);
 }

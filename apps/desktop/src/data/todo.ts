@@ -81,12 +81,15 @@ export type Todo = Base &
     | { kind: "left"; left: LeftBehind }
   );
 export type TodoKind = Todo["kind"];
-/** 一条连接在一份配置里要用密钥。`group` 说它在 `secret.list` 的哪一组。 */
+/**
+ * 一条连接在一份配置里要用密钥。`group` 说它在 `secret.list` 的哪一组；`unsure`：库和仓库里的不一样，
+ * 本机服务现在说不准，先同步才知道。
+ */
 export interface KeyRow {
   target: string;
   entry: string;
   ids: string[];
-  group: "first" | "again" | "alone" | "pending";
+  group: "first" | "again" | "alone" | "pending" | "unsure";
   row?: ReleaseRow;
 }
 
@@ -96,6 +99,8 @@ export interface Sources {
   machine?: MachineStatus;
   devices?: DeviceList;
   secrets?: SecretList;
+  /** 上次说得准时已经允许过的，`allowedIn` 给的那种写法。 */
+  allowed?: string[];
 }
 /** 怎么称呼库里的一条和一份配置。 */
 export interface Say {
@@ -111,7 +116,7 @@ const some = (names: string[]) =>
     : names.join("、");
 
 export function todosOf(sources: Sources, say: Say): Todo[] {
-  const { sync, held, machine, devices, secrets } = sources;
+  const { sync, held, machine, devices, secrets, allowed } = sources;
   const out: Todo[] = [];
   const where = (targets: string[]) => some(targets.map(say.config));
 
@@ -195,7 +200,7 @@ export function todosOf(sources: Sources, say: Say): Todo[] {
     });
   }
 
-  const keys = keysOf(secrets, machine);
+  const keys = keysOf(secrets, machine, allowed);
   const edits = editedPlaces(machine, sync?.held);
   out.push(...changesOf(held, keys, edits, say, where));
   for (const { region, targets } of edits) {
@@ -225,14 +230,20 @@ export function todosOf(sources: Sources, say: Say): Todo[] {
   if (keys.length) {
     const entries = unique(keys.map((k) => k.entry));
     const configs = unique(keys.map((k) => k.target));
+    const unsure = keys.every((k) => k.group === "unsure");
+    const how = unsure ? "能不能用密钥还说不准" : "要用密钥";
     out.push({
       id: "keys",
       kind: "keys",
       title:
         entries.length > 1
-          ? `${entries.length} 条连接要用密钥`
-          : `${say.entry("mcp", entries[0])} 要用密钥`,
-      from: where(configs),
+          ? `${entries.length} 条连接${how}`
+          : `${say.entry("mcp", entries[0])} ${how}`,
+      from: unsure
+        ? secrets?.held_back
+          ? "库停在旧的一版，处理好才知道"
+          : "先同步一次才知道"
+        : where(configs),
       configs,
       rows: keys,
     });
@@ -333,9 +344,27 @@ const idle = (machine: MachineStatus | undefined, target: string) =>
   givenBack(machine, target) ||
   !!machine?.targets.find((t) => t.target === target)?.abandoned;
 
+/** 库和仓库里的不一样，服务对每一条都答「说不准」，三组名单也是空的：那不是没有。 */
+const blind = (secrets: SecretList) =>
+  !!(secrets.sync_first || secrets.held_back);
+export const pairOf = (target: string, entry: string) => `${target}/${entry}`;
+/** 说得准的时候，哪几份配置的哪几条已经允许了，要的密钥一个不缺；说不准时没有。 */
+export function allowedIn(secrets: SecretList): string[] | undefined {
+  if (blind(secrets) || !secrets.uses) return undefined;
+  const all = new Map<string, boolean>();
+  for (const { target, entry, status } of secrets.uses) {
+    if (!entry) continue;
+    const pair = pairOf(target, entry);
+    const fine = status === "granted" || status === "recorded";
+    all.set(pair, fine && (all.get(pair) ?? true));
+  }
+  return [...all].filter(([, fine]) => fine).map(([pair]) => pair);
+}
+
 function keysOf(
   secrets: SecretList | undefined,
   machine: MachineStatus | undefined,
+  allowed: string[] = [],
 ): KeyRow[] {
   if (!secrets) return [];
   const rows = (["first", "again", "alone"] as const).flatMap((group) =>
@@ -346,13 +375,18 @@ function keysOf(
   );
   for (const { status, target, entry, id, with: also = [] } of secrets.uses ??
     []) {
-    if (status !== "pending" || !entry) continue;
+    const unsure =
+      status === "unknown" &&
+      blind(secrets) &&
+      !allowed.includes(pairOf(target, entry ?? ""));
+    if (!(status === "pending" || unsure) || !entry) continue;
     if (machine && idle(machine, target)) continue;
+    const group = unsure ? "unsure" : "pending";
     const known = rows.find(
       (r) => r.entry === entry && [target, ...also].includes(r.target),
     );
-    if (!known) rows.push({ target, entry, ids: [id], group: "pending" });
-    else if (known.group === "pending" && !known.ids.includes(id))
+    if (!known) rows.push({ target, entry, ids: [id], group });
+    else if (known.group === group && !known.ids.includes(id))
       known.ids.push(id);
   }
   return rows;

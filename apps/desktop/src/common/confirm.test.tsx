@@ -136,6 +136,41 @@ test("A long request starts with core's overview and keeps every line in the det
   await click("取消");
 });
 
+test("Files the plan names one by one are one tree, none is lost and the details keep core's lines", async () => {
+  const home = "/Users/demo/.claude/skills/helper";
+  const summary = [
+    "把知识库的内容写进落点 claude，共 5 个文件",
+    "新建 /Users/demo/.claude/CLAUDE.md",
+    `新建 ${home}/SKILL.md`,
+    `新建 ${home}`,
+    `新建 ${home}/scripts/run.sh`,
+    `删除 ${home}/old.md`,
+    "写入前先备份",
+  ];
+  invoke.mockResolvedValueOnce(needs({ summary }));
+  await click("切换");
+  const list = screen.getByRole("list", { name: "要做的事" });
+  expect([...list.children].map((row) => row.tagName)).toEqual(
+    Array(3).fill("LI"),
+  );
+  expect(list.children[0].textContent).toBe(
+    "把库的内容写进配置 claude，共 5 个文件",
+  );
+  expect(list.children[2].textContent).toBe("写入前先备份");
+  const folder = list.querySelector("details")!;
+  expect(folder.open).toBe(true);
+  expect(folder.querySelector("summary")?.textContent).toContain("3 个文件");
+  expect(
+    [...folder.querySelectorAll("li")].map((row) => row.textContent),
+  ).toEqual(["新建SKILL.md", "新建scripts/run.sh", "删除old.md"]);
+  expect(
+    [
+      ...screen.getByRole("list", { name: "全部要做的事", hidden: true })
+        .children,
+    ].map((row) => row.textContent),
+  ).toEqual(summary);
+});
+
 test("What has to be typed is typed in the App's own window, and the page says so", async () => {
   let answer!: (value: unknown) => void;
   method = "secret.set";

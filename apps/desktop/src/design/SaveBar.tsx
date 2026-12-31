@@ -5,13 +5,14 @@ import { Icon } from "./Icon";
 
 /**
  * 底部保存条。没改动时一行灰字；改了说清楚会写进哪里、改了哪几行；存好以后说到哪一步了。
- * ⌘S 保存。`blocked` 说缺什么，这时存不了。
+ * ⌘S 保存。`blocked` 说缺什么，这时存不了；`pending` 是影响还没算好，等它好了才能存。
  */
 export function SaveBar({
   dirty,
   idle,
   message,
   blocked,
+  pending,
   changes,
   code,
   more,
@@ -28,6 +29,7 @@ export function SaveBar({
   /** 改了以后左边那句，例如「保存后会写进 3 份配置」。 */
   message?: ReactNode;
   blocked?: ReactNode;
+  pending?: boolean;
   /** 改了哪几行，`compareLines` 的结果。 */
   changes?: string[];
   code?: boolean;
@@ -49,7 +51,7 @@ export function SaveBar({
   }, [dirty]);
   const save = useRef(onSave);
   save.current = onSave;
-  const ready = dirty && !blocked && !saving;
+  const ready = dirty && !blocked && !pending && !saving;
   useEffect(() => {
     const press = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.key !== "s") return;
