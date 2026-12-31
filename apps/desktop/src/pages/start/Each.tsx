@@ -7,7 +7,6 @@ import {
   ToDecide,
   useLocalAction,
   useShell,
-  useTitle,
   type CodeChange,
   type Landing,
 } from "../../common";
@@ -16,7 +15,7 @@ import { dependents, merge } from "../../onboarding/labels";
 import type { Update } from "../../onboarding/progress";
 import { useChange, useFresh } from "../../onboarding/steps";
 import type { Plan } from "../../onboarding/types";
-import { saidOf, Told, useMissing } from "./parts";
+import { saidOf, Told, useConfigName, useMissing } from "./parts";
 
 /** 从仓库恢复时，也可以一份一份写：看清这一份要写什么，再写它。 */
 export function Each({
@@ -68,7 +67,7 @@ function One({
   const { sync } = useShell();
   const run = useLocalAction();
   const change = useChange();
-  const name = useTitle()(id);
+  const name = useConfigName()(id);
   const plan = useFresh(
     status.state === "ready" && sync
       ? `${id}@${sync.head}@${sync.checkout}`

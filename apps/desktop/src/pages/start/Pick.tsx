@@ -84,7 +84,7 @@ export function PickStep({
   /** 以后再收一批：库里已经有内容，也可能只是接上新装的 agent。 */
   more?: boolean;
 }) {
-  const { instances, loading: looking } = useAgents();
+  const { instances, loading: looking, scanError } = useAgents();
   const { sync } = useShell();
   const run = useLocalAction();
   const change = useChange();
@@ -270,58 +270,60 @@ export function PickStep({
     ? [false, change.busy ? "正在收进来，不要关" : "请等一下…"]
     : looking && !instances.length
       ? [false, "一般十秒以内"]
-      : !sources.length
-        ? [instances.length > 0, instances.length ? "至少勾一份配置" : ""]
-        : found.error
-          ? [true, "内容没有读出来，先别往下走"]
-          : open
-            ? [
-                true,
-                <>
-                  先回答最上面那 {open} 处。
-                  <TextButton onClick={() => show("start-doubts")}>
-                    回到上面
-                  </TextButton>
-                </>,
-              ]
-            : Object.keys(problems).length
-              ? [true, `有 ${Object.keys(problems).length} 个名字要改`]
-              : !fresh
-                ? [false, "正在读里面的内容…"]
-                : conflicts.length
-                  ? [true, "有配置和现在用的对不上，先定下来用哪个"]
-                  : needRemote
-                    ? [
-                        true,
-                        <>
-                          有内容要先连上私有仓库才能收。
-                          <TextButton onClick={() => show("start-remote")}>
-                            去看看
-                          </TextButton>
-                        </>,
-                      ]
-                    : needKey
+      : scanError
+        ? [true, "没有看成这台电脑上有哪些 agent，先重试"]
+        : !sources.length
+          ? [instances.length > 0, instances.length ? "至少勾一份配置" : ""]
+          : found.error
+            ? [true, "内容没有读出来，先别往下走"]
+            : open
+              ? [
+                  true,
+                  <>
+                    先回答最上面那 {open} 处。
+                    <TextButton onClick={() => show("start-doubts")}>
+                      回到上面
+                    </TextButton>
+                  </>,
+                ]
+              : Object.keys(problems).length
+                ? [true, `有 ${Object.keys(problems).length} 个名字要改`]
+                : !fresh
+                  ? [false, "正在读里面的内容…"]
+                  : conflicts.length
+                    ? [true, "有配置和现在用的对不上，先定下来用哪个"]
+                    : needRemote
                       ? [
                           true,
                           <>
-                            还没设恢复口令。
-                            <TextButton onClick={() => show("start-pass")}>
-                              去设
+                            有内容要先连上私有仓库才能收。
+                            <TextButton onClick={() => show("start-remote")}>
+                              去看看
                             </TextButton>
                           </>,
                         ]
-                      : pass_on
-                        ? [false, moved ? "刚才勾的都已经在库里了" : ""]
-                        : none
-                          ? [false, empty ? "" : "一条都没勾"]
-                          : !ready
-                            ? [false, "正在核对要收的内容…"]
-                            : [
-                                false,
-                                picked.length
-                                  ? "只是收一份进来，不动 agent 的文件。"
-                                  : "只把新的接上，不动 agent 的文件。",
-                              ];
+                      : needKey
+                        ? [
+                            true,
+                            <>
+                              还没设恢复口令。
+                              <TextButton onClick={() => show("start-pass")}>
+                                去设
+                              </TextButton>
+                            </>,
+                          ]
+                        : pass_on
+                          ? [false, moved ? "刚才勾的都已经在库里了" : ""]
+                          : none
+                            ? [false, empty ? "" : "一条都没勾"]
+                            : !ready
+                              ? [false, "正在核对要收的内容…"]
+                              : [
+                                  false,
+                                  picked.length
+                                    ? "只是收一份进来，不动 agent 的文件。"
+                                    : "只把新的接上，不动 agent 的文件。",
+                                ];
   const stopped =
     busy || !ready || needRemote || needKey || conflicts.length > 0;
   return (
@@ -331,7 +333,11 @@ export function PickStep({
           ? "正在找这台电脑上的 agent"
           : more
             ? "挑要加进来的"
-            : `找到 ${instances.length} 份配置，挑要收进来的`
+            : instances.length
+              ? `找到 ${instances.length} 份配置，挑要收进来的`
+              : scanError
+                ? "没有看成这台电脑上的 agent"
+                : "这台电脑上没有找到 agent"
       }
       about={
         more
@@ -362,7 +368,7 @@ export function PickStep({
               返回
             </Button>
           )}
-          {missing ? null : pass_on ? (
+          {missing || scanError ? null : pass_on ? (
             <Button
               kind="pri"
               disabled={busy}
@@ -425,6 +431,11 @@ export function PickStep({
               }))
             }
           />
+          {!!found.error && (
+            <Reused>
+              <ErrorNotice error={found.error} retry={found.reload} />
+            </Reused>
+          )}
           <Configs
             progress={progress}
             update={update}
@@ -436,11 +447,6 @@ export function PickStep({
             busy={busy}
             more={more}
           />
-          {!!found.error && (
-            <Reused>
-              <ErrorNotice error={found.error} retry={found.reload} />
-            </Reused>
-          )}
           {!!sources.length && !shown && !found.error && (
             <Bones rows={3} cols label="正在读里面的内容" />
           )}

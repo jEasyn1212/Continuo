@@ -1,6 +1,7 @@
 /** 第一次打开这几步共用的框子，和「做完没有、现在怎样、接下来点什么」的说法。 */
 import { useEffect, useRef, type ReactNode } from "react";
 import {
+  agentName,
   describeError,
   desktopAvailable,
   ErrorNotice,
@@ -9,11 +10,15 @@ import {
   Said,
   ServiceError,
   Unknown,
+  useAgents,
   useConnection,
   useShell,
+  useTitle,
   type Method,
 } from "../../common";
+import { configsOf } from "../../data/configs";
 import { Button, Fold, Icon, Logo, Reused, type IconName } from "../../design";
+import { useName } from "../../onboarding/labels";
 import type { Change } from "../../onboarding/steps";
 
 /** 顶上一条：到哪一步了，右边随时能关掉。`at` 从 1 数，全做完了比步数大。 */
@@ -300,6 +305,21 @@ export function Lines({
       </ul>
     </section>
   );
+}
+
+/** 一份配置叫什么，和别的页面一样是「Claude Code · 工作」。还算不出它怎么用时，用本机服务给的名字。 */
+export function useConfigName() {
+  const { layout, personas } = useAgents();
+  const title = useTitle();
+  const configs = configsOf(
+    layout?.targets ?? [],
+    personas,
+    [],
+    useName,
+    agentName,
+  );
+  return (id: string) =>
+    (personas.has(id) && configs.find((c) => c.id === id)?.name) || title(id);
 }
 
 /** 滚到这一步里要人看的那一处。 */

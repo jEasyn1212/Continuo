@@ -61,7 +61,11 @@ export function Items({
         {KINDS.map(([kind, title]) => {
           const all = items.filter((i) => i.kind === kind && !isExternal(i));
           const outside = items.filter((i) => i.kind === kind && isExternal(i));
-          const first = all.filter((i) => asksFirst(items, i, differences));
+          // 同名的挨着放，好挑。
+          const ask = all.filter((i) => asksFirst(items, i, differences));
+          const first = [...new Set(ask.map((i) => i.id))].flatMap((id) =>
+            ask.filter((i) => i.id === id),
+          );
           const rest = all.filter((i) => !first.includes(i));
           const on = all.filter((i) => pickOf(i, picks[i.key]).on);
           const waiting = first.filter((i) => !on.includes(i)).length;

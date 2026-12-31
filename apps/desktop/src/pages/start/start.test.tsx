@@ -1180,6 +1180,29 @@ describe("挑内容", () => {
     expect(all()).toContain("~/.hermes 没有权限读这个目录");
     expect(all()).toContain("找到 2 份配置");
   });
+
+  test("没看成和没有是两回事：没看成只能重试，没有才说没有", async () => {
+    next("api_call local.scan", no("busy"));
+    Object.assign(world, { library: true, approved: true, pushed: true });
+    open("import");
+    await at("没有看成这台电脑上的 agent");
+    expect(all()).not.toContain("没有找到");
+    expect(buttons("先不收，进去看看")).toHaveLength(0);
+    world.agents = [];
+    await click("重试");
+    await at("这台电脑上没有找到 agent");
+    expect(off("先不收，进去看看")).toBe(false);
+  });
+
+  test("里面的内容没读出来：配置照常列着，收不了，重试就好", async () => {
+    next("api_call import.batch_preview", no("io_error"));
+    await connected();
+    await says("内容没有读出来，先别往下走");
+    expect(off("收进来")).toBe(true);
+    await click("重试");
+    await says("收进来的内容");
+    await waitFor(() => expect(off("收进来")).toBe(false), LATE);
+  });
 });
 
 describe("密钥", () => {

@@ -8,7 +8,6 @@ import {
   useConnection,
   useNames,
   useShell,
-  useTitle,
   type Releasable,
   type TakenOver,
 } from "../../common";
@@ -18,7 +17,7 @@ import { dependentKey } from "../../onboarding/labels";
 import { finish, type Progress, type Update } from "../../onboarding/progress";
 import { useFresh } from "../../onboarding/steps";
 import type { Plan } from "../../onboarding/types";
-import { Door, Hello, Lines, Told, useMissing } from "./parts";
+import { Door, Hello, Lines, Told, useConfigName, useMissing } from "./parts";
 import { Untried, useWhom } from "./Plan";
 
 interface Secrets extends Releasable {
@@ -47,7 +46,7 @@ export function Done({
   const { layout } = useAgents();
   const { can } = useConnection();
   const nameOf = useNames();
-  const title = useTitle();
+  const title = useConfigName();
   const whom = useWhom();
   const done = !!result || taken;
   /** 恢复时只一份一份写过。 */
@@ -82,7 +81,8 @@ export function Done({
       ),
       ...progress.byHand,
     ]),
-  ];
+    // 「某工具：不要再运行某工具」，名字说一遍就够。
+  ].map((step) => step.replace(/^([^：]+)：(?=.*\1)/, ""));
   const files = result?.written_paths.length;
   return (
     <Hello
@@ -175,15 +175,17 @@ export function Done({
         )}
         {!done && <Waiting />}
         <Lines title="还要你自己做" items={manual} mark />
-        {result && result.reload_required.length > 0 && (
-          <p>要重新打开的：{result.reload_required.map(whom).join("、")}。</p>
-        )}
+        {/* 每一份都要重新打开的话，标题下面那句已经说了。 */}
+        {result &&
+          result.reload_required.length > 0 &&
+          result.reload_required.length < (layout?.targets.length ?? 0) && (
+            <p>要重新打开的：{result.reload_required.map(whom).join("、")}。</p>
+          )}
         {result?.backup_path && (
           <p className="mid">
-            原来的文件在{" "}
+            要还原，到「设置」里点「全部还原」。原来的文件在{" "}
             {/* 服务给的是清单那个文件，原来的文件和它放在一起。 */}
             <PathText path={result.backup_path.replace(/\/[^/]+$/, "")} />
-            。要还原，到「设置」里点「全部还原」。
           </p>
         )}
         {progress.incomplete.length > 0 && (
@@ -207,7 +209,7 @@ const pathOf = (error: unknown) =>
 function Waiting() {
   const { sync } = useShell();
   const { layout } = useAgents();
-  const title = useTitle();
+  const title = useConfigName();
   const missing = useMissing(["local.plan"]);
   const { data, error, reload } = useFresh(
     layout && sync && !missing

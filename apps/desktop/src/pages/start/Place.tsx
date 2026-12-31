@@ -108,7 +108,11 @@ function Create({ progress, update, onBack }: Props) {
           <Names progress={progress} update={update} busy={change.busy} />
           <Text
             label="私有仓库"
-            note="用来备份、带到别的电脑。先在 GitHub 上建一个空的私有仓库。可以以后再填，但没有它就存不了密钥"
+            note={
+              later
+                ? "用来备份、带到别的电脑。先在 GitHub 上建一个空的私有仓库。可以以后再填，但没有它就存不了密钥"
+                : "除了密钥，里面都是明文，一定要设成私有"
+            }
             placeholder="git@github.com:名字/仓库.git"
             value={remote}
             onChange={(next) => update({ remote: next })}

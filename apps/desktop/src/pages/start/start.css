@@ -74,8 +74,8 @@
   /* 找到的配置 */
   .scan .tr {
     height: auto;
-    padding-top: var(--s2);
-    padding-bottom: var(--s2);
+    padding-top: var(--s1);
+    padding-bottom: var(--s1);
     align-items: start;
   }
   .tr.off .config > .line,
@@ -83,7 +83,7 @@
     color: var(--ink-3);
   }
   .scan .tr > .num,
-  .scan .tr > span > .sub,
+  .scan .tr > span:not(.config) > .sub,
   .config > .line {
     min-height: var(--ctl);
     line-height: var(--ctl);

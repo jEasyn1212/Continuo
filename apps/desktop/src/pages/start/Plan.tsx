@@ -7,9 +7,7 @@ import {
   oneLine,
   PathText,
   place,
-  useAgents,
   useNames,
-  useTitle,
   visible,
   type Effect,
   type LegacyEntry,
@@ -18,7 +16,7 @@ import {
 } from "../../common";
 import type { ReactNode } from "react";
 import { AgentMark, Button, Facts, Fold, Reused } from "../../design";
-import { Lines, Told } from "./parts";
+import { Lines, Told, useConfigName } from "./parts";
 
 /** 为什么还不能换。核心的原话收在「详细」里。 */
 const BLOCKED: Record<string, string> = {
@@ -65,7 +63,7 @@ export function changedIn(plan: TakeoverPreview) {
 }
 /** 核心写的是 `work（claude-code）`，页面上叫它的名字。 */
 export function useWhom() {
-  const title = useTitle();
+  const title = useConfigName();
   return (who: string) => title(/^(.+)（[^（）]+）$/.exec(who)?.[1] ?? who);
 }
 /** 还没允许用密钥的连接：换过去以后先断开。 */
@@ -85,7 +83,7 @@ export function Blocked({
   why: ReactNode;
   retry: ReactNode;
 }) {
-  const title = useTitle();
+  const title = useConfigName();
   // 旧链接在上面单独问。
   const list = plan.blockers.filter((b) => b.kind !== "unverified_link");
   if (plan.ready || (!list.length && plan.blockers.length > 0)) return null;
@@ -147,9 +145,8 @@ export function Plan({
   /** 这台电脑还打不开密钥。 */
   locked?: boolean;
 }) {
-  const title = useTitle();
+  const title = useConfigName();
   const whom = useWhom();
-  const { titles } = useAgents();
   const files = changedIn(plan);
   const replaced = plan.replaced_links ?? [];
   const kept = plan.kept_links ?? [];
@@ -188,7 +185,8 @@ export function Plan({
               <AgentMark agent={t.agent} />
               <span className="agent">
                 <span className="firm clip">
-                  {oneLine(titles.get(t.id) ?? title(t.id))}
+                  {/* 下面就是它的文件夹，重名时不用再带编号。 */}
+                  {title(t.id).replace(`（${t.id}）`, "")}
                 </span>
                 <span className="sub small mono clip" title={t.home}>
                   {place(t.home)}
@@ -392,8 +390,9 @@ export function Plan({
       <Lines title="要你自己做的" items={steps} mark />
       {plan.reload_required.length > 0 && (
         <p className="mid">
-          换完以后要重新打开，它们才会读到新的：
-          {plan.reload_required.map(whom).join("、")}。
+          {plan.reload_required.length < plan.targets.length
+            ? `换完以后要重新打开，它们才会读到新的：${plan.reload_required.map(whom).join("、")}。`
+            : "换完以后，这几份都要重新打开，才会读到新的。"}
         </p>
       )}
       <Untried items={plan.unverified_native_capabilities} />

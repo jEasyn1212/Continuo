@@ -11,7 +11,6 @@ import {
   useLinkChoice,
   useLocalAction,
   useShell,
-  useTitle,
   useTitleIn,
   VariableForm,
   type LocalStatus,
@@ -26,7 +25,15 @@ import { useChange, useFresh, useKept } from "../../onboarding/steps";
 import type { LayoutChange, SyncRun } from "../../onboarding/types";
 import { useReadFirst } from "./Connect";
 import { Each } from "./Each";
-import { Body, Lines, Now, Recheck, saidOf, useMissing } from "./parts";
+import {
+  Body,
+  Lines,
+  Now,
+  Recheck,
+  saidOf,
+  useConfigName,
+  useMissing,
+} from "./parts";
 import { Blocked, changedIn, Plan } from "./Plan";
 
 type Way = "import" | "more" | "restore";
@@ -440,7 +447,7 @@ function Take({ progress, update, way, taken, locked, onDone }: Props) {
 
 /** 算不出来的那几份，各自是什么原因。 */
 function Reasons() {
-  const title = useTitle();
+  const title = useConfigName();
   const { can } = useConnection();
   const status = useFresh(can("local.status") === "ready" ? "why" : null, () =>
     call<LocalStatus>("local.status"),

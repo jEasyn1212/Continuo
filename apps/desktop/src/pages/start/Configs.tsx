@@ -68,7 +68,9 @@ export function Configs({
       <Bones rows={7} cols label="正在找这台电脑上的 agent" />
     ) : (
       <>
-        <p>没有找到能收进来的 agent 配置。</p>
+        <p>
+          没有能收进来的配置。装好 agent、打开过一次以后再找，或者先进去自己写。
+        </p>
         <Unseen unseen={unseen} />
         <div className="line">
           <Button onClick={again}>再找一次</Button>
