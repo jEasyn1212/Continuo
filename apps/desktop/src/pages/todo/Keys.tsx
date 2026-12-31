@@ -1,5 +1,6 @@
 import {
   BeforeReleases,
+  noReleaseRecord,
   oneLine,
   ReadsAlong,
   ReleaseProgram,
@@ -247,7 +248,7 @@ export function Keys({ item }: { item: Item<"keys"> }) {
             <Said text={b} />
           </p>
         ))}
-        {row.message && row.message !== "这台电脑上没有放行它的记录" && (
+        {row.message && !noReleaseRecord(row.message) && (
           <p className="mid">
             <Said text={row.message} />
           </p>

@@ -120,14 +120,14 @@ test.runIf(ownerDouble())(
     await machine();
     await click(/Codex · 个人/);
     const plan = await region("写入预览");
-    expect(plan.textContent).toMatch(/重新放行/);
+    expect(plan.textContent).toMatch(/再允许一次/);
     await click(/^写入/, plan);
     await answer("去确认");
     await says(/已写入/);
     expect(lab.read(CONFIG)).not.toContain(VALUE);
     await click("预览退回", await region("回滚"));
     const back = await region("退回以后还要你自己做");
-    expect(back.textContent).toContain("重新放行");
+    expect(back.textContent).toContain("再允许一次");
 
     const second = await row();
     // The names of the landings come with an answer of their own.
@@ -247,7 +247,7 @@ test.runIf(ownerDouble())(
     expect(held()).toBe(0);
     await row();
     const again = await region("要放行的连接");
-    expect(again.textContent).toMatch(/以前放行过，退回接管/);
+    expect(again.textContent).toMatch(/以前允许过，整批还原/);
     expect(await boxes()).toEqual([false, true, false]);
     await act(async () =>
       fireEvent.click(within(again).getByRole("checkbox", { name: /^全选/ })),
@@ -302,7 +302,9 @@ test.runIf(ownerDouble())(
         .replace(/(\[mcp_servers\.fold\]\n)/, '$1args = ["--mine"]\n'),
     );
     const edited = await row("fold");
-    expect(edited.textContent).toMatch(/被手工改过，第 \d+ 行还有放行过的密钥/);
+    expect(edited.textContent).toMatch(
+      /被手工改过，第 \d+ 行还有允许使用的密钥/,
+    );
     expect(edited.textContent).not.toMatch(/命令行|在等决定/);
     within(edited).getByText("被手工改过，密钥还在");
     await click("收回", edited);

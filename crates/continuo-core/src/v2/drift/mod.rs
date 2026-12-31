@@ -925,11 +925,11 @@ impl Drift<'_> {
             .to_owned(),
             match region.locator.as_deref() {
                 Some(at) => format!(
-                    "落点 {}，{} 里的「{at}」",
+                    "配置 {}，{} 里的「{at}」",
                     region.target,
                     region.path.display()
                 ),
-                None => format!("落点 {}，整个 {}", region.target, region.path.display()),
+                None => format!("配置 {}，整个 {}", region.target, region.path.display()),
             },
         ];
         if !review.candidates.is_empty() {
@@ -938,7 +938,7 @@ impl Drift<'_> {
         }
         if !review.other_targets.is_empty() {
             summary.push(format!(
-                "同一处还有这些落点在用：{}",
+                "同一处还有这些配置在用：{}",
                 review.other_targets.join("、")
             ));
         }

@@ -404,11 +404,11 @@ fn from_a_pasted_link_to_an_agent_that_uses_it_and_later_a_new_version() {
     assert_eq!(asked[0].title, "从链接添加技能");
     let said = asked[0].summary.join("\n");
     for line in [
-        "添加第三方技能「fold」「paper-cut」",
+        "添加别人写的技能「fold」「paper-cut」",
         "来自 source.invalid 上的 art/paper-kit",
         "「fold」有 4 个文件，其中 1 个是能执行的程序，1 个不是文字、看不出内容，许可 MIT",
         "「paper-cut」有 2 个文件，没有能执行的程序，许可 MIT",
-        "放进组合「common」，只给 claude-code",
+        "放进分组「common」，只给 claude-code",
         "以后看新版本跟来源的默认分支",
     ] {
         assert!(said.contains(line), "{line}\n{said}");
@@ -513,7 +513,7 @@ fn words_alone_go_into_the_library_without_a_set() {
     let (done, asked) = grades::check("vendor.add text", || desk.asked("vendor.add", add));
     assert_eq!(done.unwrap()["ids"], json!(["cut"]));
     let said = asked[0].summary.join("\n");
-    assert!(said.contains("先不放进任何组合"), "{said}");
+    assert!(said.contains("先不放进任何分组"), "{said}");
     assert!(said.contains("以后看新版本跟来源的「main」分支"), "{said}");
     let lock = desk.at_main("vendor/cut/lock.toml").unwrap();
     assert!(lock.contains("branch = \"main\""), "{lock}");
@@ -831,11 +831,11 @@ fn names_in_use_are_never_taken_over() {
         ),
         (
             json!([{"path": "skills/fold", "id": "old-cut"}]),
-            "知识库里删除过叫「old-cut」的技能，这个编号不能再用",
+            "知识库里删除过叫「old-cut」的技能，这个英文名不能再用",
         ),
         (
             json!([{"path": "skills/cut"}, {"path": "skills/snip"}]),
-            "选中的技能里有两个编号都是「cut」",
+            "选中的技能里有两个英文名都是「cut」",
         ),
     ] {
         for method in ["vendor.preview_add", "vendor.add"] {

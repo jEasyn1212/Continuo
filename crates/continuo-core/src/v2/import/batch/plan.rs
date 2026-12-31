@@ -79,7 +79,7 @@ fn check_overlap(
             "原配置里一条名称不能安全显示的连接".into()
         };
         Code::Blocked.err(format!(
-            "{name}的受保护值也出现在导入内容或预览里。请移除重复的明文，或将它一起加密后再导入。"
+            "{name}的受保护值也出现在要收进来的内容或预览里。请移除重复的明文，或将它一起加密后再收进来。"
         ))
     };
     for ledger in ledgers {
@@ -227,13 +227,13 @@ impl Batch<'_> {
             let refuse = || match subject {
                 Some(("连接", id)) => private::refuse(id),
                 Some((kind, id)) => Code::Blocked.err(format!(
-                    "{kind}「{id}」不适合明文导入。请移除密钥或本机路径，或跳过这一项。"
+                    "{kind}「{id}」不适合以明文保存。请移除密钥或本机路径，或跳过这一项。"
                 )),
                 None => blocked(),
             };
             check_overlap(bytes, false, ledgers, encrypted_values).map_err(|e| match subject {
                 Some((kind, id)) => Code::Blocked.err(format!(
-                    "{kind}「{id}」不能明文导入，请先跳过这一项。{}",
+                    "{kind}「{id}」不能以明文保存，请先跳过这一项。{}",
                     e.message
                 )),
                 None => e,
@@ -356,7 +356,7 @@ impl Batch<'_> {
                     None if !choice.quote_description => {}
                     Some(_) => {
                         return Err(Code::InvalidParams.err(format!(
-                            "技能「{}」要先给说明加上引号才能导入：选中它时带上 quote_description",
+                            "技能「{}」的说明要先加引号。收进来时请带上 quote_description",
                             row.id
                         )))
                     }
@@ -416,7 +416,7 @@ impl Batch<'_> {
                     own.push(
                         EffectKind::VisibilityExpansion,
                         None,
-                        "会有更多 agent 或人格读到它，导入前读不到",
+                        "收进来后，会有更多 agent 或配置读到它，之前读不到",
                     );
                 }
                 for effect in &mut own.0 {
@@ -484,7 +484,7 @@ impl Batch<'_> {
                             .any(|f| self.library.contains(&format!("secrets/{}.age", f.key)))
                         {
                             return Err(Code::Blocked.err(format!(
-                                "连接「{id}」的密钥引用已被占用，请换个名字再导入。"
+                                "连接「{id}」的密钥引用已被占用，请换个名字再收进来。"
                             )));
                         }
                         let (text, chosen_encrypted) = private::connection(
@@ -578,7 +578,7 @@ impl Batch<'_> {
             binding,
         };
         let output = serde_json::to_value(&preview)
-            .map_err(|_| Code::Blocked.err("无法生成导入预览，请重新扫描。"))?;
+            .map_err(|_| Code::Blocked.err("无法预览要收进来的内容，请重新扫描。"))?;
         check_preview(&output, &inventory.ledgers, &encrypted_values)?;
         Ok(Prepared {
             preview,

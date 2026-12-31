@@ -1160,7 +1160,7 @@ fn reclaim_refuses_unreviewed_native_values_before_confirmation() {
                     && err.message.contains(position)
                     && err
                         .message
-                        .contains("先选「不再管理这一处」，再到导入页换个名字导入"),
+                        .contains("先选「不再管理这一处」，再换个名字收进来"),
                 "{err}"
             );
         }

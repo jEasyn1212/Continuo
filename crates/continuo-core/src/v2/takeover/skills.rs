@@ -453,7 +453,7 @@ impl Shelf<'_> {
                 Some((to, behind)) => found.link(target, &path, to, &skill.id, behind),
                 None => {
                     let detail = format!(
-                        "{}：和库里的技能 `{}` 对不上（多出、缺少、改过，或者读不了），不会替换 {}。要留着它，先导入一次；要用知识库的，先单独应用这个落点，原来的会备份",
+                        "{}：和库里的技能 `{}` 对不上（多出、缺少、改过，或者读不了），不会替换 {}。要留着它，先收进来一次。要用库里的版本，先单独写入这份配置，原来的会备份",
                         path.display(),
                         skill.id,
                         place.display()
@@ -527,7 +527,7 @@ impl Shelf<'_> {
                     BlockerKind::BlockedPlan,
                     Some(target),
                     None,
-                    format!("读不出落点 `{target}` 现有的技能：{}", e.message),
+                    format!("读不出配置 `{target}` 现有的技能：{}", e.message),
                 ));
                 return Ok(());
             }

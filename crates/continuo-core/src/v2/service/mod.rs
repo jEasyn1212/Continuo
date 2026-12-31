@@ -758,7 +758,9 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // A release that could be confirmed and cannot be made now is a changed one too.
     .map_err(
         |e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
-            true => changed.err("确认以后，这次放行依据的内容又变了，什么都没写，请重新预览"),
+            true => {
+                changed.err("确认以后，这次允许用密钥所依据的内容又变了，什么都没写，请重新预览")
+            }
             false => e,
         },
     )?;
@@ -951,7 +953,7 @@ fn not_in_place(env: &ServiceEnv, details: &mut Value) -> Result<Option<String>>
     let moved = shown(env, &moved);
     details["moved"] = json!(moved);
     let mut how = format!(
-        "{} 不是写入时的那个目录：它被挪走、换掉或者删掉了，里面有什么没法确认。先把原来的目录放回原处，再同步一次（sync.run）。再也找不回来的，在这台电脑上处理这次中断的写入（命令行是 local.recover，接管的是 local.takeover_revert），那个目录不动，其余的退回去",
+        "{} 不是写入时的那个目录：它被挪走、换掉或者删掉了，里面有什么没法确认。先把原来的目录放回原处，再同步一次（sync.run）。再也找不回来的，在这台电脑上处理这次中断的写入（命令行是 local.recover，交接的是 local.takeover_revert），那个目录不动，其余的退回去",
         moved.join("、")
     );
     if let Some(file) = writer.places_file()? {
@@ -1011,7 +1013,7 @@ fn left_open(env: &ServiceEnv, error: Error) -> Error {
         Some(how) => json!(how),
         None if details["next"].is_string() => details["next"].clone(),
         None => json!(
-            "再同步一次（sync.run）：先把中断的写入做完或者退回。还是不行，就先解决 `paths` 里的文件为什么退不回去：没有权限，或者被锁定了。后来改过的文件可以留着现在的样子（命令行是 local.recover，接管的是 local.takeover_revert）"
+            "再同步一次（sync.run）：先把中断的写入做完或者退回。还是不行，就先解决 `paths` 里的文件为什么退不回去：没有权限，或者被锁定了。后来改过的文件可以留着现在的样子（命令行是 local.recover，交接的是 local.takeover_revert）"
         ),
     };
     Code::JournalPending

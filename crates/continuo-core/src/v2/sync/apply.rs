@@ -34,7 +34,7 @@ use crate::{
 
 fn paused(detail: &str) -> crate::Error {
     Code::ExternalChange
-        .err("上一次写到一半停了，现在接不上也退不回去，所以先停着，没有覆盖任何内容")
+        .err("上一次写到一半中断了，现在接不上也退不回去，先不写，没有覆盖任何内容")
         .details(serde_json::json!({ "detail": detail }))
 }
 

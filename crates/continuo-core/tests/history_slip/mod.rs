@@ -129,8 +129,8 @@ fn what_was_wrong_once_is_passed_over_after_one_question_at_each_machine() {
         );
         let summary = review.0.lock().unwrap().join("\n");
         for words in [
-            "组合「common」第 ",
-            "组合「common」用到的笔记「rug」不在库里",
+            "分组「common」第 ",
+            "分组「common」用到的笔记「rug」不在库里",
             "笔记「desk」被直接删掉了",
             "笔记「rug」的删除标记",
             "笔记「desk」的删除标记里的摘要",
@@ -568,7 +568,7 @@ fn what_this_machine_committed_itself_is_no_old_mistake() {
         assert_eq!(e.code, "scan_rejected");
         let reason = e.details.as_ref().map_or(&Value::Null, |d| &d["reason"]);
         assert_eq!(reason, &Value::Null, "{e} {:?}", e.details);
-        assert!(!e.message.contains("私有仓"), "{e}");
+        assert!(!e.message.contains("私有仓库"), "{e}");
     }
     assert_eq!(b.call("sync.repair", skip()).unwrap_err().code, "not_found");
     assert_ne!(a.published(), b.head());
@@ -601,7 +601,7 @@ fn a_machine_that_joins_sees_them_in_its_own_review() {
         assert_eq!(e.code, "confirmation_declined");
         let summary = review.0.lock().unwrap().join("\n");
         assert!(
-            summary.contains("1 处写坏过") && summary.contains("组合「common」第 "),
+            summary.contains("1 处写坏过") && summary.contains("分组「common」第 "),
             "{summary}"
         );
         assert!(review.1.lock().unwrap().join("\n").contains(&bad));

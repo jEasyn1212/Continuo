@@ -54,10 +54,10 @@ fn remote_review(plan: &RemotePlan, first: String) -> (Effects, Vec<String>, Vec
     let mut summary = vec![first];
     if let Some(why) = plan.needs_privacy_attestation() {
         summary.push(format!("没法自动核实这个仓库是不是私有的：{why}。"));
-        summary.push("你自己核实过它是你的私有仓，才点确认。".into());
+        summary.push("你自己核实过它是你的私有仓库，才点确认。".into());
     }
     let details = vec![
-        format!("知识库编号 {}", plan.repo_id()),
+        format!("库的标识 {}", plan.repo_id()),
         format!("仓库现在的提交 {}", plan.binding().target_version),
     ];
     (effects, summary, details)
@@ -112,7 +112,7 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
         let plan = s.preview_remote(&lock, url)?;
         let (effects, summary, details) = remote_review(
             &plan,
-            format!("用 {url} 作为这台电脑的私有仓，从它取回知识库"),
+            format!("用 {url} 作为这台电脑的私有仓库，从它取回知识库"),
         );
         drop(lock);
         let proof = authorize_with(
@@ -156,11 +156,11 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
             files.len(),
             files.values().filter(|e| **e).count()
         ),
-        "不会批准设备，也不会放行密钥".to_owned(),
+        "不会批准新电脑，也不会允许连接用密钥".to_owned(),
     ];
     let (effects, mut summary) = super::readable(ctx.env.home(), &effects, &summary);
     let mut details = vec![
-        format!("知识库编号 {}", record.repo_id),
+        format!("库的标识 {}", record.repo_id),
         format!("仓库现在的提交 {}", incoming.remote()),
     ];
     if !incoming.slips().is_empty() {
@@ -228,7 +228,7 @@ pub(super) fn remote_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if plan.binding().method != "repo.remote" {
         return Err(Code::Blocked.err("complete join first"));
     }
-    let (effects, summary, details) = remote_review(&plan, format!("把知识库的私有仓换成 {url}"));
+    let (effects, summary, details) = remote_review(&plan, format!("把知识库的私有仓库换成 {url}"));
     Ok(Prepared {
         binding: plan.binding().clone(),
         effects,
@@ -264,7 +264,7 @@ pub(super) fn backup_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         effects,
         summary: vec![
             format!("删除统一文件名时留下的备份 {}", backup.display()),
-            "正在用的知识库、私有仓和历史都不动".into(),
+            "正在用的知识库、私有仓库和历史都不动".into(),
         ],
         details: vec![format!("备份对应的提交 {oid}")],
         state: Box::new(oid.to_owned()),
@@ -358,7 +358,10 @@ pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
         summary.extend(plan.names.iter().map(|(_, b)| b.clone()));
         // The two spellings look the same: only the escapes tell them apart.
-        let mut details = vec![format!("私有仓现在的提交 {}", plan.binding.target_version)];
+        let mut details = vec![format!(
+            "私有仓库现在的提交 {}",
+            plan.binding.target_version
+        )];
         details.extend(
             plan.names
                 .iter()
@@ -376,10 +379,10 @@ pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         let plan = locked(ctx, |lock| s.skip_plan(lock, &record.repo_id))?;
         let rows = &plan.slips.rows;
         let mut summary = vec![format!(
-            "私有仓的历史里有 {} 处写坏过，最新的一版已经是对的。同步时跳过下面这些，别的照样检查：",
+            "私有仓库的历史里有 {} 处写坏过，最新的一版已经是对的。同步时跳过下面这些，别的照样检查：",
             rows.len()
         )];
-        let mut details = vec![format!("私有仓现在的提交 {}", plan.tip)];
+        let mut details = vec![format!("私有仓库现在的提交 {}", plan.tip)];
         slipped(rows, &mut summary, &mut details);
         summary.push(
             "只对这台电脑、这几处有效；以后有人改写仓库的历史，就作废重问。不改写历史，agent 正在用的内容不变".into(),
@@ -403,7 +406,7 @@ pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let summary = vec![
         match action {
             Repair::Abandon => "放弃这台电脑上没推送、也没生效的提交，回到正在用的版本",
-            Repair::ResumeImport => "退回到上次导入存下的提交，好把那次导入接着做完",
+            Repair::ResumeImport => "退回到上次收进来时存下的提交，好把那次没收完的内容收完",
             Repair::ReviewMain => "检查本机知识库里来路不明的提交，通过后当成正常改动收下",
         }
         .into(),
@@ -520,7 +523,7 @@ pub(super) fn rebuild_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         Ok((plan, binding))
     })?;
     let mut summary = vec![
-        "把本机没推送的历史另外留着，再从私有仓重建知识库的历史".to_owned(),
+        "把本机没推送的历史另外留着，再从私有仓库重建知识库的历史".to_owned(),
         match plan.changes.len() {
             0 => "本机没推送的改动都不带回".into(),
             n => format!("只带回下面 {n} 个文件，本机其余没推送的改动不带回"),
@@ -528,7 +531,7 @@ pub(super) fn rebuild_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     ];
     let mut details = vec![
         format!("本机的提交 {}", binding.before),
-        format!("私有仓的提交 {}", binding.target_version),
+        format!("私有仓库的提交 {}", binding.target_version),
     ];
     for c in &plan.changes {
         if let Some(blob) = &c.after {

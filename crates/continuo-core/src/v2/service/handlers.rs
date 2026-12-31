@@ -427,7 +427,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         match held_back(ctx.env, &active(ctx.env)?.state)? {
             Some(back) => {
                 let links = leaving::holding(ctx.env, &back).unwrap_or_default();
-                let meanwhile = "在那以前，这台电脑上的放行说不准，也不能放行";
+                let meanwhile = "在那以前，没法核对本机的密钥使用许可，也不能允许连接用密钥";
                 out["held_back"] = back.told(ctx.env, &links, meanwhile);
             }
             None => out["sync_first"] = json!(true),

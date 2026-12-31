@@ -266,7 +266,7 @@ pub fn preview_switch_with(
             EffectKind::LayoutChange,
             None,
             format!(
-                "换布局：新增 {} 个落点，保留 {} 个，移除 {} 个",
+                "换一套配置：新增 {} 份，保留 {} 份，移除 {} 份",
                 added.len(),
                 kept.len(),
                 removed.len()
@@ -278,7 +278,7 @@ pub fn preview_switch_with(
         effects.push(
             EffectKind::Deletion,
             path,
-            "不再有落点用到它，接受以后会移除",
+            "不再有配置用到它，接受以后会移除",
         );
         if let Some(entry) = item.entries.first() {
             if let Some(last) = effects.0.last_mut() {

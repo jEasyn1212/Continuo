@@ -88,7 +88,7 @@ fn the_first_releases_go_together_once_each_is_named() {
     for row in &rows {
         let entry = row["entry"].as_str().unwrap();
         assert_eq!(row["ids"], json!([desk.secret(entry)]));
-        says(row["message"].as_str().unwrap(), &["没有放行它的记录"]);
+        says(row["message"].as_str().unwrap(), &["这台电脑还没允许过它"]);
     }
     let codex = &rows[5];
     assert_eq!(codex["with"], json!(CODEX[1..]));
@@ -115,13 +115,13 @@ fn the_first_releases_go_together_once_each_is_named() {
     granted(&results);
     assert_eq!(results[5]["targets"], json!(CODEX));
     let all_of_it = shown.join("\n");
-    says(&shown[0], &["放行 9 处", "9 处是第一次"]);
+    says(&shown[0], &["一起允许 9 处用密钥", "9 处是第一次"]);
     // A line for each, so that what a long question leaves out is told as so many places.
     assert_eq!(shown.len(), 1 + 9, "{all_of_it}");
     for (target, entry) in &PLACES[..9] {
         let secret = format!("密钥「{}」", desk.secret(entry));
         let connection = format!("连接「{entry}」");
-        let mut lines = shown.iter().filter(|l| l.starts_with("【第一次放行】"));
+        let mut lines = shown.iter().filter(|l| l.starts_with("【第一次允许】"));
         let line = lines.find(|l| l.contains(&connection) && l.contains(target));
         let line = line.unwrap_or_else(|| panic!("{target} {entry}: {all_of_it}"));
         says(line, &[&secret, "去向：", "写进"]);
@@ -173,12 +173,15 @@ fn what_a_revert_took_away_is_known_again() {
     assert_eq!(before(&rows), PLACES[..9]);
     says(
         rows[0]["message"].as_str().unwrap(),
-        &["以前放行过", "没变"],
+        &["以前允许过", "没变"],
     );
     // The revert opened the files again; what is written now closes them, so nobody is told.
     let open = |r: &&Value| r["message"].as_str().unwrap().contains("权限");
     assert_eq!(rows.iter().find(open), None);
-    says(rows[9]["message"].as_str().unwrap(), &["没有放行它的记录"]);
+    says(
+        rows[9]["message"].as_str().unwrap(),
+        &["这台电脑还没允许过它"],
+    );
     // None of it counts by itself.
     let e = desk.call("secret.grant_again", json!({})).unwrap_err();
     assert_eq!(e.details.unwrap()["reason"], "none_together");
@@ -196,7 +199,7 @@ fn what_a_revert_took_away_is_known_again() {
     assert_eq!(before(&rows), press);
     says(
         rows[0]["message"].as_str().unwrap(),
-        &["以前放行过", "程序或脚本换过"],
+        &["以前允许过", "程序或脚本换过"],
     );
     desk.d
         .put("bin/fold", std::str::from_utf8(&was).unwrap(), 0o700);
@@ -204,10 +207,13 @@ fn what_a_revert_took_away_is_known_again() {
 
     let (results, shown) = together(&desk, &PLACES);
     granted(&results);
-    says(&shown[0], &["放行 10 处", "1 处是第一次", "9 处以前放行过"]);
+    says(
+        &shown[0],
+        &["一起允许 10 处用密钥", "1 处是第一次", "9 处以前允许过"],
+    );
     let new: Vec<&String> = shown
         .iter()
-        .filter(|l| l.starts_with("【第一次放行】"))
+        .filter(|l| l.starts_with("【第一次允许】"))
         .collect();
     assert_eq!(new.len(), 1, "{shown:#?}");
     says(new[0], &["hermes-work", "press"]);
@@ -227,7 +233,7 @@ fn what_a_revert_took_away_is_known_again() {
     assert_eq!(before(&rows), fold);
     says(
         rows[1]["message"].as_str().unwrap(),
-        &["以前放行过", "密钥重新发布过"],
+        &["以前允许过", "密钥重新发布过"],
     );
 }
 
@@ -432,7 +438,11 @@ fn a_library_that_stays_back_says_what_lets_it_go_on() {
         assert_eq!(now["first"], json!([]));
         says(
             now["held_back"]["next"].as_str().unwrap(),
-            &[words, "同步页", "放行"],
+            &[
+                words,
+                if refuse { "同步记录" } else { "待处理" },
+                "允许连接用密钥",
+            ],
         );
         assert_ne!(now["held_back"]["items"], json!([]));
     }
@@ -463,7 +473,10 @@ fn what_cannot_be_released_stays_behind() {
     let (results, shown) = together(&desk, &PLACES[2..5]);
     granted(&results);
     assert_eq!(names(&results), [PLACES[2], PLACES[4]]);
-    let not: Vec<&String> = shown.iter().filter(|l| l.contains("不在这一批")).collect();
+    let not: Vec<&String> = shown
+        .iter()
+        .filter(|l| l.contains("这次不包括它"))
+        .collect();
     assert_eq!(not.len(), 1, "{shown:#?}");
     says(not[0], &["「press」", "claude-code-work", "secret.grant"]);
     says(&desk.text(ACCOUNT), &["X-Other"]);

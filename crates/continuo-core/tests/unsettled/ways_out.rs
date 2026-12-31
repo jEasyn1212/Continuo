@@ -613,7 +613,7 @@ fn not_there_any_more(theirs: bool) {
         // Pushing the same again would take away what is there now.
         let again = desk.person("sync.repair", json!({"action": "publish_again"}));
         let again = again.unwrap_err();
-        assert!(again.message.contains("私有仓又变了"), "{again}");
+        assert!(again.message.contains("私有仓库又变了"), "{again}");
         assert_eq!(again.details.unwrap()["action"], "give_up");
         let still = desk
             .asked("give_up")

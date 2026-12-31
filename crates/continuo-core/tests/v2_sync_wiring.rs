@@ -996,7 +996,7 @@ fn a_skill_kept_against_its_deletion_goes_back_into_its_sets_and_still_asks() {
     let params = json!({"entry": "skills/tool", "choice": "remote", "version": row["version"]});
     a.svc.call(&caller, "sync.resolve", params).unwrap();
     let told = review.0.lock().unwrap().clone();
-    let back = "放回这些组合：「Common」".to_owned();
+    let back = "放回这些分组：「Common」".to_owned();
     assert!(told.contains(&back), "{told:?}");
     // It is a script, so it does not arrive here before somebody agrees.
     accept(&a);
@@ -1460,7 +1460,7 @@ fn three_agents_import_select_apply_and_preview_takeover_through_the_service() {
         let plan = a.call("local.plan", json!({"target":target})).unwrap();
         assert_eq!(plan["effects"].as_array().unwrap().len(), 1, "{plan}");
         let detail = plan["effects"][0]["detail"].as_str().unwrap();
-        assert!(detail.starts_with("第一次写进落点"), "{target}: {plan}");
+        assert!(detail.starts_with("第一次写入配置"), "{target}: {plan}");
     }
     a.takeover_ready();
     assert_eq!(a.timed().unwrap()["pushed"], false);
@@ -2612,4 +2612,39 @@ fn approved(
     binding: impl Into<String>,
 ) -> continuo_core::v2::contract::owner::testing::OwnerPresent<ApprovedBinding> {
     continuo_core::v2::contract::owner::testing::OwnerPresent(ApprovedBinding::new(binding))
+}
+
+/// The persisted reason is a display string, not a key for deciding a held version.
+#[test]
+fn old_words_in_a_held_entry_allow_either_decision() {
+    use continuo_core::v2::{contract::Changeset, effective::Ledger, writer::Writer};
+    let old = "这个落点的 MCP 连接改了，等你决定以前先冻结";
+    for decision in ["accept", "revoke"] {
+        let (a, b) = Device::sync_pair();
+        a.desk("pencil-tool");
+        b.timed().unwrap();
+        {
+            let env = b.svc.env();
+            let lock = env.lock().unwrap();
+            let writer = Writer::new(env.paths());
+            let mut saved = Ledger::load(env.paths(), &writer).unwrap();
+            saved.ledger.held[0].effects.0[0].detail = old.into();
+            let changes = Changeset {
+                changes: vec![saved.ledger.change(&lock, &saved.node).unwrap()],
+                ..Default::default()
+            };
+            writer.apply(&lock, &changes).unwrap();
+        }
+        let (_, row) = b.frozen();
+        assert_eq!(row["effects"][0]["detail"], old);
+        b.call(
+            "sync.decide",
+            json!({"item":DESK, "version":row["version"], "decision":decision}),
+        )
+        .unwrap();
+        let after = b.call("sync.held", json!({})).unwrap();
+        assert_eq!(after["held"], json!([]));
+        let native = fs::read_to_string(b.home.join(".claude.json")).unwrap_or_default();
+        assert_eq!(native.contains("pencil-tool"), decision == "accept");
+    }
 }

@@ -232,7 +232,7 @@ fn by_hand(kind: Kind, copies: bool, published: bool) {
             assert_eq!((state, said), ("granted".into(), "".into()), "{case}");
         } else {
             assert_ne!(state, "pending", "{case}: {said}");
-            says(&said, &["「press」", kind.file, &at, "重新放行"]);
+            says(&said, &["「press」", kind.file, &at, "再允许一次"]);
             for words in ["还没发布的新值", "secret.publish"] {
                 assert_eq!(said.contains(words), !published, "{case}: {said}");
             }
@@ -583,7 +583,7 @@ fn goes_without_its_copy(kind: Kind) {
         kind.file,
         &line,
         "这一条也拿掉了",
-        "还有放行过的密钥",
+        "还有允许使用的密钥",
         "secret.revoke",
     ];
     let (state, said) = row(&desk, kind.old, "press");
@@ -636,7 +636,7 @@ fn what_is_said_about_a_value_is_so() {
     desk.asked();
     desk.release("codex/work", "press");
     let asked = desk.asked()[0].summary.join("\n");
-    says(&asked, &[&copy(&edited), "放行不动它"]);
+    says(&asked, &[&copy(&edited), "允许用密钥时不动它"]);
     assert!(!asked.contains("现在是手写的密钥"), "{asked}");
     assert_eq!(desk.text(CONFIG), TOML.beside(&whole, PRIVATE));
 
@@ -645,14 +645,14 @@ fn what_is_said_about_a_value_is_so() {
     renew(&desk, "press", PRIVATE);
     let (state, said) = row(&desk, "codex/work", "press");
     assert_eq!(state, "lapsed");
-    says(&said, &["加了或撤了设备"]);
+    says(&said, &["加了或撤了电脑"]);
     assert!(lose_copies(&desk.d.home) > 0);
     let edited = whole.replace("press.paper.invalid/mcp", "press.paper.invalid/mine");
     assert_ne!(edited, whole);
     TOML.write(&desk, &edited);
     let (state, said) = row(&desk, "codex/work", "press");
     assert_eq!(state, "unknown");
-    says(&said, &[&at(&edited, PRIVATE), "还有放行过的密钥"]);
+    says(&said, &[&at(&edited, PRIVATE), "还有允许使用的密钥"]);
     assert!(!said.contains("换过的值"), "{said}");
 
     // With the new value in a comment as well: once that is deleted the release can be taken
@@ -663,7 +663,11 @@ fn what_is_said_about_a_value_is_so() {
     let edited = format!("{new}\n# it is {NEW}\n");
     TOML.write(&desk, &edited);
     let (_, said) = row(&desk, "codex/work", "press");
-    let way = ["别处的都删掉", "重新放行", "收回放行（secret.revoke）"];
+    let way = [
+        "别处的都删掉",
+        "再允许一次",
+        "取消密钥使用许可（secret.revoke）",
+    ];
     says(&said, &way);
     let (done, _) = TOML.revoke(&desk);
     says(&done.unwrap_err().to_string(), &way);

@@ -25,6 +25,7 @@ import {
   type Beside,
   type CodeChange,
 } from "../../common";
+import { effectWords } from "../../common/EffectGroups";
 import { FileList, filesIn } from "../../common/FileTree";
 import { Bones, Button, Fold, Empty, PathText, Reused } from "../../design";
 import type { Change } from "../../machine/change";
@@ -322,11 +323,7 @@ function Write({ profile: r, view: v, change }: Props) {
   const steps = p.manual_steps
     .filter((s) => !p.kept_packages?.some((k) => s.includes(k.path)))
     .map((s) =>
-      s
-        .replaceAll("接管前", "交接前")
-        .replaceAll("接管后", "交接后")
-        .replaceAll("接管以后", "交接以后")
-        .replaceAll("私有仓地址", "私有仓库地址"),
+      /接管前|接管后|接管以后|私有仓地址/.test(s) ? effectWords(s) : s,
     );
   const apply = () =>
     change.run<Applied>("local.apply", { target, plan: p.binding }, (done) => (

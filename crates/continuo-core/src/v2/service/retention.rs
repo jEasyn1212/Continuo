@@ -129,7 +129,7 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
             Some(at) => batches.push(at),
             None => {
                 return Err(
-                    crate::v2::contract::Code::Io.err("缺少接管批次的写入回执，不能清理备份")
+                    crate::v2::contract::Code::Io.err("缺少交接批次的写入回执，不能清理备份")
                 )
             }
         }

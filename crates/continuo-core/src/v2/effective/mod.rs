@@ -595,7 +595,7 @@ struct Renamed {
 impl Renamed {
     fn way(&self) -> String {
         let Self { old, first, .. } = self;
-        format!("如果只是给目录改了名字，{first}把目录和布局都改回 {old} 就能继续")
+        format!("如果只是给目录改了名字，{first}把目录名和这套配置里的路径都改回 {old} 就能继续")
     }
 
     fn details(&self, mut details: serde_json::Value) -> serde_json::Value {
@@ -664,7 +664,7 @@ impl Ledger {
         let (Renamed { old, now, new, .. }, way) = (&it, it.way());
         Code::ExternalChange
             .err(format!(
-                "原来的目录 {old} {now}，布局里这个落点换到了 {new}。{way}；里面的内容是你删掉的，就先处理那处手改，再接受"
+                "原来的目录 {old} {now}，这份配置改用 {new}。{way}；里面的内容是你删掉的，就先处理那处手改，再接受"
             ))
             .details(details)
     }
@@ -763,7 +763,7 @@ impl Ledger {
     pub fn parse(paths: &LocalPaths, node: &Option<NodeState>) -> Result<Ledger> {
         let ledger = Self::current(paths, node)?;
         if let Some((target, (_, reason))) = ledger.kept.unavailable.first_key_value() {
-            return Err(Code::Io.err(format!("落点 {target} 无法退回，{reason}")));
+            return Err(Code::Io.err(format!("配置 {target} 无法退回，{reason}")));
         }
         Ok(ledger)
     }
@@ -779,7 +779,7 @@ impl Ledger {
     pub(crate) fn available(&self, id: &str) -> Result<()> {
         if let Some((_, why)) = self.kept.unavailable.get(id) {
             return Err(Code::Blocked.err(format!(
-                "落点 {id} 暂停，{why}。请在本机预览并重新应用这个落点"
+                "配置 {id} 暂停写入，{why}。请在本机重新预览并写入这份配置"
             )));
         }
         Ok(())
@@ -798,7 +798,7 @@ impl Ledger {
         let b = &other.kept.unavailable;
         if let Some(id) = a.keys().chain(b.keys()).find(|id| a.get(*id) != b.get(*id)) {
             return Err(Code::Blocked.err(format!(
-                "这次写入所需的落点 {id} 记录丢失或损坏，不能退回这次写入。"
+                "这次写入所需的配置 {id} 记录丢失或损坏，不能退回这次写入。"
             )));
         }
         Ok(())
@@ -1118,8 +1118,8 @@ impl Ledger {
         let held = self.held.iter().any(|h| here(&h.key));
         let kept = self.pins.iter().any(|p| here(&p.key));
         match (held, kept) {
-            (true, true) => "先看等着决定的改动（sync.held）：`held` 里的逐条接受或拒绝（sync.decide），`pins` 里你让它停在旧版本的，恢复跟随知识库（sync.unpin）",
-            (false, true) => "这些是你让它停在旧版本的（sync.held 的 `pins`），先恢复跟随知识库（sync.unpin）",
+            (true, true) => "先看等着决定的改动（sync.held）：`held` 里的逐条接受或拒绝（sync.decide），`pins` 里你让它停在旧版本的，重新跟着更新（sync.unpin）",
+            (false, true) => "这些是你让它停在旧版本的（sync.held 的 `pins`），先重新跟着更新（sync.unpin）",
             _ => "先看等着决定的改动（sync.held），逐条接受或拒绝（sync.decide）",
         }
     }

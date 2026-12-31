@@ -141,11 +141,11 @@ impl NeedsRemote {
         let (connect, next) = if remote {
             ("先执行一次 sync.run 完成首次推送", "sync.run")
         } else {
-            ("先连接私有仓并完成首次推送", "repo.remote")
+            ("先连接私有仓库并完成首次推送", "repo.remote")
         };
         Code::Blocked
             .err(format!(
-                "这一批里有内容必须先有私有仓才能保存，什么都没有写入。{}。请{connect}；或者这次不选这几项，让它们只留在本机原来的配置里。",
+                "这一批里有内容必须先有私有仓库才能保存，什么都没有写入。{}。请{connect}；或者这次不选这几项，让它们只留在本机原来的配置里。",
                 listed.join("；")
             ))
             .details(json!({
@@ -275,7 +275,7 @@ impl Landings {
         let of = |s: &SourceView| {
             let of = s.skills_of.clone().filter(|of| !ready(&s.agent, of))?;
             Some(format!(
-                "{} 和 {of} 共用技能目录，布局里还没有 {of}：把那个也加进来之前，{} 先不写",
+                "{} 和 {of} 共用技能目录，这套配置里还没有 {of}。把它也加进来前，{} 先不写",
                 s.root, s.root
             ))
         };
@@ -650,12 +650,12 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .details(json!({"layout": landings.layout, "conflicts": landings.conflicts})));
     }
     let what = |library: &str| match p.choices.len() {
-        0 => format!("不导入内容，只在{library}的布局里接上新的 agent 配置"),
-        count => format!("导入 {count} 项到{library}"),
+        0 => format!("不收内容，只把新 agent 的配置加到{library}的这套配置里"),
+        count => format!("把 {count} 项收进{library}"),
     };
     let mut summary = vec![match &landings.store.way {
         Way::Push(url) => format!(
-            "{}，并推送到私有仓 {url}；agent 自己的文件不变",
+            "{}，并推送到私有仓库 {url}；agent 自己的文件不变",
             what("知识库")
         ),
         Way::Local { remote } => {
@@ -664,21 +664,21 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 return Err(needs.refusal(*remote));
             }
             format!(
-                "{}，先不推送，agent 自己的文件不变；连上私有仓后，下次同步再推送，推送前会照常核对私有仓并检查全部历史",
+                "{}，先不推送，agent 自己的文件不变；连上私有仓库后，下次同步再推送，推送前会照常核对私有仓库并检查全部历史",
                 what("这台电脑上的知识库")
             )
         }
     }];
     summary.extend(landings.refused.iter().map(|r| {
         format!(
-            "{} 的 {} 这次不导入。{}：{}",
+            "{} 的 {} 这次不收。{}：{}",
             r.agent, r.root, r.path, r.reason
         )
     }));
     summary.extend(landings.alone(ctx.env.home()));
     let mut details = Vec::new();
     if let Some(base) = &landings.store.base {
-        details.push(format!("私有仓上核验过的提交 {base}"));
+        details.push(format!("私有仓库上核验过的提交 {base}"));
     }
     let reach = landings.reach(&p, &common);
     for row in p.items.iter().filter(|r| p.choices.contains_key(&r.key)) {
@@ -702,7 +702,7 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             false => format!("，只给 {}", choice.only.join("、")),
         };
         summary.push(format!(
-            "{name}，放进组合「{}」{only}{stored}；来自 {}",
+            "{name}，放进分组「{}」{only}{stored}；来自 {}",
             choice.set,
             sources.join("、")
         ));
@@ -712,10 +712,7 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .map(|r| r.targets.join("、"))
             .unwrap_or_default();
         summary.push(if targets.is_empty() {
-            format!(
-                "「{}」在这台电脑上没有会装它的落点，只存进知识库",
-                choice.id
-            )
+            format!("「{}」在这台电脑上没有配置要装它，只存进库里", choice.id)
         } else {
             format!("「{}」会装到 {targets}", choice.id)
         });
@@ -724,7 +721,7 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
         for pin in &row.pins {
             summary.push(format!(
-                "「{}」是第三方技能，来自 {} 的 {}（{}），许可 {}",
+                "「{}」是别人写的技能，来自 {} 的 {}（{}），许可 {}",
                 choice.id, pin.repo, pin.subdir, pin.variant, pin.license
             ));
             if let Some(branch) = &pin.branch {
@@ -742,7 +739,7 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                     Destination::Encrypted => "已选加密，存进密文",
                     Destination::LocalOnly => "已选只存在这台电脑上",
                     Destination::Plain => "已选照旧明文，会明文进库",
-                    Destination::Discard => "不导入，以后重新填",
+                    Destination::Discard => "不收进来，以后重新填",
                 };
                 summary.push(format!(
                     "「{}」里认不出来的 {}（不加密会明文进库）：{kept}",
@@ -752,7 +749,7 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 let kept = match route {
                     Destination::Encrypted => "加密后存进知识库",
                     Destination::LocalOnly => "只存在这台电脑上",
-                    Destination::Discard => "不导入，以后重新填",
+                    Destination::Discard => "不收进来，以后重新填",
                     Destination::Plain => return Err(invalid()),
                 };
                 summary.push(format!(
@@ -771,7 +768,7 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let layout = landing_view(&p, &landings);
     if layout["filled"].as_array().is_some_and(|t| !t.is_empty()) {
         summary.push(format!(
-            "布局 {} 里这些目标补上缺的人格：{}",
+            "在「{}」这套配置里给以下配置补上缺少的工作、个人等信息：{}",
             landings.layout,
             landings.filled.join("、")
         ));
@@ -779,12 +776,12 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if let Some(targets) = layout["targets"].as_array().filter(|t| !t.is_empty()) {
         let ids: Vec<&str> = targets.iter().filter_map(Value::as_str).collect();
         summary.push(format!(
-            "布局「{}」新增落点：{}",
+            "「{}」这套配置新增：{}",
             landings.layout,
             ids.join("、")
         ));
         if landings.selects {
-            summary.push(format!("这台电脑开始用布局「{}」", landings.layout));
+            summary.push(format!("这台电脑开始用「{}」这套配置", landings.layout));
         }
     }
     Ok(Prepared {

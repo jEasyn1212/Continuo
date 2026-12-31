@@ -95,7 +95,7 @@ pub(super) fn inspect(
     {
         row.selectable = false;
         row.warnings.push(format!(
-            "连接「{}」的第 {} 个参数不是文字，请改成文字再导入。",
+            "连接「{}」的第 {} 个参数不是文字，请改成文字再收进来。",
             row.id,
             index + 1
         ));
@@ -113,7 +113,7 @@ pub(super) fn inspect(
         }) else {
             row.selectable = false;
             row.warnings.push(format!(
-                "连接「{}」有未解析的密钥引用，请在本机重新配置后再导入。",
+                "连接「{}」有未解析的密钥引用，请在本机重新配置后再收进来。",
                 row.id
             ));
             continue;
@@ -131,7 +131,7 @@ pub(super) fn inspect(
         if serialized.matches(&token).count() != 1 {
             row.selectable = false;
             row.warnings.push(format!(
-                "连接「{}」的{field}含有重复的密钥引用，请移除后再导入。",
+                "连接「{}」的{field}含有重复的密钥引用，请移除后再收进来。",
                 row.id
             ));
         }
@@ -178,7 +178,7 @@ pub(super) fn inspect(
                 row.selectable = false;
                 if tail.starts_with("/args/") {
                     row.warnings.push(format!(
-                        "连接「{}」的{field}里直接写着密钥 {}。请改放到环境变量 env，再重新导入。",
+                        "连接「{}」的{field}里直接写着密钥 {}。请改放到环境变量 env，再收进来。",
                         row.id, record.key_hint
                     ));
                 } else {
@@ -188,7 +188,7 @@ pub(super) fn inspect(
                         "请移除网址中的账号、密码或片段，将密钥改放到请求头或带名称的查询参数"
                     };
                     row.warnings.push(format!(
-                        "连接「{}」的{field}不能直接导入。{advice}，再重新导入。",
+                        "连接「{}」的{field}不能直接收进来。{advice}，再收进来。",
                         row.id
                     ));
                 }
@@ -223,7 +223,7 @@ pub(super) fn inspect(
         if pasted_reference(key, value, None) {
             row.selectable = false;
             row.warnings.push(format!(
-                "连接「{}」的 {key} 无法导入。{PASTED_NAME}，或跳过这条连接。",
+                "连接「{}」的 {key} 无法收进来。{PASTED_NAME}，或跳过这条连接。",
                 row.id
             ));
             continue;
@@ -258,7 +258,7 @@ pub(super) fn inspect(
         } else if text.contains("host-secret-") || redact::suspect(text.as_bytes()).is_some() {
             row.selectable = false;
             row.warnings.push(format!(
-                "连接「{}」的{field}含有受保护的值或保留引用，请移除后再导入。",
+                "连接「{}」的{field}含有受保护的值或保留引用，请移除后再收进来。",
                 row.id
             ));
         }
@@ -293,7 +293,7 @@ pub(super) fn inspect(
         let has_detected = row.secrets.iter().any(|s| !s.uncertain);
         let has_uncertain = row.secrets.iter().any(|s| s.uncertain);
         row.column = attention(if !row.selectable {
-            "这条连接有不能直接导入的字段，请按提示修改后再导入"
+            "这条连接有不能直接收进来的字段，请按提示修改后再收进来"
         } else {
             match (has_detected, has_uncertain) {
                 (true, true) => "有密钥和认不出来的字段，需逐项选加密或明文（不加密会明文进库）",
@@ -455,7 +455,7 @@ pub(super) fn connection(
             || redact::suspect(value.as_bytes()).is_some()
         {
             return Err(Code::Blocked.err(format!(
-                "连接「{}」的{}含有受保护的值，请改为加密或移除后重新导入。",
+                "连接「{}」的{}含有受保护的值，请改为加密或移除后重新收进来。",
                 choice.id, field.field
             )));
         }

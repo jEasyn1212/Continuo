@@ -88,9 +88,9 @@ impl Attempt {
         let title = self.title();
         let said = match self.stop {
             None => format!("上次的「{title}」还没有核对出有没有推上去。联网后先同步一次，核对完再继续；不想做了，可以放弃这次操作"),
-            Some(Stop::BuiltOn) => format!("上次的「{title}」没有推上去，私有仓已经有别的改动，本机后来又在它上面保存过。放弃这次操作才能继续，后来保存的内容会留下"),
-            Some(Stop::TakenBack) => format!("上次的「{title}」推上去过，后来私有仓被退回到这次操作之前。不会自动再推，要你决定：放弃，还是再推一次"),
-            Some(Stop::Replaced) => format!("上次的「{title}」推上去过，后来私有仓变了，现在里面没有它。本机没有收尾，原来的内容都还在。放弃这次操作才能继续，需要时再重做；私有仓要是放错了，放回去再同步一次也行"),
+            Some(Stop::BuiltOn) => format!("上次的「{title}」没有推上去，私有仓库已经有别的改动，本机后来又在它上面保存过。放弃这次操作才能继续，后来保存的内容会留下"),
+            Some(Stop::TakenBack) => format!("上次的「{title}」推上去过，后来私有仓库被退回到这次操作之前。不会自动再推，要你决定：放弃，还是再推一次"),
+            Some(Stop::Replaced) => format!("上次的「{title}」推上去过，后来私有仓库变了，现在里面没有它。本机没有收尾，原来的内容都还在。放弃这次操作才能继续，需要时再重做；私有仓库要是放错了，放回去再同步一次也行"),
         };
         let mut details = json!({
             "reason": "publication_unsettled",
@@ -127,7 +127,7 @@ fn only_readable(e: crate::Error) -> crate::Error {
     let mut details = e.details.unwrap_or_else(|| json!({}));
     details["reason"] = json!("push_permission");
     Code::GitFailed
-        .err("能从私有仓取回，但推不上去。请检查这台电脑用的账号有没有这个仓库的推送权限；有了权限再同步一次，不想等也可以放弃这次操作")
+        .err("能从私有仓库取回，但推不上去。请检查这台电脑用的账号有没有这个仓库的推送权限；有了权限再同步一次，不想等也可以放弃这次操作")
         .details(details)
 }
 
@@ -140,12 +140,12 @@ fn unfinished(title: &str, e: crate::Error) -> crate::Error {
     let mut details = no_answer(e).details.unwrap_or_else(|| json!({}));
     details["reason"] = json!("publication_unfinished");
     details["next"] = json!("sync.run");
-    code.err(format!("「{title}」推上去了，但收尾前再核对私有仓时没有问到，所以本机还没有收尾，原来的内容都还在。联网后同步一次，会接着收尾"))
+    code.err(format!("「{title}」推上去了，但收尾前再核对私有仓库时没有问到，所以本机还没有收尾，原来的内容都还在。联网后同步一次，会接着收尾"))
         .details(details)
 }
 
 fn passed() -> crate::Error {
-    Code::PushRejected.err("私有仓已经有别的改动，这次没有推上去。先同步一次，需要时再重做")
+    Code::PushRejected.err("私有仓库已经有别的改动，这次没有推上去。先同步一次，需要时再重做")
 }
 
 impl Vault<'_> {

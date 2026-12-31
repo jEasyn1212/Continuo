@@ -101,7 +101,7 @@ pub struct Vault<'a> {
     tightened: encrypt::Tightened,
 }
 
-pub(crate) const ENROLL: &str = "本机尚未加入收件人名单。请用恢复口令执行 recovery.create，或执行 device.request 后在可信设备上核对配对码并批准。本地修改会保留，加入后请再次同步。";
+pub(crate) const ENROLL: &str = "这台电脑还不能打开密钥。请用恢复口令执行 recovery.create，或执行 device.request，在可信的电脑上核对两边的码并批准。本机改动会保留，加入后请再次同步。";
 
 pub(crate) fn enrollment_steps() -> Value {
     json!({"reason":"not_recipient", "next":"recovery.create", "alternative":"device.request",
@@ -400,7 +400,7 @@ impl<'a> Vault<'a> {
                         return Err(non_member());
                     }
                     return Err(Code::Blocked
-                        .err("先同步并在本机核对收件人名单，再发布修改")
+                        .err("先同步，在这台电脑上核对哪些电脑能打开密钥，再发布改动")
                         .details(json!({"reason":"recipient_confirmation","next":"sync.run"})));
                 }
             }
@@ -474,7 +474,7 @@ impl<'a> Vault<'a> {
                 .is_some_and(|l| l.devices.iter().any(|d| d.id == self.repo.device));
             if approved.is_none() || listed {
                 if let Some(list) = &r.remote_list {
-                    return Err(Code::Blocked.err("请在本机核对新收件人名单，确认后再次同步")
+                    return Err(Code::Blocked.err("请在本机核对哪些电脑以后能打开密钥，确认后再同步一次")
                         .details(json!({"reason":"recipient_confirmation","next":"device.confirm_recipient","generation":list.generation})));
                 }
             }
@@ -487,7 +487,7 @@ impl<'a> Vault<'a> {
 /// The list can only be checked against a history that has it, so nothing starts anew here.
 fn nothing_there() -> crate::Error {
     Code::Blocked
-        .err("私有仓里什么都没有，而这台电脑记着以前那个私有仓的收件人名单，所以不往空仓里推，再批准一次这个空仓也不行。请重新设置私有仓：换回原来那个，或者换成它的一份完整副本，再同步一次。原来那个没了、也没有副本的，这一版还做不到在空仓里重新开始，本机的内容都还在")
+        .err("私有仓库是空的。这台电脑还记得原来哪些电脑能打开密钥，所以不会推送，重新批准空仓库也不行。请换回原来的私有仓库或它的完整副本，再同步一次。两者都找不到时，这一版还不能从空仓库重新开始。本机的内容都还在")
         .details(json!({"reason": "remote_empty", "next": "repo.remote"}))
 }
 

@@ -120,7 +120,7 @@ fn who_reads_the_file_through_a_link_is_asked_about() {
         assert_eq!(list["alone"][0]["reason"], "reader", "{list:#}");
         says(
             &list["alone"].to_string(),
-            &["放行以后多了", "Codex", CONFIG],
+            &["允许以后，读这个文件的又多了", "Codex", CONFIG],
         );
         let e = desk.call("secret.grant_again", json!({})).unwrap_err();
         assert_eq!(e.details.unwrap()["reason"], "none_together");
@@ -175,14 +175,14 @@ fn a_link_that_comes_after_a_recorded_release_keeps_the_secret_out() {
     let plan = desk.ok("local.plan", target.clone());
     says(
         &plan["manual_steps"].to_string(),
-        &["放行以后多了也读这个文件的：Hermes", HERMES_FILE],
+        &["允许以后，读这个文件的又多了：Hermes", HERMES_FILE],
     );
     // Recorded once more it goes in, and the apply says who has it then.
     desk.record(CLAUDE, "press");
     desk.ok("local.apply", target);
     says(
         &desk.said(),
-        &["这次一起写进放行过的密钥", "同样读得到密钥：Hermes"],
+        &["这次一起写进已允许使用的密钥", "同样读得到密钥：Hermes"],
     );
     assert_eq!(desk.values(ACCOUNT), 1);
     assert_eq!(desk.has("press"), all(&[CLAUDE]));
@@ -267,7 +267,7 @@ fn an_apply_says_who_is_written_and_reads_along() {
         let plan = desk.ok("local.plan", target.clone());
         says(
             &plan["manual_steps"].to_string(),
-            &["放行以后多了也读这个文件的：", name, path],
+            &["允许以后，读这个文件的又多了：", name, path],
         );
         back();
         assert_eq!(desk.row(CLAUDE, "press")["status"], "recorded", "{path}");
@@ -279,7 +279,7 @@ fn an_apply_says_who_is_written_and_reads_along() {
     says(
         &desk.said(),
         &[
-            "这次一起写进放行过的密钥",
+            "这次一起写进已允许使用的密钥",
             "同样读得到密钥：Codex（Continuo 也在写它",
         ],
     );

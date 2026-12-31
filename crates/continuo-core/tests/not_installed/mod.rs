@@ -78,7 +78,7 @@ fn an_agent_that_is_not_installed_is_passed_over_until_it_is() {
     assert_eq!(skipped["targets"], json!([]), "not in the layout either");
     let detail = skipped["detail"].as_str().unwrap();
     assert!(
-        detail.contains("没找到 Hermes，这次跳过") && detail.contains("再导入"),
+        detail.contains("没找到 Hermes，这次跳过") && detail.contains("接上新装的 agent"),
         "{detail}"
     );
     let (done, asked) = house.asked("local.takeover", json!({"plan": plan["plan"]}));
@@ -96,7 +96,7 @@ fn an_agent_that_is_not_installed_is_passed_over_until_it_is() {
     let (blocker, detail) = house.blocked();
     assert_eq!(blocker["kind"], "missing_required_resource");
     assert!(
-        detail.contains("布局里还没有接它") && detail.contains("再导入"),
+        detail.contains("还没接进这套配置") && detail.contains("接上新装的 agent"),
         "{detail}"
     );
     house.put("paper/hm/SOUL.md", SOUL);
@@ -171,9 +171,9 @@ fn the_layout_may_have_landings_for_an_agent_that_is_not_here() {
     assert_eq!(targets(&plan), ["claude-code", "codex"]);
     assert_eq!(plan["skipped"][0]["targets"], json!(["hermes"]));
     let detail = plan["skipped"][0]["detail"].as_str().unwrap();
-    assert!(!detail.contains("再导入"), "{detail}");
+    assert!(!detail.contains("接上新装的 agent"), "{detail}");
     // Its directory is not there: that is said, not that there is no configuration in it.
-    let away = "paper/hm 现在不在，这次不接管它";
+    let away = "paper/hm 现在不在，这次不交接它";
     assert!(detail.contains(away), "{detail}");
     // An empty one is there, without a configuration.
     fs::create_dir_all(house.home.join("paper/hm")).unwrap();
@@ -202,9 +202,9 @@ fn the_layout_may_have_landings_for_an_agent_that_is_not_here() {
     assert_eq!(row["error"]["code"], "not_found");
     // Nobody takes anything over here: nothing asks for that.
     let says = |words: &str| {
-        let waits = "paper/hm 现在不在，这个落点先停着";
+        let waits = "paper/hm 现在不在，这份配置先不写入";
         assert!(words.contains(waits) && words.contains("放回来"), "{words}");
-        assert!(!words.contains("接管"), "{words}");
+        assert!(!words.contains("交接"), "{words}");
     };
     says(row["error"]["message"].as_str().unwrap());
     let details = &row["error"]["details"];
@@ -326,7 +326,7 @@ fn an_agent_that_is_there_but_cannot_be_taken_over_is_not_passed_over() {
     let text = house.read(local);
     house.put(local, &format!("disabled = [\"codex\"]\n{text}"));
     let (_, detail) = house.blocked();
-    assert!(detail.contains("已在本机停用"), "{detail}");
+    assert!(detail.contains("这台电脑已停用它"), "{detail}");
     house.put(local, &text);
 
     // None of the three: they are named, and there is nothing to take over.

@@ -40,13 +40,13 @@ impl Apart {
         let mut out = Vec::new();
         if !self.own.is_empty() {
             out.push(format!(
-                "第 {} 行还有同样的内容，放行以前就在那里，是你自己的，不动",
+                "第 {} 行还有同样的内容，允许使用密钥以前就在那里，是你自己的，不动",
                 numbers(&self.own)
             ));
         }
         out.extend(self.used.iter().map(|(server, lines)| {
             format!(
-                "第 {} 行还有同样的内容，是连接「{server}」放行的，要单独收回",
+                "第 {} 行还有同样的内容，是允许连接「{server}」用的，要单独收回",
                 numbers(lines)
             )
         }));
@@ -211,14 +211,14 @@ impl Unsure {
     pub fn asks(&self) -> Option<String> {
         if let Some(back) = self.back() {
             return Some(format!(
-                "{} {}。确认是你自己的，就只取消放行记录，不改文件，以后不再提醒，别的落点也可以读它。不是你的就先别确认，打开这个文件把那几行里的密钥删掉，再收回一次",
+                "{} {}。确认是你自己的，就只取消许可记录，不改文件，以后不再提醒，别的配置也可以读它。不是你的就先别确认，打开这个文件把那几行里的密钥删掉，再收回一次",
                 self.path.display(),
                 perhaps(back)
             ));
         }
         self.unknown.then(|| {
             format!(
-                "本机查不了 {} 里还有没有密钥：{}。请自己打开这个文件，确认已经删干净。确认以后只取消放行记录，不改文件",
+                "本机查不了 {} 里还有没有密钥：{}。请自己打开这个文件，确认已经删干净。确认以后只取消许可记录，不改文件",
                 self.path.display(),
                 self.blind()
             )
@@ -243,7 +243,7 @@ impl Unsure {
             mine.into_iter().partition(|line| self.ahead.contains(line));
         let mut there = Vec::new();
         if !old.is_empty() {
-            there.push(format!("第 {} 行还有放行过的密钥", numbers(&old)));
+            there.push(format!("第 {} 行还有允许使用的密钥", numbers(&old)));
         }
         if !ahead.is_empty() {
             let at = numbers(&ahead);
@@ -259,7 +259,7 @@ impl Unsure {
         if there.is_empty() {
             there.push(match self.closed {
                 true => "可能还有这个密钥".to_owned(),
-                false => "可能还有放行过的密钥".to_owned(),
+                false => "可能还有允许使用的密钥".to_owned(),
             });
         }
         let there = there.join("，");
@@ -269,33 +269,33 @@ impl Unsure {
         let how = match self.how {
             How::Edited => "被手工改过",
             How::Unmanaged => "已经不归 Continuo 管",
-            How::Paused => "落点记录读不了，连接的放行记录还在",
-            How::Left if self.gone => "已经没有落点用它，这一条也拿掉了，但文件里另有一份",
-            How::Left => "已经没有落点用它，但还留在文件里",
+            How::Paused => "配置记录读不了，连接的密钥使用许可记录还在",
+            How::Left if self.gone => "已经没有配置用它，这一条也拿掉了，但文件里另有一份",
+            How::Left => "已经没有配置用它，但还留在文件里",
             How::Unread => {
                 return format!("{place}，现在读不到这个文件，里面{there}。等能读到了再试一次");
             }
             How::Away => {
                 return format!(
-                    "{place}，它的目录现在不在，现在读不到这个文件，里面{there}。目录放回来以后再试一次；不会再回来了，就收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {}），由你确认里面的密钥已经处理掉",
+                    "{place}，它的目录现在不在，现在读不到这个文件，里面{there}。目录放回来以后再试一次；不会再回来了，就取消密钥使用许可（命令行是 secret.revoke，target 填 {}，entry 填 {}），由你确认里面的密钥已经处理掉",
                     self.target, self.server
                 );
             }
         };
         if self.unknown {
             let how = match self.how {
-                How::Left => "已经没有落点用它",
+                How::Left => "已经没有配置用它",
                 _ => how,
             };
             return format!(
-                "{place}，{how}，里面{there}，说不准，本机查不了：{}。打开这个文件，确认密钥已经删干净，再收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {}）：只取消记录，不改文件",
+                "{place}，{how}，里面{there}，说不准，本机查不了：{}。打开这个文件，确认密钥已经删干净，再取消密钥使用许可（命令行是 secret.revoke，target 填 {}，entry 填 {}）：只取消记录，不改文件",
                 self.blind(),
                 self.target,
                 self.server
             );
         }
         let guessed = match self.guessed {
-            true => "（放行时留的副本不在了，分不清是不是你原来就有的）",
+            true => "（允许时留的副本不在了，分不清是不是你原来就有的）",
             false => "",
         };
         let place = format!("{place}，{how}，{there}{guessed}");
@@ -320,16 +320,16 @@ impl Unsure {
         };
         if self.again {
             return format!(
-                "{place}。还要用就{publish}重新放行一次（命令行是 secret.grant），不用了就收回放行（secret.revoke），只去掉密钥，别的内容都留着"
+                "{place}。还要用就{publish}再允许一次（命令行是 secret.grant），不用了就取消密钥使用许可（secret.revoke），只去掉密钥，别的内容都留着"
             );
         }
         let whole = self.named.is_some() || self.guessed;
         let what = match (self.how == How::Edited, new) {
             (true, true) if whole => {
-                format!("把这一条里别的改动改回去，就可以{publish}重新放行，密钥不用改；或者删掉这几行里的密钥")
+                format!("把这一条里别的改动改回去，就可以{publish}再允许一次，密钥不用改；或者删掉这几行里的密钥")
             }
             (true, true) => {
-                format!("只留这一条自己用的那一份，别处的都删掉，就可以{publish}重新放行，或者收回放行（secret.revoke）")
+                format!("只留这一条自己用的那一份，别处的都删掉，就可以{publish}再允许一次，或者取消密钥使用许可（secret.revoke）")
             }
             (true, false) => "把这一条改回原样，或者删掉这几行里的密钥".to_owned(),
             _ => "删掉这几行里的密钥".to_owned(),
@@ -342,18 +342,18 @@ impl Unsure {
                 // Reapplying a paused landing would bring the connection back.
                 let all = match self.whole && self.how == How::Left {
                     true => format!(
-                        "想连这一条一起拿掉，就对落点 {} 再写入一次（命令行是 local.apply）；",
+                        "想连这一条一起拿掉，就对配置 {} 再写入一次（命令行是 local.apply）；",
                         self.target
                     ),
                     false => String::new(),
                 };
                 format!(
-                    "可以直接收回放行（命令行是 secret.revoke，target 填 {}，entry 填 {}），只去掉密钥，别的内容都留着；{all}也可以",
+                    "可以直接取消密钥使用许可（命令行是 secret.revoke，target 填 {}，entry 填 {}），只去掉密钥，别的内容都留着；{all}也可以",
                     self.target, self.server
                 )
             }
             (true, false) => {
-                "可以收回放行（命令行是 secret.revoke），只去掉密钥，别的内容都留着；也可以"
+                "可以取消密钥使用许可（命令行是 secret.revoke），只去掉密钥，别的内容都留着；也可以"
                     .to_owned()
             }
             (false, _) => String::new(),
@@ -390,7 +390,7 @@ impl Unsure {
 pub(super) fn longer(all: &BTreeMap<String, BTreeSet<usize>>) -> Vec<String> {
     let each = all.iter().map(|(server, lines)| {
         format!(
-            "第 {} 行是连接「{server}」放行过的密钥，里面包含这一个，不要删，先收回「{server}」（命令行是 secret.revoke）",
+            "第 {} 行是连接「{server}」允许使用的密钥，里面包含这一个，不要删，先收回「{server}」（命令行是 secret.revoke）",
             numbers(lines)
         )
     });
@@ -410,14 +410,14 @@ pub(super) fn vague(lines: &BTreeSet<usize>) -> Option<String> {
 /// The same about lines that may be the person's own ([`Token::back`]).
 pub(super) fn perhaps(lines: &BTreeSet<usize>) -> String {
     format!(
-        "第 {} 行和放行过的密钥一样，退回以后文件里就是这样，可能是你自己原来写的",
+        "第 {} 行和允许使用的密钥一样，退回以后文件里就是这样，可能是你自己原来写的",
         numbers(lines)
     )
 }
 
 /// What to do about them.
 pub(super) const WHOSE: &str =
-    "是你自己的就不用删，收回放行确认一次，不改文件；不是你的，先打开这个文件把那几行里的密钥删掉，再收回放行";
+    "是你自己的就不用删，确认不再允许用密钥，不改文件。不是你的，先打开这个文件把那几行里的密钥删掉，再取消许可";
 
 pub(super) fn numbers(lines: &BTreeSet<usize>) -> String {
     let all: Vec<String> = lines.iter().map(usize::to_string).collect();
@@ -799,7 +799,7 @@ impl Released<'_> {
         let file = path.display();
         if !lines.is_empty() {
             return Some(format!(
-                "{file} 第 {} 行还有以前放行过的密钥，打开这个文件把那几行里的删掉",
+                "{file} 第 {} 行还有以前允许使用的密钥，打开这个文件把那几行里的删掉",
                 numbers(&lines)
             ));
         }
@@ -810,7 +810,7 @@ impl Released<'_> {
             .find(|r| self.live.landings.contains_key(*r));
         (known.closed || !known.sure).then(|| {
             format!(
-                "{file} 里可能还有以前放行过的密钥{}，本机查不了。打开这个文件，确认没有以后，收回放行一次就不再提醒（命令行是 secret.revoke，target 填 {}，entry 填 {}），还要用就再放行",
+                "{file} 里可能还有以前允许使用的密钥{}，本机查不了。打开这个文件，确认没有以后，取消许可就不再提醒（命令行是 secret.revoke，target 填 {}，entry 填 {}），还要用就再允许一次",
                 quoted(&strays),
                 target.or(f.readers.first()).map_or("", String::as_str),
                 connection(f).unwrap_or_default()

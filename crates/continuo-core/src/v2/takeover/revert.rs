@@ -691,7 +691,7 @@ impl Takeover<'_> {
         let extra: Vec<&PathBuf> = keep.iter().filter(|p| !inconsistent.contains(p)).collect();
         if !extra.is_empty() {
             return Err(Code::InvalidParams
-                .err("「留现在的」（keep）只能选退回预览里列出来的位置")
+                .err("「保留现状」（keep）只能选还原预览里列出来的位置")
                 .details(serde_json::json!({"paths": extra, "allowed": inconsistent})));
         }
         let restorable = listed(restorable);
@@ -701,7 +701,7 @@ impl Takeover<'_> {
             .collect();
         if !extra.is_empty() {
             return Err(Code::InvalidParams
-                .err("「换回接管前的」（restore）只能选退回预览的 restorable 里列出来的文件，也不能同时选「留现在的」")
+                .err("「先备份，再恢复到交接前」（restore）只能选还原预览的 restorable 里列出来的文件，不能同时选「保留现状」")
                 .details(serde_json::json!({"paths": extra, "allowed": restorable})));
         }
         let mut changes = Changeset {
@@ -736,7 +736,7 @@ impl Takeover<'_> {
             Some(inc) if inc.batch_id == batch_id => return Ok(()),
             Some(inc) => {
                 return Err(Code::ExternalChange
-                    .err("另一批退回未完成，请先完成那一批")
+                    .err("另一批还没还原完，请先完成那一批")
                     .details(serde_json::json!({
                         "status": REVERT_INCOMPLETE_LABEL,
                         "batch_id": inc.batch_id,
@@ -755,13 +755,13 @@ impl Takeover<'_> {
         }
         let record = state
             .batch(batch_id)
-            .ok_or_else(|| Code::NotFound.err("找不到这次接管的记录"))?;
+            .ok_or_else(|| Code::NotFound.err("找不到这次交接的记录"))?;
         if !record.revertible() {
             let (reason, why) = match record.status {
-                BatchStatus::Reverted => ("reverted", "这一批已经退回完了，不用再做什么"),
+                BatchStatus::Reverted => ("reverted", "这一批已经还原完了，不用再做什么"),
                 _ => (
                     "rolled_back",
-                    "这次接管没有做成，文件都已经是接管以前的样子，没有要退回的",
+                    "这次交接没做成，文件都已经是交接以前的样子，不用还原",
                 ),
             };
             return Err(Code::Blocked
@@ -774,7 +774,7 @@ impl Takeover<'_> {
         let after = after.skip(1).filter(|b| b.status == BatchStatus::Active);
         if let Some(last) = after.last() {
             return Err(Code::Blocked
-                .err("这次接管之后又接管过，要从最后一次开始退回。先退回后来那次，再退回这次")
+                .err("这次交接之后又交接过。请先还原最后一次，再还原这次")
                 .details(serde_json::json!({
                     "batch_id": batch_id,
                     "later": last.batch_id,
@@ -814,7 +814,7 @@ impl Takeover<'_> {
                 };
                 if said.insert(o.told(seen.clone())) {
                     let (path, how) = (c.path.display(), seen.words());
-                    out.push(format!("{path} 退回以后，{name} 读到的也跟着变：{how}"));
+                    out.push(format!("{path} 还原以后，{name} 读到的也跟着变：{how}"));
                 }
             }
         }
@@ -946,12 +946,12 @@ impl Takeover<'_> {
             let edited = plan.open.len() - stuck.len();
             if edited > 0 {
                 preview.summary.push(format!(
-                    "接管以后有 {edited} 个文件被别处改过，为了不丢改动，先不覆盖"
+                    "交接以后有 {edited} 个文件被别处改过，为了不丢改动，先不覆盖"
                 ));
             }
             if !stuck.is_empty() {
                 preview.summary.push(format!(
-                    "有 {} 处现在写不了：{}。也可以对它选「留现在的」，其余的照常退回",
+                    "有 {} 处现在写不了：{}。也可以对它选「保留现状」，其余的照常还原",
                     stuck.len(),
                     words(stuck)
                 ));
@@ -959,7 +959,7 @@ impl Takeover<'_> {
         }
         if undecided > 0 {
             preview.summary.push(format!(
-                "有 {undecided} 个链接的固定副本被改过，改动没有进知识库；选好留着现在的还是换回原来的，再退回"
+                "有 {undecided} 个链接的固定副本被改过，改动没有进知识库；选好留着现在的还是换回原来的，再还原"
             ));
         }
         if !preview.summary.is_empty() {
@@ -1006,18 +1006,18 @@ impl Takeover<'_> {
         preview.binding = Some(binding);
         preview.effects = effects;
         preview.summary = vec![format!(
-            "退回到接管之前：恢复 {} 个文件；已经导入知识库的内容不撤回",
+            "全部还原到交接前：恢复 {} 个文件，已经收进库的内容不撤回",
             preview.restore_paths.len()
         )];
         if !plain.is_empty() {
             preview.summary.push(format!(
-                "这些文件里有现在已经加密的条目，会恢复成接管前的明文和当时的权限：{}",
+                "这些文件里有现在已经加密的条目，会恢复成交接前的明文和当时的权限：{}",
                 plain.join("、")
             ));
         }
         preview.summary.extend(preview.replaced.iter().map(|p| {
             format!(
-                "被别处改过，换回接管前的，现在的内容留一份在本机备份里：{}",
+                "被别处改过，换回交接前的，现在的内容留一份在本机备份里：{}",
                 p.display()
             )
         }));
@@ -1026,14 +1026,14 @@ impl Takeover<'_> {
                 .map(|p| p.display().to_string())
                 .collect();
             preview.summary.push(format!(
-                "上次写到一半停了，先把它写过的 {} 个文件恢复成那次写入以前的样子，再继续退回：{}",
+                "上次写到一半停了，先把它写过的 {} 个文件恢复成那次写入以前的样子，再继续还原：{}",
                 paths.len(),
                 paths.join("、")
             ));
         }
         if !preview.gives_back.is_empty() {
             preview.summary.push(format!(
-                "退回以后，这些落点先不自动写，同步照常；要恢复，重新应用或者重新接管：{}",
+                "还原以后，这些配置先不自动写入，同步照常。要恢复自动写入，请再写入一次，或重新交给 Continuo：{}",
                 preview.gives_back.join("、")
             ));
         }
@@ -1041,7 +1041,7 @@ impl Takeover<'_> {
         preview.read_along = along;
         preview.summary.extend(preview.fixed_links.iter().map(|p| {
             format!(
-                "原来的链接指向知识库检出，改为指向一份固定副本，内容和接管前一样，以后同步不会改变它：{}",
+                "原来的链接指向库里正在用的版本，现在改为指向一份固定副本，内容和交接前一样，以后同步不会改变它：{}",
                 p.display()
             )
         }));
@@ -1062,7 +1062,7 @@ impl Takeover<'_> {
         };
         if !preview.legacy_entries_to_restore.is_empty() {
             preview.summary.push(format!(
-                "重新启用接管时停掉的旧工具：{}",
+                "重新启用交接时停掉的旧工具：{}",
                 names(&preview.legacy_entries_to_restore)
             ));
         }
@@ -1074,7 +1074,7 @@ impl Takeover<'_> {
         }
         if !preview.already_restored.is_empty() {
             preview.summary.push(format!(
-                "{} 个文件已是接管前的样子",
+                "{} 个文件已是交接前的样子",
                 preview.already_restored.len()
             ));
         }
@@ -1086,7 +1086,7 @@ impl Takeover<'_> {
         );
         preview
             .summary
-            .push("接管前的备份一直留着，位置写在「详情」里".into());
+            .push("交接前的备份一直留着，位置写在「详情」里".into());
         Ok(preview)
     }
 
@@ -1101,7 +1101,7 @@ impl Takeover<'_> {
         }
         if !preview.ready {
             return Err(Code::ExternalChange
-                .err("接管以后有文件被改过，怕丢改动，什么都没写，先处理它们")
+                .err("交接以后有文件被改过，怕丢改动，什么都没写，先处理它们")
                 .details(serde_json::json!({
                     "batch_id": preview.batch_id,
                     "conflicts": preview.external_conflicts,

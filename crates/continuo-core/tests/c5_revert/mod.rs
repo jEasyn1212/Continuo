@@ -1604,3 +1604,25 @@ fn another_name_that_comes_during_a_revert_is_named() {
     assert_eq!(lab.machine(), before);
     lab.closed(&batch);
 }
+
+/// A pre-wording-change journal carries its original proof and legacy instructions. Recovery
+/// settles the actual switch, not a newly rendered preview of a different version.
+#[test]
+fn old_words_in_an_interrupted_revert_do_not_prevent_recovery() {
+    let lab = Lab::new();
+    let before = lab.machine();
+    let batch = lab.take_over();
+    assert!(lab.killed(&batch, STEPS[0]));
+    let mut state = lab.state();
+    let journal = state.pending.as_mut().unwrap();
+    journal.binding = sha256_hex("整批退回到接管前".as_bytes());
+    journal.pre_legacy_entries[0].note =
+        "手动入口：若接管后再次运行导致旧标记写回，Continuo 会报警并暂停相关落点。".into();
+    lab.with(|_| false, |_, lock| store::save_state(lock, &state))
+        .unwrap();
+    let outcome = lab.with(|_| false, |t, lock| t.recover(lock)).unwrap();
+    assert!(matches!(outcome, Some(RecoveryOutcome::RolledBack { .. })));
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
+    lab.closed(&batch);
+}

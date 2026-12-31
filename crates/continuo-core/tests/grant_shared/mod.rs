@@ -403,7 +403,7 @@ fn one_release_serves_every_landing_that_reads_the_file() {
     for id in CODEX {
         assert!(shown.contains(id), "{shown}");
     }
-    assert!(shown.contains("这几个落点"), "{shown}");
+    assert!(shown.contains("这几份配置"), "{shown}");
     assert_eq!(desk.has("press"), all(&CODEX));
     assert_eq!(desk.has("fold"), all(&[]));
     let config = desk.text(CONFIG);
@@ -417,7 +417,7 @@ fn one_release_serves_every_landing_that_reads_the_file() {
     desk.asked();
     desk.release("claude-code-work", "press");
     let shown = desk.asked()[0].summary.join("\n");
-    assert!(!shown.contains("这几个落点"), "{shown}");
+    assert!(!shown.contains("这几份配置"), "{shown}");
     for target in ["claude-code-personal", "hermes-personal", "hermes-work"] {
         desk.release(target, "press");
     }
@@ -485,7 +485,7 @@ fn a_landing_that_leaves_needs_no_new_release_and_one_that_returns_does() {
         "连接「press」",
         "codex/personal 也要读它",
         "密钥先收回",
-        "重新放行",
+        "再允许一次",
     ];
     let says = |text: String| words.iter().all(|w| text.contains(w));
     assert!(says(plan["manual_steps"].to_string()), "{plan:#}");
@@ -516,7 +516,7 @@ fn a_new_landing_that_reads_a_released_place_waits_for_a_release() {
     let spare = json!({"target": "codex/spare"});
     let plan = desk.ok("local.plan", spare.clone());
     let steps = plan["manual_steps"].to_string();
-    for word in ["连接「press」", "codex/spare 也要读它", "重新放行"] {
+    for word in ["连接「press」", "codex/spare 也要读它", "再允许一次"] {
         assert!(steps.contains(word), "{word}: {plan:#}");
     }
     assert!(!steps.contains("「fold」"), "{steps}");
@@ -572,11 +572,11 @@ fn one_place_that_cannot_be_decided_stops_alone() {
     let id = desk.secret("press").to_owned();
     let none = json!({"target": "hermes-work", "id": id, "entry": "fold"});
     let e = desk.call("secret.grant", none).unwrap_err();
-    assert!(e.message.contains("落点 hermes-work 没有用到"), "{e}");
+    assert!(e.message.contains("配置 hermes-work 没有用到密钥"), "{e}");
     assert_eq!(e.details.unwrap()["reason"], "no_route");
     let gone = json!({"target": "hermes-old", "id": id});
     let e = desk.call("secret.grant", gone).unwrap_err();
-    assert!(e.message.contains("落点 hermes-old 不在"), "{e}");
+    assert!(e.message.contains("这台电脑没选配置 hermes-old"), "{e}");
     // The other connection of the same file, and every other file.
     desk.release("codex/personal", "fold");
     desk.release("claude-code-work", "press");
@@ -857,4 +857,24 @@ fn a_released_place_leaves_with_the_last_landing_that_reads_it() {
     // Another layout asks for every release again, as it always did.
     desk.release_all();
     desk.settled(&SEVEN);
+}
+
+/// The old release result says 已放行. The on-disk record only contains bound inputs, no prose.
+/// Reopen the service and verify both the exact reader set and invalidation on a real change.
+#[test]
+fn old_words_do_not_invalidate_or_extend_a_recorded_grant() {
+    let mut desk = Desk::new();
+    let done = desk.release("codex/work", "fold");
+    assert_eq!(done["status"], "已放行");
+    let path = desk.d.svc.env().paths().config_dir().join("grants.json");
+    let record = fs::read(&path).unwrap();
+    let home = &desk.d.home;
+    let env = ServiceEnv::new(home.clone(), LegacyDirs::new(home, None)).unwrap();
+    desk.d.svc = Service::new(env);
+    assert_eq!(desk.has("fold"), all(&CODEX));
+    assert!(desk.has("press").is_empty());
+    desk.settled(&CODEX);
+    assert_eq!(fs::read(&path).unwrap(), record);
+    desk.d.put("bin/fold", "fictional upgrade", 0o700);
+    assert!(desk.has("fold").is_empty());
 }

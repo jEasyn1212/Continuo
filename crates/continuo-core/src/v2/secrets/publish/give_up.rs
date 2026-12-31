@@ -72,7 +72,7 @@ impl Vault<'_> {
             if self.seen(child)? {
                 return Err(Code::Blocked
                     .err(format!(
-                        "「{title}」推上去过，现在连不上私有仓，看不出它还在不在，所以没有做任何改动。先联网同步一次：还在就会收尾，不在了再决定"
+                        "「{title}」推上去过，现在连不上私有仓库，看不出它还在不在，所以没有做任何改动。先联网同步一次：还在就会收尾，不在了再决定"
                     ))
                     .details(json!({
                         "reason": "publication_unasked",
@@ -84,7 +84,9 @@ impl Vault<'_> {
         if matches!(found, Some(Found::Arrived(_))) {
             return Err(Code::Blocked
                 .err(match again {
-                    true => format!("「{title}」已经在私有仓里了，不用再推。先同步一次，把它收尾"),
+                    true => {
+                        format!("「{title}」已经在私有仓库里了，不用再推。先同步一次，把它收尾")
+                    }
                     false => format!(
                         "「{title}」已经推上去了，放弃不了。先同步一次，把它收尾；{}",
                         opposite(operation)
@@ -103,7 +105,7 @@ impl Vault<'_> {
         if again && replaced {
             return Err(Code::Blocked
                 .err(format!(
-                    "私有仓又变了，已经不在这次操作之前，「{title}」不能再推一次。可以放弃它，同步以后再重做"
+                    "私有仓库又变了，已经不在这次操作之前，「{title}」不能再推一次。可以放弃它，同步以后再重做"
                 ))
                 .details(json!({
                     "reason": "publication_unsettled",
@@ -145,8 +147,8 @@ impl Vault<'_> {
                 EffectKind::RemoteChange,
                 None,
                 match again {
-                    true => "把这次操作的内容再推到私有仓",
-                    false => "以私有仓现在的内容为准，接受它丢过这次操作",
+                    true => "把这次操作的内容再推到私有仓库",
+                    false => "以私有仓库现在的内容为准，接受它丢过这次操作",
                 },
             );
         }
@@ -156,12 +158,12 @@ impl Vault<'_> {
         }];
         if taken_back {
             summary.push(
-                "它推上去过，后来私有仓被退回到这次操作之前；确认是你或你信任的人退回的".into(),
+                "它推上去过，后来私有仓库被退回到这次操作之前；确认是你或你信任的人退回的".into(),
             );
         }
         if replaced {
             summary.push(
-                "它推上去过，后来私有仓变了，现在里面没有它；确认是你或你信任的人改的".into(),
+                "它推上去过，后来私有仓库变了，现在里面没有它；确认是你或你信任的人改的".into(),
             );
         }
         if !again {
@@ -200,7 +202,10 @@ impl Vault<'_> {
             format!("这次操作的提交 {}", child.as_deref().unwrap_or("还没有")),
             format!("它之前的提交 {}", pending.parent),
             format!("本机现在的提交 {head}"),
-            format!("私有仓现在的提交 {}", tip.as_deref().unwrap_or("没有问到")),
+            format!(
+                "私有仓库现在的提交 {}",
+                tip.as_deref().unwrap_or("没有问到")
+            ),
         ];
         let how = match &main {
             Main::Stays => None,

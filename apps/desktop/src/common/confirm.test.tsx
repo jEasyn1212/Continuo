@@ -335,3 +335,17 @@ test("Other failures belong to the page, and a second change cannot start meanwh
   });
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+test("新确认说明原样显示，旧说明只换显示词，核对详情仍保留原句", async () => {
+  const old = "把知识库的内容写进落点 claude";
+  const current = "把库里的内容写进配置 codex";
+  invoke.mockResolvedValueOnce(needs({ summary: [old, current] }));
+  await click("切换");
+  const summary = screen.getByRole("list", { name: "要做的事" });
+  expect(summary.textContent).toContain("把库的内容写进配置 claude");
+  expect(summary.textContent).toContain(current);
+  const all = screen.getByRole("list", { name: "全部要做的事", hidden: true });
+  expect(all.textContent).toContain(old);
+  expect(all.textContent).toContain(current);
+  await click("取消");
+});

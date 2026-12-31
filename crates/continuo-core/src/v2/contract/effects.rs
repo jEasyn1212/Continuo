@@ -75,13 +75,13 @@ impl EffectKind {
             ExecutableBit => "可执行标记",
             ExecutableContent => "可执行内容",
             McpConnection => "MCP 连接",
-            SecretDestination => "凭据去向",
+            SecretDestination => "密钥给谁",
             Deletion => "删除",
-            LayoutChange => "布局",
+            LayoutChange => "这台电脑用哪一套",
             VisibilityExpansion => "可见范围",
-            RemoteChange => "私有仓地址",
+            RemoteChange => "私有仓库地址",
             RepositoryRevert => "仓库还原",
-            Takeover => "接管",
+            Takeover => "交接",
             Unknown => "未知影响",
         }
     }

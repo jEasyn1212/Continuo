@@ -90,7 +90,7 @@ fn accepting_another_way_to_install_goes_for_every_landing_there() {
     );
     for id in CODEX {
         assert!(
-            summary.contains(&format!("更新落点 {id} 的技能「fold」")),
+            summary.contains(&format!("更新配置 {id} 的技能「fold」")),
             "{summary}"
         );
     }

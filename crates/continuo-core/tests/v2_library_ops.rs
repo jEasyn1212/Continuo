@@ -731,10 +731,10 @@ fn deleting_and_renaming_follow_every_reference() {
     assert_eq!(renamed["id"], "paper-rules");
     let summary = shown[0].summary.join("\n");
     assert!(
-        summary.contains("这些组合在用它，会一起改：common、work"),
+        summary.contains("这些分组在用它，会一起改：common、work"),
         "{summary}"
     );
-    assert!(summary.contains("受影响的落点：claude-code"), "{summary}");
+    assert!(summary.contains("受影响的配置：claude-code"), "{summary}");
     assert!(lab.at_main("sets/work.toml").contains("paper-rules"));
     lab.fail(
         "library.read",

@@ -65,8 +65,8 @@ fn thing(path: &str) -> Option<String> {
         "notes" => "笔记",
         "skills" | "skills.d" | "vendor" => "技能",
         "mcp" => "连接",
-        "sets" => "组合",
-        "layouts" => "布局",
+        "sets" => "分组",
+        "layouts" => "配置方案",
         _ => return None,
     };
     let id = rest.split(['/', '.']).next().unwrap_or_default();
@@ -80,7 +80,7 @@ fn refused_for(rule: &str, path: &str) -> &'static str {
             "格式不对，连接里可能写着密钥，读不懂就没法确认没有"
         }
         scan::FORMAT if path.starts_with("layouts/") => {
-            "格式不对，布局里可能写着某台电脑上的路径，读不懂就没法确认没有"
+            "格式不对，这套配置里可能写着某台电脑的路径，读不懂就无法排除这种情况"
         }
         "secret_value" => "里面像是有明文的密钥或口令",
         "absolute_path" => "写了某台电脑上的完整路径",
@@ -93,7 +93,7 @@ fn refused_for(rule: &str, path: &str) -> &'static str {
         "gitattributes" => "会改变 Git 处理文件的方式",
         "too_large" => "太大了",
         "invalid_ciphertext" => "应该是加密内容，读出来却不是",
-        "repo_mismatch" => "换成了另一个知识库的编号",
+        "repo_mismatch" => "换成了另一个库的标识",
         scan::UNSEALED => "原来是整份加密的，变成了明文",
         _ => "格式不对，而且不是可以跳过的那几种",
     }
@@ -131,18 +131,11 @@ impl Staging {
     }
 
     /// Check commits that came from the remote. Err: something in them is never passed over.
-    fn slips(
-        &self,
-        host: &scan::Host,
-        base: Option<&str>,
-        tip: &str,
-    ) -> Result<Found> {
+    fn slips(&self, host: &scan::Host, base: Option<&str>, tip: &str) -> Result<Found> {
         let mut found = scan::past(&self.git, &self.dir, base, tip, host)?;
         self.check_deletions(base, tip, Some(&mut found))?;
         let mut seen = BTreeSet::new();
-        found.retain(|(commit, slip)| {
-            seen.insert((commit.clone(), slip.path.clone(), slip.fault))
-        });
+        found.retain(|(commit, slip)| seen.insert((commit.clone(), slip.path.clone(), slip.fault)));
         Ok(found)
     }
 
@@ -254,7 +247,10 @@ impl Staging {
             .collect();
         Ok(Slips {
             rows: self.rows(&new)?,
-            all: new.iter().map(|(commit, slip)| passed_one(commit, slip)).collect(),
+            all: new
+                .iter()
+                .map(|(commit, slip)| passed_one(commit, slip))
+                .collect(),
         })
     }
 
@@ -270,7 +266,7 @@ impl Staging {
         };
         Code::ScanRejected
             .err(format!(
-                "私有仓里最新的一版有错：{what}。{fix}，然后再同步。改好以前不收取也不推送，这台电脑上的内容不变"
+                "私有仓库里最新的一版有错：{what}。{fix}，然后再同步。改好以前不收取也不推送，这台电脑上的内容不变"
             ))
             .details(json!({ "reason": "history_slip", "now": true, "slips": rows }))
     }
@@ -279,7 +275,7 @@ impl Staging {
     fn unasked(slips: &Slips) -> crate::Error {
         Code::ScanRejected
             .err(format!(
-                "私有仓的历史里有 {} 处写坏过，最新的一版已经是对的。在这台电脑上确认跳过它们以后，就能接着同步",
+                "私有仓库的历史里有 {} 处写坏过，最新的一版已经是对的。在这台电脑上确认跳过它们以后，就能接着同步",
                 slips.rows.len()
             ))
             .details(json!({
@@ -313,8 +309,14 @@ impl Staging {
         let mut rows = Vec::new();
         let mut first = String::new();
         for found in findings.iter().take(SHOWN) {
-            let Some(commit) = &found.commit else { continue };
-            let rule = if unsealed { scan::UNSEALED } else { &found.rule };
+            let Some(commit) = &found.commit else {
+                continue;
+            };
+            let rule = if unsealed {
+                scan::UNSEALED
+            } else {
+                &found.rule
+            };
             let made = self.made(commit)?;
             let name = thing(&found.path);
             if rows.is_empty() {
@@ -340,7 +342,9 @@ impl Staging {
         let back = self.way_back(host, base, tip, bad)?;
         let key = match findings.iter().any(|f| f.rule == "secret_value") {
             true => "先到发放那个密钥的网站把它作废、换一个新的：看过仓库的人都可能已经拿到它。",
-            _ if unsealed || findings.iter().any(|f| f.path.starts_with("mcp/")) => "里面写过密钥的话，先去把那些密钥作废：看过仓库的人都可能已经拿到它们。",
+            _ if unsealed || findings.iter().any(|f| f.path.starts_with("mcp/")) => {
+                "里面写过密钥的话，先去把那些密钥作废：看过仓库的人都可能已经拿到它们。"
+            }
             false => "",
         };
         let way = match &back {
@@ -369,7 +373,7 @@ impl Staging {
         }
         Ok(code
             .err(format!(
-                "私有仓的历史里，{first}{more}。这一类不能跳过，在最新的一版里改好也不行，Continuo 也不会改写仓库的历史。{key}{way}"
+                "私有仓库的历史里，{first}{more}。这一类不能跳过，在最新的一版里改好也不行，Continuo 也不会改写仓库的历史。{key}{way}"
             ))
             .details(details))
     }
@@ -407,8 +411,8 @@ impl Staging {
     /// What there is to pass over in what the remote has now, for the person at this machine.
     pub(crate) fn skip_plan(&self, lock: &TxLock, id: &str) -> Result<SkipPlan> {
         self.check_lock(lock)?;
-        let url = (self.remote_url()?)
-            .ok_or_else(|| Code::NotFound.err("configure a remote first"))?;
+        let url =
+            (self.remote_url()?).ok_or_else(|| Code::NotFound.err("configure a remote first"))?;
         let tip = self.remote_tip(lock)?.ok_or_else(missing_main)?;
         let (destination, trusted) = self.recorded(&url)?;
         if destination.repo_id != id {
@@ -428,7 +432,7 @@ impl Staging {
             slips = self.received_history(lock, id, None, &tip)?;
         }
         if slips.rows.is_empty() {
-            return Err(Code::NotFound.err("私有仓的历史里没有需要跳过的错误，直接同步就行"));
+            return Err(Code::NotFound.err("私有仓库的历史里没有需要跳过的错误，直接同步就行"));
         }
         let binding = ConfirmationBinding::new(
             "sync.repair",

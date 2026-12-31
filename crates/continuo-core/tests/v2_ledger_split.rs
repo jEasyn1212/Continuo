@@ -1085,7 +1085,7 @@ fn encrypted_expiry(damaged: bool) {
     assert!(kept.is_file());
     if damaged {
         let warning = lab.ok("sync.status", json!({}))["cleanup"].to_string();
-        for word in ["claude-code", "敏感内容", "重新应用"] {
+        for word in ["claude-code", "敏感内容", "重新写入"] {
             assert!(warning.contains(word), "{warning}");
         }
         lab.ok("local.apply", json!({"target":"claude-code"}));
@@ -1747,7 +1747,7 @@ mod damaged_history {
         assert_eq!(snapshot(lab.paths().config_dir()), before);
         let (done, said) = asked(&lab, "local.apply", params);
         let said = said.join(" ");
-        for word in ["Owner", "不再", "放行过的密钥", "原样保留", "claude-code"] {
+        for word in ["Owner", "不再", "允许使用的密钥", "原样保留", "claude-code"] {
             assert!(said.contains(word), "{said}");
         }
         assert_eq!(done.unwrap()["writes"], 0);
@@ -2433,13 +2433,18 @@ mod damaged_history {
                 .unwrap()
                 .clone()
         };
-        assert!(status()["abandoned"].as_str().unwrap().contains("重新接管"));
+        assert!(status()["abandoned"]
+            .as_str()
+            .unwrap()
+            .contains("重新交给 Continuo"));
         for method in ["local.plan", "local.apply"] {
             let (done, asked) = asked(&lab, method, json!({"target":id}));
             let e = done.unwrap_err();
             assert_eq!(e.code, "blocked");
             assert_eq!(e.details.unwrap()["reason"], "abandoned");
-            assert!(e.message.contains("放弃过，要重新接管"));
+            assert!(e
+                .message
+                .contains("已放弃这份配置的记录，重新交给 Continuo"));
             assert!(asked.is_empty());
         }
         let cur = lab.ok("library.read", json!({"kind":"note","id":"claude-note"}));
@@ -2471,11 +2476,12 @@ mod damaged_history {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|r| r["target"] == id && r["reason"].as_str().unwrap().contains("重新接管")));
+                .any(|r| r["target"] == id
+                    && r["reason"].as_str().unwrap().contains("重新交给 Continuo")));
         }
         assert!(lab.ok("sync.status", json!({}))["last_error"]
             .to_string()
-            .contains("重新接管"));
+            .contains("重新交给 Continuo"));
         assert_eq!(fs::read(&file).unwrap(), before);
         lab.update_note("work-note", "---\ntitle: Work\n---\nWork rules v2.\n");
         assert!(fs::read_to_string(lab.home.join(".claude-work/CLAUDE.md"))

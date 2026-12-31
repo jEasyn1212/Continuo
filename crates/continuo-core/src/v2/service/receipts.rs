@@ -251,7 +251,7 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
         if batch.is_none() {
             if let Some(t) = targets.iter().find(|id| ledger.available(id).is_err()) {
                 row["unavailable"] =
-                    json!(format!("落点 {t} 的记录损坏或丢失，不能退回这次写入。"));
+                    json!(format!("配置 {t} 的记录损坏或丢失，不能退回这次写入。"));
             }
         }
         row["targets"] = json!(targets);

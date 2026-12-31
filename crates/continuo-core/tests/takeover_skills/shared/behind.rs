@@ -184,7 +184,7 @@ fn nothing_behind_a_link_counts_as_given_back(copied: bool, to: &str) {
     let said = a.left_there(&["crane", "guide"]);
     // One step for each skill, and one for going on.
     assert_eq!(said.matches("记录还留着").count(), 2, "{said}");
-    assert!(said.contains("重新接管"), "{said}");
+    assert!(said.contains("重新交给 Continuo"), "{said}");
     let read = || fs::read_to_string(a.at(LINK).join("crane/SKILL.md")).unwrap();
     let was = read();
     a.edit("Ten", "Eleven");

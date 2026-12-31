@@ -107,7 +107,7 @@ fn released(case: &mut Case) -> Pair {
     a.asked();
     a.ok("secret.publish", json!({}));
     let said = a.asked()[0].text().body.join("\n");
-    assert!(!said.contains("重新放行"), "nothing was released: {said}");
+    assert!(!said.contains("再允许一次"), "nothing was released: {said}");
     a.write("mcp", "press", None, PRESS);
     a.ok(
         "library.write",
@@ -164,7 +164,8 @@ fn another_layout_leaves_the_credentials_and_asks_for_each_again() {
     a.ok("sync.run", json!({}));
     let before = a.agents();
     let said = follow(a, "travel");
-    let again = "切换以后有 6 处密钥要重新放行：gate、press。在那之前，agent 文件里原来的密钥还在";
+    let again =
+        "切换以后有 6 处密钥要再允许一次：gate、press。在那之前，agent 文件里原来的密钥还在";
     assert!(said.contains(again), "{said}");
     a.alone();
     case.tree("in the other layout", &before, &a.agents());
@@ -178,14 +179,15 @@ fn another_layout_leaves_the_credentials_and_asks_for_each_again() {
 
     for row in a.ok("secret.list", json!({}))["uses"].as_array().unwrap() {
         let step = row["manual_steps"][0].as_str().unwrap();
-        assert!(step.contains("换了布局") && step.contains("还在"), "{row}");
+        assert!(step.contains("换了配置") && step.contains("还在"), "{row}");
     }
 
     // Back at once: what was released there counts again, and the question says so.
     let said = follow(a, "default");
-    let counts = "以前给布局「default」放行过的 6 处密钥会重新算数，不用再放行：gate、press";
+    let counts =
+        "「default」这套配置以前有 6 处允许用密钥，这些许可将恢复，不用再允许：gate、press";
     assert!(said.contains(counts), "{said}");
-    assert!(!said.contains("要重新放行"), "{said}");
+    assert!(!said.contains("要再允许一次"), "{said}");
     for entry in ["gate", "press"] {
         case.fact(
             &format!("{entry}: back in the first layout"),
@@ -228,8 +230,11 @@ fn another_layout_leaves_the_credentials_and_asks_for_each_again() {
 
     // That release took the place of those for the layout before.
     let said = follow(a, "default");
-    let again = "切换以后有 1 处密钥要重新放行：gate。";
-    assert!(said.contains(again) && !said.contains("重新算数"), "{said}");
+    let again = "切换以后有 1 处密钥要再允许一次：gate。";
+    assert!(
+        said.contains(again) && !said.contains("这些许可将恢复"),
+        "{said}"
+    );
     for entry in ["gate", "press"] {
         case.fact(
             &format!("{entry}: back in the first layout after a release"),
@@ -358,7 +363,7 @@ fn a_secret_published_without_an_answer_ends_the_same_releases_later() {
     // What the confirmation says has to be released again.
     let ends = |entry: &str| {
         let at = THREE.join("、");
-        format!("发布以后有 3 处密钥要重新放行：{entry}（{at}）。在那之前，agent 用的还是文件里现在的值")
+        format!("发布以后有 3 处密钥要再允许一次：{entry}（{at}）。在那之前，agent 用的还是文件里现在的值")
     };
     let before = a.agents();
 
@@ -458,7 +463,7 @@ fn another_list_of_devices_ends_every_release_and_says_so() {
         let said = a.asked()[0].text().body;
         let said: Vec<_> = said
             .iter()
-            .filter(|line| line.contains("重新放行"))
+            .filter(|line| line.contains("再允许一次"))
             .collect();
         let at = |entry: &str| {
             let at = counted.iter().filter(|c| c[0] == entry);
@@ -468,7 +473,7 @@ fn another_list_of_devices_ends_every_release_and_says_so() {
             )
         };
         let line = format!(
-            "做完以后有 {} 处密钥要重新放行：{}、{}。在那之前，agent 用的还是文件里现在的值",
+            "做完以后有 {} 处密钥要再允许一次：{}、{}。在那之前，agent 用的还是文件里现在的值",
             counted.len(),
             at("gate"),
             at("press")

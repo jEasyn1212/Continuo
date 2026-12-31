@@ -238,7 +238,7 @@ fn a_landing_leaves_and_says_what_stays_in_its_file((target, agent, texts): Case
         if whole && target == "claude-trip" {
             let named = held_up(&lab, "blocked", || all_of(&lab, all(&lab), "accept"));
             let first = format!("先单独接受移除它（例如 {target}:always:house），再接受其余的");
-            says(&named, &["落点 claude-trip 已经移出布局", &first]);
+            says(&named, &["配置 claude-trip 已经从这套配置中移除", &first]);
         }
 
         let (out, asked) = match target {
@@ -261,7 +261,7 @@ fn a_landing_leaves_and_says_what_stays_in_its_file((target, agent, texts): Case
         );
         // The skill is in another directory of Codex.
         let skill = format!(
-            "{agent} 的技能「fold」现在不在（~/{dir}/skills/fold）。哪天放回来，它还在那里，「本机应用」页会列出来，在那里拿掉"
+            "{agent} 的技能「fold」现在不在（~/{dir}/skills/fold）。哪天放回来，它还在那里，到「待处理」里拿掉"
         );
         let gone = whole && target != "codex";
         assert_eq!(summary.contains(&skill), gone, "{summary:#?}");
@@ -494,7 +494,7 @@ fn a_note_with_a_folder_that_is_not_there_is_named_as_well((target, agent, _): C
     let (out, asked) = decide(&lab, &item, "accept");
     out.unwrap();
     let line = format!(
-        "{agent} 的按需文字「fare」现在不在（~/{folder}/SKILL.md）。哪天放回来，它还在那里，Continuo 不再管，要你自己删"
+        "{agent} 的用到再读的文字「fare」现在不在（~/{folder}/SKILL.md）。哪天放回来，它还在那里，Continuo 不再管，要你自己删"
     );
     let summary = &asked[0].summary;
     assert!(summary.contains(&line), "{summary:#?}");
@@ -509,10 +509,7 @@ fn a_directory_that_is_not_there_is_said_in_words((target, _, texts): Case) {
     let e = refused(decide(&lab, &format!("{target}:mcp:kite"), "accept"));
     assert_eq!(e["code"], "blocked", "{e:#}");
     let message = e["message"].as_str().unwrap();
-    assert_eq!(
-        message,
-        "现在判断不了这次改动会带来什么，所以先停着，什么都没改"
-    );
+    assert_eq!(message, "这次改动的影响还不清楚，先不写入，什么都没改");
     let reason = e["details"]["reason"].as_str().unwrap();
     assert!(reason.contains("这个目录现在不在"), "{e:#}");
 }

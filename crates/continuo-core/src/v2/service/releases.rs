@@ -55,7 +55,7 @@ fn unfinished(env: &ServiceEnv, writer: &Writer) -> Option<String> {
             format!("上一次写入中途停了，还没有恢复，{why}。运行一次同步，它会先把那次写入处理完")
         }
         false => format!(
-            "上一次写入中途停了，后来 {} 又被改过，所以同步也处理不了，{why}。先在这台电脑上处理那次写入（命令行是 local.recover，接管的是 local.takeover_revert），或者把这些文件改回那次写入以前的样子，再运行一次同步",
+            "上一次写入中途停了，后来 {} 又被改过，所以同步也处理不了，{why}。先在这台电脑上处理那次写入（命令行是 local.recover，交接的是 local.takeover_revert），或者把这些文件改回那次写入以前的样子，再运行一次同步",
             super::shown(env, &stuck).join("、"),
         ),
     })
@@ -78,7 +78,7 @@ fn edited(env: &ServiceEnv) -> Option<String> {
         n => format!("{named} 等 {n} 处"),
     };
     Some(format!(
-        "知识库目录里有没经过确认的改动：{named}。现在看不出以前的放行还算不算，先处理这些改动：不要的改回原来的样子；要留的先把内容另存一份、改回去，再到 Continuo 里改。同步不会替你收进去"
+        "知识库目录里有没经过确认的改动：{named}。现在看不出以前的许可还算不算，先处理这些改动：不要的改回原来的样子；要留的先把内容另存一份、改回去，再到 Continuo 里改。同步不会替你收进去"
     ))
 }
 
@@ -132,7 +132,7 @@ impl Releases {
                 Found::Nothing(_) => continue,
                 Found::Standing(targets) if targets.iter().all(|t| leaves(t, &entry)) => {
                     let words = format!(
-                        "连接「{entry}」写在 {}，这里已经用不到它了，放行过的密钥还在里面。接受移除就一起拿掉（命令行是 sync.decide），也可以现在就收回放行（secret.revoke）",
+                        "连接「{entry}」写在 {}，这里已经用不到它了，允许使用的密钥还在里面。接受移除就一起拿掉（命令行是 sync.decide），也可以现在就取消密钥使用许可（secret.revoke）",
                         path.display()
                     );
                     (targets, There::Leaves(words))
@@ -161,12 +161,12 @@ impl Releases {
                     let beside = match beside.is_empty() {
                         true => String::new(),
                         false => format!(
-                            "；第 {} 行另有一份，放行和收回都不动它，打开这个文件把那一份删掉",
+                            "；第 {} 行另有一份，允许或取消许可都不动它，打开这个文件把那一份删掉",
                             beside.join("、")
                         ),
                     };
                     let words = format!(
-                        "连接「{entry}」写在 {}，以前的放行已经不算数：设备名单变了（例如加了或撤了设备）、换了布局、密钥发布了新值、组合里关于它的写法变过，或者连接、程序、读它的 agent 有了变化。重新放行之前，原来的密钥还在里面{beside}。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
+                        "连接「{entry}」写在 {}，原来的许可已失效。可能是能打开密钥的电脑变了（例如加了或撤了电脑）、换了配置、密钥发布了新值、分组里关于它的写法变过，或连接、程序、读它的 agent 有了变化。再次允许前，原来的密钥还在里面{beside}。还要用就再允许一次，不用了就取消密钥使用许可（命令行是 secret.grant 和 secret.revoke）",
                         path.display()
                     );
                     (targets, There::Whole(words))

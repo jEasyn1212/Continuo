@@ -367,7 +367,7 @@ fn what_keeps_the_library_says_what_helps() {
     done(all_of(&lab, all(&lab), "revoke"));
     round(&lab);
     says(
-        &["6 个连接", "「还在用旧代码」", "「重新决定」", "`declined`"],
+        &["6 个连接", "到同步记录里点", "「重新决定」", "`declined`"],
         "sync.decide",
     );
 

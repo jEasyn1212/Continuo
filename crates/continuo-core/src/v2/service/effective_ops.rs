@@ -440,7 +440,7 @@ pub(super) fn remember(
             (!landings.is_empty()).then(|| LastError {
                 at,
                 code: Code::Blocked.as_str().to_owned(),
-                message: format!("这些落点这次没有更新，别的照常：{}", shown(&landings)),
+                message: format!("这些配置这次没有更新，别的照常：{}", shown(&landings)),
                 details: None,
                 landings,
             })
@@ -461,7 +461,7 @@ fn report(
     // of that batch are.
     if let Some(open) = load_state(env.paths())?.revert_incomplete {
         return Err(Code::Blocked
-            .err("退回未完成，先不自动写任何落点；请先把那一批退回完成")
+            .err("还原没完成，所有配置都先不自动写入。请先做完那批还原")
             .details(json!({
                 "batch_id": open.batch_id,
                 "paths": open.paths,
@@ -658,7 +658,7 @@ impl<'k> Named<'k> {
         let all = [
             ("连接", &self.connections),
             ("技能", &self.skills),
-            ("落点", &self.targets),
+            ("配置", &self.targets),
         ];
         let some = all.into_iter().filter(|(_, ids)| !ids.is_empty());
         some.map(|(what, ids)| format!("{what} {} 个", ids.len()))
@@ -1423,7 +1423,9 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 };
                 summary.extend(by_entry(&keys).into_iter().map(|words| match code {
                     true => words,
-                    false => format!("{words}恢复跟随知识库，下次同步时重新判断要不要先问你"),
+                    false => {
+                        format!("{words}重新跟着库里的内容更新，下次同步时重新判断要不要先问你")
+                    }
                 }));
                 (
                     Release::Pins { keys, code },

@@ -174,7 +174,7 @@ fn an_edited_reference_beside_a_released_secret_is_preserved() {
         // attest to this file. The secret may still be there.
         let (state, steps) = taken_back::row(&desk, target, "press");
         assert_eq!(state, "unknown");
-        taken_back::says(&steps, &["press", "还有放行过的密钥", "secret.revoke"]);
+        taken_back::says(&steps, &["press", "还有允许使用的密钥", "secret.revoke"]);
         let e = desk
             .call("local.apply", json!({"target":target}))
             .unwrap_err();

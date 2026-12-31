@@ -150,7 +150,7 @@ fn what_never_comes_back_can_be_let_go_of() {
         "SOUL.md 里 Continuo 写的指令",
         "config.yaml 里的连接「crane」",
         "skills/fold/SKILL.md（技能「fold」）",
-        "skills/desk/SKILL.md（按需文字「desk」）",
+        "skills/desk/SKILL.md（用到再读的文字「desk」）",
         "这个目录不在",
     ] {
         assert!(said.contains(words), "{words}: {said}");
@@ -180,7 +180,7 @@ fn what_was_let_go_of_comes_back_by_undoing_that() {
     for words in ["退回这一次", "local.rollback", "只写 receipt"] {
         assert!(next.contains(words), "{words}: {next}");
     }
-    assert!(!next.contains("接管"), "{next}");
+    assert!(!next.contains("交接"), "{next}");
     assert_eq!(recorded(&lab), BTreeSet::new());
 
     fs::rename(lab.home.join("aside"), lab.home.join(OLD)).unwrap();

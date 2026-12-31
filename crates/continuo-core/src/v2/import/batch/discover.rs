@@ -5,7 +5,8 @@ use crate::v2::{
     secrets::sealed::unquoted,
 };
 
-const TAKEOVER: &str = "这段原文在接管时会换成受管块，导入不会改写原生文件。";
+const TAKEOVER: &str =
+    "交接时，Continuo 会用它管理的段落替换这段原文。收进来这一步不会改 agent 的配置文件。";
 
 fn location(source: &Source, reference: SourceRef, origin: Origin) -> Location {
     Location {
@@ -307,14 +308,15 @@ impl Batch<'_> {
                             row.selectable = false;
                             row.column = attention("请核对这条连接的变量引用");
                             row.warnings.push(format!(
-                                "连接「{}」的 {key} 无法导入。{advice}，或跳过这条连接。",
+                                "连接「{}」的 {key} 无法收进来。{advice}，或跳过这条连接。",
                                 row.id
                             ));
                             // Two stripped servers can otherwise look identical.
                             row.sha256 = digest_json(&(&row.id, &row.sha256, key))?;
                         }
                         if row.selectable && !item.untranslatable.is_empty() {
-                            row.warnings.push("未声明字段保留在原生文件".into())
+                            row.warnings
+                                .push("不认识的字段留在 agent 的配置文件里".into())
                         }
                         inventory.found.push(Found {
                             row,
@@ -476,7 +478,7 @@ impl Inventory {
                 plan.digest()?
             }
             Import::Incomplete { .. } => {
-                warnings.push("未完成导入，旧链接和旧快照保持原样".into());
+                warnings.push("还没收完，原来的链接和保存的副本都没动".into());
                 digest_json(&(id, "incomplete"))?
             }
         };
@@ -484,7 +486,7 @@ impl Inventory {
             id,
             EntryKind::Skill,
             loc,
-            attention("第三方来源锁和快照需确认"),
+            attention("请核对别人写的技能的来源、锁定版本和保存的副本"),
             digest,
             effects.dedup(),
         )?;
@@ -500,7 +502,7 @@ impl Inventory {
             .collect();
         if !binaries.is_empty() {
             warnings.push(format!(
-                "带二进制文件，确认导入就是允许它们存进知识库：{}",
+                "含有二进制文件。确认收进来就允许把这些文件存进库里：{}",
                 binaries.into_iter().collect::<Vec<_>>().join("、")
             ));
         }
@@ -791,7 +793,7 @@ impl Inventory {
         } else if external {
             selectable = false;
             loc.origin = Origin::Vendor;
-            warnings.push("缺少可核验的来源锁和检出，不能作为自有技能导入".into());
+            warnings.push("缺少能核对的来源锁和对应版本的文件，不能当作自己写的技能收进来".into());
             (Content::Local, loc.source.sha256.clone())
         } else {
             let files = match package(view, &root, &mut effects) {
@@ -899,7 +901,7 @@ pub(crate) fn vendor_problem(e: &crate::Error) -> String {
     } else if Code::AlreadyExists.is(e) {
         "库里已经有同名的技能，或者删除过它".into()
     } else {
-        format!("现在不能存成快照：{}", e.message)
+        format!("现在无法保存这个版本的副本：{}", e.message)
     }
 }
 
@@ -910,10 +912,10 @@ fn vendor_note(note: &vendor::Warning) -> String {
             "许可不明。能不能复制和使用，要看上游的条款".into()
         }
         vendor::Warning::LargeSnapshot { bytes, .. } => {
-            format!("快照有 {} MB，会让知识库变大", mb(bytes))
+            format!("副本有 {} MB，会让库变大", mb(bytes))
         }
         vendor::Warning::LargeCollection { bytes } => {
-            format!("第三方快照合计 {} MB", mb(bytes))
+            format!("别人写的技能副本共 {} MB", mb(bytes))
         }
         vendor::Warning::CopyRequired { .. } => "有超过 50 MB 的文件，会以副本安装".into(),
     }

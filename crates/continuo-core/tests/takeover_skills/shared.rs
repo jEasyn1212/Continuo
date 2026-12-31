@@ -499,7 +499,7 @@ fn a_link_that_changes_later_pauses_its_landing_and_removes_nothing() {
     // A directory of its own is another place too.
     fs::remove_file(a.at(LINK)).unwrap();
     fs::create_dir(a.at(LINK)).unwrap();
-    assert_eq!(paused("移出布局，再加回来"), "blocked");
+    assert_eq!(paused("从这套配置中移除它，再加回来"), "blocked");
     a.call("sync.run", json!({})).unwrap();
     assert_eq!(tree(&a.at(LINK)), BTreeMap::new());
     guides("crease");
@@ -521,7 +521,7 @@ fn a_link_that_changes_later_pauses_its_landing_and_removes_nothing() {
     assert!(now.contains("Smaller diffs."), "{done:#}");
     waits(&[
         (&first, "指向的不是同一个 agent 另一个配置目录"),
-        (&second, "移出布局，再加回来"),
+        (&second, "从这套配置中移除它，再加回来"),
     ]);
     // Nobody re-points the links in there now, so they go on reading what was approved.
     let text = GUIDE.replace("grain", "ridge");
@@ -589,7 +589,7 @@ fn a_linked_root_alone_waits_for_the_one_it_shares_with() {
     let a = Device::with_shared_skills();
     let before = a.all();
     a.import_found(a.batch(&FOUR[1..]));
-    let why = "它和 ~/.claude 共用技能目录，把那个也加进布局";
+    let why = "它和 ~/.claude 共用技能目录，把那个也加进这套配置";
     let layout = a.call("local.status", json!({})).unwrap();
     let id = layout["unavailable"][0]["target"].clone();
     let (code, details) = a.refusal("local.plan", json!({ "target": id }));
@@ -616,7 +616,7 @@ fn a_linked_root_alone_waits_for_the_one_it_shares_with() {
     let (code, details) = a.refusal("library.write", params);
     assert_eq!(code, "blocked");
     assert!(
-        details.contains(why) && details.contains("先移出这个"),
+        details.contains(why) && details.contains("先移除这个"),
         "{details}"
     );
 }

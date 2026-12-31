@@ -37,8 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// Nobody can tell what a change brings, so nobody is asked either.
-pub(in crate::v2) const UNDETERMINED: &str =
-    "现在判断不了这次改动会带来什么，所以先停着，什么都没改";
+pub(in crate::v2) const UNDETERMINED: &str = "这次改动的影响还不清楚，先不写入，什么都没改";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmationBinding {
@@ -426,7 +425,7 @@ mod tests {
     #[test]
     fn a_long_plan_starts_with_totals_and_high_risk_and_keeps_all_of_it() {
         let mut effects = Effects::none();
-        effects.push(EffectKind::LayoutChange, None, "布局「公司」多一个落点");
+        effects.push(EffectKind::LayoutChange, None, "「公司」这套多了一份配置");
         for n in 0..300 {
             effects.push(
                 EffectKind::McpConnection,
@@ -436,14 +435,14 @@ mod tests {
         }
         effects.push(EffectKind::Deletion, None, "删除技能「old」");
         effects.push(EffectKind::ExecutableContent, None, "写入脚本 last.sh");
-        let summary: Vec<String> = (0..300).map(|n| format!("导入 MCP 连接「m{n}」")).collect();
+        let summary: Vec<String> = (0..300).map(|n| format!("收进 MCP 连接「m{n}」")).collect();
         let lines: Vec<&str> = summary.iter().map(String::as_str).collect();
         let r = plan(effects, &lines, &["提交 abc"]);
         let text = r.text();
         assert!(text.body.len() <= 31, "{:#?}", text.body);
         let at = |line: &str| text.body.iter().position(|l| l == line);
-        let more = at("共 303 项：可执行内容、MCP 连接 300、删除、布局").unwrap();
-        assert_eq!(text.body[0], "导入 MCP 连接「m0」");
+        let more = at("共 303 项：可执行内容、MCP 连接 300、删除、这台电脑用哪一套").unwrap();
+        assert_eq!(text.body[0], "收进 MCP 连接「m0」");
         assert!(
             text.body[more - 3].starts_with("还有 ") && text.body[more - 3].contains("「详情」")
         );

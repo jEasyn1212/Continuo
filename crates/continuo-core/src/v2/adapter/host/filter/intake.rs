@@ -431,7 +431,7 @@ pub(crate) fn review_edit(
             {
                 return Err(Code::Blocked.err(literal_warning(id, &field)));
             }
-            return Err(Code::Blocked.err(format!("连接「{id}」的{field}可能含有密钥，不能直接收回知识库。请改回原值，或先选「不再管理这一处」，再到导入页换个名字导入并逐项确认。")));
+            return Err(Code::Blocked.err(format!("连接「{id}」的{field}可能含有密钥，不能直接收进库里。请改回原值，或先选「不再管理这一处」，再换个名字收进来，逐项确认。")));
         }
     }
     Ok(())

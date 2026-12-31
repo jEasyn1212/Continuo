@@ -52,7 +52,7 @@ impl Why {
             }
             Self::Kept => {
                 return format!(
-                    "{} 你在这台电脑上选过保持不变。先恢复跟随，同步一次，它又列在「等你处理」里就接受，再试一次。{}",
+                    "{} 你在这台电脑上选过保持不变。先重新跟着更新，同步一次，它又列在「待处理」里就接受，再试一次。{}",
                     items.join("、"),
                     sync::follow_again(items)
                 )
@@ -271,7 +271,7 @@ pub(super) fn check(
         details["items"] = json!(items);
     }
     Err(Code::Blocked
-        .err("另一个落点也读这个位置，那边同意过的是别的内容，什么都没写")
+        .err("另一份配置也读这个位置，那边同意过的是别的内容，什么都没写")
         .details(details))
 }
 

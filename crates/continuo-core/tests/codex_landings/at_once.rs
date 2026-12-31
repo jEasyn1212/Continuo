@@ -186,13 +186,13 @@ fn one_answer_for_every_connection_and_landing() {
     assert_eq!(report["with"], json!([]), "{report:#}");
     assert_eq!(named(&report["items"]), all);
     assert_eq!(shown.len(), 1);
-    let everywhere = format!("落点 7 个：{}", landings.join("、"));
+    let everywhere = format!("共 7 份配置：{}", landings.join("、"));
     let entry = |id: &str, runs: &str| {
         let first = format!("重新写入 MCP 连接「{id}」，{everywhere}");
         [first, format!("「{id}」的命令（不变）：{runs}")]
     };
     let mut lines = vec![
-        "一次接受同一处代码改动：连接 3 个、技能 1 个、落点 7 个，共 28 项".to_owned(),
+        "一次接受同一处代码改动：连接 3 个、技能 1 个、配置 7 个，共 28 项".to_owned(),
         format!("变了 1 个文件：{RUN}"),
         goes("换", &old, &lab.head()),
         format!("更新技能「fold」，{everywhere}"),
@@ -242,7 +242,7 @@ fn none_of_it_is_one_answer_too() {
     assert_eq!(shown.len(), 1);
     let lines = &shown[0].summary;
     assert!(lines[0].starts_with("不要同一处代码改动"), "{lines:#?}");
-    assert!(lines[0].ends_with("连接 3 个、技能 1 个、落点 7 个，共 28 项"));
+    assert!(lines[0].ends_with("连接 3 个、技能 1 个、配置 7 个，共 28 项"));
     assert_eq!(lines[1], format!("变了 1 个文件：{RUN}"));
     let entries = [
         "技能「fold」",
@@ -258,7 +258,7 @@ fn none_of_it_is_one_answer_too() {
     );
     for (line, entry) in lines[2..].iter().zip(entries) {
         assert!(
-            line.starts_with(&format!("{entry}，落点 7 个：claude-desk、")),
+            line.starts_with(&format!("{entry}，共 7 份配置：claude-desk、")),
             "{line}"
         );
     }

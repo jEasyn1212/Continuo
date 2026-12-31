@@ -45,8 +45,8 @@ impl EntryKind {
             EntryKind::Note => "文字",
             EntryKind::Skill => "技能",
             EntryKind::Mcp => "MCP 连接",
-            EntryKind::Set => "组合",
-            EntryKind::Layout => "布局",
+            EntryKind::Set => "分组",
+            EntryKind::Layout => "配置方案",
         }
     }
 }

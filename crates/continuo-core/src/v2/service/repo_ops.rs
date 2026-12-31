@@ -127,7 +127,7 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         effects.push(EffectKind::LayoutChange, None, "接着做完上次中断的建立");
         summary.push("上次建立到一半中断了，这次接着做完；只认当时那个空库".into());
         details.push(format!(
-            "知识库编号 {}",
+            "库的标识 {}",
             initial_id.as_deref().unwrap_or("还没有")
         ));
         details.push(format!(
@@ -152,7 +152,7 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             Some(url.clone()),
             "知识库的改动会推送到这个仓库",
         );
-        summary.push(format!("用 {url} 作为私有仓，知识库会推送到那里"));
+        summary.push(format!("用 {url} 作为私有仓库，知识库会推送到那里"));
     }
     let binding = ConfirmationBinding::new(
         "repo.init",
@@ -716,12 +716,12 @@ pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
         let binding = incoming.resolution_binding(&choices)?;
         let mut summary = vec![format!(
-            "按你的选择解决 {} 处冲突，然后检查并推送到私有仓",
+            "按你的选择解决 {} 处冲突，然后检查并推送到私有仓库",
             choices.len()
         )];
         let mut details = vec![
             format!("本机的提交 {}", plan.head),
-            format!("私有仓的提交 {}", incoming.remote()),
+            format!("私有仓库的提交 {}", incoming.remote()),
         ];
         if let Some(content) = text(params, "content") {
             details.push(format!(
@@ -735,7 +735,7 @@ pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             } else if *decision == Side::Local {
                 "这台电脑的版本"
             } else {
-                "私有仓的版本"
+                "私有仓库的版本"
             };
             summary.push(format!("{}：用{side}", entry_words(key)));
             summary.extend(set_words(&s, &plan.head, incoming.remote(), key, &choices)?);
@@ -763,7 +763,7 @@ fn readable(s: &Staging, remote: &str, entry: &str) -> Result<()> {
     };
     let mut e = bad.error(id);
     e.message = format!(
-        "私有仓里「{id}」的那一版选不了：{}。选这台电脑的版本，或者把两边的文字合并成一篇写对的",
+        "私有仓库里「{id}」的那一版选不了：{}。选这台电脑的版本，或者把两边的文字合并成一篇写对的",
         bad.words()
     );
     Err(e)
@@ -793,22 +793,22 @@ fn set_words(
         };
         let sets = s.sets_naming(commit, key)?;
         if !sets.is_empty() {
-            out.push(format!("从这些组合里去掉：{}", names(&sets)));
+            out.push(format!("从这些分组里去掉：{}", names(&sets)));
         }
         return Ok(out);
     }
     if !kept.back.is_empty() {
-        out.push(format!("放回这些组合：{}", names(&kept.back)));
+        out.push(format!("放回这些分组：{}", names(&kept.back)));
     }
     if !kept.gone.is_empty() {
         out.push(format!(
-            "原来还在这些组合里，组合现在没有了，要用就自己加到别的组合：{}",
+            "原来还在这些分组里，分组现在没有了，要用就自己加到别的分组：{}",
             names(&kept.gone)
         ));
     }
     for r in &kept.replaced {
         out.push(format!(
-            "组合{}里已经改用「{}」，这一条不放回去",
+            "分组{}里已经改用「{}」，这一条不放回去",
             name(&r.set),
             r.by
         ));

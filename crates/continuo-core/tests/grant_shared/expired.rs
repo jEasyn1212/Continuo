@@ -864,7 +864,7 @@ fn what_a_takeover_given_back_leaves_is_the_persons_to_tell() {
     let mine = desk.text(CONFIG);
     let text = mine.clone() + "\n[notes]\ncopy = \"" + PRIVATE + "\"\n";
     fs::write(desk.d.home.join(CONFIG), &text).unwrap();
-    let copy = format!("第 {} 行还有放行过的密钥", text.lines().count());
+    let copy = format!("第 {} 行还有允许使用的密钥", text.lines().count());
     says(&row(&desk, "codex", "fold").1, &[&copy, "先处理别的几行"]);
     let revoke = json!({"target": "codex", "id": desk.fold, "entry": "fold"});
     let e = desk
@@ -899,7 +899,7 @@ fn asked_whose(desk: &Desk, target: &str, entry: &str, file: &str) {
     let asked = desk.asked().pop().unwrap().summary.join("\n");
     says(
         &asked,
-        &[&line, "确认是你自己的，就只取消放行记录，不改文件"],
+        &[&line, "确认是你自己的，就只取消许可记录，不改文件"],
     );
     says(&done["notice"].to_string(), &[&line, "没有动"]);
     assert_eq!(desk.text(file), text);
@@ -1356,7 +1356,7 @@ mod damaged_retention {
         }
         if harm != "nothing" {
             let list = desk.ok("secret.list", json!({}));
-            assert!(!list.to_string().contains("已经没有落点用它"));
+            assert!(!list.to_string().contains("已经没有配置用它"));
             assert!(!list.to_string().contains("想连这一条一起拿掉"));
             assert!(list.to_string().contains("secret.revoke"));
             assert!(!list.to_string().contains(PRIVATE));

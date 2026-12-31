@@ -643,7 +643,7 @@ fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
     let unplaced: Vec<String> = (failed.iter().filter_map(|(_, e)| targets::unplaced(e))).collect();
     if !unplaced.is_empty() {
         details["reason"] = json!(format!(
-            "{}。要把那个移出布局，先移出这个",
+            "{}。要从这套配置中移除那个，得先移除这个",
             unplaced.join("；")
         ));
     }
@@ -685,7 +685,7 @@ pub(super) fn reached(before: Landings, after: Landings, read: Read<'_>) -> Resu
             effects.push(
                 EffectKind::LayoutChange,
                 None,
-                format!("落点 {id} 是新增、移除或换了绑定"),
+                format!("新增或移除配置 {id}，或者更改它对应的 agent、目录或选项"),
             );
         }
         let mut moved = BTreeSet::new();
@@ -1086,10 +1086,10 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     .flat_map(|(pins, next)| pins.iter().zip(next))
                     .all(|(pin, next)| pin.commit == next.commit) =>
             {
-                format!("第三方技能「{id}」的版本不变，只改来源记录")
+                format!("别人写的技能「{id}」的版本不变，只改来源记录")
             }
-            (Action::Update, _) => format!("把第三方技能「{id}」更新到来源里的新版本"),
-            (Action::Add, _) => format!("添加第三方技能「{}」", ids.join("」「")),
+            (Action::Update, _) => format!("把别人写的技能「{id}」更新到来源里的新版本"),
+            (Action::Add, _) => format!("添加别人写的技能「{}」", ids.join("」「")),
             (_, Some(to)) => format!("把{}「{id}」改名为「{to}」", kind.label()),
             (_, None) => format!("从知识库删除{}「{id}」", kind.label()),
         }];
@@ -1178,11 +1178,11 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 .filter_map(|v| v["id"].as_str().map(str::to_owned))
                 .collect();
             if !named.is_empty() {
-                summary.push(format!("这些组合在用它，会一起改：{}", named.join("、")));
+                summary.push(format!("这些分组在用它，会一起改：{}", named.join("、")));
             }
             if !layouts.is_empty() {
                 let layouts: Vec<&str> = layouts.iter().map(String::as_str).collect();
-                summary.push(format!("这些布局用到它：{}", layouts.join("、")));
+                summary.push(format!("用到它的配置方案：{}", layouts.join("、")));
             }
         }
         let touched: Vec<&str> = reached
@@ -1191,12 +1191,12 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             .map(|r| r.id.as_str())
             .collect();
         summary.push(match touched.is_empty() {
-            true => "这台电脑上没有落点受影响".to_owned(),
-            false => format!("这台电脑上受影响的落点：{}", touched.join("、")),
+            true => "这台电脑上没有配置受影响".to_owned(),
+            false => format!("这台电脑上受影响的配置：{}", touched.join("、")),
         });
         if !unresolved.is_empty() {
             let ids: Vec<&str> = unresolved.iter().map(|u| u.target.as_str()).collect();
-            summary.push(format!("暂时算不出影响的落点：{}", ids.join("、")));
+            summary.push(format!("暂时算不出影响的配置：{}", ids.join("、")));
         }
         let after = match &new_id {
             // Another ciphertext every time: nothing to compare with.
@@ -1271,7 +1271,7 @@ fn sealing(ctx: &Ctx, main: &Main, kind: EntryKind, id: &str) -> Result<Sealing>
             Err(Code::Blocked.err(format!("{}「{id}」已经加密了", kind.label())))
         }
         Some(Storage::ThirdParty) => Err(Code::Blocked.err(format!(
-            "「{id}」是第三方技能的快照，要和来源一致，不能加密"
+            "「{id}」是别人写的技能，保存的副本要和来源一致，不能加密"
         ))),
         None => Err(missing()),
     }

@@ -204,12 +204,12 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
             return Err(unfit(path, "not_a_file", not_a_file(&shown)));
         }
         if meta.uid() != unsafe { libc::geteuid() } {
-            let words = format!("{shown} 是别的账户的文件。先把它换成你自己的，再放行");
+            let words = format!("{shown} 是别的账户的文件。先把它换成你自己的，再允许用密钥");
             return Err(unfit(path, "owner", words));
         }
         if meta.mode() & 0o7111 != 0 {
             let mode = meta.mode() & 0o7777;
-            let words = format!("{shown} 的权限是 {mode:04o}，像程序，不像配置文件。先把权限改成 0600（终端里 chmod 600 {shown}），再放行");
+            let words = format!("{shown} 的权限是 {mode:04o}，像程序，不像配置文件。先把权限改成 0600（终端里 chmod 600 {shown}），再允许用密钥");
             return Err(unfit(path, "mode", words));
         }
         Ok(Some(NodeState::file_mode(bytes.to_vec(), meta.mode())))
@@ -1225,7 +1225,7 @@ impl Batch {
 fn too_common(route: &Route) -> crate::Error {
     Code::Blocked
         .err(format!(
-            "连接「{}」的密钥太短或太常见，{} 里别的文字也会和它一样，放行以后分不清哪里是密钥，所以没有放行。换一个密钥（命令行是 secret.set 和 secret.publish），再放行",
+            "连接「{}」的密钥太短或太常见，{} 里别的文字也会和它一样，允许后分不清哪里是密钥，所以没允许用密钥。换一个密钥（命令行是 secret.set 和 secret.publish），再允许用密钥",
             route.server,
             route.path.display()
         ))
@@ -1271,7 +1271,7 @@ fn in_plain_sight(
     (!lines.is_empty()).then(|| {
         Code::Blocked
             .err(format!(
-                "{} 第 {} 行有和密钥同样的内容，但那里看不出是密钥，放行以后没法替你收干净，所以没有放行。把这几行里的那一份删掉或者改掉，再试一次",
+                "{} 第 {} 行有和密钥同样的内容，但那里看不出是密钥，允许后没法替你收干净，所以没允许用密钥。把这几行里的那一份删掉或者改掉，再试一次",
                 route.path.display(),
                 numbers(&lines)
             ))

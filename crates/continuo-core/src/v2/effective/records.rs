@@ -72,7 +72,7 @@ struct Apply {
 }
 
 fn lost() -> crate::Error {
-    Code::Io.err("这次应用的记录或正文丢失、损坏，无法撤回，什么都没写")
+    Code::Io.err("这次写入的记录或正文丢失、损坏，无法撤回，什么都没写")
 }
 
 pub(super) fn file(paths: &LocalPaths, id: &str) -> Result<PathBuf> {
@@ -301,7 +301,7 @@ impl Index {
 
 pub(crate) fn expired() -> crate::Error {
     Code::NotFound
-        .err("这次应用包含加密条目，已满 30 天，撤回记录已到期")
+        .err("这次写入包含加密条目，已满 30 天，撤回记录已到期")
         .details(serde_json::json!({"reason":"record_expired"}))
 }
 

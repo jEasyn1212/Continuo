@@ -56,7 +56,7 @@ fn nobody_new_reads(case: Case) {
         false => {
             assert_eq!(state, "unknown");
             says(&said, &words);
-            says(&said, &["还有放行过的密钥", "secret.revoke"]);
+            says(&said, &["还有允许使用的密钥", "secret.revoke"]);
             says(&steps(&desk, "codex/work"), &words);
         }
     }
@@ -254,7 +254,7 @@ fn an_old_release_is_known_after_the_copies_were_cleared() {
     let at = format!("第 {} 行", line(&edited, PRIVATE));
     let was = row(&desk, "codex/work", "press");
     assert_eq!(was.0, "unknown");
-    says(&was.1, &["「press」", CONFIG, &at, "还有放行过的密钥"]);
+    says(&was.1, &["「press」", CONFIG, &at, "还有允许使用的密钥"]);
 
     stored::applies(&paths, &desk.d.home.canonicalize().unwrap(), 50);
     stored::age(&paths, 31);
@@ -269,8 +269,8 @@ fn an_old_release_is_known_after_the_copies_were_cleared() {
     let now = row(&desk, "codex/work", "press");
     assert_eq!(now.0, was.0);
     let words = [
-        "还有放行过的密钥",
-        "放行时留的副本不在了",
+        "还有允许使用的密钥",
+        "允许时留的副本不在了",
         "删掉这几行里的密钥",
     ];
     says(&now.1, &["「press」", CONFIG, &at]);
@@ -327,7 +327,7 @@ fn what_a_landing_left_behind_keeps_new_readers_out() {
         .replace("press.paper.invalid", "x.paper.invalid");
     fs::write(&path, &edited).unwrap();
     let at = format!("第 {} 行", line(&edited, PRIVATE));
-    let words = ["「press」", "config.yaml", at.as_str(), "已经没有落点用它"];
+    let words = ["「press」", "config.yaml", at.as_str(), "已经没有配置用它"];
     let left = |desk: &Desk| desk.ok("local.status", json!({}))["left"].to_string();
     says(&left(&desk), &words);
     desk.d.timed().unwrap();
@@ -347,7 +347,7 @@ fn what_a_landing_left_behind_keeps_new_readers_out() {
     // Without the value it is any other text of the person.
     let clean = edited.replace(PRIVATE, "mine");
     fs::write(&path, &clean).unwrap();
-    assert!(!left(&desk).contains("放行过的密钥"));
+    assert!(!left(&desk).contains("允许使用的密钥"));
 }
 
 /// A landing leaves, and the value it was given stays behind for now: that is told wherever the
@@ -379,10 +379,10 @@ fn a_value_that_stays_behind_is_told_until_it_is_gone() {
     let there = [
         "「press」",
         ".claude.json",
-        "放行过的密钥还在里面",
+        "允许使用的密钥还在里面",
         "secret.revoke",
     ];
-    let hidden = ["「press」", "现在读不到", "可能还有放行过的密钥"];
+    let hidden = ["「press」", "现在读不到", "可能还有允许使用的密钥"];
     told("waiting", &there);
     // Closed, and open again.
     let mode = |mode| fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
@@ -399,14 +399,14 @@ fn a_value_that_stays_behind_is_told_until_it_is_gone() {
     told("left", &hidden);
     fs::rename(&aside, &root).unwrap();
     let at = format!("第 {} 行", line(&desk.text(FILES[1]), PRIVATE));
-    let left = ["「press」", ".claude.json", at.as_str(), "已经没有落点用它"];
+    let left = ["「press」", ".claude.json", at.as_str(), "已经没有配置用它"];
     told("left", &left);
     desk.d.timed().unwrap();
     told("left", &left);
     desk.ok("local.apply", json!({ "target": home }));
     assert!(!desk.text(FILES[1]).contains(PRIVATE));
     let said = desk.ok("local.status", json!({}))["left"].to_string();
-    assert!(!said.contains("放行过的密钥"), "{said}");
+    assert!(!said.contains("允许使用的密钥"), "{said}");
     let list = desk.ok("secret.list", json!({}));
     let mut uses = list["uses"].as_array().unwrap().iter();
     assert!(uses.all(|u| u["target"] != home), "{list:#}");
@@ -434,7 +434,7 @@ fn a_renamed_connection_is_told_while_another_with_its_value_is_taken_back() {
         let (state, said) = row(&desk, "codex/work", "press");
         assert_eq!(state, "unknown");
         let at = format!("第 {at} 行");
-        says(&said, &["「press」", CONFIG, &at, "还有放行过的密钥"]);
+        says(&said, &["「press」", CONFIG, &at, "还有允许使用的密钥"]);
     };
     told();
     let revoke = |entry: &str| {
@@ -470,7 +470,7 @@ fn a_reader_that_takes_the_connection_too_asks_for_a_new_release() {
     desk.accept_all();
     let asked = desk.asked();
     let all: Vec<_> = asked.iter().flat_map(|a| a.summary.clone()).collect();
-    says(&all.join("\n"), &["「press」", "密钥先收回", "重新放行"]);
+    says(&all.join("\n"), &["「press」", "密钥先收回", "再允许一次"]);
     assert!(!desk.text(CONFIG).contains(PRIVATE));
     for target in ["codex/personal", "codex/work"] {
         assert_eq!(row(&desk, target, "press").0, "pending", "{target}");
@@ -486,7 +486,7 @@ fn a_lost_record_is_started_again() {
     let desk = Desk::new();
     let grants = desk.d.svc.env().paths().config_dir().join("grants.json");
     let params = json!({"target": "codex", "id": desk.fold});
-    let lost = "放行记录丢了或者坏了";
+    let lost = "密钥使用许可记录丢了或坏了";
     desk.release("codex", "fold");
     desk.release("hermes-work", "fold");
     fs::remove_file(&grants).unwrap();
@@ -595,8 +595,8 @@ fn an_undone_change_of_address_follows_again_first() {
     let done = desk.ok("sync.decide", json!({"item": item, "decision": "accept"}));
     desk.release("hermes-work", "press");
     let undone = desk.ok("sync.undo_apply", json!({"record": done["record"]}));
-    let first = "先让落点 hermes-work 的连接「press」恢复跟随";
-    says(&undone["manual_steps"].to_string(), &[first, "重新放行"]);
+    let first = "先让配置 hermes-work 的连接「press」重新跟着更新";
+    says(&undone["manual_steps"].to_string(), &[first, "再允许一次"]);
     assert!(!desk.text(FILES[3]).contains(PRIVATE));
     assert!(desk.grant("hermes-work", "press").is_err());
     desk.ok("sync.unpin", json!({ "item": item }));

@@ -128,7 +128,7 @@ impl Route {
             lines.extend(program.warnings.iter().cloned());
             if !program.fixed && program.selected.is_some() {
                 lines.push(format!(
-                    "这台电脑会为命令 {} 记住所选程序，同一落点的这个命令也会用它",
+                    "这台电脑会为命令 {} 记住所选程序，同一配置的这个命令也会用它",
                     program.command
                 ));
             }

@@ -34,13 +34,13 @@ enum Because {
 impl Because {
     fn words(&self) -> &'static str {
         match self {
-            Self::DeviceList => "设备名单变了",
-            Self::Layout => "布局变了",
+            Self::DeviceList => "能打开密钥的电脑变了",
+            Self::Layout => "这台电脑用的那套配置变了",
             Self::Secret => "密钥重新发布过",
             Self::AgentVersion => "agent 版本变了",
-            Self::Library => "组合或者连接的文件改过，这条连接没变",
+            Self::Library => "分组或连接文件改过，这条连接没变",
             Self::Permissions => "配置文件的权限不再是只有你能读",
-            Self::Meanwhile => "中间变过，现在又和放行时一样",
+            Self::Meanwhile => "中间变过，现在又和上次允许时一样",
         }
     }
 }
@@ -50,7 +50,7 @@ const CLOSED: &str = "closed";
 
 /// Said of [`First::Back`].
 const BACK: &str =
-    "以前放行过，退回接管或者换布局时从文件里拿掉了；连接的命令、地址、程序和读它的落点都没变";
+    "以前允许过，整批还原或换配置时从文件里拿掉了。连接的命令、地址、程序和读它的配置都没变";
 
 /// Why one is released on its own.
 #[derive(Clone, Debug)]
@@ -180,8 +180,8 @@ impl Lapsed {
         let all: Vec<_> = all.collect();
         match &self.first {
             None => all.join("；"),
-            Some(First::Never) => "这台电脑上没有放行它的记录".to_owned(),
-            Some(First::Other(alone)) => format!("以前放行过，但是{}", alone.words),
+            Some(First::Never) => "这台电脑还没允许过它".to_owned(),
+            Some(First::Other(alone)) => format!("以前允许过，但{}", alone.words),
             Some(First::Back) if all.is_empty() => BACK.to_owned(),
             Some(First::Back) => format!("{BACK}。后来{}", all.join("；")),
         }
@@ -190,7 +190,7 @@ impl Lapsed {
     fn named(&self) -> String {
         let mut all = vec![self.target.as_str()];
         all.extend(self.with.iter().map(String::as_str));
-        format!("连接「{}」（落点 {}）", self.entry, all.join("、"))
+        format!("连接「{}」（配置 {}）", self.entry, all.join("、"))
     }
 
     fn is(&self, target: &str, entry: &str) -> bool {
@@ -310,7 +310,7 @@ pub(super) fn lapsed(batch: &Batch, ledger: &Ledger) -> Result<Vec<Lapsed>> {
                     "not_now",
                     details
                         .and_then(|d| d["says"].as_str())
-                        .unwrap_or("现在还放行不了，单独放行时会说明差在哪里"),
+                        .unwrap_or("现在还不能允许它用密钥，单独操作时会说明原因"),
                 )),
                 same: false,
                 new: None,
@@ -339,7 +339,7 @@ fn judge(
     let Some(was) = was else {
         return Ok(Err(alone(
             "no_record",
-            "放行记录是旧版本写的，或者丢过，说不出哪里变了；这次单独放行以后，下次就能一起",
+            "原来的许可记录太旧，或者丢过，没法判断哪里变了。这次请单独允许，下次就能一起处理",
         )));
     };
     if was.device != now.device {
@@ -358,7 +358,7 @@ fn judge(
     if was.connection != now.connection && !replacement {
         return Ok(Err(alone(
             "connection",
-            "连接的命令、地址或别的设置和上次放行时不一样",
+            "连接的命令、地址或别的设置和上次允许时不一样",
         )));
     }
     let only_reads = only_reads()?;
@@ -379,13 +379,13 @@ fn judge(
     if !newcomers.is_empty() {
         return Ok(Err(alone(
             "reader",
-            format!("还没有给落点 {} 放行过", newcomers.join("、")),
+            format!("还没有允许配置 {} 用这个密钥", newcomers.join("、")),
         )));
     }
     if !came.is_empty() {
         return Ok(Err(alone(
             "reader",
-            format!("放行以后多了也读这个文件的：{}", came.join("、")),
+            format!("允许以后，读这个文件的又多了：{}", came.join("、")),
         )));
     }
     let evidence = digest_json(&(&route.asks.op, &route.current))?;
@@ -396,7 +396,7 @@ fn judge(
     if !live.is_none_or(there) {
         return Ok(Err(alone(
             "not_there",
-            "文件里的密钥不是上次放行时写的那一份",
+            "文件里的密钥不是上次允许时写的那一份",
         )));
     }
     let list = was.list != now.list;
@@ -442,13 +442,13 @@ fn renewed(
         if known::common([&around, &route.pointer], text) {
             return Err(alone(
                 keep::COMMON,
-                "密钥换了新值，新的那个太短或太常见，要换一个再放行",
+                "密钥换了新值，新的那个太短或太常见，要换一个再允许用密钥",
             ));
         }
         slot.fill(&asks.codec, &mut now.0, text).map_err(|_| {
             alone(
                 "unusual_value",
-                "密钥换了新值，新的那个有写不进配置的字符，要换一个再放行",
+                "密钥换了新值，新的那个有写不进配置的字符，要换一个再允许用密钥",
             )
         })?;
     }
@@ -499,7 +499,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         if let Some((target, entry)) = items.iter().find(missing) {
             return Err(Code::Blocked
                 .err(format!(
-                    "落点 {target} 的连接「{entry}」不能和别的一起放行：它现在就算数，或者还在等你决定、还没写进 agent、现在说不准。重新看一遍列表"
+                    "配置 {target} 的连接「{entry}」不能一起允许用密钥。可能是许可还有效，也可能还在等你决定、还没写进 agent 或现在无法判断。请重新看一遍列表"
                 ))
                 .details(json!({"reason": "not_lapsed", "target": target, "entry": entry})));
         }
@@ -549,10 +549,10 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
         let message = match said.is_empty() {
             true => {
-                "没有要一起重新放行的：以前放行过的都还算数。第一次放行的要一条一条点名".to_owned()
+                "以前允许过的都还有效，不用再允许。第一次允许用密钥时，要逐条指明连接".to_owned()
             }
             false => format!(
-                "没有能一起放行的，要单独放行（命令行是 secret.grant）。{}",
+                "没有能一起允许的连接，请逐条允许用密钥（命令行是 secret.grant）。{}",
                 said.join("。")
             ),
         };
@@ -565,26 +565,26 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut effects = Effects::none();
     // One that is to be looked at from the start says so in front.
     let mark = |l: &Lapsed| match l.first {
-        Some(First::Never) => "【第一次放行】",
+        Some(First::Never) => "【第一次允许】",
         Some(First::Other(_)) => "【和上次不一样】",
         Some(First::Back) | None => "",
     };
     let new = |l: &Lapsed| !mark(l).is_empty();
     let mut summary = vec![match all.iter().filter(|(_, l, _)| new(l)).count() {
         0 => format!(
-            "重新放行 {} 处，都是以前放行过、现在不算数的；连接的命令、地址和程序都没变",
+            "再允许 {} 处用密钥。以前都允许过，现在许可失效了，连接的命令、地址和程序都没变",
             all.len()
         ),
         n => format!(
-            "一次放行 {} 处，下面逐条写明，请逐条核对去向。{n} 处是第一次放行，或者和上次放行时不一样{}",
+            "一起允许 {} 处用密钥，请逐条核对去向。其中 {n} 处是第一次允许，或和上次允许时不一样{}",
             all.len(),
             match all.len() - n {
                 0 => String::new(),
-                rest => format!("；{rest} 处以前放行过，连接的命令、地址和程序都没变"),
+                rest => format!("；{rest} 处以前允许过，连接的命令、地址和程序都没变"),
             }
         ),
     }];
-    let mut details = vec![format!("设备名单第 {} 代", batch.generation)];
+    let mut details = vec![format!("能打开密钥的电脑名单，第 {} 代", batch.generation)];
     let (mut files, mut operations, mut scope) = (Vec::new(), Vec::new(), BTreeSet::new());
     for (index, l, renewed) in &all {
         let route = &batch.routes[*index];
@@ -596,7 +596,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         let users = route.recorded().join("、");
         // One line for each place, so that what a long confirmation leaves out counts places.
         let mut line = format!(
-            "{}{}密钥{}给连接「{}」，落点 {users}。去向：{}。{}",
+            "{}{}密钥{}给连接「{}」，配置 {users}。去向：{}。{}",
             mark(l),
             match renewed.is_empty() {
                 true => "",
@@ -610,7 +610,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         let only = only_read(route);
         if !only.is_empty() {
             line.push_str(&format!(
-                "。没有这个连接、但也读得到密钥的落点：{}",
+                "。没有这个连接、但也读得到密钥的配置：{}",
                 only.join("、")
             ));
         }
@@ -645,7 +645,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             );
         }
         details.push(format!(
-            "「{}」写进 {} 的 {}，全部设置 {}，放行指纹 {}",
+            "「{}」写进 {} 的 {}，全部设置 {}，许可指纹 {}",
             l.entry,
             route.path.display(),
             route.pointer,
@@ -673,10 +673,10 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         None,
         "连接的密钥写进 agent 的配置",
     );
-    summary.extend(
-        said.into_iter()
-            .map(|said| format!("不在这一批，要单独放行（命令行是 secret.grant）：{said}")),
-    );
+    summary
+        .extend(said.into_iter().map(|said| {
+            format!("这次不包括它，请单独允许用密钥（命令行是 secret.grant）：{said}")
+        }));
     summary.extend(ledger.lost());
     let before = digest_json(&(
         ledger.revision(),
@@ -737,12 +737,14 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
                 let why = match failed {
                     Failed::Changed(_) => "写到这里的时候情况又变了".to_owned(),
                     Failed::Refused(e) if refused(&e) => {
-                        "现在放行不了，单独放行时会说明差在哪里".to_owned()
+                        "现在还不能允许它用密钥，单独操作时会说明原因".to_owned()
                     }
                     Failed::Refused(e) | Failed::Writing(e) => e.message,
                 };
-                row["message"] =
-                    json!(format!("连接「{}」没有放行，{path} 没有动：{why}", l.entry));
+                row["message"] = json!(format!(
+                    "没允许连接「{}」用密钥，{path} 没有动：{why}",
+                    l.entry
+                ));
             }
         }
         results.push(row);

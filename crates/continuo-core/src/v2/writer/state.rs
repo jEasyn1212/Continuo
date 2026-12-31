@@ -27,7 +27,7 @@ fn lost() -> crate::Error {
     Code::Io
         .err(
             "撤回要用的备份丢了或者不完整，算不出撤回以后的样子，什么都没改。\
-             要让文件回到知识库里的内容，重新应用这个落点（命令行是 local.apply）",
+             要让文件回到知识库里的内容，重新写入这份配置（命令行是 local.apply）",
         )
         .details(json!({"reason": LOST}))
 }

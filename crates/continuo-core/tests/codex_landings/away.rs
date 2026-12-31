@@ -15,7 +15,7 @@ const PLACES: [(&str, &str); 2] = [
     (".codex/config.toml", "这个文件现在不在"),
     (".codex", "这个目录现在不在"),
 ];
-pub(super) const WAYS: [&str; 2] = ["把它放回来", "把这个落点移出布局，再接受移除"];
+pub(super) const WAYS: [&str; 2] = ["把它放回来", "从这套配置中移除它，再接受移除"];
 
 pub(super) fn aside(lab: &Lab, path: &str) {
     fs::rename(lab.home.join(path), lab.home.join(ASIDE)).unwrap();
@@ -181,7 +181,7 @@ fn a_landing_that_is_gone_for_good_leaves_the_layout() {
             let (out, asked) = decide(&lab, "codex:mcp:crane", "accept");
             out.unwrap();
             let summary = &asked[0].summary;
-            says(summary, &["移除落点 codex 的 MCP 连接「crane」"]);
+            says(summary, &["移除配置 codex 的 MCP 连接「crane」"]);
             says(
                 summary,
                 &["Codex 的文件 ~/.codex/config.toml 现在不在，里面的连接 crane、kite、press 拿不掉"],

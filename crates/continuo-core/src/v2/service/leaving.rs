@@ -111,7 +111,7 @@ pub(super) fn applying(
         if expansion.get(id).is_some() {
             // Its new place is not written yet, so its old one cannot simply be taken.
             return Err(Code::Blocked
-                .err("布局里另一个落点正要从这些文件搬走，两边要一起改")
+                .err("同一套里的另一份配置正要从这些文件搬走，两边要一起改")
                 .details(json!({
                     "target": target,
                     "moves": id,
@@ -282,7 +282,7 @@ pub(super) fn unjudged(env: &ServiceEnv, place: &Landing) -> Option<crate::Error
         return Some(host.barred(&place.target.id, &place.instance.agent, &o));
     }
     let why = format!(
-        "落点 {} 的 agent 现在没法判断，它留下的内容这次不动",
+        "现在无法判断配置 {} 的 agent 状态，它留下的内容这次不动",
         place.target.id
     );
     Some(Code::Blocked.err(why).details(json!({
@@ -390,7 +390,7 @@ impl Place {
             let mut step = format!("{}。{}", why.why(), why.until());
             if why.final_if_asked() {
                 let path = why.path().display();
-                step += &format!("；确定不要了，就对落点 {target} 的 {path} 选「不再管理这一处」（命令行是 local.reclaim，path 写这个路径，action 写 unmanage），文件和链接都不动");
+                step += &format!("；确定不要了，就对配置 {target} 的 {path} 选「不再管理这一处」（命令行是 local.reclaim，path 写这个路径，action 写 unmanage），文件和链接都不动");
             }
             step
         }));
@@ -401,16 +401,16 @@ impl Place {
             let inside = |path: &Path| path.ancestors().skip(1).any(|up| paths.contains(up));
             steps.extend(paths.iter().filter(|path| !inside(path)).map(|path| {
                 format!(
-                    "{} 是接管时写的，整批退回时没动，记录还留着；不要了就自己删掉，下一次同步会去掉记录",
+                    "{} 是交接时写的，整批还原时没动，记录还留着。不要了就自己删掉，下一次同步会去掉记录",
                     path.display()
                 )
             }));
             steps.push(format!(
-                "想接着用，就对落点 {target} 重新应用（命令行是 local.apply）或者重新接管"
+                "想接着用，就重新写入配置 {target}（命令行是 local.apply），或重新交给 Continuo"
             ));
         } else if !steps.is_empty() {
             steps.push(format!(
-                "处理好以后，对落点 {target} 再写入一次（命令行是 local.apply），能移除的会列出来等你确认"
+                "处理好以后，对配置 {target} 再写入一次（命令行是 local.apply），能移除的会列出来等你确认"
             ));
         }
         steps.extend(self.waiting());
@@ -523,7 +523,7 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
                 },
             ),
             (None, Some(_)) => (
-                "它没有落点在用，Continuo 这次也没能替它换成固定副本：它被改过，或者那里的 agent 现在没法判断"
+                "它没有配置在用，Continuo 这次也没能替它换成固定副本：它被改过，或者那里的 agent 现在没法判断"
                     .to_owned(),
                 "删掉它，或者让它指到别处；agent 暂时不能用的，先让它恢复正常".to_owned(),
             ),
@@ -637,7 +637,7 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
     };
     let mut effects = Effects::none();
     let mut summary = vec![format!(
-        "以后不再管落点 {target} 离开以后留在这里的内容，文件和链接都不动。那里可能还留着："
+        "以后不再管配置 {target} 离开以后留在这里的内容，文件和链接都不动。那里可能还留着："
     )];
     let released = grants::Released::new(&ledger, &host, env.paths(), Some(env));
     let mut secrets = Vec::new();
@@ -656,7 +656,7 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
         if let (Some(f), Some(entry)) = (holds, entry) {
             let ids: Vec<String> = released.secrets(path, f).into_iter().collect();
             secrets.push(format!(
-                "{} 里可能还有放行给连接「{entry}」的密钥{}。去掉记录不会清掉它，看不到的时候也不再提醒；等这个文件又看得到、密钥还在里面，会再告诉你怎么收回。要彻底作废，得去服务那边换一个新密钥",
+                "{} 里可能还有允许连接「{entry}」用的密钥{}。去掉记录不会清掉它，看不到的时候也不再提醒。等这个文件又能读到、密钥还在里面时，会再告诉你怎么收回。要彻底作废，得去对应的服务换一个新密钥",
                 path.display(),
                 match ids.is_empty() {
                     true => String::new(),
@@ -669,13 +669,13 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
     summary.extend(secrets.iter().cloned());
     if !entries.is_empty() {
         summary.push(format!(
-            "以后不能直接退回这一次：要等文件又看得到，先收回连接{}的放行，再退回",
+            "以后不能直接退回这次写入。要等文件又看得到，先取消连接{}的密钥使用许可，再退回",
             quoted(&entries)
         ));
     }
     let reasons: BTreeSet<&Unseen> = picked.values().collect();
     summary.extend(reasons.iter().map(|why| why.why()));
-    summary.push("落点以后换回来，也不会再写这些地方".to_owned());
+    summary.push("配置以后换回来，也不会再写这些地方".to_owned());
     let asked: Vec<_> = (picked.iter())
         .map(|(region, why)| (region, why.why()))
         .collect();
@@ -712,7 +712,9 @@ fn what_was(path: &Path, f: Option<&Fragment>) -> String {
         }
         (Some(_), _) => format!("{path} 里 Continuo 写的指令"),
         (None, Some(s)) if s.kind == EntryKind::Skill => format!("{path}（技能「{}」）", s.id),
-        (None, Some(s)) if s.kind == EntryKind::Note => format!("{path}（按需文字「{}」）", s.id),
+        (None, Some(s)) if s.kind == EntryKind::Note => {
+            format!("{path}（用到再读的文字「{}」）", s.id)
+        }
         _ => path.to_string(),
     }
 }
@@ -756,20 +758,22 @@ fn abandon(ctx: &Ctx, target: &str) -> Result<Departure> {
     let env = ctx.env;
     let lock = ctx
         .lock
-        .ok_or_else(|| Code::NotFound.err("没有这份落点记录"))?;
+        .ok_or_else(|| Code::NotFound.err("没有这份配置记录"))?;
     let writer = Writer::new(env.paths());
     let loaded = Ledger::load(env.paths(), &writer)?;
     let (head, ids) = targets::selected_ids(env, lock)?;
     if ids.contains(target) || loaded.ledger.available(target).is_ok() {
-        return Err(Code::Blocked.err("只能放弃已移出当前布局、且丢失或损坏的落点记录"));
+        return Err(
+            Code::Blocked.err("只有配置已经移出当前这套、记录丢失或损坏时，才能放弃它的记录")
+        );
     }
     let owned = writer.ownership()?;
     let mut changes = Changeset::default();
     let mut effects = Effects::none();
     let mut summary = vec![
-        format!("放弃落点 {target} 的损坏记录。以后 Continuo 不再替这个落点管理这些文件，现有文件和链接原样保留。"),
-        "如果把这个落点放回布局，要重新接管才会继续写。".to_owned(),
-        "文件里可能还有放行过的密钥。放行记录会保留，需要时请另行收回放行。".to_owned(),
+        format!("放弃配置 {target} 的损坏记录。以后 Continuo 不再替这份配置管理这些文件，现有文件和链接原样保留。"),
+        "把这份配置加回来后，要重新交给 Continuo 才会继续写入。".to_owned(),
+        "文件里可能还有以前允许使用的密钥。密钥使用许可记录会保留，需要时请另行取消许可。".to_owned(),
     ];
     effects.push(EffectKind::Takeover, None, summary[0].clone());
     for (path, current) in &owned {
@@ -832,7 +836,7 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
     let env = ctx.env;
     if text(params, "action") == Some("abandon") {
         let id =
-            text(params, "target").ok_or_else(|| Code::InvalidParams.err("请指定要放弃的落点"))?;
+            text(params, "target").ok_or_else(|| Code::InvalidParams.err("请指定要放弃的配置"))?;
         return abandon(ctx, id).map(Some);
     }
     let Some(target) = text(params, "target") else {

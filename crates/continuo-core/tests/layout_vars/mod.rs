@@ -146,7 +146,7 @@ fn a_new_value_moves_a_landing_and_changes_a_connection_only_when_decided() {
     assert!(desk["effects"].to_string().contains("mcp_connection"));
     assert!(summary
         .iter()
-        .any(|l| l == "落点 claude-code 里会变的 MCP 连接：press"));
+        .any(|l| l == "配置 claude-code 里会变的 MCP 连接：press"));
     assert!(result["apply"]["held"]
         .to_string()
         .contains("mcp_connection"));
@@ -170,7 +170,7 @@ fn a_new_value_moves_a_landing_and_changes_a_connection_only_when_decided() {
         "{files}"
     );
     assert!(
-        summary.iter().any(|l| l.starts_with("落点 trip 改到 ")),
+        summary.iter().any(|l| l.starts_with("配置 trip 改到 ")),
         "{summary:?}"
     );
     let old = lab.home.join("away/.claude/CLAUDE.md");
@@ -191,7 +191,7 @@ fn a_new_value_moves_a_landing_and_changes_a_connection_only_when_decided() {
     assert!(
         summary
             .iter()
-            .any(|l| l.starts_with("落点 trip 会停下") && l.contains("「trip」")),
+            .any(|l| l.starts_with("配置 trip 暂停写入，已有文件先保留") && l.contains("「trip」")),
         "{summary:?}"
     );
     assert!(!local(&lab).contains("trip"));
@@ -227,7 +227,7 @@ fn values_that_cannot_be_used_are_refused_and_never_repeated() {
     // A value nobody uses, and one that is already there.
     let (preview, _, summary) = set(&lab, json!({"spare": "drawer"}));
     assert_eq!(preview["targets"], json!([]));
-    assert!(summary.contains(&"这台电脑上没有落点受影响".to_owned()));
+    assert!(summary.contains(&"这台电脑上没有配置受影响".to_owned()));
     let same = lab.ok("layout.preview_vars", json!({"vars": {"spare": "drawer"}}));
     assert_eq!(same["unchanged"], true);
     let params = json!({"vars": {"spare": "drawer"}, "plan": same["plan"]});

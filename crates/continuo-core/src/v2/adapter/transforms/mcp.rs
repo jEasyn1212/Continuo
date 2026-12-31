@@ -240,7 +240,7 @@ pub fn mcp_effects(id: &str, transport: &str, path: Option<String>, fields: &Val
             path,
             entry: Some(id.to_string()),
             detail: format!(
-                "MCP 连接「{id}」要用密钥 [{}]，放行以后才写进去",
+                "MCP 连接「{id}」要用密钥 [{}]，你允许后才会写进去",
                 names.join(", ")
             ),
         });

@@ -236,11 +236,11 @@ fn a_connection_that_went_leaves_its_copies_on_record() {
     desk.spare();
     says(&comes(&desk).unwrap_err().message, &[SPARE, &line]);
     let (done, _) = revoke(&desk, Some("press"));
-    says(&done.unwrap_err().message, &[&line, "已经没有落点用它"]);
+    says(&done.unwrap_err().message, &[&line, "已经没有配置用它"]);
     write(&desk, &text.replace(PRIVATE, ""));
-    assert!(!steps(&desk, "codex/work").contains("放行过的密钥"));
+    assert!(!steps(&desk, "codex/work").contains("允许使用的密钥"));
     let (done, asked) = revoke(&desk, Some("press"));
     done.unwrap();
-    says(&asked, &["里已经没有这个密钥，只取消放行记录"]);
+    says(&asked, &["里已经没有这个密钥，只取消许可记录"]);
     comes(&desk).unwrap();
 }

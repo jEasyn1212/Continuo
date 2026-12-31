@@ -364,7 +364,7 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                 effects.push(
                     EffectKind::VisibilityExpansion,
                     at.clone(),
-                    format!("会有更多落点读到这一处：{}", more.join("、")),
+                    format!("会有更多配置读到这一处：{}", more.join("、")),
                 );
             }
         }

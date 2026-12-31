@@ -352,7 +352,7 @@ fn the_library_says_which_directory_it_waits_for() {
         names(&last_error(&lab)["message"], [at, whole]);
         for (method, meanwhile) in [
             ("local.status", "别的内容按现在生效的显示"),
-            ("layout.list", "布局按这台电脑确认过的版本列出"),
+            ("layout.list", "只列出这台电脑已确认的配置方案"),
         ] {
             let back = lab.ok(method, json!({}))["held_back"].clone();
             let next = back["next"].to_string();

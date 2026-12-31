@@ -177,8 +177,8 @@ pub struct Skipped {
 impl Skipped {
     fn chosen(agent: &str, targets: Vec<String>, why: &str) -> Self {
         let next = match targets.is_empty() {
-            true => "以后能用了，先在知识库页「再导入」，把它接进布局，再接管一次",
-            false => "以后能用了，再接管一次",
+            true => "以后能用了，先在 Agent 页选「接上新装的 agent」，接进这套配置后再换过去",
+            false => "以后能用了，再交给 Continuo",
         };
         Self {
             agent: agent.to_owned(),
@@ -416,7 +416,7 @@ fn default_unverified_capabilities(landings: &[TakeoverLanding]) -> Vec<Unverifi
         out.push(UnverifiedCapability {
             agent: "claude-code".into(),
             capability: "live-session-reload-and-custom-root-claude-json".into(),
-            reason: "未在真实运行中的 Claude Code 会话上实测热重载与自定义 CLAUDE_CONFIG_DIR 的 .claude.json 行为，接管后需重启会话验证。".into(),
+            reason: "还没在运行中的 Claude Code 会话里实测热重载，也没验证自定义 CLAUDE_CONFIG_DIR 时 .claude.json 的行为。交接后请重启会话验证。".into(),
         });
     }
     if agents.contains("codex") {
@@ -437,7 +437,7 @@ fn default_unverified_capabilities(landings: &[TakeoverLanding]) -> Vec<Unverifi
     out.push(UnverifiedCapability {
         agent: "legacy-tools".into(),
         capability: "manual-command-disabling".into(),
-        reason: "me sync、my-hub 同步按钮、link-skills、link-rules、sync-all 为手动入口，Continuo 无法代为禁用，仅在写回时报警并暂停受影响落点。".into(),
+        reason: "me sync、my-hub 同步按钮、link-skills、link-rules、sync-all 为手动入口，Continuo 无法代为禁用，仅在写回时报警并暂停受影响配置。".into(),
     });
     out
 }
@@ -477,7 +477,7 @@ impl Takeover<'_> {
                 BlockerKind::PendingTransaction,
                 None,
                 None,
-                "存在未完成的接管或切换事务日志，请先执行恢复",
+                "上一次交接或切换还没完成，请先恢复",
             ));
         }
 
@@ -513,7 +513,7 @@ impl Takeover<'_> {
                 BlockerKind::UnreviewedWorktree,
                 None,
                 None,
-                "待接管的提交与 staging 审核头不一致，拒绝接管未审核内容",
+                "要交接的提交和最近审核的提交不一致，不能交给 Continuo",
             ));
         }
 
@@ -559,7 +559,7 @@ impl Takeover<'_> {
                     None,
                     None,
                     format!(
-                        "活跃工作树存在未审核改动（{} 处），请先审核提交后再接管",
+                        "库里有 {} 处改动还没审核，请先审核并提交，再换过去",
                         unreviewed.len()
                     ),
                 ));
@@ -571,7 +571,7 @@ impl Takeover<'_> {
                     None,
                     None,
                     format!(
-                        "活跃工作树存在未跟踪或冲突文件（{} 处），禁止接管",
+                        "库里还有 {} 处文件没跟踪或有冲突，不能交接",
                         conflicts.len()
                     ),
                 ));
@@ -584,7 +584,7 @@ impl Takeover<'_> {
                         BlockerKind::InvalidLibrary,
                         None,
                         None,
-                        format!("格式 v1 / 第三方快照校验未通过：{}", err.message),
+                        format!("格式 v1 或别人写的技能副本没有通过检查：{}", err.message),
                     ));
                 }
             }
@@ -604,7 +604,7 @@ impl Takeover<'_> {
                         None,
                         None,
                         format!(
-                            "第三方技能存在未完成导入（{}），不可降级为仅来源，整体停在预览",
+                            "别人写的技能还没收完（{}），不能只保留来源。这批先停在预览",
                             list.join(", ")
                         ),
                     ));
@@ -615,7 +615,7 @@ impl Takeover<'_> {
                         BlockerKind::IncompleteSnapshot,
                         None,
                         None,
-                        format!("无法核验未完成导入状态：{}", err.message),
+                        format!("无法核对上次没收完的内容：{}", err.message),
                     ));
                 }
             }
@@ -650,13 +650,13 @@ impl Takeover<'_> {
                     let name = agent_name(agent);
                     let detail = if !away.is_empty() {
                         format!(
-                            "{name} 的目录 {} 现在不在，这次不接管它。移走了的，放回来以后再接管一次；还没用过的，它在这台电脑上能用以后，再接管一次",
+                            "{name} 的目录 {} 现在不在，这次不交接它。移走了的，放回来再交接。还没用过的，等它在这台电脑上能用以后再交接",
                             away.join("、")
                         )
                     } else if targets.is_empty() {
-                        format!("没找到 {name}，这次跳过；它在这台电脑上能用以后，先在知识库页「再导入」，把它接进布局，再接管一次")
+                        format!("没找到 {name}，这次跳过。以后能用了，先在 Agent 页选「接上新装的 agent」，接进这套配置后再交接")
                     } else {
-                        format!("没找到 {name}，这次跳过；它在这台电脑上能用以后，再接管一次")
+                        format!("没找到 {name}，这次跳过。等它在这台电脑上能用以后再交接")
                     };
                     skipped.push(Skipped {
                         agent: agent.clone(),
@@ -691,7 +691,7 @@ impl Takeover<'_> {
                 BlockerKind::MissingRequiredResource,
                 None,
                 None,
-                "接管计划没有任何可用落点",
+                "没有可以交给 Continuo 的配置",
             ));
         }
 
@@ -810,7 +810,7 @@ impl Takeover<'_> {
                         BlockerKind::MissingRequiredResource,
                         Some(&tid),
                         None,
-                        format!("落点 `{tid}` 已在本机停用，无法整批接管"),
+                        format!("配置 `{tid}` 已在这台电脑上停用，不能整批交接"),
                     ));
                     target_previews.push(preview_entry);
                     continue;
@@ -820,7 +820,7 @@ impl Takeover<'_> {
                         BlockerKind::MissingRequiredResource,
                         Some(&tid),
                         None,
-                        format!("落点 `{tid}` 缺少必需变量：{}", missing.join(", ")),
+                        format!("配置 `{tid}` 还没填这些文件夹：{}", missing.join(", ")),
                     ));
                     target_previews.push(preview_entry);
                     continue;
@@ -830,7 +830,7 @@ impl Takeover<'_> {
                         BlockerKind::MissingRequiredResource,
                         Some(&tid),
                         None,
-                        format!("落点 `{tid}` 被阻断：{reason}"),
+                        format!("配置 `{tid}` 无法交接：{reason}"),
                     ));
                     target_previews.push(preview_entry);
                     continue;
@@ -842,7 +842,7 @@ impl Takeover<'_> {
                     BlockerKind::MissingRequiredResource,
                     Some(&tid),
                     Some(landing.instance.home.clone()),
-                    format!("落点根目录校验失败：{}", err.message),
+                    format!("配置目录检查没通过：{}", err.message),
                 ));
                 target_previews.push(preview_entry);
                 continue;
@@ -852,7 +852,7 @@ impl Takeover<'_> {
                     BlockerKind::AutoMemoryForbidden,
                     Some(&tid),
                     Some(landing.instance.home.clone()),
-                    "禁止将自动记忆目录作为接管落点",
+                    "不能把自动记忆目录交给 Continuo 管理",
                 ));
                 target_previews.push(preview_entry);
                 continue;
@@ -931,7 +931,10 @@ impl Takeover<'_> {
                             BlockerKind::IncompleteSnapshot,
                             Some(&tid),
                             None,
-                            format!("第三方技能 `{}` 缺少来源锁 `{lock_path}`", r_skill.id),
+                            format!(
+                                "别人写的技能 `{}` 缺少锁定来源的文件 `{lock_path}`",
+                                r_skill.id
+                            ),
                         ));
                         skill_ok = false;
                         continue;
@@ -941,10 +944,7 @@ impl Takeover<'_> {
                             BlockerKind::IncompleteSnapshot,
                             Some(&tid),
                             None,
-                            format!(
-                                "第三方技能 `{}` 缺少实体快照（禁止降级为仅来源）",
-                                r_skill.id
-                            ),
+                            format!("别人写的技能 `{}` 缺少完整副本，不能只保留来源", r_skill.id),
                         ));
                         skill_ok = false;
                         continue;
@@ -961,7 +961,7 @@ impl Takeover<'_> {
                                     Some(&tid),
                                     None,
                                     format!(
-                                        "第三方技能 `{}` 快照文件 `{}` 缺失或摘要不符",
+                                        "别人写的技能 `{}` 的副本里缺少 `{}`，或文件摘要不符",
                                         r_skill.id, sf.path
                                     ),
                                 ));
@@ -1109,7 +1109,7 @@ impl Takeover<'_> {
                         BlockerKind::RenderFailed,
                         Some(&tid),
                         None,
-                        format!("渲染落点 `{tid}` 失败：{}", err.message),
+                        format!("无法生成配置 `{tid}` 的内容：{}", err.message),
                     ));
                     target_previews.push(preview_entry);
                     continue;
@@ -1130,7 +1130,7 @@ impl Takeover<'_> {
                         BlockerKind::BlockedPlan,
                         Some(&tid),
                         None,
-                        format!("落点 `{tid}` 项 `{}` 被阻断：{}", d.item, d.reason),
+                        format!("配置 `{tid}` 中的 `{}` 无法写入：{}", d.item, d.reason),
                     ));
                 }
                 target_previews.push(preview_entry);
@@ -1141,7 +1141,7 @@ impl Takeover<'_> {
                     BlockerKind::UnknownEffect,
                     Some(&tid),
                     None,
-                    format!("落点 `{tid}` 包含无法判定的效果，整体停在预览"),
+                    format!("配置 `{tid}` 有些影响还不清楚，这批先停在预览"),
                 ));
                 target_previews.push(preview_entry);
                 continue;
@@ -1156,7 +1156,7 @@ impl Takeover<'_> {
                         BlockerKind::AutoMemoryForbidden,
                         Some(&tid),
                         Some(op.op.path().to_path_buf()),
-                        "接管计划试图触碰自动记忆路径，已拒绝",
+                        "交接要改到自动记忆目录，已拒绝",
                     ));
                     bad_mem = true;
                 }
@@ -1253,7 +1253,7 @@ impl Takeover<'_> {
             all_manual_steps.push(format!("{}：{}", entry.name, entry.stop_instructions));
         }
         all_manual_steps.push(
-            "建议接管前关闭正在运行的 agent 会话；接管完成后请在各家 agent 中重新加载配置。".into(),
+            "建议交接前关闭正在运行的 agent 会话；交接完成后请在各家 agent 中重新加载配置。".into(),
         );
         all_manual_steps.push(
             "Hermes 自动记忆目录（memories/）全程零读零写；如旧工具曾在 memories/USER.md 留有旧块，请自行手动清理。"
@@ -1390,7 +1390,7 @@ impl Takeover<'_> {
                                 BlockerKind::BlockedPlan,
                                 Some(&tp.target_id),
                                 Some(phys.clone()),
-                                format!("解析既有原生配置失败：{}", err.message),
+                                format!("读不懂 agent 原来的配置：{}", err.message),
                             ));
                             continue;
                         }
@@ -1526,7 +1526,7 @@ impl Takeover<'_> {
                         BlockerKind::PlannerConflict,
                         Some(&tid),
                         Some(phys.clone()),
-                        "多个落点对同一软链指令文件生成了不同内容",
+                        "多份配置对同一软链指令文件生成了不同内容",
                     ));
                     continue;
                 }
@@ -1876,7 +1876,7 @@ impl Takeover<'_> {
                         BlockerKind::BlockedPlan,
                         None,
                         Some(c.path.clone()),
-                        "渲染后的原生文件超过读回上限",
+                        "生成的 agent 配置文件太大，写完后无法完整读回",
                     ));
                 }
             }
@@ -1895,7 +1895,7 @@ impl Takeover<'_> {
                     None,
                     Some(c.path.clone()),
                     format!(
-                        "{}：带特殊权限位（setuid、setgid 或 sticky），或不允许属主写入，接管后没法原样恢复，请先改权限",
+                        "{}：带特殊权限位（setuid、setgid 或 sticky），或不允许属主写入，交接后没法原样恢复，请先改权限",
                         c.path.display()
                     ),
                 ));
@@ -2176,12 +2176,12 @@ impl Takeover<'_> {
 
         let mut summary = vec![
             format!(
-                "把这台电脑上的 agent 配置一次交给 Continuo 管理：布局「{layout}」，{} 个落点、{} 处内容、{} 条链接",
+                "把这台电脑上的 agent 配置一次交给 Continuo 管理：「{layout}」这套有 {} 份配置、{} 处内容、{} 条链接",
                 target_previews.len(),
                 resources.len(),
                 links.len()
             ),
-            format!("涉及的落点：{}", {
+            format!("涉及的配置：{}", {
                 let ids: Vec<&str> = target_previews.iter().map(|t| t.id.as_str()).collect();
                 ids.join("、")
             }),
@@ -2210,7 +2210,7 @@ impl Takeover<'_> {
         }
         for r in &resources {
             summary.push(redact(&format!(
-                "接管 {}（落点 {}）",
+                "把 {} 交给 Continuo（配置 {}）",
                 r.path.display(),
                 r.targets.join("、")
             )));
@@ -2222,7 +2222,7 @@ impl Takeover<'_> {
             }
             if r.imported_duplicates_removed > 0 {
                 summary.push(redact(&format!(
-                    "在 {} 里删掉 {} 处已经导入过知识库的原文，全文在细节里",
+                    "在 {} 里删掉 {} 处已经收进库的原文，全文在详情里",
                     r.path.display(),
                     r.imported_duplicates_removed
                 )));
@@ -2363,7 +2363,7 @@ impl Takeover<'_> {
                 let detail = match seen.how {
                     How::Direct => format!("{name} 也读这里，和 {with} 共用，要改它就不能跳过 {name}"),
                     How::Link => format!(
-                        "{name} 读的 {through} 经链接指到 {place}，和 {with} 共用。这次要改这里，所以不能跳过 {name}。先把链接换成单独的一份，或者等 {name} 能用以后一起接管"
+                        "{name} 读的 {through} 经链接指到 {place}，和 {with} 共用。这次要改这里，所以不能跳过 {name}。先把链接换成单独的一份，或者等 {name} 能用以后一起交接"
                     ),
                     How::SameFile => format!(
                         "{name} 读的 {through} 和 {} 是同一个文件（硬链接），和 {with} 共用。这次要改它，所以不能跳过 {name}。先把其中一个换成单独的一份，再重新预览",
@@ -2405,7 +2405,7 @@ impl Takeover<'_> {
                         Some(id),
                         None,
                         format!(
-                            "{name} 直接读着知识库文件夹里的「{}」，现在接管会把它换成新版本。先在同步页处理等着的改动，再跳过 {name}",
+                            "{name} 直接读着库里的「{}」，现在交接会把它换成新版本。先在「待处理」里决定要不要这次改动，再跳过 {name}",
                             key.1
                         ),
                     ));

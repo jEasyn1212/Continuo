@@ -90,7 +90,7 @@ fn because(cause: &crate::Error, details: &mut serde_json::Value) -> String {
 }
 
 const REVERT_INCOMPLETE_LABEL: &str = "退回未完成";
-pub(in crate::v2) const NOT_YET: &str = "还不能接管，解决这些以后再重新预览";
+pub(in crate::v2) const NOT_YET: &str = "还不能换过去，请先解决下面的问题，再重新预览";
 /// The same for a takeover that stopped halfway: it goes on with giving the batch back too.
 const TAKEOVER_INCOMPLETE_LABEL: &str = "接管未完成";
 
@@ -177,7 +177,7 @@ pub trait Hooks {
     fn without(&self, agent: &str) -> Result<Without> {
         Ok(Without::Blocked {
             target: None,
-            detail: format!("缺少必需的 agent 落点：{agent}"),
+            detail: format!("缺少必需的 agent 配置：{agent}"),
             leftover: None,
         })
     }
@@ -467,7 +467,7 @@ impl Takeover<'_> {
         let mut state = store::load_state(self.paths)?;
         if let Some(inc) = &state.revert_incomplete {
             return Err(Code::ExternalChange
-                .err("上一次退回未完成，请先用 local.takeover_revert 完成退回后再接管")
+                .err("上次还原没完成，请先用 local.takeover_revert 完成还原，再换过去")
                 .details(serde_json::json!({
                     "status": REVERT_INCOMPLETE_LABEL,
                     "batch_id": inc.batch_id,
@@ -551,7 +551,7 @@ impl Takeover<'_> {
                 &mut state,
                 &mut sync_status,
                 Code::Blocked.err(format!(
-                    "无法核实旧写入已结束，停止接管：{}",
+                    "无法核实旧写入已结束，停止交接：{}",
                     redact(&err.message)
                 )),
             );
@@ -573,7 +573,7 @@ impl Takeover<'_> {
             return abort_before_write(
                 &mut state,
                 &mut sync_status,
-                Code::Blocked.err("可控旧入口未能确认暂停，整体中止接管"),
+                Code::Blocked.err("没能确认可以控制的旧工具已经暂停，交接已全部停止"),
             );
         }
 
@@ -587,7 +587,9 @@ impl Takeover<'_> {
             return abort_before_write(
                 &mut state,
                 &mut sync_status,
-                (computed.preview).refused("锁内复核发现阻断项，整体中止接管，未写入任何原生文件"),
+                (computed.preview).refused(
+                    "写入前再次核对时发现问题，交接已全部停止，没有写入任何 agent 的配置文件",
+                ),
             );
         }
         if computed.preview.plan != expected_plan || computed.preview.plan != proof.binding() {
@@ -1040,7 +1042,7 @@ impl Takeover<'_> {
         let why = because(&cause, &mut details);
         Err(Code::Io
             .err(format!(
-                "接管写入失败，已整批恢复并复验字节、模式、所有权、链接与驱动，旧入口已恢复（未撤回导入提交）：{}",
+                "交接写入失败。已整批还原，核对了文件内容、权限、所有权、链接和驱动，并恢复了旧入口。收进库的提交没有撤回：{}",
                 redact(&why)
             ))
             .details(details))
@@ -1157,7 +1159,7 @@ impl Takeover<'_> {
             sync_status.save(lock)?;
             return Err(Code::JournalPending
                 .err(format!(
-                    "{label}：写到一半停下以后，有文件被别处改过。先什么都不动，用整批退回收尾"
+                    "{label}：写到一半停下以后，有文件被别处改过。先什么都不动，请用「全部还原到交接前」收尾"
                 ))
                 .details(serde_json::json!({
                     "status": label,

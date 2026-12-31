@@ -43,7 +43,7 @@ fn symlink_to_executable() {
     assert_eq!(desk.text(CONFIG), before);
     let (state, steps) = taken_back::row(&desk, "codex/work", "fold");
     assert_eq!(state, "lapsed");
-    taken_back::says(&steps, &["重新放行", "收回"]);
+    taken_back::says(&steps, &["再允许一次", "取消密钥使用许可"]);
     let list = desk.ok("secret.list", json!({}));
     assert!(list["alone"]
         .as_array()

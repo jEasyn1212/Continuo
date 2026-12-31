@@ -80,7 +80,7 @@ impl NewRecord {
                 "坏的那份留着，改名叫 {}",
                 aside.file_name().unwrap_or_default().to_string_lossy()
             ),
-            "还没发布的密钥要重新填。已经把那个新值手写进 agent 的文件的，重建以后 Continuo 认不出它，收回放行、有新的落点来读那个文件时都不会提醒；重新填回同一个值就又认得，不要了就自己从文件里删掉".into(),
+            "还没发布的密钥要重新填。已经把新值手写进 agent 文件的，重建以后 Continuo 认不出它。取消许可或有新配置来读那个文件时都不会提醒。重新填回同一个值就又认得，不要了就自己从文件里删掉".into(),
             "上次没做完的加密或设备操作按没做处理".into(),
         ];
         let mut details = vec![format!("坏的那份的内容摘要 {digest}")];
@@ -136,7 +136,7 @@ impl NewRecord {
                 ));
                 state.issued.insert(d.id.clone(), digest_json(d)?);
             }
-            summary.push("做完再同步一次，按提示重新核对能解开密钥的设备名单".into());
+            summary.push("做完再同步一次，按提示重新核对哪些电脑能打开密钥".into());
         }
         let mut effects = Effects::none();
         effects.push(

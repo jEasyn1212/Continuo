@@ -1174,7 +1174,7 @@ impl Adapter for DeclarativeAdapter {
                         path: Some(dest.display().to_string()),
                         entry: Some(od.id.clone()),
                         detail: format!(
-                            "按需文字「{}」只给一个人格用，却要放进大家共用的技能目录",
+                            "用到再读的提示词「{}」只给一份配置用，却要放进大家共用的技能目录",
                             od.id
                         ),
                     });
@@ -1232,7 +1232,7 @@ impl Adapter for DeclarativeAdapter {
                         path: Some(dest.display().to_string()),
                         entry: Some(skill.id.clone()),
                         detail: format!(
-                            "技能「{}」只给一个人格用，却要放进大家共用的技能目录",
+                            "技能「{}」只给一份配置用，却要放进大家共用的技能目录",
                             skill.id
                         ),
                     });
@@ -2014,7 +2014,7 @@ where
                 path: Some(mcp_path.display().to_string()),
                 entry: Some(mcp.id.clone()),
                 detail: format!(
-                    "MCP 连接「{}」只给一个人格用，却要写进大家共用的配置",
+                    "MCP 连接「{}」只给一份配置用，却要写进大家共用的文件",
                     mcp.id
                 ),
             });

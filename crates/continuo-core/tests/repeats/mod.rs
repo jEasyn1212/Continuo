@@ -28,10 +28,7 @@ fn every_copy_goes_and_a_short_one_is_only_named() {
 
     // An apply says what will become of each.
     let steps = house.ok("local.plan", json!({"target": "claude-code"}))["manual_steps"].clone();
-    assert!(
-        steps.to_string().contains("接管以后就只剩一份"),
-        "{steps:#}"
-    );
+    assert!(steps.to_string().contains("交接后只留一份"), "{steps:#}");
 
     let plan = house.ok("local.takeover_preview", json!({}));
     assert_eq!(plan["ready"], true, "{:#}", plan["blockers"]);
@@ -72,7 +69,7 @@ fn an_apply_says_what_stays_twice_for_good() {
         let plan = house.ok("local.plan", json!({"target": "claude-code"}));
         plan["manual_steps"].to_string()
     };
-    assert!(steps().contains("接管也不会删"), "{}", steps());
+    assert!(steps().contains("交接时也不会删"), "{}", steps());
     house.put(FILE, &format!("See {NEW}"));
     assert!(steps().contains("和别的字写在同一行"), "{}", steps());
 }

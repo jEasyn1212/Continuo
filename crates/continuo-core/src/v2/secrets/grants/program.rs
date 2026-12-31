@@ -530,7 +530,7 @@ impl Batch {
                     .insert(key, path.clone())
                     .is_some_and(|was| was != path)
                 {
-                    return Err(problem("同一落点的同一命令只能选择一个程序，请统一路径"));
+                    return Err(problem("同一配置的同一命令只能选择一个程序，请统一路径"));
                 }
             }
         }

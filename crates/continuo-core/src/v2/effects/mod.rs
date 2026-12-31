@@ -152,8 +152,8 @@ impl EntryKey {
     /// The entry alone: `技能「tidy」`.
     pub fn name(&self) -> String {
         let slot = match self.slot {
-            Slot::Always => "常驻文字",
-            Slot::OnDemand => "按需文字",
+            Slot::Always => "每次对话都读的文字",
+            Slot::OnDemand => "用到再读的文字",
             Slot::Skill => "技能",
             Slot::Mcp => " MCP 连接",
         };
@@ -162,13 +162,13 @@ impl EntryKey {
 
     /// The entry and where it lands, for a person: `落点 claude-code 的技能「tidy」`.
     pub fn words(&self) -> String {
-        format!("落点 {} 的{}", self.target, self.name())
+        format!("配置 {} 的{}", self.target, self.name())
     }
 
     /// The same for an entry several landings have: `技能「tidy」，落点 2 个：claude-code、codex`.
     pub fn words_at(&self, targets: &[&str]) -> String {
         let all = targets.join("、");
-        format!("{}，落点 {} 个：{all}", self.name(), targets.len())
+        format!("{}，共 {} 份配置：{all}", self.name(), targets.len())
     }
 }
 

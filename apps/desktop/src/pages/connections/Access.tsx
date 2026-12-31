@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   BeforeReleases,
   ErrorNotice,
+  noReleaseRecord,
   oneLine,
   ReadsAlong,
   releaseItems,
@@ -49,6 +50,13 @@ import { runText } from "../../sync/runText";
 type Use = NonNullable<SecretList["uses"]>[number];
 type Place = Pick<Use, "target" | "entry" | "program" | "with">;
 type Granted = { targets?: string[]; status?: string };
+
+// Renewals carry reason codes. Older and first-use rows may only have a message.
+function permissionsChanged(row: ReleaseRow) {
+  return "because" in row && Array.isArray(row.because)
+    ? row.because.includes("permissions")
+    : row.message.includes("权限不再是只有你能读");
+}
 const matches = (a: Place, b: Place) =>
   a.entry === b.entry &&
   (a.target === b.target || !!a.with?.includes(b.target));
@@ -609,14 +617,8 @@ export function Access({
                     entry={entry}
                     programs={programs}
                   />
-                  <p
-                    className={
-                      r.message.includes("权限不再是只有你能读")
-                        ? "mark"
-                        : "mid"
-                    }
-                  >
-                    {r.message === "这台电脑上没有放行它的记录" ? (
+                  <p className={permissionsChanged(r) ? "mark" : "mid"}>
+                    {noReleaseRecord(r.message) ? (
                       "这台电脑还没允许过它"
                     ) : (
                       <Said text={r.message} />

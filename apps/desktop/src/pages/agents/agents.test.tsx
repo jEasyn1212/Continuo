@@ -377,3 +377,24 @@ it("技能来源相同只在标题下放一次，来源不同就在每条后面�
     "#/skills/second",
   );
 });
+
+it("写入步骤兼容新旧交接提示，保留文件名和引号内的原文", async () => {
+  fake.answers["local.plan"] = () =>
+    ok({
+      ...plan,
+      manual_steps: [
+        "接管前请看 ~/接管前/A.md 和「私有仓地址」",
+        "交接后只留一份",
+        "私有仓库地址已更换",
+      ],
+    });
+  open(target, "write");
+  const steps = await screen.findByRole("region", {
+    name: "写入后还要你自己做",
+  });
+  expect(steps.textContent).toContain(
+    "交接前请看 ~/接管前/A.md 和「私有仓地址」",
+  );
+  screen.getByText(/交接后只留一份/);
+  screen.getByText(/私有仓库地址已更换/);
+});
