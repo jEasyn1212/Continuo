@@ -352,6 +352,68 @@ it.each([false, true])(
   },
 );
 
+it("还原成功后不再预览退完的那一批，直接说现在归谁写", async () => {
+  fake.machine.takeover = { active };
+  let reverted = false;
+  fake.answers["local.takeover_revert_preview"] = () =>
+    reverted
+      ? no("blocked")
+      : ok({
+          batch_id: "batch",
+          ready: true,
+          external_conflicts: [],
+          restore_paths: ["~/a"],
+          already_restored: [],
+          kept: [],
+          gives_back: ["codex"],
+          plan: "p1",
+          effects: [],
+          legacy_entries_to_restore: [],
+          legacy_entries_manual: [],
+        });
+  fake.confirming.add("local.takeover_revert");
+  fake.answers["local.takeover_revert"] = () => {
+    reverted = true;
+    // 本机状态读得慢：旧答案还在屏幕上的那一会儿也不能说错。
+    fake.slow.add("local.status");
+    fake.machine = {
+      ...fake.machine,
+      takeover: {
+        active: null,
+        given_back: [{ target: "codex", batch_id: "batch", at: 1 }],
+      },
+    };
+    return ok({
+      kept_paths: [],
+      restored_paths: ["~/a"],
+      backup_preserved: "~/backup",
+    });
+  };
+  open("handover");
+  await screen.findByText("1 份归 Continuo 写");
+  await click("看看会怎么变…");
+  await click("全部还原到交接之前");
+  await accept("local.takeover_revert", { plan: "p1", batch: "batch" });
+  const done = (await screen.findByText(/已全部还原，恢复了 1 个文件/)).closest(
+    ".notice",
+  )!;
+  expect(done.textContent).toContain(
+    "现在归你自己和原来的工具写，Continuo 不写",
+  );
+  const calm = async () => {
+    await act(async () => void (await new Promise((r) => setTimeout(r, 60))));
+    expect(fake.calls("local.takeover_revert_preview")).toHaveLength(1);
+    expect(screen.queryByText("1 份归 Continuo 写")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  };
+  await calm();
+  screen.getByText("正在看现在归谁写…");
+  fake.slow.clear();
+  await screen.findByText("归你自己和原来的工具写");
+  await calm();
+  screen.getByRole("button", { name: "再交接一次" });
+});
+
 it("背景重读失败，不能操作旧地址，重读成功草稿还在", async () => {
   open("repo");
   await click("换地址…");

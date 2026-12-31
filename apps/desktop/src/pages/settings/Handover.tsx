@@ -183,10 +183,13 @@ function Revert({
   batch,
   round,
   change,
+  onDone,
 }: {
   batch: string;
   round: string;
   change: Change;
+  /** 还原成了：这一批没有了，别再预览它。 */
+  onDone: () => void;
 }) {
   const { can } = useConnection();
   const title = useConfigName();
@@ -460,6 +463,7 @@ function Revert({
                     "local.takeover_revert",
                     { ...params, plan: data.plan },
                     (done) => {
+                      onDone();
                       const waits = (path: string) =>
                         locked.some((row) => row.path === path);
                       const waiting = done.kept_paths.filter(waits);
@@ -497,8 +501,8 @@ function Revert({
                           {!!data.gives_back?.length && (
                             <p>
                               {data.gives_back.map(title).join("、")}{" "}
-                              先不自动写。要恢复，重新写进 agent
-                              或者再交接一次。
+                              现在归你自己和原来的工具写，Continuo
+                              不写。要再交给它，点「再交接一次」。
                             </p>
                           )}
                           {done.apply?.error && (
@@ -537,6 +541,9 @@ export function Handover() {
   const active = takeover?.active;
   const incomplete = takeover?.revert_incomplete;
   const batch = incomplete?.batch_id ?? active?.batch_id;
+  // 刚还原完，手上这份状态还是还原以前读的：不照它说归谁写，也不再预览那一批。
+  const [before, setBefore] = useState<typeof status>();
+  const settling = !!status && status === before;
   const back = takeover?.given_back ?? [];
   const due = (status?.targets ?? [])
     .filter((row) => row.abandoned || givenBack(status, row.target))
@@ -615,7 +622,9 @@ export function Handover() {
                 />
               </div>
             )}
-            {incomplete ? (
+            {settling ? (
+              !error && <p role="status">正在看现在归谁写…</p>
+            ) : incomplete ? (
               <div className="notice" role="alert">
                 <strong>上次还原没有做完，两边都先不自动写</strong>
                 <p>
@@ -636,7 +645,7 @@ export function Handover() {
                     active
                       ? `${active.targets.length} 份归 Continuo 写`
                       : back.length
-                        ? "已经还原，先不自动写"
+                        ? "归你自己和原来的工具写"
                         : "把这套配置交给 Continuo"
                   }
                   about={
@@ -647,7 +656,7 @@ export function Handover() {
                         <PathText path={active.backup_path} />
                       </>
                     ) : back.length ? (
-                      `${back.map((row) => title(row.target)).join("、")}。库照常同步，可以逐份重新写进 agent，也可以再交接一次。`
+                      `${back.map((row) => title(row.target)).join("、")}。已经还原到交接之前，Continuo 不写它们，库照常同步。要再交给 Continuo，可以逐份重新写进 agent，也可以再交接一次。`
                     ) : (
                       "先备份，再替换旧工具写的内容。以后可以一起还原。"
                     )
@@ -684,7 +693,7 @@ export function Handover() {
               </>
             )}
           </Part>
-          {batch && (
+          {batch && !settling && (
             <Part title="还原到交接之前">
               {!incomplete && active && (
                 <Setting
@@ -702,6 +711,7 @@ export function Handover() {
                     batch={batch}
                     round={when}
                     change={change}
+                    onDone={() => setBefore(status)}
                   />
                 </Reused>
               )}
