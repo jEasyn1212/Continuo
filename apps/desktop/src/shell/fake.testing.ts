@@ -81,6 +81,8 @@ export class Fake {
   /** 要在本机确认的操作。确认框的回答在 `approve`。 */
   confirming = new Set<string>();
   approve: "yes" | "no" = "yes";
+  /** 高风险的那几个操作，macOS 要验证是本人。 */
+  owner = new Set<string>();
   sync: Params = {
     held: [],
     pins: [],
@@ -415,7 +417,7 @@ export class Fake {
         method,
         binding: "ab12cd34" + "0".repeat(56),
         code: "AB12-CD34",
-        assurance: "presence",
+        assurance: this.owner.has(method) ? "owner" : "presence",
         summary: ["本机服务算出来的说明"],
         details: [],
         effects: [],
