@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import {
   call,
-  Effects,
   ErrorNotice,
   ServiceError,
   Files,
@@ -42,6 +41,7 @@ import {
   timeText,
 } from "../../design";
 import { to } from "../../shell/route";
+import { Impact } from "./Impact";
 import { Left } from "../../machine/Left";
 import { Alerts } from "../../machine/Takeover";
 
@@ -116,6 +116,9 @@ function Preview({
       )}
       <TakeoverPlan
         plan={data}
+        renderEffects={(effects) => (
+          <Impact effects={effects} resources={data.resources} />
+        )}
         skip={skip}
         retry={
           <button type="button" onClick={reload}>
@@ -416,11 +419,17 @@ function Revert({
               或者再交接一次以后才恢复。
             </p>
           )}
-          {data.read_along?.map((said) => (
-            <p key={said} className="warn-text">
-              <Said text={said} />
-            </p>
-          ))}
+          {!!data.read_along?.length && (
+            <Fold
+              title={`还会影响其他配置读到的内容 · ${data.read_along.length} 处`}
+            >
+              {data.read_along.map((said) => (
+                <p key={said}>
+                  <Said text={said} />
+                </p>
+              ))}
+            </Fold>
+          )}
           {!!data.fixed_links?.length && (
             <>
               <h3>会改为指向一份固定副本的链接</h3>
@@ -430,7 +439,7 @@ function Revert({
               <Paths paths={data.fixed_links} />
             </>
           )}
-          <Effects effects={data.effects} />
+          <Impact effects={data.effects} />
           {!data.ready ? (
             <p className="muted">
               上面列出的都处理好或者有了决定，才能全部还原。

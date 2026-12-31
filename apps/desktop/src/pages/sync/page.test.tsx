@@ -180,7 +180,12 @@ it("到期和交接不能单独撤回，普通撤回可重新跟着更新", asyn
   ];
   fake.held.pins = [{ record: "one", at: now, item: record.entries[0] }];
   start();
-  await click(/交接.*规矩/);
+  expect(
+    (await screen.findByRole("button", { name: /交接了 2 份配置/ }))
+      .textContent,
+  ).not.toContain("规矩");
+  await click(/交接了 2 份配置/);
+  screen.getByText(/规矩.*·/);
   screen.getByText("去交接和还原");
   expect(screen.queryByText("撤回…")).toBeNull();
   await click(/自动.*规矩/);

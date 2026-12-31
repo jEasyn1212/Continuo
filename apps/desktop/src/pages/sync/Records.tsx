@@ -251,8 +251,12 @@ function RecordRow({
       ? [{ agent, uses: matches.map((c) => c.use).filter(Boolean) }]
       : [];
   });
-  const names =
-    [...new Set(items.map((i) => i.name))].join("、") || "这次改动没有条目明细";
+  const names = record?.batch
+    ? targets.size
+      ? `交接了 ${targets.size} 份配置`
+      : "整批交接"
+    : [...new Set(items.map((i) => i.name))].join("、") ||
+      "这次改动没有条目明细";
   const kind = record?.batch
     ? "交接"
     : record
