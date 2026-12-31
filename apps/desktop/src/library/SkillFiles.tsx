@@ -17,12 +17,14 @@ import {
   useDraft,
   visible,
 } from "../common";
-import { Receipt, Unfinished, useActing, type Done } from "./acting";
-import { Conflict, useText } from "./Editor";
+import { Receipt, Unfinished, type Done } from "./acting";
+import { useActing } from "../common/entry/acting";
+import { Conflict } from "./Editor";
+import { useText } from "../common/entry/text";
 import { LiveImpact, impactLine } from "./Impact";
 import { Proposal } from "./Proposal";
-import { useImpact, useKept } from "./reading";
-import type { Entry, Written } from "./types";
+import { useImpact, useKept } from "../common/entry/reading";
+import type { Entry, Written } from "../common/entry/types";
 
 const HEAD = "SKILL.md";
 /** Open instead of a file: one that is not in the library yet. */

@@ -28,11 +28,11 @@ import {
 import { effectWords } from "../../common/EffectGroups";
 import { FileList, filesIn } from "../../common/FileTree";
 import { Bones, Button, Fold, Empty, PathText, Reused } from "../../design";
-import type { Change } from "../../machine/change";
-import { NextStep, ReceiptId, type Round } from "../../machine/parts";
-import type { Applied, Plan } from "../../machine/types";
+import type { Change } from "../../common/machine/change";
+import { NextStep, ReceiptId, type Round } from "../../common/machine/parts";
+import type { Applied, Plan } from "../../common/machine/types";
 import { to } from "../../shell/route";
-import { Can } from "../../sync/change";
+import { Can } from "../../common/sync/change";
 import type { Overview, Profile } from "./model";
 
 interface Props {

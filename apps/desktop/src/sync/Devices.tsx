@@ -24,15 +24,15 @@ import {
   useTitle,
   visible,
 } from "../common";
-import { Can, Outcome, Unseen, useChange } from "./change";
+import { Can, Outcome, Unseen, useChange } from "../common/sync/change";
 import {
   type DeviceList,
   type Recipients,
   type RunReport,
   type Revoked,
   type SecretList,
-} from "./model";
-import { runText } from "./runText";
+} from "../common/sync/model";
+import { runText } from "../common/sync/runText";
 
 /** An RFC 3339 time as the service stores it; shown as is when it is not one. */
 const joined = (at?: string | number) => {

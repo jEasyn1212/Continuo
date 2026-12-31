@@ -8,8 +8,8 @@ import {
   useSecrets,
 } from "../../data";
 import { Head, SaveBar, Strip } from "../../design";
-import { useImpact } from "../../library/reading";
-import { problems } from "../../library/connection";
+import { useImpact } from "../../common/entry/reading";
+import { problems } from "../../common/entry/connection";
 import {
   changesOf,
   idProblem,

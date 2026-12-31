@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Conflict } from "../../sync/model";
+import type { Conflict } from "../../common/sync/model";
 import {
   Ask,
   begin,

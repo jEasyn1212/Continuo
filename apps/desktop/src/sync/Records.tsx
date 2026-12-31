@@ -8,16 +8,16 @@ import {
   StillOld,
   useItemName,
 } from "../common";
-import { Can, Outcome, useChange } from "./change";
+import { Can, Outcome, useChange } from "../common/sync/change";
 import {
   time,
   type ApplyRecord,
   type HeldList,
   type Pin,
   type Status,
-} from "./model";
+} from "../common/sync/model";
 import { Changes } from "./Changes";
-import { LandingName } from "./CodeChange";
+import { LandingName } from "../pages/sync/About";
 import { ItemLabel } from "./Waiting";
 
 export function Records({

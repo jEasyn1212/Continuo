@@ -8,7 +8,8 @@ import {
   VariableForm,
   type Variable,
 } from "../common";
-import { Ended, useChange, useFresh, useKept } from "./steps";
+import { Ended } from "./steps";
+import { useChange, useFresh, useKept } from "../pages/start/turns";
 
 /** What the layout needs from this machine before all of it can be written, set right here. */
 export function MissingVariables() {

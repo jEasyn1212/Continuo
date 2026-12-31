@@ -14,7 +14,8 @@ import {
   useReopen,
   useTitle,
 } from "../common";
-import { Connections, byConnection } from "./Connections";
+import { Connections } from "./Connections";
+import { byConnection } from "../pages/start/labels";
 import { ConnectRemote } from "./ConnectRemote";
 import { CatchUp } from "./CatchUp";
 import { ChooseLayout } from "./ChooseLayout";
@@ -25,21 +26,12 @@ import {
   useProgress,
   type Progress,
   type Update,
-} from "./progress";
+} from "../pages/start/progress";
 import { ReviewImport } from "./ReviewImport";
-import {
-  Ended,
-  Field,
-  LeftOver,
-  Needs,
-  Recheck,
-  Steps,
-  useChange,
-  useFresh,
-  useKept,
-} from "./steps";
+import { Ended, Field, LeftOver, Needs, Recheck, Steps } from "./steps";
+import { useChange, useFresh, useKept } from "../pages/start/turns";
 import { Takeover } from "./Takeover";
-import { deviceProblem, pathProblem } from "./validate";
+import { deviceProblem, pathProblem } from "../pages/start/validate";
 import type { EntryProps } from ".";
 
 /** 从这台电脑导入. Every step reads from the service how far it got. */

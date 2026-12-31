@@ -15,11 +15,12 @@ import {
   type Landing,
 } from "../common";
 import { CatchUp } from "./CatchUp";
-import { dependents, merge } from "./labels";
+import { dependents, merge } from "../pages/start/labels";
 import { MissingVariables } from "./MissingVariables";
-import type { Progress, Update } from "./progress";
-import { Ended, Needs, useChange, useFresh } from "./steps";
-import type { Plan } from "./types";
+import type { Progress, Update } from "../pages/start/progress";
+import { Ended, Needs } from "./steps";
+import { useChange, useFresh } from "../pages/start/turns";
+import type { Plan } from "../pages/start/types";
 
 /** What would be written for each landing of the layout, and the button that writes it. */
 export function WriteFiles({

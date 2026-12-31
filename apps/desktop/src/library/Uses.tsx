@@ -10,12 +10,26 @@ import {
   useNames,
   useTitle,
 } from "../common";
-import { Receipt, useActing, type Done } from "./acting";
+import { Receipt, type Done } from "./acting";
+import { useActing } from "../common/entry/acting";
 import { AgentChoice } from "./AgentChoice";
 import { Proposal } from "./Proposal";
-import { useKept } from "./reading";
-import type { Composition, Entry, Kind, Row, Use, Written } from "./types";
-import { including, limited, USES, without, type SetFields } from "./words";
+import { useKept } from "../common/entry/reading";
+import type {
+  Composition,
+  Entry,
+  Kind,
+  Row,
+  Use,
+  Written,
+} from "../common/entry/types";
+import {
+  including,
+  limited,
+  USES,
+  without,
+  type SetFields,
+} from "../common/entry/words";
 
 const names = (agents: string[]) => agents.map(agentName).join("、");
 /** Put it in a set to be used this way, or take it out of one. */

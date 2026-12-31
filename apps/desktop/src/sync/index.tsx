@@ -22,7 +22,7 @@ import {
   type DeviceList,
   type SecretList,
   type Status,
-} from "./model";
+} from "../common/sync/model";
 import { Overview, type TabId } from "./Overview";
 import { Records } from "./Records";
 import { Waiting } from "./Waiting";

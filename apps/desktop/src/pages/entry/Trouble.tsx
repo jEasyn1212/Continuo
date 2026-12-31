@@ -7,7 +7,7 @@ import {
   Unknown,
 } from "../../common";
 import { Button, Reused } from "../../design";
-import type { Encrypted } from "../../library/types";
+import type { Encrypted } from "../../common/entry/types";
 import type { Saving } from "./saving";
 
 /** 没做成时，在出错的地方说清楚。取消的不说。 */

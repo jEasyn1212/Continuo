@@ -1,5 +1,6 @@
 import { desktopAvailable, outcomeUnknown, useLocalAction } from "../common";
-import { Ended, Needs, Recheck, useChange } from "./steps";
+import { Ended, Needs, Recheck } from "./steps";
+import { useChange } from "../pages/start/turns";
 
 /**
  * `recovery.create`: makes the recovery passphrase on the first machine, asks for it on the

@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { MarkdownEditor, Panel, useDraft } from "../common";
-import { useActing, type Done } from "./acting";
+import { type Done } from "./acting";
+import { useActing } from "../common/entry/acting";
 import { ConnectionForm } from "./ConnectionForm";
 import { Proposal } from "./Proposal";
-import type { Kind, Row, Written } from "./types";
-import { validId } from "./words";
+import type { Kind, Row, Written } from "../common/entry/types";
+import { validId } from "../common/entry/words";
 
 const BLANK = { content: "", fields: { transport: "http" } };
 /** A new text, skill or connection. It reaches nobody until it is put into a set, which comes next. */

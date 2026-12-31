@@ -1,5 +1,5 @@
 // 「同步」这一页：同步一轮怎么说、停下来怎么办、要修的怎么修。从旧同步页的用例搬来，查的是同一件事。
-import { cleanup, screen, within, act } from "@testing-library/react";
+import { cleanup, screen, act } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   Ask,
@@ -20,7 +20,7 @@ import {
   type,
   world,
 } from "../scripted.testing";
-import { runText } from "../../sync/runText";
+import { runText } from "../../common/sync/runText";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));

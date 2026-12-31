@@ -28,10 +28,10 @@ import {
   useToast,
 } from "../../design";
 import { readLater } from "../../data/order";
-import { useKept } from "../../library/reading";
-import type { Entry } from "../../library/types";
-import { useEditable } from "../../library/EntryView";
-import { toForm, destination } from "../../library/connection";
+import { useKept } from "../../common/entry/reading";
+import type { Entry } from "../../common/entry/types";
+import { useEditable } from "../../common/entry/acting";
+import { toForm, destination } from "../../common/entry/connection";
 import { to, useGo, useRoute } from "../../shell/route";
 import { Locked, marksOf, type After } from "../entry";
 import { Connection } from "./Connection";

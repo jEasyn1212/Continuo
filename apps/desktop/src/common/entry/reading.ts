@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call, patient, useLoad, type Loaded } from "../common";
-import type { Method } from "../common";
+import { call, patient, useLoad, type Loaded } from "..";
+import type { Method } from "..";
 import type { Preview } from "./types";
 
 /**

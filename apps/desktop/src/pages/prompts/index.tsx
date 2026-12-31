@@ -21,7 +21,7 @@ import {
   Title,
   useToast,
 } from "../../design";
-import { useEditable } from "../../library/EntryView";
+import { useEditable } from "../../common/entry/acting";
 import { to, useGo, useRoute } from "../../shell/route";
 import { Locked, Marks, placedOf, READ_ONLY, type After } from "../entry";
 import { NewPrompt } from "./New";

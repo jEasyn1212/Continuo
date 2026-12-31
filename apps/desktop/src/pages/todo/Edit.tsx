@@ -12,14 +12,14 @@ import {
 } from "../../common";
 import { useConfigName } from "../../data";
 import { Bones, Button, Choice, Diff, PathText, Reused } from "../../design";
-import { keyOf } from "../../machine/parts";
-import { ACTIONS, ReclaimReceipt } from "../../machine/LocalEdit";
+import { keyOf } from "../../common/machine/parts";
+import { ACTIONS, ReclaimReceipt } from "../../common/machine/LocalEdit";
 import type {
   ReclaimAction,
   Reclaimed,
   ReclaimPreview,
-} from "../../machine/types";
-import { Can } from "../../sync/change";
+} from "../../common/machine/types";
+import { Can } from "../../common/sync/change";
 import { Actions, Body, type Item, useDesk } from "./desk";
 
 export function Edit({ item }: { item: Item<"edited"> }) {

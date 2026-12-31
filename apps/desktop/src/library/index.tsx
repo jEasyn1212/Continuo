@@ -14,14 +14,15 @@ import {
   useTitle,
 } from "../common";
 import { Receipt, type Done } from "./acting";
-import { EntryView, useEditable } from "./EntryView";
+import { EntryView } from "./EntryView";
+import { useEditable } from "../common/entry/acting";
 import { FromLink } from "./FromLink";
 import "./library.css";
 import { NewEntry } from "./New";
-import { useKept } from "./reading";
+import { useKept } from "../common/entry/reading";
 import { Reads } from "./Reads";
-import type { Composition, Kind, Listing, Row } from "./types";
-import { isEntry, KINDS } from "./words";
+import type { Composition, Kind, Listing, Row } from "../common/entry/types";
+import { isEntry, KINDS } from "../common/entry/words";
 
 type Item = Row & { kind: Kind };
 interface Group {

@@ -13,15 +13,15 @@ import {
   useRefresh,
   type SetChange,
 } from "../../data";
-import { useActing, type Acting } from "../../library/acting";
+import { useActing, type Acting } from "../../common/entry/acting";
 import type {
   Encrypted,
   Entry,
   Kind,
   Preview,
   Written,
-} from "../../library/types";
-import type { SetFields } from "../../library/words";
+} from "../../common/entry/types";
+import type { SetFields } from "../../common/entry/words";
 import { outcomeOf, type Line, type Saved } from "./outcome";
 
 /** `library.write` 的一次保存。 */

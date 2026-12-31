@@ -9,7 +9,7 @@ import {
 } from "../../common";
 import type { Item } from "../../data";
 import { Button, Facts, Field, Fold, Modal, Reused } from "../../design";
-import type { Pin } from "../../library/types";
+import type { Pin } from "../../common/entry/types";
 import {
   branchText,
   hasNew,

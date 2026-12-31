@@ -10,7 +10,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Offer, Seen } from "../../library/types";
+import type { Offer, Seen } from "../../common/entry/types";
 import { App } from "../../shell/App";
 import { Fake, no, ok, skill } from "../../shell/fake.testing";
 import { forget } from "./updates";

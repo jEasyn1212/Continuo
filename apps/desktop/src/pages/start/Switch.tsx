@@ -19,10 +19,10 @@ import {
   type Variable,
 } from "../../common";
 import { Bones, Button, Choice, Fold, Reused } from "../../design";
-import { merge, takeoverDependents } from "../../onboarding/labels";
-import type { Progress, Update } from "../../onboarding/progress";
-import { useChange, useFresh, useKept } from "../../onboarding/steps";
-import type { LayoutChange, SyncRun } from "../../onboarding/types";
+import { merge, takeoverDependents } from "./labels";
+import type { Progress, Update } from "./progress";
+import { useChange, useFresh, useKept } from "./turns";
+import type { LayoutChange, SyncRun } from "./types";
 import { useReadFirst } from "./Connect";
 import { Each } from "./Each";
 import {

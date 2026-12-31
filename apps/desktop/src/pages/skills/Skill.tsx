@@ -15,9 +15,9 @@ import {
   TextButton,
   type MenuItem,
 } from "../../design";
-import { useText } from "../../library/Editor";
-import type { Entry, Pin } from "../../library/types";
-import { join, split } from "../../library/words";
+import { useText } from "../../common/entry/text";
+import type { Entry, Pin } from "../../common/entry/types";
+import { join, split } from "../../common/entry/words";
 import { to, useGo } from "../../shell/route";
 import {
   Choose,

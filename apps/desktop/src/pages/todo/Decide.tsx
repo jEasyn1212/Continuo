@@ -5,7 +5,6 @@ import {
   isMove,
   isSameText,
   KeptPackages,
-  oneLine,
   Said,
   separable,
   ServiceError,
@@ -37,7 +36,7 @@ import {
   type Decision,
   type FileChange,
   type Held,
-} from "../../sync/model";
+} from "../../common/sync/model";
 import { Actions, Body, type Item, useDesk } from "./desk";
 
 const stamp = (h: Held) =>

@@ -6,9 +6,14 @@ import {
   VariableForm,
   type Variable,
 } from "../../common";
-import { useChange } from "../../machine/change";
-import { NextStep, Outcome, WritesOff, type Round } from "../../machine/parts";
-import { useKept } from "../../library/reading";
+import { useChange } from "../../common/machine/change";
+import {
+  NextStep,
+  Outcome,
+  WritesOff,
+  type Round,
+} from "../../common/machine/parts";
+import { useKept } from "../../common/entry/reading";
 import { Part, Reused, Bones, Setting } from "../../design";
 
 interface Done {

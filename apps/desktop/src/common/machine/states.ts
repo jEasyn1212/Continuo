@@ -11,7 +11,7 @@ import {
   type Landing,
   type RegionStatus,
   type Unreached,
-} from "../common";
+} from "..";
 import type { MachineStatus, Region } from "./types";
 
 export interface State {

@@ -10,8 +10,8 @@ import {
   Reused,
   useToast,
 } from "../../design";
-import { useText } from "../../library/Editor";
-import { join, split } from "../../library/words";
+import { useText } from "../../common/entry/text";
+import { join, split } from "../../common/entry/words";
 import {
   charCount,
   Choose,

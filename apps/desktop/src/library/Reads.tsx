@@ -12,9 +12,15 @@ import {
   visible,
 } from "../common";
 import { budgetText } from "./Impact";
-import { useKept } from "./reading";
-import type { Composed, Composition, Entry, Kind, Row } from "./types";
-import { split } from "./words";
+import { useKept } from "../common/entry/reading";
+import type {
+  Composed,
+  Composition,
+  Entry,
+  Kind,
+  Row,
+} from "../common/entry/types";
+import { split } from "../common/entry/words";
 
 /** Copies a text of several lines; says whether it worked. */
 export function CopyText({ text, label }: { text: string; label: string }) {

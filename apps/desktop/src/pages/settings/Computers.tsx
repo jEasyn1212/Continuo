@@ -19,8 +19,8 @@ import {
   dayText,
 } from "../../design";
 import { to } from "../../shell/route";
-import { Can, Outcome, useChange } from "../../sync/change";
-import type { DeviceList } from "../../sync/model";
+import { Can, Outcome, useChange } from "../../common/sync/change";
+import type { DeviceList } from "../../common/sync/model";
 
 export function Computers() {
   const { data, error } = useDevices();

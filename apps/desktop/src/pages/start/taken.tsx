@@ -7,7 +7,7 @@ import {
   type TakenOver,
 } from "../../common";
 import { Bones } from "../../design";
-import { useFresh, useKept } from "../../onboarding/steps";
+import { useFresh, useKept } from "./turns";
 import { Body, Now } from "./parts";
 
 /** 换没换过：换完那一下的结果，或者服务说这台电脑正由 Continuo 写。 */

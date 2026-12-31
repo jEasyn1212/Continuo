@@ -11,7 +11,7 @@ import {
   useShell,
 } from "../../common";
 import { Bones, Button, Fold, Reused, TextButton } from "../../design";
-import { COMMON, landingName, SKIPS } from "../../onboarding/labels";
+import { COMMON, landingName, SKIPS } from "./labels";
 import {
   choicesOf,
   nameProblems,
@@ -21,13 +21,9 @@ import {
   undecidedSecrets,
   vendorsOf,
   viewName,
-} from "../../onboarding/PickItems";
-import type {
-  Pick as Picked,
-  Progress,
-  Update,
-} from "../../onboarding/progress";
-import { useChange, useFresh, useKept } from "../../onboarding/steps";
+} from "./picks";
+import type { Pick as Picked, Progress, Update } from "./progress";
+import { useChange, useFresh, useKept } from "./turns";
 import type {
   BatchPreview,
   BatchResult,
@@ -35,7 +31,7 @@ import type {
   DeviceList,
   Item,
   LayoutConflict,
-} from "../../onboarding/types";
+} from "./types";
 import { about, Configs } from "./Configs";
 import { useConnect } from "./Connect";
 import { Held } from "./Held";

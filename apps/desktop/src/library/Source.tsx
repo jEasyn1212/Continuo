@@ -10,9 +10,10 @@ import {
   useConnection,
   visible,
 } from "../common";
-import { Receipt, Unfinished, useActing, type Done } from "./acting";
+import { Receipt, Unfinished, type Done } from "./acting";
+import { useActing } from "../common/entry/acting";
 import { ImpactView } from "./Impact";
-import type { Pin, Update, Written } from "./types";
+import type { Pin, Update, Written } from "../common/entry/types";
 
 const SAFE = "库里存的快照没有动，照常可用。";
 /** Only what the lock says about the source changes. */

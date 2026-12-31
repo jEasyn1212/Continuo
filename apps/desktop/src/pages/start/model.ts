@@ -6,14 +6,9 @@ import {
   plainText,
   type Instance,
 } from "../../common";
-import { COMMON, useName } from "../../onboarding/labels";
-import {
-  answered,
-  included,
-  pickOf,
-  sourceKey,
-} from "../../onboarding/PickItems";
-import type { Pick, Progress } from "../../onboarding/progress";
+import { COMMON, useName } from "./labels";
+import { answered, included, pickOf, sourceKey } from "./picks";
+import type { Pick, Progress } from "./progress";
 import type {
   BatchPreview,
   Destination,
@@ -21,7 +16,7 @@ import type {
   Kind,
   RefusedSource,
   SourceView,
-} from "../../onboarding/types";
+} from "./types";
 
 export type Picks = Progress["picks"];
 export type Secret = Item["secrets"][number];

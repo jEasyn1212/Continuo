@@ -1,5 +1,5 @@
 import { visible } from "../../common";
-import type { Difference, Item } from "../../onboarding/types";
+import type { Difference, Item } from "./types";
 
 const OMITTED: Record<NonNullable<Difference["omitted"]>, string> = {
   encrypted: "库里的这一份整份加密了，没法比对。",

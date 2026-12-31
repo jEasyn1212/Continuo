@@ -6,9 +6,9 @@ import {
   useLocalAction,
 } from "../../common";
 import { Button, Fold, Icon, Segmented } from "../../design";
-import type { Pick } from "../../onboarding/progress";
-import { useChange } from "../../onboarding/steps";
-import type { Destination, Item } from "../../onboarding/types";
+import type { Pick } from "./progress";
+import { useChange } from "./turns";
+import type { Destination, Item } from "./types";
 import {
   byItem,
   type Doubt,

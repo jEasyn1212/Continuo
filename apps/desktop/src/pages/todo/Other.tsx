@@ -17,12 +17,12 @@ import {
   timeText,
   useToast,
 } from "../../design";
-import { WritePlan } from "../../machine/LandingDetail";
-import { LocalEdit } from "../../machine/LocalEdit";
-import type { Alert } from "../../machine/types";
-import { unfinished } from "../../machine/states";
+import { WritePlan } from "../../common/machine/WritePlan";
+import { LocalEdit } from "../../common/machine/LocalEdit";
+import type { Alert } from "../../common/machine/types";
+import { unfinished } from "../../common/machine/states";
 import { to } from "../../shell/route";
-import { duration } from "../../sync/model";
+import { duration } from "../../common/sync/model";
 import { Actions, Body, Retry, useDesk } from "./desk";
 import { Interrupted, Paths, Revert } from "./Recovery";
 

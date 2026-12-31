@@ -2,8 +2,8 @@
  * 存完以后到哪一步了：每一句都从本机服务的回答里来，没做到的不说做到了。只有计算，没有界面。
  */
 import { byWaiting } from "../../common";
-import type { Preview, Written } from "../../library/types";
-import type { Status } from "../../sync/model";
+import type { Preview, Written } from "../../common/entry/types";
+import type { Status } from "../../common/sync/model";
 
 /** 一次保存：回答，和保存前看过的影响。 */
 export interface Saved {

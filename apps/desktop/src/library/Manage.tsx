@@ -13,13 +13,15 @@ import {
   useNames,
   useShell,
 } from "../common";
-import { StillPlain } from "./StillPlain";
-import { Unfinished, useActing, type Acting, type Done } from "./acting";
-import { reached, SealedFiles } from "./Impact";
+import { StillPlain } from "../common/entry/StillPlain";
+import { Unfinished, type Done } from "./acting";
+import { useActing, type Acting } from "../common/entry/acting";
+import { SealedFiles } from "./Impact";
+import { reached } from "../common/entry/impact";
 import { Proposal } from "./Proposal";
-import { useImpact } from "./reading";
-import type { Encrypted, Kind, Row, Written } from "./types";
-import { KINDS, validId } from "./words";
+import { useImpact } from "../common/entry/reading";
+import type { Encrypted, Kind, Row, Written } from "../common/entry/types";
+import { KINDS, validId } from "../common/entry/words";
 
 type Task = "rename" | "encrypt" | "delete";
 

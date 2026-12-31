@@ -10,7 +10,7 @@ import {
   Reused,
   useToast,
 } from "../../design";
-import { useEditable } from "../../library/EntryView";
+import { useEditable } from "../../common/entry/acting";
 import { to, useGo, useRoute } from "../../shell/route";
 import { Locked, type After } from "../entry";
 import { Add } from "./Add";

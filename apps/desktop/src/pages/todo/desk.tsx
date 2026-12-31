@@ -2,10 +2,10 @@ import { createContext, useContext, type ReactNode } from "react";
 import { type Method, useConnection, useShell } from "../../common";
 import { type Todo, type TodoKind, useRefresh } from "../../data";
 import { Button, Reused } from "../../design";
-import { useChange as useLocalChange } from "../../machine/change";
-import { Can, useChange } from "../../sync/change";
-import { runText } from "../../sync/runText";
-import type { RunReport } from "../../sync/model";
+import { useChange as useLocalChange } from "../../common/machine/change";
+import { Can, useChange } from "../../common/sync/change";
+import { runText } from "../../common/sync/runText";
+import type { RunReport } from "../../common/sync/model";
 
 export type Item<K extends TodoKind> = Extract<Todo, { kind: K }>;
 export function useDecisions(item?: Todo) {

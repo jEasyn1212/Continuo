@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import type { MachineStatus } from "../machine/types";
-import type { Held, HeldList, SecretList, Status } from "../sync/model";
+import type { MachineStatus } from "../common/machine/types";
+import type { Held, HeldList, SecretList, Status } from "../common/sync/model";
 import { allowedIn, findTodo, todosOf, type Sources, type Todo } from "./todo";
 
 const say = {

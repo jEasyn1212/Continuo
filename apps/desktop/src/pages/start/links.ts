@@ -1,8 +1,9 @@
 /** 放在 agent 文件夹之外、用链接接进来的技能：点了「读来源」才去读那个文件夹。 */
-import { isExternal } from "../../onboarding/Vendors";
-import type { Item, VendorGrant } from "../../onboarding/types";
+import type { Item, VendorGrant } from "./types";
 
-export { isExternal };
+/** A skill that lies outside its agent's folder; what is there is not read yet. */
+export const isExternal = (item: Item) =>
+  item.column.column === "local" && !!item.external;
 /** 同一家的几份配置常常链到同一个文件夹，只报一次。 */
 export const once = (places: VendorGrant["sources"]) => [
   ...new Map(places.map((p) => [`${p.agent} ${p.path}`, p])).values(),

@@ -5,7 +5,7 @@
 import { useSyncExternalStore } from "react";
 import { call, patient } from "../../common";
 import type { Item } from "../../data";
-import type { Pin, Update } from "../../library/types";
+import type { Pin, Update } from "../../common/entry/types";
 
 type Row = Pick<Item, "id" | "version">;
 export interface Look {

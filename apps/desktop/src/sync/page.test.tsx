@@ -13,8 +13,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { OPERATIONS } from "../operations";
 import type { Beside } from "../common";
-import type { Conflict, Held, Status } from "./model";
-import { runText } from "./runText";
+import type { Conflict, Held, Status } from "../common/sync/model";
+import { runText } from "../common/sync/runText";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));

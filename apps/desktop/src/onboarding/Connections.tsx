@@ -21,10 +21,12 @@ import {
   useShell,
   useTitle,
 } from "../common";
-import { dependentKey } from "./labels";
-import type { Dependent, Progress, Update } from "./progress";
-import { Ended, Needs, useChange, useFresh } from "./steps";
-import type { SyncRun } from "./types";
+import { dependentKey } from "../pages/start/labels";
+import type { Dependent, Progress, Update } from "../pages/start/progress";
+import { Ended, Needs } from "./steps";
+import { useChange, useFresh } from "../pages/start/turns";
+import type { SyncRun } from "../pages/start/types";
+import { byConnection } from "../pages/start/labels";
 
 interface Secrets extends Releasable {
   published: string[];
@@ -233,13 +235,6 @@ interface Use {
   why?: string;
   program?: LocalProgram | null;
 }
-
-export const byConnection = (dependents: Dependent[]) => {
-  const all = new Map<string, Set<string>>();
-  for (const d of dependents)
-    all.set(d.connection, (all.get(d.connection) ?? new Set()).add(d.target));
-  return [...all].map(([c, agents]) => [c, [...agents]] as const);
-};
 
 function Release({
   dependent,

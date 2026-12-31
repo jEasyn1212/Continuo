@@ -12,10 +12,10 @@ import {
 } from "../../common";
 import { useConfigName } from "../../data";
 import { AgentMark, Diff, Fold, Reused, TextButton } from "../../design";
-import { refused } from "../../library/connection";
-import { reached, spots } from "../../library/Impact";
-import type { Impact as Asked } from "../../library/reading";
-import type { FileChange, Preview, Reached } from "../../library/types";
+import { refused } from "../../common/entry/connection";
+import { reached, spots } from "../../common/entry/impact";
+import type { Impact as Asked } from "../../common/entry/reading";
+import type { FileChange, Preview, Reached } from "../../common/entry/types";
 import { FATE, reasonTexts } from "./words";
 
 /** 算不出会怎么写。文件在外面被改过的不算：那是先等你决定。 */

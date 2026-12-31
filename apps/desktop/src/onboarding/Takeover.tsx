@@ -19,9 +19,10 @@ import {
 } from "../common";
 import { CatchUp } from "./CatchUp";
 import { MissingVariables } from "./MissingVariables";
-import { merge, takeoverDependents } from "./labels";
-import type { Progress, Update } from "./progress";
-import { Ended, Needs, Recheck, useChange, useFresh } from "./steps";
+import { merge, takeoverDependents } from "../pages/start/labels";
+import type { Progress, Update } from "../pages/start/progress";
+import { Ended, Needs, Recheck } from "./steps";
+import { useChange, useFresh } from "../pages/start/turns";
 
 /** One complete plan and one confirmation, or not now. */
 export function Takeover({

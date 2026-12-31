@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { agentName, BranchNote, PathText, Said } from "../../common";
 import { Button, Field, Fold } from "../../design";
-import type { Update } from "../../onboarding/progress";
-import type { Item, VendorGrant, VendorView } from "../../onboarding/types";
-import { pathProblem } from "../../onboarding/validate";
+import type { Update } from "./progress";
+import type { Item, VendorGrant, VendorView } from "./types";
+import { pathProblem } from "./validate";
 import { firstGrant, once, outsideOf, vendorsPlaces } from "./links";
 
 const save = (update: Update, id: string, grant: VendorGrant | null) =>

@@ -1,5 +1,5 @@
 import { beforeEach, expect, test } from "vitest";
-import type { SyncStatus } from "../common";
+import type { SyncStatus } from "../../common";
 import { finish, pause, unfinishedEntry } from "./progress";
 
 const sync = (more: object) => ({ head: "c1", ...more }) as SyncStatus;

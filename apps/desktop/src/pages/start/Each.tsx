@@ -11,10 +11,10 @@ import {
   type Landing,
 } from "../../common";
 import { AgentMark, Bones, Button, Reused } from "../../design";
-import { dependents, merge } from "../../onboarding/labels";
-import type { Update } from "../../onboarding/progress";
-import { useChange, useFresh } from "../../onboarding/steps";
-import type { Plan } from "../../onboarding/types";
+import { dependents, merge } from "./labels";
+import type { Update } from "./progress";
+import { useChange, useFresh } from "./turns";
+import type { Plan } from "./types";
 import { saidOf, Told, useConfigName, useMissing } from "./parts";
 
 /** 从仓库恢复时，也可以一份一份写：看清这一份要写什么，再写它。 */

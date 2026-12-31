@@ -24,8 +24,8 @@ import {
   Reused,
   TextButton,
 } from "../../design";
-import { useImpact } from "../../library/reading";
-import type { Offer, Preview, Seen, Written } from "../../library/types";
+import { useImpact } from "../../common/entry/reading";
+import type { Offer, Preview, Seen, Written } from "../../common/entry/types";
 import { to, useGo } from "../../shell/route";
 import {
   changesOf,

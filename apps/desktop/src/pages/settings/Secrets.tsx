@@ -20,8 +20,8 @@ import {
   Field,
 } from "../../design";
 import { to } from "../../shell/route";
-import { Can, Outcome, useChange } from "../../sync/change";
-import type { SecretList } from "../../sync/model";
+import { Can, Outcome, useChange } from "../../common/sync/change";
+import type { SecretList } from "../../common/sync/model";
 
 export function Secrets() {
   const { data, error, reload } = useSecrets();

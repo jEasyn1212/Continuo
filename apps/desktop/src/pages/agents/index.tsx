@@ -21,9 +21,9 @@ import {
   Table,
   Title,
 } from "../../design";
-import { useChange } from "../../machine/change";
-import { Left } from "../../machine/Left";
-import { Outcome } from "../../machine/parts";
+import { useChange } from "../../common/machine/change";
+import { Left } from "../../common/machine/Left";
+import { Outcome } from "../../common/machine/parts";
 import { to, useGo, useRoute } from "../../shell/route";
 import { History } from "./History";
 import { useOverview, useReceipts, type Overview, type Profile } from "./model";

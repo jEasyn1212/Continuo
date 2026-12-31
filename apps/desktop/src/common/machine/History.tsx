@@ -12,7 +12,7 @@ import {
   useConnection,
   useLoad,
   useTitle,
-} from "../common";
+} from "..";
 import type { Change } from "./change";
 import { ReceiptId, time, WritesOff } from "./parts";
 import type { Receipt, RollbackPreview, RolledBack } from "./types";

@@ -15,7 +15,7 @@ import {
   useNames,
   useTitle,
   visible,
-} from "../common";
+} from "..";
 import type { Change } from "./change";
 import { keyOf, ReceiptId, WritesOff } from "./parts";
 import type {

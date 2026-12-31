@@ -1,7 +1,7 @@
 // 「同步」这一页说现在怎样：等你决定的、因为版本先不写的、停着的各算各的。从旧同步页的用例搬来。
 import { act, cleanup, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Held } from "../../sync/model";
+import type { Held } from "../../common/sync/model";
 import {
   Ask,
   begin,

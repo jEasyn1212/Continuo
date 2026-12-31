@@ -26,7 +26,7 @@ import {
   Facts,
 } from "../../design";
 import { to } from "../../shell/route";
-import { Can } from "../../sync/change";
+import { Can } from "../../common/sync/change";
 import { KeyRoute, PickProgram, downloads, directWrite } from "./KeyRoute";
 import { Actions, Body, type Item, useDesk } from "./desk";
 

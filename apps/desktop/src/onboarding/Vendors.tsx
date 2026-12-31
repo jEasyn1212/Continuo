@@ -1,13 +1,10 @@
 import { useState } from "react";
 import { agentName, BranchNote, PathText, Said } from "../common";
-import { agentNames } from "./labels";
-import type { Update } from "./progress";
-import type { Item, VendorGrant, VendorView } from "./types";
-import { pathProblem } from "./validate";
-
-/** A skill that lies outside its agent's folder; what is there is not read yet. */
-export const isExternal = (item: Item) =>
-  item.column.column === "local" && !!item.external;
+import { agentNames } from "../pages/start/labels";
+import type { Update } from "../pages/start/progress";
+import type { Item, VendorGrant, VendorView } from "../pages/start/types";
+import { pathProblem } from "../pages/start/validate";
+import { isExternal } from "../pages/start/links";
 
 const save = (update: Update, id: string, grant: VendorGrant | null) =>
   update((old) => {

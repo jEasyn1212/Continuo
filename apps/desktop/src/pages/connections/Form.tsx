@@ -31,10 +31,10 @@ import {
   toForm,
   type Form,
   type Pair,
-} from "../../library/connection";
-import type { Entry } from "../../library/types";
-import { validId } from "../../library/words";
-import { Can, Outcome, useChange } from "../../sync/change";
+} from "../../common/entry/connection";
+import type { Entry } from "../../common/entry/types";
+import { validId } from "../../common/entry/words";
+import { Can, Outcome, useChange } from "../../common/sync/change";
 import { to } from "../../shell/route";
 
 const blank = toForm({});

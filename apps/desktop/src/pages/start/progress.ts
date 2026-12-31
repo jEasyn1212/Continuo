@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { useShell, type EntryId, type SyncStatus } from "../common";
+import { useShell, type EntryId, type SyncStatus } from "../../common";
 import type { Choice, LibraryFacts, VendorGrant } from "./types";
 
 const KEY = "continuo.onboarding";

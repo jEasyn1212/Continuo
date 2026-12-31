@@ -22,7 +22,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "./App";
 import { Lab, mayConfirm } from "./common/lab.testing";
-import { click, LONG } from "./machine/real.testing";
+import { click, LONG } from "./common/real.testing";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));

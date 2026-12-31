@@ -11,7 +11,7 @@ import {
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { Lab, mayConfirm } from "../common/lab.testing";
-import { answer, click, LONG, region, says } from "../machine/real.testing";
+import { answer, click, LONG, region, says } from "../common/real.testing";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));

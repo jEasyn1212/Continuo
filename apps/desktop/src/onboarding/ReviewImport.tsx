@@ -17,21 +17,22 @@ import {
   landingName,
   setName,
   useName,
-} from "./labels";
+} from "../pages/start/labels";
+import { Quoted } from "./PickItems";
 import {
   answered,
   choicesOf,
   included,
-  Quoted,
   sourceKey,
   sourcesOf,
   unbound,
   vendorsOf,
   viewName,
-} from "./PickItems";
-import type { Pick, Progress, Update } from "./progress";
+} from "../pages/start/picks";
+import type { Pick, Progress, Update } from "../pages/start/progress";
 import { RecoveryKey } from "./RecoveryKey";
-import { Ended, Needs, useChange, useFresh } from "./steps";
+import { Ended, Needs } from "./steps";
+import { useChange, useFresh } from "../pages/start/turns";
 import type {
   BatchPreview,
   BatchResult,
@@ -39,7 +40,7 @@ import type {
   DeviceList,
   Item,
   LayoutConflict,
-} from "./types";
+} from "../pages/start/types";
 
 const wants = (choice: Choice, where: string) =>
   Object.values(choice.secrets ?? {}).some((d) => d === where);

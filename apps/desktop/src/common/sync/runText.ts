@@ -1,5 +1,5 @@
-import { besides, standStill } from "../common";
-import { place } from "../common/visible";
+import { besides, standStill } from "..";
+import { place } from "../visible";
 import type { RunReport, Settled } from "./model";
 
 /** An operation that was interrupted before, once the round has found out how it ended. */

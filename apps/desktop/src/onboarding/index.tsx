@@ -2,7 +2,7 @@ import { Icon, type EntryId } from "../common";
 import { ImportEntry } from "./ImportEntry";
 import { ImportMore } from "./ImportMore";
 import { RestoreEntry } from "./RestoreEntry";
-export { unfinishedEntry } from "./progress";
+export { unfinishedEntry } from "../pages/start/progress";
 
 /** What the shell gives an entry. It stays open until it calls one of these. */
 export interface EntryProps {

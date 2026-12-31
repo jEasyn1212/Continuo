@@ -18,8 +18,8 @@ import type {
   Reverted,
   RevertPreview,
   Settled,
-} from "../../machine/types";
-import { Can } from "../../sync/change";
+} from "../../common/machine/types";
+import { Can } from "../../common/sync/change";
 import { Actions, Body, useDesk } from "./desk";
 
 export function Paths({ title, paths }: { title: string; paths?: string[] }) {

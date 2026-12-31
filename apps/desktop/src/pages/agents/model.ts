@@ -14,7 +14,7 @@ import {
   useRefresh,
   useTodos,
 } from "../../data";
-import { useKept } from "../../library/reading";
+import { useKept } from "../../common/entry/reading";
 import {
   declinedAt,
   editsOf,
@@ -30,8 +30,8 @@ import {
   UNREAD,
   UNREADABLE,
   unreadableOf,
-} from "../../machine/states";
-import type { Receipt } from "../../machine/types";
+} from "../../common/machine/states";
+import type { Receipt } from "../../common/machine/types";
 
 export function useReceipts(target?: string) {
   const { can } = useConnection(),

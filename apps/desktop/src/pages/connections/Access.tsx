@@ -40,12 +40,12 @@ import {
   TextButton,
   type Stop,
 } from "../../design";
-import type { Entry } from "../../library/types";
-import { destination, toForm } from "../../library/connection";
+import type { Entry } from "../../common/entry/types";
+import { destination, toForm } from "../../common/entry/connection";
 import { to } from "../../shell/route";
-import { Can, Outcome, useChange } from "../../sync/change";
-import type { Revoked, RunReport, SecretList } from "../../sync/model";
-import { runText } from "../../sync/runText";
+import { Can, Outcome, useChange } from "../../common/sync/change";
+import type { Revoked, RunReport, SecretList } from "../../common/sync/model";
+import { runText } from "../../common/sync/runText";
 
 type Use = NonNullable<SecretList["uses"]>[number];
 type Place = Pick<Use, "target" | "entry" | "program" | "with">;

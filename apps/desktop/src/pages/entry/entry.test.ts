@@ -1,6 +1,6 @@
 // 条目页共用的计算：标题怎么从开头的设置里读出来、存完说到哪一步。
 import { describe, expect, it } from "vitest";
-import type { Preview, Written } from "../../library/types";
+import type { Preview, Written } from "../../common/entry/types";
 import { valueIn, withValue } from "./heading";
 import { outcomeOf } from "./outcome";
 import { idProblem, readText, reasonTexts } from "./words";

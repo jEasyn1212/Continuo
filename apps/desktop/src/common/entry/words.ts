@@ -4,7 +4,7 @@ import {
   effectName,
   type IconName,
   waitsForAgent,
-} from "../common";
+} from "..";
 import type { Class, Kind, Reason, Row, Use } from "./types";
 
 export const KINDS: Record<Kind, { name: string; icon: IconName }> = {

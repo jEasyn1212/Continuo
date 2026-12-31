@@ -10,22 +10,19 @@ import {
   useConnection,
   visible,
 } from "../common";
-import { editable as formFits } from "./ConnectionForm";
-import { Editor, useText } from "./Editor";
+import { editable as formFits } from "../common/entry/connection";
+import { Editor } from "./Editor";
+import { useText } from "../common/entry/text";
 import { Manage } from "./Manage";
-import { useKept } from "./reading";
+import { useKept } from "../common/entry/reading";
 import { CopyText } from "./Reads";
 import { SkillFiles } from "./SkillFiles";
-import type { Composition, Entry, Kind, Row } from "./types";
+import type { Composition, Entry, Kind, Row } from "../common/entry/types";
 import type { Done } from "./acting";
 import { Source } from "./Source";
 import { Uses } from "./Uses";
-import { KINDS, split } from "./words";
-
-export function useEditable() {
-  const { can } = useConnection();
-  return can("library.preview") === "ready" && can("library.write") === "ready";
-}
+import { KINDS, split } from "../common/entry/words";
+import { useEditable } from "../common/entry/acting";
 
 /** One entry: its text, where it is used, and what else can be done with it. */
 export function EntryView({

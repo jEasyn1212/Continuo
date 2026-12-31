@@ -1,7 +1,8 @@
 import { Listed, useLocalAction, useShell } from "../common";
-import type { Progress, Update } from "./progress";
-import { Ended, Needs, ReadFirst, useChange } from "./steps";
-import type { SyncRun } from "./types";
+import type { Progress, Update } from "../pages/start/progress";
+import { Ended, Needs, ReadFirst } from "./steps";
+import { useChange } from "../pages/start/turns";
+import type { SyncRun } from "../pages/start/types";
 
 /**
  * The library moved on, but the copy this machine uses did not: one sync finishes it. What that

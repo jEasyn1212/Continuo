@@ -5,7 +5,7 @@ import {
   Fold,
   oneLine,
   useShell,
-} from "../common";
+} from "..";
 import type { Change } from "./change";
 
 export const time = (seconds: number) =>

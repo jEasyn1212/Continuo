@@ -25,10 +25,10 @@ import {
   useReopen,
   type EditedCopy,
 } from "../../common";
-import { useChange, type Change } from "../../machine/change";
-import { Outcome, WritesOff } from "../../machine/parts";
-import { givenBack } from "../../machine/states";
-import type { Reverted, RevertPreview } from "../../machine/types";
+import { useChange, type Change } from "../../common/machine/change";
+import { Outcome, WritesOff } from "../../common/machine/parts";
+import { givenBack } from "../../common/machine/states";
+import type { Reverted, RevertPreview } from "../../common/machine/types";
 import { useAgents } from "../../common";
 import { useMachine, useConfigName, useRefresh } from "../../data";
 import {
@@ -43,8 +43,8 @@ import {
 } from "../../design";
 import { to } from "../../shell/route";
 import { FileTree } from "../../common/FileTree";
-import { Left } from "../../machine/Left";
-import { Alerts } from "../../machine/Takeover";
+import { Left } from "../../common/machine/Left";
+import { Alerts } from "./Alerts";
 
 const Paths = ({ paths }: { paths: string[] }) => (
   <ul className="files">

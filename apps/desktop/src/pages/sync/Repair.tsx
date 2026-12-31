@@ -13,7 +13,7 @@ import {
 } from "../../common";
 import { PathText, More, Reused } from "../../design";
 import { to, useGo } from "../../shell/route";
-import { Can, useChange, Outcome, type Change } from "../../sync/change";
+import { Can, useChange, Outcome, type Change } from "../../common/sync/change";
 import {
   findingsOf,
   ruleText,
@@ -23,9 +23,9 @@ import {
   type RepairAction,
   type Unfinished,
   type Settled,
-} from "../../sync/model";
-import { Slips, NotSkipped } from "../../sync/history";
-import { settledText } from "../../sync/runText";
+} from "../../common/sync/model";
+import { Slips, NotSkipped } from "./history";
+import { settledText } from "../../common/sync/runText";
 
 /** 刷新失败时停用旧状态上的操作，重读成功后还要能接着填地址和要带回的文件。 */
 export function StatusArea({

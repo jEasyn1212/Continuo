@@ -12,7 +12,7 @@ import {
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { Lab, ownerDouble } from "../common/lab.testing";
-import { click, LONG, page, says } from "../machine/real.testing";
+import { click, LONG, page, says } from "../common/real.testing";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));

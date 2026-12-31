@@ -28,15 +28,15 @@ import {
   TextButton,
 } from "../../design";
 import { to } from "../../shell/route";
-import { Can, Outcome, useChange, type Change } from "../../sync/change";
+import { Can, Outcome, useChange, type Change } from "../../common/sync/change";
 import {
   CHANGES,
   UNAVAILABLE,
   type ApplyRecord,
   type Status,
   type Pin,
-} from "../../sync/model";
-import { About } from "../../sync/CodeChange";
+} from "../../common/sync/model";
+import { About } from "./About";
 
 const kinds = { auto: "自动", confirmed: "你同意的", undo: "撤回" };
 type Row = {

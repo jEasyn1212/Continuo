@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useAgents, useShell, type TakenOver } from "../../common";
-import { finish, pause, useProgress } from "../../onboarding/progress";
-import { useKept } from "../../onboarding/steps";
+import { finish, pause, useProgress } from "./progress";
+import { useKept } from "./turns";
 import { to, useGo } from "../../shell/route";
 import { Done } from "./Done";
 import { Reading, useTaken } from "./taken";

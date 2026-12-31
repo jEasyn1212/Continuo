@@ -10,7 +10,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import type { Mock } from "vitest";
 import { App } from "../shell/App";
 import { Fake, type Answer } from "../shell/fake.testing";
-import type { Held, Status } from "../sync/model";
+import type { Held, Status } from "../common/sync/model";
 
 export type Params = Record<string, unknown>;
 /** 服务拒绝了。 */

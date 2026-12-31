@@ -1,6 +1,6 @@
 import { agentName, PathText } from "../common";
-import { agentNames, COMMON, KINDS, setName } from "./labels";
-import type { Difference, Existing } from "./types";
+import { agentNames, COMMON, KINDS, setName } from "../pages/start/labels";
+import type { Difference, Existing } from "../pages/start/types";
 
 /** What the library has already: listed so nobody looks for it, and never ticked. */
 export function Held({

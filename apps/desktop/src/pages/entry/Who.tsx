@@ -27,9 +27,9 @@ import {
   Reach,
   type Given as Mark,
 } from "../../design";
-import type { Kind, Use } from "../../library/types";
-import type { SetFields } from "../../library/words";
-import { useImpact } from "../../library/reading";
+import type { Kind, Use } from "../../common/entry/types";
+import type { SetFields } from "../../common/entry/words";
+import { useImpact } from "../../common/entry/reading";
 import { ImpactOf, ImpactState } from "./Impact";
 import { placing, useSaving, type After } from "./saving";
 import { Trouble } from "./Trouble";

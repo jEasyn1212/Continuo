@@ -9,19 +9,10 @@ import {
   type TakenOver,
 } from "../../common";
 import { Bones, Button, Choice, Reused } from "../../design";
-import {
-  finish,
-  useProgress,
-  type Progress,
-  type Update,
-} from "../../onboarding/progress";
-import { useChange, useFresh, useKept } from "../../onboarding/steps";
-import type { DeviceList, JoinResult, SyncRun } from "../../onboarding/types";
-import {
-  deviceProblem,
-  pathProblem,
-  remoteProblem,
-} from "../../onboarding/validate";
+import { finish, useProgress, type Progress, type Update } from "./progress";
+import { useChange, useFresh, useKept } from "./turns";
+import type { DeviceList, JoinResult, SyncRun } from "./types";
+import { deviceProblem, pathProblem, remoteProblem } from "./validate";
 import { to, useGo } from "../../shell/route";
 import { Text, useReadFirst } from "./Connect";
 import { Done } from "./Done";

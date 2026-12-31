@@ -18,8 +18,8 @@ import {
 } from "../../common";
 import { configsOf } from "../../data/configs";
 import { Button, Fold, Icon, Logo, Reused, type IconName } from "../../design";
-import { useName } from "../../onboarding/labels";
-import type { Change } from "../../onboarding/steps";
+import { useName } from "./labels";
+import type { Change } from "./turns";
 
 /** 顶上一条：到哪一步了，右边随时能关掉。`at` 从 1 数，全做完了比步数大。 */
 export function Frame({

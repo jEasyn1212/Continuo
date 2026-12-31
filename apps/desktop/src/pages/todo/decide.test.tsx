@@ -1,7 +1,7 @@
 // 「待处理」里一处改动怎么说、怎么决定。从旧同步页「等你处理」的用例搬来，查的是同一件事。
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Held } from "../../sync/model";
+import type { Held } from "../../common/sync/model";
 import {
   Ask,
   begin,

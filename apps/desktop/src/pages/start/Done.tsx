@@ -13,11 +13,11 @@ import {
   type TakenOver,
 } from "../../common";
 import { AgentMark, Bones, Button, Fold, Reused } from "../../design";
-import { byConnection } from "../../onboarding/Connections";
-import { dependentKey } from "../../onboarding/labels";
-import { finish, type Progress, type Update } from "../../onboarding/progress";
-import { useFresh } from "../../onboarding/steps";
-import type { Plan } from "../../onboarding/types";
+import { byConnection } from "./labels";
+import { dependentKey } from "./labels";
+import { finish, type Progress, type Update } from "./progress";
+import { useFresh } from "./turns";
+import type { Plan } from "./types";
 import { Door, Hello, Lines, Told, useConfigName, useMissing } from "./parts";
 import { Untried, useWhom } from "./Plan";
 import { useCatchUp } from "./Switch";

@@ -14,11 +14,11 @@ import {
   useSecrets,
 } from "../../data";
 import { Bones, Fold, PathText, Prose, Reused, TextButton } from "../../design";
-import type { Composed, Kind } from "../../library/types";
-import { split } from "../../library/words";
-import { keyOf } from "../../machine/parts";
+import type { Composed, Kind } from "../../common/entry/types";
+import { split } from "../../common/entry/words";
+import { keyOf } from "../../common/machine/parts";
 import { to } from "../../shell/route";
-import { UNAVAILABLE } from "../../sync/model";
+import { UNAVAILABLE } from "../../common/sync/model";
 import type { Overview, Profile } from "./model";
 
 function Paragraph({ id }: { id: string }) {

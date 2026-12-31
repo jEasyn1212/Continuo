@@ -5,7 +5,7 @@ import { useThemeChoice } from "../../shell/theme";
 import { useRoute } from "../../shell/route";
 import { rowKeys, Reused } from "../../design";
 import { ErrorNotice, useShell, SYNCS_ITSELF } from "../../common";
-import { Can, Outcome, useChange } from "../../sync/change";
+import { Can, Outcome, useChange } from "../../common/sync/change";
 import { Repo } from "./Repo";
 import { Computers } from "./Computers";
 import { Secrets } from "./Secrets";

@@ -11,7 +11,7 @@ import {
   useSettled,
   type LocalOutcome,
   type Method,
-} from "../common";
+} from "..";
 
 type Result =
   | {

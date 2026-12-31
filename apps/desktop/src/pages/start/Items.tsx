@@ -13,11 +13,11 @@ import {
   encryptable,
   suggestionText,
   useName,
-} from "../../onboarding/labels";
-import { pickOf } from "../../onboarding/PickItems";
-import type { Pick, Progress, Update } from "../../onboarding/progress";
-import { isExternal } from "../../onboarding/Vendors";
-import type { Item, Kind, VendorGrant } from "../../onboarding/types";
+} from "./labels";
+import { pickOf } from "./picks";
+import type { Pick, Progress, Update } from "./progress";
+import { isExternal } from "./links";
+import type { Item, Kind, VendorGrant } from "./types";
 import { Both, Quoted } from "./Compare";
 import {
   asksFirst,

@@ -11,8 +11,8 @@ import {
   Modal,
   rowKeys,
 } from "../../design";
-import { useImpact, type Impact } from "../../library/reading";
-import type { Entry, Written } from "../../library/types";
+import { useImpact, type Impact } from "../../common/entry/reading";
+import type { Entry, Written } from "../../common/entry/types";
 import {
   ImpactOf,
   ImpactState,

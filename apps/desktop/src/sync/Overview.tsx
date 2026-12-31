@@ -33,7 +33,7 @@ import {
   LinksInTheWay,
   UnreachedLandings,
 } from "../common";
-import { Can, Outcome, useChange, type Change } from "./change";
+import { Can, Outcome, useChange, type Change } from "../common/sync/change";
 import {
   duration,
   mayBeRead,
@@ -50,9 +50,9 @@ import {
   type Status,
   type Unfinished,
   waitingCounts,
-} from "./model";
-import { NotSkipped, Slips } from "./history";
-import { runText, settledText } from "./runText";
+} from "../common/sync/model";
+import { NotSkipped, Slips } from "../pages/sync/history";
+import { runText, settledText } from "../common/sync/runText";
 
 export type TabId = "overview" | "waiting" | "records" | "devices";
 

@@ -1,6 +1,6 @@
 import { DiffView, PathText, visible } from "../common";
-import { Unseen } from "./change";
-import { CHANGES, UNAVAILABLE, type FileChange } from "./model";
+import { Unseen } from "../common/sync/change";
+import { CHANGES, UNAVAILABLE, type FileChange } from "../common/sync/model";
 
 /** File by file, what a decision or an apply changes. */
 export function Changes({

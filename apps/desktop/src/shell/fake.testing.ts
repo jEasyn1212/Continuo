@@ -7,8 +7,8 @@
  *     beforeEach(() => { fake = new Fake(); invoke.mockImplementation(fake.invoke); });
  */
 import { OPERATIONS } from "../operations";
-import type { Entry, Kind, Pin, Row, Use } from "../library/types";
-import type { SetFields } from "../library/words";
+import type { Entry, Kind, Pin, Row, Use } from "../common/entry/types";
+import type { SetFields } from "../common/entry/words";
 
 type Params = Record<string, unknown>;
 export type Answer = { ok: boolean; data?: unknown; error?: unknown };

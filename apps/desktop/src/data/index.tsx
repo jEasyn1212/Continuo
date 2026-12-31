@@ -28,16 +28,22 @@ import {
   useTitle,
   type Loaded,
 } from "../common";
-import { useKept } from "../library/reading";
-import type { Composition, Entry, Kind, Listing, Row } from "../library/types";
-import { isEntry } from "../library/words";
-import { stoppedWrite } from "../machine/states";
-import type { MachineStatus } from "../machine/types";
-import type { DeviceList, HeldList, SecretList } from "../sync/model";
+import { useKept } from "../common/entry/reading";
+import type {
+  Composition,
+  Entry,
+  Kind,
+  Listing,
+  Row,
+} from "../common/entry/types";
+import { isEntry } from "../common/entry/words";
+import { stoppedWrite } from "../common/machine/states";
+import type { MachineStatus } from "../common/machine/types";
+import type { DeviceList, HeldList, SecretList } from "../common/sync/model";
 import { configsOf, type Written } from "./configs";
 import { readFirst, readLater } from "./order";
 import { allowedIn, pairOf, todosOf, type Todo } from "./todo";
-import { gridOf, sketchOf, type Config, type Grid, type Seen } from "./who";
+import { gridOf, sketchOf, type Grid, type Seen } from "./who";
 
 export * from "./configs";
 export * from "./todo";

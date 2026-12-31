@@ -7,10 +7,10 @@ import {
   useShell,
 } from "../../common";
 import { Button, Field } from "../../design";
-import type { Progress, Update } from "../../onboarding/progress";
-import { useChange } from "../../onboarding/steps";
-import type { LibraryFacts, SyncRun } from "../../onboarding/types";
-import { remoteProblem } from "../../onboarding/validate";
+import type { Progress, Update } from "./progress";
+import { useChange } from "./turns";
+import type { LibraryFacts, SyncRun } from "./types";
+import { remoteProblem } from "./validate";
 import { Lines, saidOf, useMissing } from "./parts";
 
 /** 一行一个要填的字。离开输入框以后才说哪里不对。 */

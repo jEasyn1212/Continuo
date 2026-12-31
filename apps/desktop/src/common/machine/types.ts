@@ -8,7 +8,7 @@ import type {
   LegacyEntry,
   LocalStatus,
   Stopped,
-} from "../common";
+} from "..";
 
 /** `local.plan`. `binding` is the `plan` of `local.apply`. */
 export interface Plan {

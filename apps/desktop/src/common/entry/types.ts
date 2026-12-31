@@ -1,4 +1,4 @@
-import type { CodeChange, Unresolved } from "../common";
+import type { CodeChange, Unresolved } from "..";
 
 /** What the page lists; `set` and `layout` only say where these are used. */
 export type Kind = "note" | "skill" | "mcp";

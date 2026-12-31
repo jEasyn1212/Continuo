@@ -8,9 +8,9 @@ import {
 } from "../../common";
 import { useConfigName, useLibrary, useRefresh, type Item } from "../../data";
 import { Button, Facts, Field, Fold, Modal, Reused } from "../../design";
-import { useImpact, type Impact } from "../../library/reading";
-import { StillPlain } from "../../library/StillPlain";
-import type { Encrypted, Written } from "../../library/types";
+import { useImpact, type Impact } from "../../common/entry/reading";
+import { StillPlain } from "../../common/entry/StillPlain";
+import type { Encrypted, Written } from "../../common/entry/types";
 import { to, useGo } from "../../shell/route";
 import { ImpactOf, ImpactState, Unworked, reachOf } from "./Impact";
 import { useSaving, type After } from "./saving";

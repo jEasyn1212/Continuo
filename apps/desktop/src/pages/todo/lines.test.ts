@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { compare } from "./compare";
+import { compare } from "./lines";
 
 const lines = (...text: string[]) => text.join("\n");
 

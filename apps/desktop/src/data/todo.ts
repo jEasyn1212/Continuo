@@ -16,13 +16,18 @@ import {
   type TakeoverStatus,
   together,
 } from "../common";
-import { editsOf, givenBack, heldOf, notStarted } from "../machine/states";
+import {
+  editsOf,
+  givenBack,
+  heldOf,
+  notStarted,
+} from "../common/machine/states";
 import type {
   Alert,
   LeftBehind,
   MachineStatus,
   Region,
-} from "../machine/types";
+} from "../common/machine/types";
 import type {
   Conflict,
   DeviceList,
@@ -31,7 +36,7 @@ import type {
   Recipients,
   SecretList,
   Status,
-} from "../sync/model";
+} from "../common/sync/model";
 
 interface Base {
   /** 放进地址里的名字；同一件事再读一遍还是它。 */

@@ -32,7 +32,7 @@ import {
   type Sorted,
   within,
 } from "../common";
-import { Can, Outcome, Unseen, useChange } from "./change";
+import { Can, Outcome, Unseen, useChange } from "../common/sync/change";
 import {
   duration,
   mayBeRead,
@@ -49,17 +49,12 @@ import {
   type SetName,
   type Side,
   type Status,
-} from "./model";
+} from "../common/sync/model";
 import { Changes } from "./Changes";
-import {
-  About,
-  CodeChangeCard,
-  LandingName,
-  StillCode,
-  useOpenedFor,
-} from "./CodeChange";
-import { compare } from "./compare";
-import { runText } from "./runText";
+import { CodeChangeCard, StillCode, useOpenedFor } from "./CodeChange";
+import { About, LandingName } from "../pages/sync/About";
+import { compare } from "../pages/todo/lines";
+import { runText } from "../common/sync/runText";
 
 export function Waiting({
   status,

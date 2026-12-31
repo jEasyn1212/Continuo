@@ -14,7 +14,7 @@ import {
   toFile,
   toForm,
   type ConnectionFields,
-} from "../../library/connection";
+} from "../../common/entry/connection";
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
 let fake: Fake;

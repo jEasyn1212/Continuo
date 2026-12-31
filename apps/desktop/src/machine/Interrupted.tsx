@@ -10,9 +10,13 @@ import {
   useConnection,
   useLoad,
 } from "../common";
-import { useChange } from "./change";
-import { Outcome, WritesOff } from "./parts";
-import type { Interruption, MachineStatus, Settled } from "./types";
+import { useChange } from "../common/machine/change";
+import { Outcome, WritesOff } from "../common/machine/parts";
+import type {
+  Interruption,
+  MachineStatus,
+  Settled,
+} from "../common/machine/types";
 
 const Paths = ({ rows }: { rows: { path: string }[] }) => (
   <ul className="files">

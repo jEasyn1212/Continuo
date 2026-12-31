@@ -21,7 +21,7 @@ import {
   type SyncStatus,
 } from "../common";
 import { LibraryPage } from ".";
-import type { Row } from "./types";
+import type { Row } from "../common/entry/types";
 import {
   including,
   join,
@@ -31,7 +31,7 @@ import {
   without,
   type SetFields,
   reasonTexts,
-} from "./words";
+} from "../common/entry/words";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));

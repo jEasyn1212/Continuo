@@ -1,10 +1,10 @@
 /** 几份同名、内容不一样的：怎么算一组，分开收时各叫什么、给谁用。 */
 import type { Instance } from "../../common";
-import { COMMON } from "../../onboarding/labels";
-import { pickOf, sourceKey } from "../../onboarding/PickItems";
-import type { Pick, Progress } from "../../onboarding/progress";
-import type { Item } from "../../onboarding/types";
-import { isId } from "../../onboarding/validate";
+import { COMMON } from "./labels";
+import { pickOf, sourceKey } from "./picks";
+import type { Pick, Progress } from "./progress";
+import type { Item } from "./types";
+import { isId } from "./validate";
 import { type Found, homeOf, type Picks } from "./model";
 
 export interface Group {

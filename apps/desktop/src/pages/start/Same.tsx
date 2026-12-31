@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Button } from "../../design";
-import { pickOf } from "../../onboarding/PickItems";
-import type { Item } from "../../onboarding/types";
+import { pickOf } from "./picks";
+import type { Item } from "./types";
 import type { Picks } from "./model";
 import { type Group, joins } from "./apart";
 

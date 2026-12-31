@@ -5,8 +5,8 @@ import {
   Said,
   type ServiceError,
   type Version,
-} from "../common";
-import { ruleText, time, useEntryName } from "./model";
+} from "../../common";
+import { ruleText, time, useEntryName } from "../../common/sync/model";
 
 interface Slip extends Version {
   /** A file, or the entry that went; absent where its name is not to be told. */

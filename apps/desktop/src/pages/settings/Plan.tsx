@@ -15,8 +15,13 @@ import {
   useLoad,
   useTitleIn,
 } from "../../common";
-import { useChange } from "../../machine/change";
-import { keyOf, NextStep, Outcome, type Round } from "../../machine/parts";
+import { useChange } from "../../common/machine/change";
+import {
+  keyOf,
+  NextStep,
+  Outcome,
+  type Round,
+} from "../../common/machine/parts";
 import { useConfigName, useRefresh } from "../../data";
 import {
   Bones,

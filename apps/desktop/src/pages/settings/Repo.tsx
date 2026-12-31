@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { ErrorNotice, useShell, useDraft, visible } from "../../common";
 import { Bones, Button, Field, Part, Reused, Setting } from "../../design";
-import { Can, Outcome, useChange } from "../../sync/change";
-import { findingsOf, type Status } from "../../sync/model";
+import { Can, Outcome, useChange } from "../../common/sync/change";
+import { findingsOf, type Status } from "../../common/sync/model";
 import {
   StatusArea,
   checkOnly,

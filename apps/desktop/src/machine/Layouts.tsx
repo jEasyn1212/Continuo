@@ -17,8 +17,8 @@ import {
   useTitle,
   useTitleIn,
 } from "../common";
-import { useChange } from "./change";
-import { keyOf, NextStep, Outcome, type Round } from "./parts";
+import { useChange } from "../common/machine/change";
+import { keyOf, NextStep, Outcome, type Round } from "../common/machine/parts";
 
 /** `layout.preview_switch`. `digest` is the `plan` that `layout.select` is bound to. */
 interface Switch {

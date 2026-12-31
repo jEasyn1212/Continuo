@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { useLocalAction, useSettled, type Method } from "../common";
+import { useLocalAction, useSettled, type Method } from "..";
 
 /** What stays on the page after a change: its receipt, or why there is none. */
 export type Result =

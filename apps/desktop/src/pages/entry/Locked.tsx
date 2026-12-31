@@ -1,7 +1,7 @@
 import { byWaiting, oneLine, useShell } from "../../common";
 import { useConfigName, type Item } from "../../data";
 import { Button, Fold, Head, Icon, Reused } from "../../design";
-import { StillPlain } from "../../library/StillPlain";
+import { StillPlain } from "../../common/entry/StillPlain";
 import type { ReactNode } from "react";
 import { EntryBar } from "./EntryBar";
 import { undoing, useSaving, type After } from "./saving";

@@ -1,5 +1,5 @@
 // Answers of the service, as far as the wizards read them (docs/m1-interfaces.md §12).
-import type { Effect, FileSummary } from "../common";
+import type { Effect, FileSummary } from "../../common";
 
 export type Destination = "encrypted" | "local_only" | "discard" | "plain";
 export type Kind = "note" | "skill" | "mcp";

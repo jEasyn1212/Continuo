@@ -1,6 +1,6 @@
 import { asksAfterwards, waitsForAgent } from "../../common";
-import type { Class, Kind, Reason, Use } from "../../library/types";
-import { reasonText as known, validId } from "../../library/words";
+import type { Class, Kind, Reason, Use } from "../../common/entry/types";
+import { reasonText as known, validId } from "../../common/entry/words";
 
 /** 一类东西在话里怎么叫。 */
 export const KIND: Record<Kind, string> = {

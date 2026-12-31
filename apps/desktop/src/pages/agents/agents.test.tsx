@@ -10,7 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../../shell/App";
 import { Fake, no, ok } from "../../shell/fake.testing";
 import { to } from "../../shell/route";
-import type { MachineStatus } from "../../machine/types";
+import type { MachineStatus } from "../../common/machine/types";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));

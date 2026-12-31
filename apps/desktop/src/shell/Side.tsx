@@ -3,7 +3,7 @@ import { useConnection } from "../common/connection";
 import { useShell } from "../common/shell";
 import { useConfigs, useLibrary, useTodos } from "../data";
 import { agoText, Icon, Logo } from "../design";
-import type { Status } from "../sync/model";
+import type { Status } from "../common/sync/model";
 import { MAIN, unfinishedPages, type MainPage } from "./pages";
 import { to } from "./route";
 

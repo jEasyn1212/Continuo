@@ -1,4 +1,4 @@
-import { Said } from "../common";
+import { Said } from "..";
 
 /** What core says of an entry the library had before, word for word. */
 const STILL =

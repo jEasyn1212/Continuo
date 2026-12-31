@@ -11,31 +11,27 @@ import {
   useShell,
 } from "../common";
 import { ChooseLayout } from "./ChooseLayout";
-import { byConnection, Connections } from "./Connections";
+import { Connections } from "./Connections";
+import { byConnection } from "../pages/start/labels";
 import { CatchUp } from "./CatchUp";
 import { Place } from "./ImportEntry";
-import { dependentKey } from "./labels";
+import { dependentKey } from "../pages/start/labels";
 import {
   finish,
   pause,
   useProgress,
   type Progress,
   type Update,
-} from "./progress";
+} from "../pages/start/progress";
 import { RecoveryKey } from "./RecoveryKey";
+import { Ended, Field, LeftOver, Needs, Recheck, Steps } from "./steps";
+import { useChange, useFresh, useKept } from "../pages/start/turns";
+import type { DeviceList, JoinResult } from "../pages/start/types";
 import {
-  Ended,
-  Field,
-  LeftOver,
-  Needs,
-  Recheck,
-  Steps,
-  useChange,
-  useFresh,
-  useKept,
-} from "./steps";
-import type { DeviceList, JoinResult } from "./types";
-import { deviceProblem, pathProblem, remoteProblem } from "./validate";
+  deviceProblem,
+  pathProblem,
+  remoteProblem,
+} from "../pages/start/validate";
 import { WriteFiles } from "./WriteFiles";
 import type { EntryProps } from ".";
 

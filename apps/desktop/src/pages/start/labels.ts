@@ -3,7 +3,7 @@ import {
   effectName,
   type Effect,
   type TakeoverPreview,
-} from "../common";
+} from "../../common";
 import type { Item, Kind, Landing } from "./types";
 import type { Dependent } from "./progress";
 
@@ -121,3 +121,9 @@ export function merge(old: Dependent[], more: Dependent[]): Dependent[] {
   const all = new Map([...old, ...more].map((d) => [dependentKey(d), d]));
   return all.size === old.length ? old : [...all.values()];
 }
+export const byConnection = (dependents: Dependent[]) => {
+  const all = new Map<string, Set<string>>();
+  for (const d of dependents)
+    all.set(d.connection, (all.get(d.connection) ?? new Set()).add(d.target));
+  return [...all].map(([c, agents]) => [c, [...agents]] as const);
+};

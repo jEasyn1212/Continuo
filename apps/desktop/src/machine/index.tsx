@@ -28,11 +28,17 @@ import {
 import { Interrupted } from "./Interrupted";
 import { LandingDetail, type Waiting } from "./LandingDetail";
 import { Layouts } from "./Layouts";
-import { Left } from "./Left";
+import { Left } from "../common/machine/Left";
 import "./machine.css";
-import { READING, stateOf, stoppedWrite, UNREAD } from "./states";
-import { Alerts, Takeover } from "./Takeover";
-import type { MachineStatus } from "./types";
+import {
+  READING,
+  stateOf,
+  stoppedWrite,
+  UNREAD,
+} from "../common/machine/states";
+import { Takeover } from "./Takeover";
+import { Alerts } from "../pages/settings/Alerts";
+import type { MachineStatus } from "../common/machine/types";
 import { Variables } from "./Variables";
 
 /** 本机应用: what each landing looks like now, and every change to the native files. */

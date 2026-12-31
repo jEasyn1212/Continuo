@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../../shell/App";
-import { Fake, no, ok, type Answer } from "../../shell/fake.testing";
+import { Fake, no, ok } from "../../shell/fake.testing";
 import { to } from "../../shell/route";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));

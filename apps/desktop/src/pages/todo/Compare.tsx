@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { oneLine, useNames, visible } from "../../common";
 import { Button, Choice, PathText, TextButton } from "../../design";
-import { compare } from "../../sync/compare";
+import { compare } from "./lines";
 import {
   UNAVAILABLE,
   useEntryName,
@@ -10,8 +10,8 @@ import {
   type SetName,
   type Side,
   type Status,
-} from "../../sync/model";
-import { runText } from "../../sync/runText";
+} from "../../common/sync/model";
+import { runText } from "../../common/sync/runText";
 import { Actions, Body, type Item, useDesk } from "./desk";
 
 type Picked = "local" | "remote";

@@ -9,10 +9,10 @@ import {
   type Instance,
 } from "../../common";
 import { AgentMark, Bones, Button, Reused, Table } from "../../design";
-import { COMMON, useName } from "../../onboarding/labels";
-import { included, sourceKey } from "../../onboarding/PickItems";
-import type { Progress, Update } from "../../onboarding/progress";
-import type { LayoutConflict, SourceView } from "../../onboarding/types";
+import { COMMON, useName } from "./labels";
+import { included, sourceKey } from "./picks";
+import type { Progress, Update } from "./progress";
+import type { LayoutConflict, SourceView } from "./types";
 import { countsOf, type Found } from "./model";
 
 const ASIDE: Record<NonNullable<Instance["aside"]>, string> = {

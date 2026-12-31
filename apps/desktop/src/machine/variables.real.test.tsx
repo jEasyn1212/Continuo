@@ -8,7 +8,14 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { Lab, mayConfirm } from "../common/lab.testing";
-import { answer, click, LONG, machine, region, says } from "./real.testing";
+import {
+  answer,
+  click,
+  LONG,
+  machine,
+  region,
+  says,
+} from "../common/real.testing";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));

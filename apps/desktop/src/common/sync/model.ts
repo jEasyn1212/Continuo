@@ -18,7 +18,7 @@ import {
   type Waits,
   type Unreached,
   type Version,
-} from "../common";
+} from "..";
 
 /*
  * What the service answers on this page. Fields marked `?` came later than the rest: without

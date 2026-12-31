@@ -11,11 +11,12 @@ import {
   useConnection,
   useDraft,
 } from "../common";
-import { useActing, type Done } from "./acting";
+import { type Done } from "./acting";
+import { useActing } from "../common/entry/acting";
 import { AgentChoice } from "./AgentChoice";
 import { Proposal } from "./Proposal";
-import type { Offer, Row, Seen, Written } from "./types";
-import { validId } from "./words";
+import type { Offer, Row, Seen, Written } from "../common/entry/types";
+import { validId } from "../common/entry/words";
 
 const SHOWN = 300;
 const nameOf = (offer: Offer) => oneLine(offer.name || offer.id);

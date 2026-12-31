@@ -16,10 +16,10 @@ import {
   useLoad,
   useShell,
   visible,
-} from "../common";
+} from "..";
 import { useChange } from "./change";
 import { Receipts } from "./History";
-import { WritePlan } from "./LandingDetail";
+import { WritePlan } from "./WritePlan";
 import { ACTIONS, LocalEdit, ReclaimReceipt } from "./LocalEdit";
 import { keyOf, Outcome, WritesOff } from "./parts";
 import { unfinished } from "./states";

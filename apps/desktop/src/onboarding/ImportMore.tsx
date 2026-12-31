@@ -16,11 +16,12 @@ import {
 import { ChooseLayout } from "./ChooseLayout";
 import { Connections } from "./Connections";
 import { PickItems } from "./PickItems";
-import { finish, pause, useProgress } from "./progress";
+import { finish, pause, useProgress } from "../pages/start/progress";
 import { ReviewImport } from "./ReviewImport";
-import { Needs, Steps, useFresh, useKept } from "./steps";
+import { Needs, Steps } from "./steps";
+import { useFresh, useKept } from "../pages/start/turns";
 import { Takeover } from "./Takeover";
-import type { Plan } from "./types";
+import type { Plan } from "../pages/start/types";
 import type { EntryProps } from ".";
 
 /** 再导入一批: what came to this machine after the library was made. */

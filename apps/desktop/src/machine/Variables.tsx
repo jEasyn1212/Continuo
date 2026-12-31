@@ -10,8 +10,13 @@ import {
   VariableForm,
   type Variable,
 } from "../common";
-import { useChange } from "./change";
-import { NextStep, Outcome, WritesOff, type Round } from "./parts";
+import { useChange } from "../common/machine/change";
+import {
+  NextStep,
+  Outcome,
+  WritesOff,
+  type Round,
+} from "../common/machine/parts";
 
 interface Done {
   written: boolean;

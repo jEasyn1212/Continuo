@@ -1,4 +1,5 @@
-import { ServiceError } from "../common";
+import { ServiceError } from "..";
+import type { Entry } from "./types";
 
 /** `fields` of an MCP connection, as `library.read` returns them. */
 export interface ConnectionFields {
@@ -197,4 +198,15 @@ export function redirected(before: Form, after: Form): string[] {
     return [];
   const had = new Set(secretsIn(before));
   return [...new Set(secretsIn(after))].filter((id) => had.has(id));
+}
+
+/** Whether the form can write this connection without losing anything of it. */
+export function editable({ content, fields }: Entry) {
+  const more = typeof content === "string" && beyond(content);
+  const { args, x } = (fields ?? {}) as ConnectionFields;
+  return (
+    !!more &&
+    !args?.some((arg) => arg.includes("\n")) &&
+    Object.keys(x ?? {}).every((agent) => more.own.includes(agent))
+  );
 }

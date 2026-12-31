@@ -2,8 +2,13 @@
  * 「给谁用」：界面上是一格一格的配置，库里是「组合」（sets/*.toml）加「只给哪几家」。这里在两边换算，
  * 只有纯计算，没有界面。组合这个词不在界面上出现。
  */
-import type { Kind, Row, Use } from "../library/types";
-import { including, limited, without, type SetFields } from "../library/words";
+import type { Kind, Row, Use } from "../common/entry/types";
+import {
+  including,
+  limited,
+  without,
+  type SetFields,
+} from "../common/entry/words";
 
 /** 一份配置：一家 agent 在这台电脑上的一处落点。 */
 export interface Config {

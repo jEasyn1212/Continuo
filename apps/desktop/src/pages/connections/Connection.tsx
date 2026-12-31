@@ -24,9 +24,9 @@ import {
   Reused,
   Strip,
 } from "../../design";
-import { useText } from "../../library/Editor";
-import { editable as fits } from "../../library/ConnectionForm";
-import { problems } from "../../library/connection";
+import { useText } from "../../common/entry/text";
+import { editable as fits } from "../../common/entry/connection";
+import { problems } from "../../common/entry/connection";
 import { to, useGo } from "../../shell/route";
 import {
   Choose,

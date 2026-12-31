@@ -34,9 +34,9 @@ import {
   Reused,
   timeText,
 } from "../../design";
-import { useKept } from "../../library/reading";
+import { useKept } from "../../common/entry/reading";
 import { to, useGo } from "../../shell/route";
-import { Can, Outcome, useChange } from "../../sync/change";
+import { Can, Outcome, useChange } from "../../common/sync/change";
 import {
   duration,
   mayBeRead,
@@ -44,8 +44,8 @@ import {
   waitingCounts,
   type RunReport,
   type Status,
-} from "../../sync/model";
-import { runText } from "../../sync/runText";
+} from "../../common/sync/model";
+import { runText } from "../../common/sync/runText";
 import { Records } from "./Records";
 import { StatusArea, checkOnly, located, Repair, Stopped } from "./Repair";
 import "./sync.css";

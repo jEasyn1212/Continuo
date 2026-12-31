@@ -5,13 +5,9 @@ import {
   useShell,
 } from "../../common";
 import { Button } from "../../design";
-import type { Progress, Update } from "../../onboarding/progress";
-import { useChange } from "../../onboarding/steps";
-import {
-  deviceProblem,
-  pathProblem,
-  remoteProblem,
-} from "../../onboarding/validate";
+import type { Progress, Update } from "./progress";
+import { useChange } from "./turns";
+import { deviceProblem, pathProblem, remoteProblem } from "./validate";
 import { Text, useConnect } from "./Connect";
 import { Body, Now, saidOf, useMissing } from "./parts";
 

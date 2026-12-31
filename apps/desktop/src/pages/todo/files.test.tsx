@@ -5,7 +5,6 @@ import {
   cleanup,
   fireEvent,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";

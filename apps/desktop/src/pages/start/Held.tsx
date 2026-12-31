@@ -1,7 +1,7 @@
 import { agentName, PathText } from "../../common";
 import { Fold } from "../../design";
-import { agentNames, COMMON, KINDS } from "../../onboarding/labels";
-import type { Existing } from "../../onboarding/types";
+import { agentNames, COMMON, KINDS } from "./labels";
+import type { Existing } from "./types";
 import { useText } from "./model";
 
 /** 库里已经有的：列出来免得找，不能再勾。 */

@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
-import { Unfinished, type Acting } from "./acting";
+import { Unfinished } from "./acting";
+import { type Acting } from "../common/entry/acting";
 import { LiveImpact } from "./Impact";
-import { useImpact, type Edit, type Params } from "./reading";
+import { useImpact, type Edit, type Params } from "../common/entry/reading";
 import type { Method } from "../common";
-import type { Preview } from "./types";
+import type { Preview } from "../common/entry/types";
 
 /** A change that is not typed text: its impact first, then the button that does it. */
 export function Proposal({

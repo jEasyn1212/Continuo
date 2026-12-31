@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { outcomeUnknown, useLocalAction, useShell } from "../common";
-import type { Progress, Update } from "./progress";
-import { Ended, Field, Needs, ReadFirst, Recheck, useChange } from "./steps";
-import type { LibraryFacts, SyncRun } from "./types";
-import { remoteProblem } from "./validate";
+import type { Progress, Update } from "../pages/start/progress";
+import { Ended, Field, Needs, ReadFirst, Recheck } from "./steps";
+import { useChange } from "../pages/start/turns";
+import type { LibraryFacts, SyncRun } from "../pages/start/types";
+import { remoteProblem } from "../pages/start/validate";
 
 /** Checks the private repository with the person, then pushes to it for the first time. */
 export function ConnectRemote({

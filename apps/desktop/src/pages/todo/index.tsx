@@ -21,10 +21,10 @@ import {
   Title,
   type IconName,
 } from "../../design";
-import { stoppedWrite } from "../../machine/states";
-import { Outcome as LocalOutcome } from "../../machine/parts";
+import { stoppedWrite } from "../../common/machine/states";
+import { Outcome as LocalOutcome } from "../../common/machine/parts";
 import { to, useGo, useRoute } from "../../shell/route";
-import { Outcome } from "../../sync/change";
+import { Outcome } from "../../common/sync/change";
 import { Desk, useDecisions } from "./desk";
 import { Decide } from "./Decide";
 import { Compare } from "./Compare";

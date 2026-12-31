@@ -3,7 +3,7 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { useLayoutEffect } from "react";
 import { afterEach, expect, test } from "vitest";
-import { useText, type Draft } from "./Editor";
+import { useText, type Draft } from "./text";
 import type { Entry } from "./types";
 
 afterEach(cleanup);

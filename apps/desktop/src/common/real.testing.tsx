@@ -1,5 +1,5 @@
-// 本机应用 in the App against the real service: `invoke` reaches the real CLI in a temporary
-// HOME, and the CLI's terminal stands in for the native dialog.
+// The App against the real service: `invoke` reaches the real CLI in a temporary HOME, and the
+// CLI's terminal stands in for the native dialog.
 import {
   act,
   cleanup,
@@ -7,11 +7,13 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { expect, vi } from "vitest";
 import { App } from "../App";
-import type { Lab } from "../common/lab.testing";
+import { App as Shell } from "../shell/App";
+import type { Lab } from "./lab.testing";
 
 // Every step starts real processes and Git; a busy machine takes several times as long.
 export const LONG = { timeout: 90_000 };
@@ -23,12 +25,16 @@ vi.setConfig({ testTimeout: 400_000, hookTimeout: 300_000 });
 
 export const region = (name: string | RegExp, where?: HTMLElement) =>
   (where ? within(where) : screen).findByRole("region", { name }, LONG);
+/** Waits until it can be pressed: it is not while the page reads again. */
 export async function click(name: string | RegExp, where?: HTMLElement) {
-  const button = await (where ? within(where) : screen).findByRole(
-    "button",
-    { name },
-    LONG,
-  );
+  const button = await waitFor(() => {
+    const found = (where ? within(where) : screen).getByRole<HTMLButtonElement>(
+      "button",
+      { name },
+    );
+    expect(found.disabled, `${name}\n${page()}`).toBe(false);
+    return found;
+  }, LONG);
   await act(async () => fireEvent.click(button));
 }
 /** Answers the page's own dialog, which leads to the confirmation outside the page. */
@@ -50,6 +56,12 @@ export const says = (text: string | RegExp) =>
   screen.findByText(text, {}, LONG);
 export const page = () => document.body.textContent!;
 
+/** The new interface at an address, as after a click that led there. */
+export function open(at: string) {
+  cleanup();
+  history.replaceState(null, "", `/#/${at}`);
+  render(<Shell />);
+}
 export async function machine() {
   cleanup();
   render(<App />);

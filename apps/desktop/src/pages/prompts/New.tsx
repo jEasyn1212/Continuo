@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useDraft } from "../../common";
 import { configsIn, useConfigs, useLibrary, useRefresh } from "../../data";
 import { Head, SaveBar, Strip } from "../../design";
-import { useImpact } from "../../library/reading";
+import { useImpact } from "../../common/entry/reading";
 import {
   changesOf,
   idProblem,

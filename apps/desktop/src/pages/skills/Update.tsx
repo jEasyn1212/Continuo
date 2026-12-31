@@ -11,7 +11,7 @@ import {
   Strip,
   TextButton,
 } from "../../design";
-import type { FileChange, Written } from "../../library/types";
+import type { FileChange, Written } from "../../common/entry/types";
 import { to, useGo } from "../../shell/route";
 import {
   ImpactOf,

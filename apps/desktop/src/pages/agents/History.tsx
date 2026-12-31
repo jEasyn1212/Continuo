@@ -12,11 +12,15 @@ import {
 import { useConfigName } from "../../data";
 import { FileList } from "../../common/FileTree";
 import { Bones, Button, Empty, PathText, Reused, timeText } from "../../design";
-import type { Change } from "../../machine/change";
-import { ReceiptId } from "../../machine/parts";
-import type { Receipt, RolledBack, RollbackPreview } from "../../machine/types";
+import type { Change } from "../../common/machine/change";
+import { ReceiptId } from "../../common/machine/parts";
+import type {
+  Receipt,
+  RolledBack,
+  RollbackPreview,
+} from "../../common/machine/types";
 import { to } from "../../shell/route";
-import { Can } from "../../sync/change";
+import { Can } from "../../common/sync/change";
 import { useReceipts, type Overview, type Profile } from "./model";
 
 interface Props {

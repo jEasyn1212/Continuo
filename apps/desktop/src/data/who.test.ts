@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Row } from "../library/types";
+import type { Row } from "../common/entry/types";
 import { configsOf } from "./configs";
 import {
   cellId,

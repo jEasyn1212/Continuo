@@ -13,7 +13,7 @@ import {
   page,
   region,
   says,
-} from "./real.testing";
+} from "../common/real.testing";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));

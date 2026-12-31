@@ -10,7 +10,7 @@ import {
 import { readFileSync } from "node:fs";
 import { afterEach, expect, test, vi } from "vitest";
 import { Lab, ownerDouble } from "../../common/lab.testing";
-import { LONG, page, says } from "../../machine/real.testing";
+import { LONG, page, says } from "../../common/real.testing";
 import { App } from "../../shell/App";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));

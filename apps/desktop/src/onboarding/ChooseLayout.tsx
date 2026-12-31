@@ -8,8 +8,9 @@ import {
   useShell,
   useTitleIn,
 } from "../common";
-import { Ended, Needs, Recheck, useChange, useFresh } from "./steps";
-import type { LayoutChange } from "./types";
+import { Ended, Needs, Recheck } from "./steps";
+import { useChange, useFresh } from "../pages/start/turns";
+import type { LayoutChange } from "../pages/start/types";
 
 /** Which layout this machine follows: look at what it brings, then choose it. */
 export function ChooseLayout() {

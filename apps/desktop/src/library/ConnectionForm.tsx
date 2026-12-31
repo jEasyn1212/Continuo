@@ -14,7 +14,8 @@ import {
   useLoad,
   useNames,
 } from "../common";
-import { Unfinished, useActing } from "./acting";
+import { Unfinished } from "./acting";
+import { useActing } from "../common/entry/acting";
 import {
   beyond,
   destination,
@@ -27,9 +28,9 @@ import {
   type Form,
   type Pair,
   type Refused,
-} from "./connection";
-import type { Entry } from "./types";
-import { validId } from "./words";
+} from "../common/entry/connection";
+import type { Entry } from "../common/entry/types";
+import { validId } from "../common/entry/words";
 
 interface Secrets {
   /** Can be named in a connection. */
@@ -517,16 +518,5 @@ function NewSecret({
         </div>
       )}
     </Fold>
-  );
-}
-
-/** Whether the form can write this connection without losing anything of it. */
-export function editable({ content, fields }: Entry) {
-  const more = typeof content === "string" && beyond(content);
-  const { args, x } = (fields ?? {}) as ConnectionFields;
-  return (
-    !!more &&
-    !args?.some((arg) => arg.includes("\n")) &&
-    Object.keys(x ?? {}).every((agent) => more.own.includes(agent))
   );
 }
