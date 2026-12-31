@@ -69,6 +69,9 @@
   .link:hover {
     text-decoration: underline;
   }
+  .link.mark {
+    color: var(--mark);
+  }
   .link:disabled {
     color: var(--ink-3);
     text-decoration: none;

@@ -2,14 +2,7 @@
  * 新的外壳：侧栏 7 个入口，右边一页。连接、确认、没保存就离开、读 agent 这几层照用旧的
  * （`src/common`），顺序也一样；这里只管换页和把读来的东西交下去。
  */
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { call, connect, ServiceError } from "../api";
 import { Frame } from "../App";
 import { AgentRegistry, useAgents } from "../common/agents";
@@ -87,10 +80,15 @@ function Workspace({ theme }: { theme: Theme }) {
   // 只有这个回答才是「没有库」；别的错由页面写出来。
   const missing =
     status.error instanceof ServiceError && status.error.code === "not_found";
+  const round = useAnswers(status);
   const list = useKept(
     known && !missing ? "list" : null,
-    status.data?.head ?? "",
+    `${status.data?.head ?? ""}#${round}`,
     () => call<Listing>("library.list"),
+  );
+  const listing = useMemo(
+    () => ({ data: list.data, reload: () => {} }),
+    [list.data],
   );
   if (!known)
     return (
@@ -99,10 +97,28 @@ function Workspace({ theme }: { theme: Theme }) {
       </Alone>
     );
   return (
-    <AgentRegistry library={!missing} listing={list}>
-      <Pages theme={theme} status={status} list={list} missing={missing} />
+    <AgentRegistry library={!missing} listing={listing}>
+      <Pages
+        theme={theme}
+        status={status}
+        round={round}
+        list={list}
+        missing={missing}
+      />
     </AgentRegistry>
   );
+}
+
+/**
+ * 「库现在怎样」答过几次。重读就是先问它，答了再读别的：库动没动都只读一遍，不会先读一遍旧的、
+ * 等知道库动了又读一遍。
+ */
+function useAnswers({ data, error, loading }: Loaded<unknown>): number {
+  const seen = useRef({ data, error, count: 0 });
+  const { current } = seen;
+  if (!loading && (current.data !== data || current.error !== error))
+    seen.current = { data, error, count: current.count + 1 };
+  return seen.current.count;
 }
 
 const ENTRIES: readonly string[] = [
@@ -114,25 +130,26 @@ const ENTRIES: readonly string[] = [
 function Pages({
   theme,
   status,
+  round,
   list,
   missing,
 }: {
   theme: Theme;
   status: Loaded<SyncStatus>;
+  round: number;
   list: Loaded<Listing>;
   missing: boolean;
 }) {
   const place = useRoute();
   const go = useGo();
   const { reload: reloadAgents } = useAgents();
-  const [round, setRound] = useState(0);
-  const { data, error, loading, reload } = status;
-  // 列表跟着 agent 一起重读，不再单读一次。
-  const refresh = useCallback(() => {
-    reload();
+  const { data, error, loading, reload: refresh } = status;
+  const read = useRef(round);
+  useEffect(() => {
+    if (read.current === round) return;
+    read.current = round;
     reloadAgents();
-    setRound((n) => n + 1);
-  }, [reload, reloadAgents]);
+  }, [round, reloadAgents]);
   useAfterSync(refresh);
 
   const old = place.page === "old";

@@ -73,7 +73,7 @@ export function DataProvider({
   children,
 }: {
   list: Loaded<Listing>;
-  /** 手动刷新和后台同步各加一。 */
+  /** 每问到一次库的状态加一：手动刷新、改完东西、后台同步完，都会问。 */
   round: number;
   children: ReactNode;
 }) {

@@ -40,6 +40,9 @@
     gap: var(--s4);
     align-content: start;
     min-height: 0;
+    overflow: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--edge) transparent;
   }
   .modal > .actions {
     display: flex;
@@ -49,6 +52,14 @@
     padding: var(--s3) var(--s5);
     border-top: 1px solid var(--line);
     flex: none;
+  }
+
+  /* 确认的弹窗出来时，发起它的那个先藏起来，不叠两层 */
+  :root:has(.asking) &:not(.asking) dialog.modal {
+    visibility: hidden;
+  }
+  :root:has(.asking) &:not(.asking) dialog.modal::backdrop {
+    background: none;
   }
 
   /* 找任何东西 */

@@ -95,8 +95,17 @@ it("去掉一家里的一种用途，要拆成两份来写", () => {
   // a 只剩工作：共用的里去掉 a，工作的里给 a。
   const given = cells("a:work", "b:", "b:work", "b:personal", "c:");
   expect(plan(row(always("common")), given)).toEqual([
-    { set: "common", place: { use: "always", when: "", only: ["b", "c"] } },
+    // 先给后拿：反过来的话，中间那一刻 a 的工作配置会少读到它。
     { set: "work", place: { use: "always", when: "", only: ["a"] } },
+    { set: "common", place: { use: "always", when: "", only: ["b", "c"] } },
+  ]);
+});
+
+it("「自己复制着用」的，没给谁就不动它；给了就换成要给的读法", () => {
+  const from = row({ id: "common", use: "manual" });
+  expect(plan(from, cells())).toEqual([]);
+  expect(plan(from, all)).toEqual([
+    { set: "common", place: { use: "always", when: "", only: null } },
   ]);
 });
 
