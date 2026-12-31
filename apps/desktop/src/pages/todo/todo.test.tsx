@@ -639,3 +639,25 @@ it("完整路径可自己填，选好的程序只给换程序入口，外部代�
   await click("不换了");
   expect(screen.queryByRole("heading", { name: "uvx 用哪个" })).toBeNull();
 });
+
+it("待处理省去两版首次允许的重复解释，保留程序变化提示", async () => {
+  const messages = [
+    "这台电脑上没有放行它的记录",
+    "这台电脑还没允许过它",
+    "以前允许过，但连接用的程序或脚本换过",
+  ];
+  fake.secrets.first = messages.map((message, i) => ({
+    target,
+    entry: "wiki-" + i,
+    before: false,
+    ids: ["wiki-key"],
+    with: [],
+    message,
+    writes: ["写进 ~/.demo/config.json"],
+    to: "https://wiki.example.invalid",
+  }));
+  open();
+  await screen.findByText(messages[2]);
+  for (const text of messages.slice(0, 2))
+    expect(screen.queryByText(text)).toBeNull();
+});

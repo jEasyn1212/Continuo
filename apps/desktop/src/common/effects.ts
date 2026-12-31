@@ -16,3 +16,8 @@ export const EFFECTS: Record<string, string> = {
   unknown: "未知影响",
 };
 export const effectName = (kind: string) => EFFECTS[kind] ?? EFFECTS.unknown;
+
+// A first row can also describe a permission that lapsed. Only these messages mean no record.
+export const noReleaseRecord = (message: string) =>
+  message === "这台电脑上没有放行它的记录" ||
+  message === "这台电脑还没允许过它";

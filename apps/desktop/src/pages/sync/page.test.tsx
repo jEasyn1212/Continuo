@@ -7,6 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, it, expect, vi } from "vitest";
+import { writtenText } from "./index";
 import { App } from "../../shell/App";
 import { Fake, no, ok } from "../../shell/fake.testing";
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -247,4 +248,21 @@ it("手动成功后，下一次后台失败不会被先前的结果挡住", asyn
   );
   await screen.findByText(/最近一次自动同步没有成功/);
   expect(screen.queryByText(/推了 2 次提交/)).toBeNull();
+});
+
+it("旧写入状态按新说法显示，已经换词的状态和陌生原文保持原样", () => {
+  for (const [old, current] of [
+    ["原生文件已写", "配置文件已写"],
+    ["接管记录不见了，先不写任何落点", "交接记录不见了，先不写任何配置"],
+    ["有 2 个落点停着，没有写", "有 2 份配置暂停写入"],
+    [
+      "旧工具又写了 2 个落点的文件，先不写它们",
+      "旧工具又写了 2 份配置的文件，先不写它们",
+    ],
+  ]) {
+    expect(writtenText(old)).toBe(current);
+    expect(writtenText(current)).toBe(current);
+  }
+  const unknown = "打不开 ~/接管/落点.txt";
+  expect(writtenText(unknown)).toBe(unknown);
 });

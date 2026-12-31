@@ -1,5 +1,6 @@
 import { useId, useState, type ReactNode } from "react";
 import type { Effect, FileSummary } from "./changes";
+import { effectName } from "./effects";
 import { PathText } from "./PathText";
 import { oneLine, visible } from "./visible";
 
@@ -39,17 +40,19 @@ function category(kind: string): Group {
 // 只改说明里的说法，文件名、条目名和引号里的文字保持原样。
 export function effectWords(detail: string) {
   return visible(detail).replace(
-    /「[^」]*」|`[^`]*`|(?:~?\/|https?:\/\/)[^\s，。；）]+|私有仓(?!库)|凭据去向|布局|落点|接管|知识库|应用成功/g,
+    /「[^」]*」|`[^`]*`|(?:~?\/|https?:\/\/)[^\s，。；）]+|私有仓地址|私有仓(?!库)|凭据去向|布局|落点|接管|知识库(?!文件夹)|应用成功/g,
     (word) => {
       switch (word) {
         case "落点":
           return "配置";
         case "接管":
-          return "交接";
+          return effectName("takeover");
         case "凭据去向":
-          return "密钥给谁";
+          return effectName("secret_destination");
         case "布局":
-          return "这台电脑用哪几份配置";
+          return effectName("layout_change");
+        case "私有仓地址":
+          return effectName("remote_change");
         case "私有仓":
           return "私有仓库";
         case "知识库":

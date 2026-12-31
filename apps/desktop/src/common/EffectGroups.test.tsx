@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
+import { effectWords } from "./EffectGroups";
 import { Effects } from "./changes";
 afterEach(cleanup);
 
@@ -67,7 +68,7 @@ it("已知说明用配置和交接，原文里的条目名不替换", () => {
     />,
   );
   expect(container.textContent).toContain(
-    "配置里切换这台电脑用哪几份配置，交接「布局」的密钥给谁，私有仓库",
+    "配置里切换这台电脑用哪一套，交接「布局」的密钥给谁，私有仓库",
   );
 });
 it("无风险的计划按普通文字列出改过的文件", () => {
@@ -85,4 +86,14 @@ it("无风险的计划按普通文字列出改过的文件", () => {
   fireEvent.click(button);
   expect(screen.getByText("a.md")).toBeTruthy();
   expect(screen.queryByText("b.md")).toBeNull();
+});
+
+it("旧标签按当前种类名显示，新说明、路径和引号里的内容保持原样", () => {
+  const names =
+    "「落点」 ~/接管/布局.md https://example.invalid/私有仓地址 `凭据去向`";
+  const old = "落点、接管、凭据去向、布局、私有仓地址";
+  const current = "配置、交接、密钥给谁、这台电脑用哪一套、私有仓库地址";
+  for (const labels of [old, current])
+    expect(effectWords(labels + " " + names)).toBe(current + " " + names);
+  expect(effectWords("直接读着知识库文件夹")).toBe("直接读着知识库文件夹");
 });

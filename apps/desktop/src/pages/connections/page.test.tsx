@@ -624,3 +624,31 @@ it("路线图把文件路径与用途分开，额外读者和权限变化另行�
     "只写环境变量名 CODE，不写密钥",
   );
 });
+
+it.each([
+  ["这台电脑上没有放行它的记录", "这台电脑还没允许过它"],
+  ["这台电脑还没允许过它", "这台电脑还没允许过它"],
+  [
+    "以前允许过，但连接用的程序或脚本换过",
+    "以前允许过，但连接用的程序或脚本换过",
+  ],
+])("首次允许的说明逐字匹配，保留其他原因 %s", async (message, shown) => {
+  needs();
+  fake.secrets.first = [{ ...place, message }];
+  open("paper/allow");
+  await screen.findByText(shown);
+});
+
+it("权限提醒优先认原因标识，即使后端没有用旧句子", async () => {
+  needs();
+  const renewal = {
+    ...place,
+    because: ["permissions"],
+    new_value: false,
+    message: "其他账户现在也可以读取配置文件",
+  };
+  Object.assign(fake.secrets, { first: [], again: [renewal] });
+  open("paper/allow");
+  const warning = await screen.findByText(/其他账户现在也可以读取配置文件/);
+  expect(warning.closest(".mark")).not.toBeNull();
+});
