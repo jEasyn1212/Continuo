@@ -25,7 +25,7 @@ export function NewPrompt({
   onStop: () => void;
 }) {
   const { entries } = useLibrary();
-  const { grid } = useConfigs();
+  const { grid, known } = useConfigs();
   const { when } = useRefresh();
   const [title, setTitle] = useState("");
   const [id, setId] = useState("");
@@ -98,7 +98,7 @@ export function NewPrompt({
           kind="note"
           value={placed}
           onChange={setChosen}
-          disabled={busy}
+          disabled={busy || !known}
         />
       </Head>
       <Strip>
@@ -142,7 +142,7 @@ export function NewPrompt({
         blocked={
           missing || (impact.error !== undefined && "这样还存不了，原因在上面")
         }
-        pending={!impact.fresh}
+        pending={!impact.fresh || !known}
         saving={busy}
         message={
           count

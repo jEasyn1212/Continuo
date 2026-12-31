@@ -48,9 +48,11 @@ export function Page() {
   const go = useGo();
   const tell = useToast();
   const { openEntry } = useShell();
-  const { grid } = useConfigs();
+  const { grid, outline } = useConfigs();
   const { refresh, busy } = useRefresh();
   const { notes, ready, error, reload } = useLibrary();
+  /** 知道怎么分组了，列表才画，免得画了又换先后。 */
+  const grouped = outline !== undefined;
   const editable = useEditable();
   const [query, setQuery] = useState("");
   /** 刚新建、改名、加密的那一条，打开时先说到哪一步了。 */
@@ -78,7 +80,7 @@ export function Page() {
         Number(!!later(a)) - Number(!!later(b)) ||
         a.title.localeCompare(b.title, "zh"),
     );
-    return groupsOf(grid, order);
+    return !grouped ? [] : groupsOf(outline, order);
   };
 
   const [said] = path;
@@ -101,54 +103,55 @@ export function Page() {
   const bring = () => openEntry("import_more");
   const make = () => void go(to("prompts", NEW));
 
-  const list = !ready ? (
-    !error && <Bones rows={16} label="正在读提示词" />
-  ) : (
-    <>
-      {sorted(hit).map(({ id: group, title, rows }) => {
-        const from = rows.findIndex((r) => later(r));
-        return (
-          <Group key={group} title={title} count={rows.length}>
-            <ul>
-              {rows.map((r, index) => (
-                <li key={r.id}>
-                  <a
-                    className={`row prompt-row ${index === from && index ? "first-later" : ""}`}
-                    data-row
-                    href={to("prompts", r.id)}
-                    aria-current={r.id === id ? "true" : undefined}
-                  >
-                    {r.encrypted ? (
-                      <span className="line grow">
-                        <span className="mono clip">{r.id}</span>
-                        <Icon name="lock" />
-                        <span className="vh">加密过</span>
-                      </span>
-                    ) : (
-                      <span className="fit">
-                        <span className="t clip">{oneLine(r.title)}</span>
-                        {later(r) && (
-                          <span className="hint">{oneLine(later(r))}</span>
-                        )}
-                      </span>
-                    )}
-                    {grid && givenCells(grid, r).size > 0 && (
-                      <Reach agents={grid.agents} given={marksOf(grid, r)} />
-                    )}
-                  </a>
-                </li>
-              ))}
-            </ul>
-          </Group>
-        );
-      })}
-      {words && !hit.length && (
-        <p className="sub none-hit" role="status">
-          {texts.ready ? `没有找到「${query.trim()}」。` : "正在找正文…"}
-        </p>
-      )}
-    </>
-  );
+  const list =
+    !ready || !grouped ? (
+      !error && <Bones rows={16} label="正在读提示词" />
+    ) : (
+      <>
+        {sorted(hit).map(({ id: group, title, rows }) => {
+          const from = rows.findIndex((r) => later(r));
+          return (
+            <Group key={group} title={title} count={rows.length}>
+              <ul>
+                {rows.map((r, index) => (
+                  <li key={r.id}>
+                    <a
+                      className={`row prompt-row ${index === from && index ? "first-later" : ""}`}
+                      data-row
+                      href={to("prompts", r.id)}
+                      aria-current={r.id === id ? "true" : undefined}
+                    >
+                      {r.encrypted ? (
+                        <span className="line grow">
+                          <span className="mono clip">{r.id}</span>
+                          <Icon name="lock" />
+                          <span className="vh">加密过</span>
+                        </span>
+                      ) : (
+                        <span className="fit">
+                          <span className="t clip">{oneLine(r.title)}</span>
+                          {later(r) && (
+                            <span className="hint">{oneLine(later(r))}</span>
+                          )}
+                        </span>
+                      )}
+                      {grid && givenCells(grid, r).size > 0 && (
+                        <Reach agents={grid.agents} given={marksOf(grid, r)} />
+                      )}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </Group>
+          );
+        })}
+        {words && !hit.length && (
+          <p className="sub none-hit" role="status">
+            {texts.ready ? `没有找到「${query.trim()}」。` : "正在找正文…"}
+          </p>
+        )}
+      </>
+    );
 
   const detail =
     id === NEW ? (
@@ -160,7 +163,7 @@ export function Page() {
       ) : (
         <Empty title="这里不能新建">{READ_ONLY}</Empty>
       )
-    ) : !ready ? (
+    ) : !ready || (!id && !grouped) ? (
       error ? (
         <div className="body scroll pad">
           <Reused>

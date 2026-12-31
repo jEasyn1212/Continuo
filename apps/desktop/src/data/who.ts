@@ -272,6 +272,43 @@ export function givenText(
   ].join("、")}`;
 }
 
+/**
+ * 还没读到这台电脑有哪几份配置时，先照列表自己画个大概，只给列表分组用：每一份不是共用的组合算一种
+ * 用途，每一家都有。真的读到以后，分出来的通常一样，行不会跳。没记住几种用途谁先谁后时是
+ * `undefined`：先别画，等读到。
+ */
+export function sketchOf(
+  sets: Pick<Row, "id" | "common" | "layouts">[],
+  rows: Pick<Row, "sets">[],
+  layout: string | undefined,
+  titleOf: (set: string) => string,
+  /** 上次读到时，几种用途是怎么排的。 */
+  order: string[] = [],
+): Grid | null | undefined {
+  const common = sets.find((s) => s.common)?.id;
+  if (!common) return null;
+  const uses = sets.filter(
+    (s) =>
+      !s.common && (layout ? s.layouts.includes(layout) : s.layouts.length > 0),
+  );
+  if (uses.length > 1 && uses.some((s) => !order.includes(s.id)))
+    return undefined;
+  uses.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+  const agents = new Set(
+    rows.flatMap((row) => row.sets.flatMap((s) => s.only ?? [])),
+  );
+  return gridOf(
+    [...(agents.size ? agents : ["*"])].flatMap((agent) =>
+      (uses.length ? uses.map((s) => s.id) : [null]).map((set) => ({
+        ...{ id: cellId(agent, set), agent, set },
+        ...{ use: "", name: "" },
+      })),
+    ),
+    common,
+    titleOf,
+  );
+}
+
 export interface GroupOf<T> {
   id: string;
   title: string;

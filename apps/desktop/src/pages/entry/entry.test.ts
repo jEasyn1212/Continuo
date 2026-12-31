@@ -1,0 +1,121 @@
+// 条目页共用的计算：标题怎么从开头的设置里读出来、存完说到哪一步。
+import { describe, expect, it } from "vitest";
+import type { Preview, Written } from "../../library/types";
+import { titleIn, withTitle } from "./heading";
+import { outcomeOf } from "./outcome";
+import { idProblem, readText } from "./words";
+
+describe("标题", () => {
+  it.each([
+    ["title: 规矩", "规矩"],
+    ['title: "说\\"好\\""', '说"好"'],
+    ["title: 'it''s'", "it's"],
+    ["description: x", ""],
+    ["", ""],
+    ["title: |\n  两行\n  标题", null],
+    ["title: 一行\n  接着一行", null],
+    ["title: [a, b]", null],
+    ["title: a: b", null],
+    ['title: "没关上', null],
+  ])("%j → %j", (meta, title) => expect(titleIn(meta)).toBe(title));
+
+  it("只换标题那一行，别的一个字不动", () => {
+    expect(withTitle("a: 1\r\ntitle: 旧\r\nb: 2", "$& 新")).toBe(
+      'a: 1\r\ntitle: "$& 新"\r\nb: 2',
+    );
+    expect(withTitle("a: 1", "新")).toBe('title: "新"\na: 1');
+    expect(withTitle("", "新")).toBe('title: "新"');
+  });
+});
+
+describe("存完说到哪一步", () => {
+  const sync = {
+    head: "2",
+    unpushed: 0,
+    remote_configured: true,
+    failure: null,
+    paused: false,
+    conflicts: [],
+  } as unknown as NonNullable<Parameters<typeof outcomeOf>[2]>;
+  const key = (target: string) => ({ target, slot: "instructions", id: "a" });
+  const saved = (
+    apply: object | null,
+    targets = ["work", "home"],
+    written = true,
+  ) => ({
+    written: { written, version: "v", apply } as unknown as Written,
+    preview: {
+      targets: targets.map((target) => ({
+        target,
+        items: [`${target}:instructions:a`],
+        reasons: [],
+      })),
+    } as unknown as Preview,
+  });
+  const say = (...args: Parameters<typeof outcomeOf>) =>
+    outcomeOf(...args).map((l) => `${l.state} ${l.text}`);
+  const name = (target: string) => target;
+
+  it("写进了几份、推到仓库了", () =>
+    expect(
+      say(
+        [
+          saved({
+            applied: [key("work"), key("home")],
+          }),
+        ],
+        name,
+        sync,
+        "1",
+      ),
+    ).toEqual(["done 存好了", "done 写进了 2 份配置", "done 推到仓库了"]));
+
+  it("还没重读到存以后的样子时，不说已经推上去", () =>
+    expect(say([saved({ applied: [] })], name, sync, "2").at(-1)).toBe(
+      "soon 再推到仓库",
+    ));
+
+  it("没有真的写：说和存着的一样", () =>
+    expect(say([saved(null, [], false)], name, sync)).toEqual([
+      "done 和存着的一样，没有要改的",
+    ]));
+
+  it("写进去那一步没做完：存好了，但不说写进了", () => {
+    const lines = outcomeOf(
+      [saved({ applied: [], error: { code: "io", message: "disk" } })],
+      name,
+      sync,
+      "1",
+    );
+    expect(lines[1]).toMatchObject({
+      state: "not",
+      text: "还没写进 agent",
+      raw: "disk (io)",
+    });
+  });
+
+  it("推没推上去照实说", () => {
+    const last = (over: object, automatic = true) =>
+      say(
+        [saved({ applied: [] })],
+        name,
+        { ...sync, ...over } as typeof sync,
+        "1",
+        automatic,
+      ).at(-1);
+    expect(last({ remote_configured: false })).toBe("note 只存在这台电脑上");
+    expect(last({ unpushed: 1 })).toBe("soon 半分钟内推到仓库");
+    expect(last({ unpushed: 1 }, false)).toBe("not 还没推到仓库");
+    expect(last({ unpushed: 1, paused: true })).toBe("not 还没推到仓库");
+  });
+});
+
+it("英文名和读法怎么说", () => {
+  const taken = (id: string) => id === "rules";
+  expect(idProblem("", taken)).toBe("");
+  expect(idProblem("写邮件", taken)).toMatch("小写字母");
+  expect(idProblem("rules", taken)).toMatch("已经有");
+  expect(idProblem("mail", taken)).toBe("");
+  expect(readText("on_demand", "写周报时")).toBe("写周报时读");
+  expect(readText("always")).toBe("每次对话都读");
+});

@@ -40,18 +40,27 @@
 
 不要自己读下面这些，几页读的是同一份，保存以后一起更新。
 
-| 用                                                       | 得到                                                                              |
-| -------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `useLibrary()`                                           | `notes` `skills` `connections` `sets`，`ready` 以前不要当成空的                   |
-| `useConfigs()`                                           | `configs`（一份配置一行）、`grid`（给谁用的格子，`null`：这台电脑还没选用哪一套） |
-| `useConfigName()`                                        | 一份配置叫什么：「Claude Code · 工作」                                            |
-| `useTodos()`                                             | `items`、`count`（没读全时是 `null`）、`unread`（哪几样没读到）                   |
-| `useMachine()` `useHeld()` `useDevices()` `useSecrets()` | `local.status` `sync.held` `device.list` `secret.list`                            |
-| `useComposition()`                                       | 每份配置读到哪些，用到才读                                                        |
-| `useEntry(kind, id)`                                     | 一条的全部内容                                                                    |
-| `useTexts(rows, wanted)`                                 | 搜正文时才逐条读                                                                  |
-| `useRefresh()`                                           | `refresh()` 全部重读；`when` 交给 `useKept`、`useImpact`                          |
-| `useShell()`                                             | `sync`（`sync.status`）和它的错误                                                 |
+| 用                                                       | 得到                                                                                                           |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `useLibrary()`                                           | `notes` `skills` `connections` `sets`，`ready` 以前不要当成空的                                                |
+| `useConfigs()`                                           | `configs`（一份配置一行）、`grid`（给谁用的格子，`null`：这台电脑还没选用哪一套）、`known` `outline`（见下面） |
+| `useConfigName()`                                        | 一份配置叫什么：「Claude Code · 工作」                                                                         |
+| `useTodos()`                                             | `items`、`count`（没读全时是 `null`）、`unread`（哪几样没读到）                                                |
+| `useMachine()` `useHeld()` `useDevices()` `useSecrets()` | `local.status` `sync.held` `device.list` `secret.list`                                                         |
+| `useComposition()`                                       | 每份配置读到哪些，用到才读                                                                                     |
+| `useEntry(kind, id)`                                     | 一条的全部内容                                                                                                 |
+| `useTexts(rows, wanted)`                                 | 搜正文时才逐条读                                                                                               |
+| `useRefresh()`                                           | `refresh()` 全部重读；`when` 交给 `useKept`、`useImpact`                                                       |
+| `useShell()`                                             | `sync`（`sync.status`）和它的错误                                                                              |
+
+**先画快的，慢的后补。** 列表和打开的那一条先读（`library.list`、`library.read`），`local.status`
+`sync.held` `adapter.list` `device.list` `secret.list` 排在后面，上面这些读法已经排好，页面只要做到：
+
+- 列表 `useLibrary().ready` 就画，不等配置。要按给谁用分组的，用 `groupsOf(outline, rows)`；`outline` 是
+  `undefined` 时（只有第一次打开）先画灰条。读到配置以后组和行的先后不变。
+- `known` 以前 `grid` 是 `null` 不代表没有：不说「没给」，改给谁用的按钮先不能点。
+- 后到的（谁在用的图标、数字、状态）给它留好位置，补上时行高不变。
+- 自己独有的慢请求用 `data/order` 的 `readLater(() => call(…))` 包一层。
 
 自己独有的（一次预览、一份历史）用 `useLoad` 或 `library/reading.ts` 的 `useKept`。改东西一律
 `useLocalAction()`：它负责弹核对、到 App 里确认、作废以后重来，一步都不要自己绕开。
