@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { call, connect, ServiceError } from "../api";
 import { Frame } from "../App";
+import { desktopAvailable } from "../api";
 import { AgentRegistry, useAgents } from "../common/agents";
 import { LocalConfirmation } from "../common/confirm";
 import { ConnectionProvider, useConnection } from "../common/connection";
@@ -257,6 +258,7 @@ const typing = () =>
 function Main() {
   const { page, path } = useRoute();
   const go = useGo();
+  const { refresh } = useShell();
   const [finding, setFinding] = useState(false);
   const old = page === "old";
   const at = old ? null : (page as MainPage);
@@ -275,6 +277,10 @@ function Main() {
         event.preventDefault();
         setFinding(false);
         void go(to(MAIN[Number(event.key) - 1].id));
+      } else if (desktopAvailable && command && event.key === "r") {
+        // 网页里 ⌘R 是浏览器自己的，也会重新读。
+        event.preventDefault();
+        refresh();
       } else if (command && event.key === "[" && canGoBack()) {
         event.preventDefault();
         history.back();
@@ -290,7 +296,7 @@ function Main() {
     }
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [go]);
+  }, [go, refresh]);
 
   // 换了页而焦点没有落处时，放到页名上，读屏的人知道到了哪里。
   const shown = old ? "old" : [page, ...path].join("/");

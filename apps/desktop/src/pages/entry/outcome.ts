@@ -154,8 +154,7 @@ export function outcomeOf(
       at: "agents",
       raw: `${error.message} (${error.code})`,
     });
-  if (lines.length === 1)
-    lines.push({ state: "note", text: nothing(kept, last) });
+  if (lines.length === 1) lines.push(nothing(kept, last));
   const caughtUp = wrote.filter((a) => !mine(a)).length;
   if (caughtUp)
     lines.push({
@@ -199,13 +198,14 @@ export function outcomeOf(
   return lines;
 }
 
-/** 一份都没写、也没有在等的：为什么。 */
-function nothing(kept: Saved[], last: Saved): string {
+/** 一份都没写、也没有在等的：为什么。本来该写的，不能只当顺带一说。 */
+function nothing(kept: Saved[], last: Saved): Line {
   const unknown = kept.at(-1)?.preview?.unresolved?.length;
-  if (unknown) return `有 ${unknown} 份配置现在算不出，别的不用改`;
+  if (unknown)
+    return { state: "not", text: `有 ${unknown} 份配置现在算不出，别的不用改` };
   if (last.written.apply?.written_back?.length)
-    return "旧工具又写了 agent 的文件，先不自动写";
+    return { state: "not", text: "旧工具又写了 agent 的文件，先不自动写" };
   if (last.written.apply?.not_started?.length)
-    return "配置还没写进去过，先在 Agent 里写一次";
-  return "没有配置要跟着改";
+    return { state: "not", text: "配置还没写进去过，先在 Agent 里写一次" };
+  return { state: "note", text: "没有配置要跟着改" };
 }

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Preview, Written } from "../../library/types";
 import { valueIn, withValue } from "./heading";
 import { outcomeOf } from "./outcome";
-import { idProblem, readText } from "./words";
+import { idProblem, readText, reasonTexts } from "./words";
 
 describe("标题", () => {
   it.each([
@@ -97,6 +97,58 @@ describe("存完说到哪一步", () => {
       "soon 再推到仓库",
     ));
 
+  it("以前就在等的不怪这次，是不是这次的由本机服务说；顺带写进的也说一声", () => {
+    const old = { target: "work", slot: "instructions", id: "old" };
+    const more = saved(
+      {
+        applied: [key("home"), { ...key("home"), id: "late" }],
+        held: [
+          { item: "x", key: { ...key("work"), id: "moved" }, new: true },
+          { item: "y", key: old, new: false },
+        ],
+      },
+      ["work", "home"],
+    );
+    const lines = say([more], name, sync, "1");
+    expect(lines).toContain("you 1 份等你决定");
+    expect(lines).toContain("note 顺带写进了以前没写的 1 处");
+    expect(lines).toContain("note 另有 1 处以前的在等你决定");
+    // 说这条不是新的，就算影响里有它，也不算这次的。
+    const same = saved({
+      applied: [],
+      held: [{ item: "x", key: key("work"), new: false }],
+    });
+    expect(say([same], name, sync, "1").join()).not.toContain("份等你决定");
+    // 老版本不说是不是新的：影响里没有它的，不算这次的。
+    const quiet = saved({ applied: [], held: [{ item: "y", key: old }] });
+    expect(say([quiet], name, sync, "1")).toContain(
+      "note 另有 1 处以前的在等你决定",
+    );
+  });
+
+  it("之前选了不再管的那份：说不写、要重新交给 Continuo，不说写进了", () => {
+    const one = saved(
+      {
+        applied: [],
+        unreachable: [{ target: "work", reason: "要重新接管" }],
+      },
+      ["work"],
+    );
+    one.preview.targets[0].reasons = [{ reason: "abandoned" }];
+    const lines = outcomeOf([one], name, sync, "1");
+    expect(lines[1]).toMatchObject({ state: "not", text: "1 份不写" });
+    expect(lines[1].detail).toContain("要重新交给 Continuo 才会接着写");
+    expect(lines.some((l) => l.text.startsWith("写进了"))).toBe(false);
+  });
+
+  it("算不出的那几份，存完也不说成不用改", () => {
+    const one = saved({ applied: [] }, []);
+    one.preview.unresolved = [{}, {}] as never;
+    expect(say([one], name, sync, "1")).toContain(
+      "not 有 2 份配置现在算不出，别的不用改",
+    );
+  });
+
   it("没有真的写：说和存着的一样", () =>
     expect(say([saved(null, [], false)], name, sync)).toEqual([
       "done 和存着的一样，没有要改的",
@@ -130,6 +182,16 @@ describe("存完说到哪一步", () => {
     expect(last({ unpushed: 1 }, false)).toBe("not 还没推到仓库");
     expect(last({ unpushed: 1, paused: true })).toBe("not 还没推到仓库");
   });
+});
+
+it("等 agent 版本的：别的都没事才会自动写进，不然版本对了还要问你", () => {
+  const version = { reason: "version_unknown" };
+  expect(reasonTexts([version])).toEqual([
+    "认不出 agent 的版本，版本对了以后自动写进",
+  ]);
+  const asks = reasonTexts([version, { reason: "not_granted" }]);
+  expect(asks[0]).toBe("认不出 agent 的版本，版本对了以后会先问你");
+  expect(asks.join()).not.toContain("自动写进");
 });
 
 it("英文名和读法怎么说", () => {

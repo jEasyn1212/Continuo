@@ -132,6 +132,8 @@ export class Fake {
 
   /** 先不答的操作；去掉以后才答。 */
   slow = new Set<string>();
+  /** 这个版本还没有的操作。 */
+  without = new Set<string>();
 
   calls = (method: string) => this.sent.filter((s) => s.method === method);
 
@@ -288,7 +290,7 @@ export class Fake {
             network: false,
             admin: false,
             confirm: "never",
-            implemented: true,
+            implemented: !this.without.has(name),
           })),
         });
       case "system.version":
@@ -305,6 +307,15 @@ export class Fake {
           entries: [
             ...this.entries.map(this.row),
             ...Object.keys(this.sets).map(this.setRow),
+            {
+              ...{
+                kind: "layout",
+                id: "office",
+                title: "办公室",
+                version: "l",
+              },
+              ...{ sets: [], layouts: [], encrypted: false, vendor: false },
+            },
           ],
         });
       case "layout.list":

@@ -97,7 +97,8 @@ export function EntryBar({
                       done: line.state === "done",
                     }))}
                   />
-                  {said.some((line) => line.detail) && (
+                  {(brief.length < said.length ||
+                    said.some((line) => line.detail)) && (
                     <TextButton
                       aria-expanded={look}
                       onClick={() => setLook(!look)}

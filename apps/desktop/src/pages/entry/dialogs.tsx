@@ -5,13 +5,13 @@ import {
   oneLine,
   useConnection,
   useNames,
-  useShell,
 } from "../../common";
 import { useConfigName, useLibrary, useRefresh, type Item } from "../../data";
 import { Button, Facts, Field, Fold, Modal, Reused } from "../../design";
 import { useImpact, type Impact } from "../../library/reading";
 import { StillPlain } from "../../library/StillPlain";
 import type { Encrypted, Written } from "../../library/types";
+import { to, useGo } from "../../shell/route";
 import { ImpactOf, ImpactState, Unworked, reachOf } from "./Impact";
 import { useSaving, type After } from "./saving";
 import { Trouble } from "./Trouble";
@@ -224,7 +224,7 @@ export function Encrypt({
 }: Props & { onDone: (after: After) => void }) {
   const { kind, id, version, layouts } = row;
   const { can } = useConnection();
-  const { openPage } = useShell();
+  const go = useGo();
   const { when } = useRefresh();
   const nameOf = useNames();
   const configName = useConfigName();
@@ -297,7 +297,17 @@ export function Encrypt({
               ? "能解开密钥的电脑名单还没在这里核对过，现在加密不了。先同步一次，核对名单。"
               : "这台电脑还不在名单里，现在加密不了。先在设置里建好恢复口令，或者申请加入。"}
           </p>
-          <Button onClick={() => openPage("sync")}>去看看</Button>
+          <Button
+            onClick={() =>
+              void go(
+                outside === "recipient_confirmation"
+                  ? to("sync")
+                  : to("settings", "computers"),
+              )
+            }
+          >
+            去看看
+          </Button>
         </div>
       ) : (
         may !== "not_provided" && <ImpactState impact={impact} />

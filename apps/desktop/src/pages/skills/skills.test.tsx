@@ -191,6 +191,43 @@ it("文件改到一半换另一个文件，先问；换过去以后就是那个�
   expect(fake.calls("library.write")).toEqual([]);
 });
 
+it("写的时候别处也改了这个技能：别的文件变了接着写，同一个文件选一份，没了的写的还在", async () => {
+  await open("/release-check/references/list.md");
+  await click(await screen.findByRole("radio", { name: "写" }));
+  await type("references/list.md 的内容", "- 我写的\n");
+  const again = async () => {
+    fake.head++;
+    await act(
+      async () => void fireEvent.keyDown(window, { key: "r", metaKey: true }),
+    );
+  };
+  const asked = () => fake.calls("library.preview").at(-1)?.params;
+  const { files } = at("release-check");
+  files!["scripts/check.sh"].content = "#!/bin/sh\necho 别处改的\n";
+  await again();
+  await waitFor(() =>
+    expect(asked()).toMatchObject({
+      ...{ path: "references/list.md", content: "- 我写的\n" },
+      expected: expect.stringContaining(String(JSON.stringify(files).length)),
+    }),
+  );
+  expect(screen.queryByText("你写的时候，它在别处也改过了")).toBeNull();
+
+  files!["references/list.md"].content = "- 别处写的，长一点\n";
+  await again();
+  await screen.findByText("你写的时候，它在别处也改过了");
+  await click(button("留我写的，接着改"));
+  await ready(/^保存/);
+  expect(asked()).toMatchObject({ content: "- 我写的\n" });
+
+  delete files!["references/list.md"];
+  await again();
+  await screen.findByText("它已经在别处删掉或改名了。");
+  screen.getByDisplayValue("- 我写的");
+  expect((button(/^保存/) as HTMLButtonElement).disabled).toBe(true);
+  expect(fake.calls("library.write")).toEqual([]);
+});
+
 it("加一个文件：起好名字去写，写好一起存，只存一次", async () => {
   await open("/release-check");
   await waitFor(() => tree().getByText("加一个文件"));

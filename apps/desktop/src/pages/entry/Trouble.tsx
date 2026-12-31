@@ -19,8 +19,8 @@ export function Trouble({ saving }: { saving: Saving }) {
       <Reused role="status">
         <div className="notice">
           <p>
-            还没有做改动。在 App
-            或终端里确认完，这里会自己更新。没更新就在「⋯」里点「重新读一遍」。
+            还没有做改动。在 App 或终端里确认完，这里会自己更新。没更新就按 ⌘R
+            重新读一遍。
           </p>
           <Button onClick={saving.clear}>知道了</Button>
         </div>
