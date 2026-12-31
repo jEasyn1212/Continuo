@@ -184,33 +184,12 @@ export function BeforeReleases({
 }
 
 /**
- * Connections that wait for a release. Each says what gets which secret, where it is written and
- * who can read it there; the ticked ones are released with one confirmation. Only what was
- * released before and says the same as then is ticked already.
+ * Which connections are ticked. A place is ticked by itself only at the first look, and only when
+ * it was released before; whatever it says later has to be ticked again. `all` goes on the box
+ * that ticks them all; `renews`: everything ticked was released before.
  */
-export function ReleaseMany({
-  list,
-  busy,
-  release,
-  alone: one,
-  programs,
-}: {
-  list: Releasable;
-  busy: boolean;
-  programs: Programs;
-  release: (rows: ReleaseRow[], again: boolean) => void;
-  alone: (use: {
-    id: string;
-    target: string;
-    entry: string;
-    with?: string[];
-    program?: LocalProgram | null;
-  }) => void;
-}) {
-  const { again = [], alone = [], first = [] } = list;
-  const title = useTitle();
-  const nameOf = useNames();
-  const { can } = useConnection();
+export function useReleaseSelection(list: Releasable, programs: Programs) {
+  const { again = [], first = [] } = list;
   const [looked, setLooked] = useState<Looked>(new Map());
   const rows = [
     ...again.map((row) => ({
@@ -253,6 +232,41 @@ export function ReleaseMany({
   useEffect(() => {
     if (all.current) all.current.indeterminate = some;
   }, [some]);
+  return { rows, picked, open, on, choose, all, renews };
+}
+
+/**
+ * Connections that wait for a release. Each says what gets which secret, where it is written and
+ * who can read it there; the ticked ones are released with one confirmation. Only what was
+ * released before and says the same as then is ticked already.
+ */
+export function ReleaseMany({
+  list,
+  busy,
+  release,
+  alone: one,
+  programs,
+}: {
+  list: Releasable;
+  busy: boolean;
+  programs: Programs;
+  release: (rows: ReleaseRow[], again: boolean) => void;
+  alone: (use: {
+    id: string;
+    target: string;
+    entry: string;
+    with?: string[];
+    program?: LocalProgram | null;
+  }) => void;
+}) {
+  const { again = [], alone = [], first = [] } = list;
+  const title = useTitle();
+  const nameOf = useNames();
+  const { can } = useConnection();
+  const { rows, picked, open, on, choose, all, renews } = useReleaseSelection(
+    list,
+    programs,
+  );
   if (!rows.length && !alone.length) return null;
   const about = (row: ReleaseRow) => {
     const only = row.only_read ?? [];

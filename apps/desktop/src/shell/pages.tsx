@@ -43,5 +43,7 @@ export function addressOf(page: OldPage, part?: Part, item?: string): string {
   if (page === "machine") return agents.ready ? to("agents") : old;
   if (part === "waiting")
     return todo.ready ? to("todo", ...(item ? [item] : [])) : old;
+  // 「App 会自己同步」的说明在设置的「通用」里。
+  if (part === "disclosure" && settings.ready) return to("settings", "general");
   return sync.ready ? to("sync") : old;
 }
