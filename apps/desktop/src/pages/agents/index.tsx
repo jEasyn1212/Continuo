@@ -1,4 +1,10 @@
-import { agentName, ErrorNotice, oneLine, useShell } from "../../common";
+import {
+  agentName,
+  ErrorNotice,
+  oneLine,
+  ServiceError,
+  useShell,
+} from "../../common";
 import {
   AgentMark,
   agoText,
@@ -80,26 +86,44 @@ export function Page() {
     );
   return <List view={view} />;
 }
+/** 库里有新代码等你决定：这之前本机服务不说每份配置读到什么。这不是出错，也没有什么要重试。 */
+function undecided(error: unknown) {
+  if (!(error instanceof ServiceError) || error.code !== "blocked")
+    return false;
+  const { checkout, commit, items, links, unreachable } = error.details;
+  return !!checkout && !!commit && !!items && !links && !unreachable;
+}
 function Errors({ view }: { view: Overview }) {
+  const waiting = undecided(view.composition.error);
   const errors = [
     view.registry.layoutsError,
     view.machine.data?.interrupted ? null : view.machine.error,
-    view.composition.error,
+    waiting ? null : view.composition.error,
     view.held.error,
     view.syncError,
   ].filter(Boolean);
-  if (!errors.length && !view.unread.length) return null;
+  if (!waiting && !errors.length && !view.unread.length) return null;
   return (
-    <Reused>
-      {[...new Set(errors)].map((error, i) => (
-        <ErrorNotice key={i} error={error} retry={view.refresh} />
-      ))}
-      {!!view.unread.length && (
-        <p>
-          {view.unread.map((u) => u.what).join("、")} 没读到，状态可能不全。
+    <>
+      {waiting && (
+        <p className="mid">
+          库里有新代码等你决定，决定以后才看得到每份配置读到什么。{" "}
+          <a className="link" href={to("todo")}>
+            去待处理
+          </a>
         </p>
       )}
-    </Reused>
+      <Reused>
+        {[...new Set(errors)].map((error, i) => (
+          <ErrorNotice key={i} error={error} retry={view.refresh} />
+        ))}
+        {!!view.unread.length && (
+          <p>
+            {view.unread.map((u) => u.what).join("、")} 没读到，状态可能不全。
+          </p>
+        )}
+      </Reused>
+    </>
   );
 }
 function List({ view: v }: { view: Overview }) {
@@ -147,8 +171,8 @@ function List({ view: v }: { view: Overview }) {
                 ? "正在核对本机文件和 agent 版本…"
                 : summary
                   ? summary + "。"
-                  : "都写进去了，没有要你处理的事。"}{" "}
-              数量按库里安排的内容算。
+                  : "都写进去了，没有要你处理的事。"}
+              {v.composition.data && " 数量按库里安排的内容算。"}
             </p>
           )}
         </>

@@ -82,7 +82,9 @@ export function Reads({
           还没写进去，agent 现在读的是原来的文件。下面是写进去以后的安排。
         </p>
       ) : (
-        unknown && (
+        unknown &&
+        c &&
+        !c.error && (
           <p>
             下面是库里安排的内容，和本机现在读到的可能不同。{" "}
             <a className="link" href={to("agents", r.id, "left")}>
