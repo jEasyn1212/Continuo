@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   call,
   ErrorNotice,
+  Effects,
   ServiceError,
   Files,
   Fold,
@@ -41,7 +42,6 @@ import {
   timeText,
 } from "../../design";
 import { to } from "../../shell/route";
-import { Impact } from "./Impact";
 import { Left } from "../../machine/Left";
 import { Alerts } from "../../machine/Takeover";
 
@@ -116,9 +116,6 @@ function Preview({
       )}
       <TakeoverPlan
         plan={data}
-        renderEffects={(effects) => (
-          <Impact effects={effects} resources={data.resources} />
-        )}
         skip={skip}
         retry={
           <button type="button" onClick={reload}>
@@ -439,7 +436,7 @@ function Revert({
               <Paths paths={data.fixed_links} />
             </>
           )}
-          <Impact effects={data.effects} />
+          <Effects effects={data.effects} />
           {!data.ready ? (
             <p className="muted">
               上面列出的都处理好或者有了决定，才能全部还原。

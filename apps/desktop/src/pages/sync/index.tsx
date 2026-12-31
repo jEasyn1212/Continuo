@@ -57,6 +57,8 @@ function useOnline() {
     const update = () => set(navigator.onLine);
     window.addEventListener("online", update);
     window.addEventListener("offline", update);
+    // 首屏画好到挂上监听之间也可能刚好恢复联网。
+    update();
     return () => {
       window.removeEventListener("online", update);
       window.removeEventListener("offline", update);

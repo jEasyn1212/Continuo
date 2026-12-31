@@ -294,10 +294,12 @@ it.each([false, true])(
     });
     open("handover");
     await click(again ? "再交接一次" : "看看会怎么变…");
-    const group = await screen.findByText("MCP 连接 · 2 处");
-    expect(group.closest("details")?.open).toBe(false);
+    const group = await screen.findByRole("button", {
+      name: /网址和密钥 2 项/,
+    });
+    expect(group.closest("section")?.textContent).toContain("second");
     fireEvent.click(group);
-    expect(group.closest("details")?.textContent).toContain("second");
+    expect(group.getAttribute("aria-expanded")).toBe("false");
     await click(/换过去（/);
     await accept("local.takeover", { plan: "take" });
     await screen.findByText(/交接完成/);
