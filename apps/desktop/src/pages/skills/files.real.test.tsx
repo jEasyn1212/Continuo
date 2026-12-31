@@ -44,6 +44,8 @@ const texts = (file: string) =>
   );
 /** 在待处理里同意，全部配置一次答完。 */
 async function accept() {
+  // 文件先存好，页面后说完；这一页还有事没做完就重开，它会把地址改回来。
+  await holds("份等你决定");
   open("todo");
   await click("换成新的", await pick(/fold/));
   await answer("去确认");

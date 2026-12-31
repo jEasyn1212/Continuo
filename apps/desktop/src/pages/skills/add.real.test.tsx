@@ -63,7 +63,7 @@ test.runIf(ownerDouble())(
         ),
       LONG,
     );
-    await holds("等你");
+    await holds("份等你决定");
     expect(existsSync(path.join(lab.home, LIVE))).toBe(false);
 
     open("todo");
