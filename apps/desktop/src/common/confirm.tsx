@@ -16,7 +16,7 @@ import {
 } from "../api";
 import { OPERATIONS, terminalCommand, type Method } from "../operations";
 import { CopyLine } from "./CopyLine";
-import { effectName } from "./effects";
+import { Effects, effectWords } from "./EffectGroups";
 import { describeError } from "./errors";
 import { Modal } from "./Modal";
 
@@ -287,20 +287,23 @@ function Code({ request }: { request: ConfirmationRequest }) {
 function Request({ request }: { request: ConfirmationRequest }) {
   if (!request.binding) return null;
   const { overview } = request;
+  const original = overview?.summary ?? request.summary;
+  const summary = original.map((line) =>
+    /^(把知识库的内容写进落点 |接管落点 |把落点 |落点 )/.test(line)
+      ? effectWords(line)
+      : line,
+  );
   const effects = (overview?.effects ?? request.effects).map((effect) =>
     "text" in effect ? { kind: effect.kind, detail: effect.text } : effect,
   );
   return (
     <>
-      <Lines
-        lines={overview?.summary ?? request.summary}
-        more={overview?.summary_more}
-      />
+      <Lines lines={summary} more={overview?.summary_more} />
       {effects.length > 0 && (
         <section aria-label="影响">
           <h3>影响</h3>
-          {overview?.totals && <p>{overview.totals}</p>}
-          <EffectList effects={effects} />
+          {overview?.totals && <p>{effectWords(overview.totals)}</p>}
+          <Effects effects={effects} />
           {overview?.effects_more && (
             <p className="muted">{overview.effects_more}</p>
           )}
@@ -308,12 +311,14 @@ function Request({ request }: { request: ConfirmationRequest }) {
       )}
       <details className="confirm-details">
         <summary>详情</summary>
+        {(overview || summary.some((line, i) => line !== original[i])) && (
+          <Lines lines={request.summary} label="全部要做的事" />
+        )}
         {overview && (
           <>
-            <Lines lines={request.summary} label="全部要做的事" />
             <section aria-label="全部影响">
               <h3>全部影响</h3>
-              <EffectList effects={request.effects} />
+              <Effects effects={request.effects} />
             </section>
           </>
         )}
@@ -347,24 +352,6 @@ function Lines({
         <li key={index}>{line}</li>
       ))}
       {more && <li className="muted">{more}</li>}
-    </ul>
-  );
-}
-
-function EffectList({ effects }: { effects: ConfirmationRequest["effects"] }) {
-  return (
-    <ul className="confirm-effects">
-      {effects.map((effect, index) => (
-        <li key={index}>
-          <span className="tag warn">{effectName(effect.kind)}</span>
-          <span>
-            {effect.detail}
-            {(effect.path || effect.entry) && (
-              <code>{effect.path ?? effect.entry}</code>
-            )}
-          </span>
-        </li>
-      ))}
     </ul>
   );
 }

@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
 import { DiffView } from "./DiffView";
-import { useNames } from "./agents";
-import { effectName } from "./effects";
+export { Effects } from "./EffectGroups";
 import { Fold } from "./Fold";
 import { PathText } from "./PathText";
 import { oneLine, visible } from "./visible";
@@ -84,36 +83,6 @@ export function Files({
           </li>
         );
       })}
-    </ul>
-  );
-}
-
-export function Effects({ effects }: { effects: Effect[] }) {
-  const nameOf = useNames();
-  if (!effects.length)
-    return <p className="muted">只改文字，没有需要特别留意的影响。</p>;
-  // Two effects may differ in what is not shown: a file is named, and not the entry in it.
-  const rows = new Map(
-    effects.map(({ kind, detail, path, entry }) => {
-      const at = path ?? (entry && nameOf(null, entry));
-      return [JSON.stringify([kind, detail, at]), { kind, detail, at }];
-    }),
-  );
-  return (
-    <ul className="confirm-effects" aria-label="需要留意的影响">
-      {[...rows].map(([key, { kind, detail, at }]) => (
-        <li key={key}>
-          <span className="tag warn">{effectName(kind)}</span>
-          <span>
-            <Said text={detail} />
-            {at && (
-              <small>
-                <PathText path={at} />
-              </small>
-            )}
-          </span>
-        </li>
-      ))}
     </ul>
   );
 }
