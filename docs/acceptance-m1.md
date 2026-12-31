@@ -189,7 +189,7 @@
 | G17 | 技能说明对脚本、快照对锁：整个包一起冲突，不拼出半新半旧 | `m1/conflicts.rs` | 已过 |
 | G18 | 7×24 小时、30/31 项走服务；重启；关自动 | `m1/offline.rs` | 已过 |
 | G19 | 固定副本被改、缓存清空、插件缺失 | `m1/freeze.rs` | 已过 |
-| G20 | 首次导入和从私有仓恢复两个向导接真实服务 | `apps/desktop/src/onboarding/first.real.test.tsx` | 已过 |
+| G20 | 首次导入和从私有仓恢复两个向导接真实服务 | `apps/desktop/src/pages/start/start.real.test.tsx` | 已过 |
 | G21 | 退回后自动写入暂停；没装的 agent 跳过；离开布局后的收尾 | `m1/leaving.rs` | 已过 |
 | G22 | 降低锁占用以后，把 G1、G7、G9 重跑一遍，中间插入并行的读 | `m1/looked.rs` | 已过 |
 | G23 | 仿 Mini 的目录形状：第二个 Claude 根的 `skills` 软链回第一个，技能本身是指向旧仓的软链；导入和接管后各一份 | `crates/continuo-core/tests/takeover_skills/shared/` | 已过 |

@@ -1343,32 +1343,20 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 
 ### 12.13 D2a：三页外壳和公共层（D2b–D2e 只看这一节就能开工）
 
-> 2026-12-31 起主导航换成 7 个入口，新页面的目录、共用文件和写法看 `apps/desktop/src/pages/README.md`，样子看 `docs/interface-design.md`。本节讲的确认、草稿、出错、陈旧请求这些公共逻辑仍然有效，新页面照用；讲页面和目录的部分只适用于还没拆掉的旧界面。
+> 2026-12-31 起主导航换成 7 个入口，三页的旧界面和它的目录已删。页面的目录、共用文件和写法看 `apps/desktop/src/pages/README.md`，样子看 `docs/interface-design.md`。本节留下仍然有效的公共逻辑：读数据、确认、草稿、出错、落点名字、测试夹具。
+>
+> 本文其他地方写的旧页面现在是：知识库页 → 提示词、技能、MCP 连接；本机应用页 → Agent（状态、历史、退回）、待处理（手改、没做完的写入）、设置（用哪一套、本机文件夹、交接和还原）；同步页 → 同步（总览、记录）、待处理（等决定的改动、要允许的密钥）、设置（仓库、能打开密钥的电脑、密钥）；「从链接添加」→ 技能页「从 GitHub 添加」；「再导入」→「再收进来」。
 
 0.7 的旧视图已全部删除（§6 审查 B L9）。§12.6 说的「确认界面归 D2」已在这里落实；App 的安全输入框见 §12.23。
 
-**目录归属**（都在 `apps/desktop/src/`）
+**页面和外壳**
 
-| 目录 | 谁改 | 现在有什么 |
-|---|---|---|
-| `library/` | D2b | `LibraryPage`：`compose.preview` 按组合列条目、用到它的落点、字数预算 |
-| `machine/` | D2c | `MachinePage`：各落点状态，异常排前；`Layouts.tsx`：预览并切换布局，也是确认流程的参考写法 |
-| `sync/` | D2d | `SyncPage`：四种状态和各项计数 |
-| `onboarding/` | D2e | `ImportEntry`、`RestoreEntry`：真实扫描结果和可复制的终端命令 |
-| `App.tsx`、`main.tsx`、`Navigation.tsx`、`api.ts`、`operations.ts`、`common/`、`style.css` | 冻结 | 要改先问协调者 |
-
-- 每个目录只保留 `index.tsx` 的导出名（`LibraryPage`、`MachinePage`、`SyncPage`、`Onboarding`），里面怎么拆随意。
-- 页面只从 `"../common"` 引入。不直接引 `@tauri-apps/api`，不自己写 `fetch`。
-- 页面专用的样式放自己目录的 `.css`，类名加页面前缀，只用 `style.css` 顶部的颜色变量，深色模式才会跟着变。先看 `style.css` 里有没有现成的：`rows`、`split`、`facts`、`tag`、`notice`、`inset`、`actions`、`muted`、`not-yet`。
+- 页面在 `src/pages/<目录>/`，只从 `../../common`、`../../data`、`../../design`、`../../shell/route` 引入。不直接引 `@tauri-apps/api`，不自己写 `fetch`。
+- `common/` 里按用处分三个子目录：`entry/`（条目的内容、影响和用词）、`machine/`（一份配置的状态、写入预览、手改）、`sync/`（等决定的改动、一轮同步的结果）。
+- 外壳启动时读 `sync.status`：返回 `not_found` 就是没有库，只显示「从这台电脑收进来」「从私有仓库恢复」；其他错误照样进七页，由页面显示错误。
+- `useShell()` 给出 `sync`、`syncError`、`refresh()`、`refreshing`、`openPage(page, ...path)`、`openEntry(entry)`。后两个会先问没保存的草稿。
+- 引导收 `onBack()` 和 `onDone()`：库在中途建好时引导不会自己消失，由它决定何时 `onDone()`。
 - 测试放在被测文件旁边，`npm run test:ui` 收 `src/**/*.test.{ts,tsx}`。
-
-**导航**
-
-- 主导航只有「知识库、本机应用、同步」（`Navigation.tsx` 的 `PAGES`），不能加第四页。页内分区用 `Tabs`。
-- 外壳启动时读 `sync.status`：返回 `not_found` 就是没有库，只显示「从这台电脑导入」「从私有仓恢复」；其他错误照样进三页，由页面显示错误。
-- `useShell()` 给出 `sync`、`syncError`、`refresh()`（重读状态、agent 和布局）、`refreshing`、`openPage(page, part?)`、`openEntry(entry)`。后两个会先问没保存的草稿。
-- 入口组件收 `EntryProps`：`onBack()` 返回，`onDone()` 表示库已建好、去知识库。库在入口中途建好时入口不会自己消失，由入口决定何时 `onDone()`。
-- 换页后焦点落到新页的 `h1`，所以每页都要用 `Page`（或自己放一个 `<h1 tabIndex={-1}>`）。
 
 **读数据**
 
@@ -1418,7 +1406,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 **四种状态**（不能互相代替）
 
-`<SaveStates states={saveStates(sync, local)} />` 分别显示「已存到本机」「已推到 Git」「原生文件已写」「需在 agent 中重新加载」。`local` 是 `local.status` 的结果，没有权限时不传，改按同步记录判断。最后一项永远是「看不到」：服务没有 agent 是否已加载的信号，不要在界面上声称已生效。
+`saveStates(sync, local)`（条目页存完那一行就是它）分别说「已存到本机」「已推到 Git」「原生文件已写」「需在 agent 中重新加载」。`local` 是 `local.status` 的结果，没有权限时不传，改按同步记录判断。最后一项永远是「看不到」：服务没有 agent 是否已加载的信号，不要在界面上声称已生效。
 
 **agent 和落点**
 
@@ -1433,13 +1421,13 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - 导入时自动起名的密钥（`import-…`）用 `secretName()` 按用到它的连接来称呼，编号放小字。
 - `<Files />` 列文件和差异，`<Effects />` 列影响（中文名在 `effects.ts`，不认识的写「未知影响」），`<Degradations />`、`<Listed />`、`<Bullets />`、`<Fold />` 列其他内容。`<Said />` 只把「中文: english」的前半句放在外面。
 - 原生文件、路径、名字里的字先过 `visible()`、`oneLine()`，看不见的字符会写出来。
-- `<TakeoverPlan />` 是完整的接管计划，首次使用向导和本机应用页用同一个；接管按钮由页面自己放。
+- `<TakeoverPlan />` 是完整的接管计划，第一次打开的引导和设置里的「交接」用同一个；按钮由页面自己放。
 - 读数据时用 `patient(read)`，遇到 `busy` 会等一会儿再问；改动不能包在里面。
 - `lab.testing.ts` 的 `Lab` 是测试夹具：临时 HOME、真实 CLI、真实 Web 桥接。`lab.invoke` 顶替 App 的两个命令，确认内容和结果都来自真实服务。在 Mac 上要做确认，CLI 必须带机主验证替身（用 `CONTINUO_TEST_CLI` 指定），否则直接报错，不会弹出系统验证框。要机主验证的用例写在 `*.real.test.tsx` 里，用 `test.runIf(ownerDouble())`；CI 的 `desktop-renderer` 另编一个带替身的 CLI，按这个文件名跑全部，有一条被跳过就算失败，`test:ui` 里没有替身才跳过。`desktop-native` 检查编出来的 App 和发布版 CLI 里没有替身。确认内容是从终端文字里读出来的，改终端的确认文字（§12.22）要同时改 `lab.testing.ts` 的 `requested`。
 
 **其他公共组件**
 
-`Page`、`Panel`、`Reload`、`NotYet`、`Empty`、`Tabs`、`HelpTip`、`Icon`；`Modal`（原生 `<dialog>`，把安全的按钮标上 `data-autofocus`）；`CopyLine`（可复制的一行命令）；`DiffView`（显示服务给的统一 diff）；`MarkdownView`、`MarkdownEditor`（不渲染 HTML，不加载远程图片）。
+`Modal`（原生 `<dialog>`，把安全的按钮标上 `data-autofocus`）；`CopyLine`（可复制的一行命令）；`DiffView`（显示服务给的统一 diff）；`MarkdownView`（不渲染 HTML，不加载远程图片）。版式、按钮、表格、图标都在 `design/`。
 
 **还没有的**
 
@@ -1452,7 +1440,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 **测试**
 
-`App.test.tsx` 用真实 Web 桥接、真实 CLI 和临时 HOME 跑：没有库、三页、浏览器不能确认、只读网页、用过的启动地址。`common/` 里的测试覆盖草稿保护、陈旧请求、App 确认的取消、过期、验证失败和不可用（只替换 Tauri 的 `invoke`）、错误文案覆盖全部错误码、四种状态。先跑 `cargo build -p continuo-cli --locked`；跑过 `cargo test` 后要重新构建，否则网页测试会发现二进制带替身。
+`shell/shell.web.test.tsx` 和各页的 `*.web.test.tsx` 用真实 Web 桥接、真实 CLI 和临时 HOME 跑：没有库、七页、浏览器不能确认、只读网页、用过的启动地址；`*.real.test.tsx` 跑 App 那一侧。`common/` 里的测试覆盖草稿保护、陈旧请求、App 确认的取消、过期、验证失败和不可用（只替换 Tauri 的 `invoke`）、错误文案覆盖全部错误码、四种状态。先跑 `cargo build -p continuo-cli --locked`；跑过 `cargo test` 后要重新构建，否则网页测试会发现二进制带替身。
 
 ### 12.14 知识库读写、`adapter.list`（D2b 只看这一节就能开工）
 
@@ -1553,7 +1541,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 | `out_of_scope` 等，带 `details.reason: "skill_file"` | 技能里的单个文件：名字不能用、重名、不能这样改（见「技能里的单个文件」） | 直接显示 `message` 和 `details.next` |
 | `needs_local_confirmation` | 要确认；MCP、后台和浏览器不能自批 | `useLocalAction` 已处理 |
 
-**技能里的单个文件**（`library/files.rs`，用例 `tests/codex_landings/files.rs`、`apps/desktop/src/library/files.real.test.tsx`）
+**技能里的单个文件**（`library/files.rs`，用例 `tests/codex_landings/files.rs`、`apps/desktop/src/pages/skills/files.real.test.tsx`）
 
 | 要做的 | 怎么传 |
 |---|---|

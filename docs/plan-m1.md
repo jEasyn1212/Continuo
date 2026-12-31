@@ -105,6 +105,8 @@ C1 先依照 M0 数组合并接口和 A0 契约用样本联调，B1 后复测真
 | D2d 同步 | 同步看推送、积压和记录；冻结候选、逐项裁决归待处理；设备和密钥归设置 |
 | D2e 向导 | 第一次打开，内容不变 |
 
+旧的三页和 `UI/{library,machine,sync,onboarding}/`、`Navigation.tsx`、`ui.tsx`、`style.css` 已经删掉，现在的目录见 `apps/desktop/src/pages/README.md`。上面 D2a–D2e 两张表里的旧目录只作历史记录。
+
 D1 先交路由和类型，尚未实现的操作显式不可用。D2a 冻结导航、组件和 API 后，各页和向导可按表中依赖在独立目录并行，D3 最后运行。正式切换前保留旧版在归档的可追溯性。只在两端消费者都改接本机服务并编译后撤下 `continuo-client`，关联清理不改变旧数据。
 
 **避免合并冲突**　A0 先固定 `ImportSet / ResolvedTarget / Plan / FileOp / Effects / Receipt` 和操作请求、响应、错误码。接口变更串行交给集成人处理，A0 → A6 → D1 交接 `lib.rs`、`mod.rs`、服务注册表和正式入口。根清单、锁文件、依赖许可登记由同一集成人按顺序更新，特别是 C2 引入 `age` 前核对许可并登记 `THIRD_PARTY_NOTICES.md`。B1 独占 `K/format_v1/`（含 `assets.rs`），先定快照接口并接好调用方。B9 随后只改 `V/vendor/`，通过该接口提供快照验证。D1 留出 `C/v2/encrypt.rs` 给 C2。各包只改本列目录，复用旧实现采取提取方式，旧模块统一清理。
