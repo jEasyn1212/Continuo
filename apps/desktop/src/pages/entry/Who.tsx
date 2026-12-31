@@ -118,7 +118,7 @@ export const marksOf = (grid: Grid, row: Pick<Item, "sets">): Mark[] => {
 
 /** 名字下面那一句：什么时候读，给了谁。 */
 export function useWhoText() {
-  const { grid } = useConfigs();
+  const { grid, known } = useConfigs();
   const { ready } = useLibrary();
   const nameOf = useNames();
   return (
@@ -126,8 +126,9 @@ export function useWhoText() {
     placed: Placed,
   ): string => {
     if (!ready) return "";
-    const read =
-      kind === "note" ? `${readText(placed.use, placed.when)}，` : "";
+    const how = kind === "note" ? readText(placed.use, placed.when) : "";
+    if (!known) return how || "…";
+    const read = how && `${how}，`;
     if (grid && placed.given.size)
       return read + givenText(grid, placed.given, agentName);
     if (required_by?.length)
@@ -155,7 +156,7 @@ export function Who({
   const [open, setOpen] = useState(false);
   /** 刚改好、列表还没重读到的。读到新的一行就不用它了。 */
   const [just, setJust] = useState<{ row: Item; to: Placed } | null>(null);
-  const { grid } = useConfigs();
+  const { grid, known } = useConfigs();
   const text = useWhoText()(
     row,
     just?.row === row ? just.to : placedOf(grid, row),
@@ -166,7 +167,7 @@ export function Who({
         type="button"
         className="who"
         aria-expanded={open}
-        disabled={!editable}
+        disabled={!editable || !known}
         title={text}
         onClick={() => setOpen(true)}
       >

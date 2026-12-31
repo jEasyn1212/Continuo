@@ -15,6 +15,7 @@ import type { SyncStatus } from "../common/saveStates";
 import { ShellContext, useShell, type EntryId } from "../common/shell";
 import { useTheme } from "../common/ui";
 import { DataProvider, useAfterSync } from "../data";
+import { readFirst, readLater } from "../data/order";
 import { Bones, Logo, Reused, ToastPlace, Toasts } from "../design";
 import { useKept } from "../library/reading";
 import type { Listing } from "../library/types";
@@ -84,7 +85,7 @@ function Workspace({ theme }: { theme: Theme }) {
   const list = useKept(
     known && !missing ? "list" : null,
     `${status.data?.head ?? ""}#${round}`,
-    () => call<Listing>("library.list"),
+    () => readFirst(() => call<Listing>("library.list")),
   );
   const listing = useMemo(
     () => ({ data: list.data, reload: () => {} }),
@@ -97,7 +98,7 @@ function Workspace({ theme }: { theme: Theme }) {
       </Alone>
     );
   return (
-    <AgentRegistry library={!missing} listing={listing}>
+    <AgentRegistry library={!missing} listing={listing} later={readLater}>
       <Pages
         theme={theme}
         status={status}
