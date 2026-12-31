@@ -34,3 +34,131 @@
     letter-spacing: 0.06em;
   }
 }
+:where(.ui) {
+  .todo-list .row.two {
+    padding-block: var(--s3);
+    align-items: flex-start;
+  }
+  .todo-list .t {
+    display: block;
+    line-height: var(--l2);
+    overflow-wrap: anywhere;
+  }
+  .todo-list .num {
+    flex: none;
+  }
+  .todo-list svg {
+    margin-top: var(--s0);
+    color: var(--ink-3);
+  }
+  .todo-content,
+  .todo-wide {
+    padding: var(--s5);
+    overflow-wrap: anywhere;
+  }
+  .todo-content {
+    max-width: calc(var(--w-read) + 2 * var(--s5));
+  }
+  .todo-actions {
+    flex-wrap: wrap;
+  }
+  .todo-actions .msg {
+    min-width: 120px;
+  }
+  .todo-empty {
+    height: 100%;
+    width: 100%;
+  }
+  .todo-result,
+  .todo-errors {
+    padding: var(--s3) var(--s4);
+    max-height: 30%;
+    overflow: auto;
+    flex: none;
+    background: var(--press);
+    overflow-wrap: anywhere;
+  }
+  .todo-result > .reused {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
+  }
+  .todo-result .notice {
+    flex: 1;
+    min-width: 0;
+  }
+  .todo-result .ico {
+    flex: none;
+  }
+  .both p {
+    white-space: pre-wrap;
+  }
+  .todo-stack {
+    display: grid;
+    gap: var(--s2);
+    min-width: 0;
+  }
+  .todo-stack + .todo-stack {
+    padding-top: var(--s4);
+    border-top: 1px solid var(--line);
+  }
+}
+:where(.ui) {
+  .todo-diff {
+    background: var(--press);
+    color: var(--ink);
+    font-weight: 700;
+  }
+}
+:where(.ui) {
+  .todo-stack > .opt {
+    margin: 0;
+    padding: 0;
+  }
+  .todo-stack.todo-key {
+    gap: var(--s1);
+  }
+  .todo-key .hop {
+    margin-left: var(--s5);
+  }
+  .todo-key .hop .line {
+    display: inline;
+    overflow-wrap: anywhere;
+  }
+  .todo-program {
+    display: flex;
+    gap: var(--s3);
+    align-items: center;
+  }
+  .todo-program select,
+  .todo-program input {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .todo-program .release-program > label {
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    flex-wrap: wrap;
+  }
+  .todo-program .release-program > label select,
+  .todo-program .release-program > label input {
+    flex: 1 1 180px;
+  }
+  .todo-failure {
+    display: grid;
+    gap: var(--s4);
+    margin: var(--s6) var(--s5);
+    max-width: var(--w-read);
+  }
+  .todo-failure .todo-errors {
+    max-height: none;
+    background: none;
+    padding: 0;
+  }
+  .todo-failure h1 {
+    font-size: var(--t4);
+    line-height: var(--l4);
+  }
+}
