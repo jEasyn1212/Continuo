@@ -296,6 +296,7 @@ function Uses({
     <select
       className="pick"
       value={set}
+      title={useOf(set)}
       aria-label={`${name} 平时用来`}
       onChange={(event) => onChange(event.target.value)}
     >

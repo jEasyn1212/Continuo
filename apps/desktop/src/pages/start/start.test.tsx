@@ -151,6 +151,17 @@ const GALLERY = {
   message: "这台电脑上没有放行它的记录",
 };
 
+/** 配置定了用途，里面的东西就建议只给那个用途。 */
+function follow(i: ReturnType<typeof item>, sources: Json[]) {
+  const homes = i.sources.map(({ source }) =>
+    sources.find((s) => source.path.startsWith(`${s.root}/`)),
+  );
+  const set = homes[0]?.persona;
+  return set && homes.every((s) => s?.persona === set)
+    ? { ...i, suggestion: { set, only: [], basis: "persona" } }
+    : i;
+}
+
 const service: Record<string, (params: Json) => Answer> = {
   "system.describe": () =>
     ok({
@@ -324,7 +335,7 @@ const service: Record<string, (params: Json) => Answer> = {
                   },
                 ],
               }
-            : i,
+            : follow(i, sources),
         ),
       skipped: [
         { path: `${HOME}/.claude/history.jsonl`, reason: "not_read" },
@@ -884,6 +895,125 @@ describe("挑内容", () => {
     });
   });
 
+  /** 几份 Claude Code 配置，各有一份同名、内容不一样的提示词。 */
+  function rivals(...folders: string[]) {
+    world.agents = folders.map((folder) => ({
+      ...{ agent: "claude-code", home: `${HOME}/${folder}`, read_only: false },
+    }));
+    world.items = folders.map((folder) => ({
+      ...item("house", {
+        column: {
+          column: "attention",
+          reason: "同名但内容不同，请分别选择 ID",
+        },
+      }),
+      key: `key-${folder}`,
+      sources: [
+        {
+          ...item("house").sources[0],
+          source: { path: `${HOME}/${folder}/CLAUDE.md` },
+        },
+      ],
+    }));
+  }
+  const personas = (params: Json) =>
+    (params.sources as Json[]).map((s) => s.persona);
+
+  test("同名的并成一组：一下都收，各叫各的名字，只给原来那份配置", async () => {
+    rivals(".claude", ".claude-personal");
+    await connected();
+    const group = await screen.findByRole(
+      "listitem",
+      { name: "house 有 2 份" },
+      LATE,
+    );
+    expect(group.textContent).toContain("house 有 2 份，内容不一样");
+    expect(group.textContent).toContain("~/.claude/CLAUDE.md");
+    expect(group.textContent).toContain("~/.claude-personal/CLAUDE.md");
+    expect(all()).toContain("1 组同名的还没定");
+    await click("house 都收，分开起名");
+    const mine = row("~/.claude-personal/CLAUDE.md");
+    await waitFor(
+      () =>
+        expect(mine.textContent).toContain(
+          "存成 house-personal · 给 Claude Code，只在个人用",
+        ),
+      LATE,
+    );
+    await waitFor(() => expect(off("收进来")).toBe(false), LATE);
+    expect(mine.textContent).not.toContain("也会装到");
+    expect(all()).toContain("~/.claude 是工作，~/.claude-personal 是个人");
+    // 名字还能再改。
+    await menu("~/.claude/CLAUDE.md", "改名字、给谁用");
+    await change("~/.claude/CLAUDE.md 的名字", "house-personal");
+    await says("和另一项重名了");
+    await change("~/.claude/CLAUDE.md 的名字", "house-office");
+    await take();
+    const params = await committed();
+    expect(personas(params)).toEqual(["work", "personal"]);
+    expect(params.choices).toEqual({
+      "key-.claude": {
+        ...{ id: "house-office", set: "work", only: ["claude-code"] },
+      },
+      "key-.claude-personal": {
+        ...{ id: "house-personal", set: "personal", only: ["claude-code"] },
+      },
+    });
+  });
+
+  test("只收一份时别的不收；会多装到哪份说出来", async () => {
+    rivals(".claude", ".claude-personal");
+    await connected();
+    const mine = await screen.findByRole(
+      "listitem",
+      { name: "~/.claude/CLAUDE.md" },
+      LATE,
+    );
+    await act(
+      async () =>
+        void fireEvent.click(
+          within(mine).getByRole("button", { name: "只收这一份" }),
+        ),
+    );
+    await says("只收一份，另外 1 份不收");
+    expect(all()).not.toContain("还没定");
+    expect(mine.textContent).toContain("也会装到 ~/.claude-personal");
+    await take();
+    const params = await committed();
+    expect(params.choices).toEqual({
+      "key-.claude": { id: "house", set: "common" },
+    });
+  });
+
+  test("超过三份先收起来；库里有的名字避开，核心不让用的说是哪一个", async () => {
+    rivals(".claude", ".claude-a", ".claude-b", ".claude-c");
+    world.held = { entries: [{ kind: "note", id: "house-a" }], preview: {} };
+    await connected();
+    await screen.findByRole("listitem", { name: "house 有 4 份" }, LATE);
+    expect(all()).not.toContain("~/.claude-b/CLAUDE.md");
+    const real = service["import.batch_preview"];
+    service["import.batch_preview"] = (params) =>
+      Object.values((params.choices ?? {}) as Record<string, Json>).some(
+        (c) => c.id === "house-b",
+      )
+        ? no("invalid_params")
+        : real(params);
+    try {
+      await click("house 都收，分开起名");
+      await says("存成 house-main");
+      expect(row("~/.claude-a/CLAUDE.md").textContent).toContain(
+        "存成 house-a-claude-code",
+      );
+      await says("这个名字不能用，多半是以前从库里删掉过同名的");
+      expect(row("~/.claude-b/CLAUDE.md").textContent).toContain("不能用");
+      expect(off("收进来")).toBe(true);
+      await change("~/.claude-b/CLAUDE.md 的名字", "house-b-new");
+      await waitFor(() => expect(off("收进来")).toBe(false), LATE);
+    } finally {
+      service["import.batch_preview"] = real;
+    }
+  });
+
   test("跳过的说原因，库里已有的不混在里面", async () => {
     await connected();
     await says("跳过了 1 处，看原因");
@@ -1216,7 +1346,9 @@ describe("密钥", () => {
     await connected();
     const asked = await region("要你先说一下的");
     expect(asked.textContent).toContain("有 2 处认不出是不是密钥");
-    expect(asked.textContent).toContain("kept-hdr 的请求头 X-Other");
+    const hdr = within(asked).getByRole("listitem", { name: "kept-hdr" });
+    expect(hdr.textContent).toContain("请求头 X-Other");
+    expect(hdr.textContent).toContain("~/.claude/kept-hdr");
     expect(asked.textContent).toContain("它会原样写进仓库");
     // 排在这一步的最前面，两个答案都不替人选。
     expect(
@@ -1269,18 +1401,23 @@ describe("密钥", () => {
         { key: "known", field: "/env/TOKEN", options: ["encrypted"] },
         unsure("chosen", "/env/SITE", ["encrypted", "plain"]),
         unsure("arg", "第 1 个参数", ["plain"]),
+        unsure("last", "第 3 个参数", ["plain"]),
       ]),
     );
     await connected();
     await region("要你先说一下的");
     const arg = screen.getByRole("radiogroup", {
-      name: /^paper 的第 1 个参数/,
+      name: /^paper 的args 里第 1、3 个参数/,
     });
     expect(within(arg).getAllByRole("radio")).toHaveLength(1);
-    expect(all()).toContain("这里没法加密。是密钥的话先别收");
+    // 一条连接一组：办法全页只说一次，两个按钮每组一个。
+    expect(all().split("没法加密")).toHaveLength(2);
+    expect(all()).toContain("原文可能是密钥，所以不显示");
+    expect(buttons(/^paper .*都不是密钥$/)).toHaveLength(1);
+    expect(buttons("paper 这条不收")).toHaveLength(1);
     // 答过的不改，只补没答的，也只管这一条连接。
     await radio(/^paper 的环境变量 SITE/, "是密钥");
-    await radio(/^paper 的第 1 个参数/, "不是密钥");
+    await radio(/^paper 的args 里第 1、3 个参数/, "不是密钥");
     expect(all()).toContain("有 2 处认不出是不是密钥");
     await click("ink 剩下的都不是密钥");
     expect(all()).toContain("认不出的都说好了");
@@ -1289,7 +1426,12 @@ describe("密钥", () => {
     expect((await committed()).choices).toEqual({
       "key-paper": {
         ...{ id: "paper", set: "common" },
-        secrets: { known: "encrypted", chosen: "encrypted", arg: "plain" },
+        secrets: {
+          known: "encrypted",
+          chosen: "encrypted",
+          arg: "plain",
+          last: "plain",
+        },
       },
     });
   });

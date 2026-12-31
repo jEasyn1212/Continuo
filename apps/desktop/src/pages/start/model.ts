@@ -195,6 +195,34 @@ export function sendAll(picks: Picks, kept: Kept[], to: Destination): Picks {
   return next;
 }
 
+/** 一条连接里认不出的几处，放在一起问。 */
+export function byItem(doubts: Doubt[]): { item: Item; doubts: Doubt[] }[] {
+  return [...new Set(doubts.map((d) => d.item))].map((item) => ({
+    item,
+    doubts: doubts.filter((d) => d.item === item),
+  }));
+}
+/** 设置文件里往下找到这一条的几层，最后一层是它自己的名字。 */
+export const insideOf = (locator: string | null | undefined): string =>
+  (locator ?? "")
+    .split("/")
+    .slice(1, -1)
+    .map((part) => place(part.replaceAll("~1", "/").replaceAll("~0", "~")))
+    .join(" → ");
+/** 几处一起说。核心不给参数的原文和程序名，只说是第几个，所以写成在文件里找得到的样子。 */
+export function fieldsText(fields: Secret[]): string {
+  const args: string[] = [];
+  const others: string[] = [];
+  for (const { field } of fields) {
+    const [, n] = /^第 (\d+) 个参数$/.exec(field) ?? [];
+    if (n) args.push(n);
+    else others.push(fieldText(field));
+  }
+  return [args.length && `args 里第 ${args.join("、")} 个参数`, ...others]
+    .filter(Boolean)
+    .join("、");
+}
+
 /** `/headers/Authorization` → 请求头 Authorization；认不出的写法原样。 */
 export function fieldText(field: string): string {
   const [, group, name] =
@@ -217,9 +245,9 @@ export const whoText = ({ set, only }: Pick) =>
     .filter(Boolean)
     .join("，");
 
+/** 核心对几份同名、内容不一样的说法；这一页把它们并成一组来说。 */
+export const SAME_NAME = "同名但内容不同，请分别选择 ID";
 const WHY: Record<string, string> = {
-  "同名但内容不同，请分别选择 ID":
-    "几处同名，内容不一样。都要的话，给其中一份改个名字",
   "目标已存在，请选择其他 ID，原有内容不会被覆盖":
     "库里已经有这个名字，内容不一样。换个名字，两份就都留着；库里那份不动",
   "库里已经有这个技能的另一个版本，请在知识库里更新它":

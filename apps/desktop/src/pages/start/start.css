@@ -130,6 +130,17 @@
     flex: none;
     max-width: 60%;
   }
+  /* 同名的一组：一行标题，下面一份一行 */
+  .same {
+    padding: var(--s2) 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .same > ul {
+    padding-left: var(--s4);
+  }
+  .same .about {
+    padding-left: 0;
+  }
   .sides {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

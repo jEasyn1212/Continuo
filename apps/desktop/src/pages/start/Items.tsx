@@ -1,14 +1,21 @@
-import { useState } from "react";
-import { agentName, oneLine, PathText, place } from "../../common";
+import { useState, type ReactNode } from "react";
+import {
+  agentName,
+  oneLine,
+  PathText,
+  place,
+  type Instance,
+} from "../../common";
 import { Button, Check, Field, More } from "../../design";
 import {
   COMMON,
   effectNames,
   encryptable,
   suggestionText,
+  useName,
 } from "../../onboarding/labels";
 import { pickOf } from "../../onboarding/PickItems";
-import type { Pick, Update } from "../../onboarding/progress";
+import type { Pick, Progress, Update } from "../../onboarding/progress";
 import { isExternal } from "../../onboarding/Vendors";
 import type { Item, Kind, VendorGrant } from "../../onboarding/types";
 import { Both, Quoted } from "./Compare";
@@ -16,12 +23,16 @@ import {
   asksFirst,
   type Found,
   type Picks,
+  SAME_NAME,
   useText,
   whoText,
   whyText,
 } from "./model";
+import { configName } from "./Configs";
 import { Origin, Outside } from "./Outside";
 import { Told } from "./parts";
+import { alsoOf, type Group, groupsOf, setUp } from "./apart";
+import { decided, Same } from "./Same";
 
 const KINDS: [Kind, string][] = [
   ["note", "提示词"],
@@ -40,19 +51,42 @@ interface Shared {
   busy: boolean;
   set: (item: Item, patch: Partial<Pick>) => void;
   update: Update;
+  instances: Instance[];
+  /** 清单是照现在选的读的，不是上一次的。 */
+  fresh: boolean;
 }
 
 /** 收进来的内容：三类各一行，写着几条；展开以后一条一条挑，要人看过原因的排在最上面。 */
 export function Items({
   grants,
   reload,
+  split,
+  just,
+  personas,
   ...shared
 }: Shared & {
+  personas: Progress["personas"];
+  /** 这几份都收，分开起名。 */
+  split: (group: Group, items: Item[]) => void;
+  /** 一组里只收这一份。 */
+  just: (group: Group, item: Item) => void;
   grants: Record<string, VendorGrant>;
   reload: () => void;
 }) {
   const { found, picks, problems, set } = shared;
   const { items, differences = {}, vendors } = found.preview;
+  const usesOf = (group: Group) =>
+    group.items.filter((i) => pickOf(i, picks[i.key]).on).length > 1
+      ? setUp(shared.instances, group, personas)
+      : [];
+  // 同几份配置的用途，只在第一组里说一次。
+  const said = groupsOf(items.filter((i) => !isExternal(i))).filter(
+    (group, at, all) =>
+      usesOf(group).some(
+        ([i]) =>
+          !all.slice(0, at).some((g) => usesOf(g).some(([j]) => i === j)),
+      ),
+  );
   const [look, setLook] = useState<Partial<Record<Kind, boolean>>>({});
   return (
     <section className="block" aria-label="收进来的内容">
@@ -61,17 +95,19 @@ export function Items({
         {KINDS.map(([kind, title]) => {
           const all = items.filter((i) => i.kind === kind && !isExternal(i));
           const outside = items.filter((i) => i.kind === kind && isExternal(i));
-          // 同名的挨着放，好挑。
-          const ask = all.filter((i) => asksFirst(items, i, differences));
-          const first = [...new Set(ask.map((i) => i.id))].flatMap((id) =>
-            ask.filter((i) => i.id === id),
+          // 同名的并成一组，一起定。
+          const groups = groupsOf(all);
+          const single = all.filter(
+            (i) => !groups.some((g) => g.items.includes(i)),
           );
-          const rest = all.filter((i) => !first.includes(i));
+          const first = single.filter((i) => asksFirst(items, i, differences));
+          const rest = single.filter((i) => !first.includes(i));
           const on = all.filter((i) => pickOf(i, picks[i.key]).on);
           const waiting = first.filter((i) => !on.includes(i)).length;
+          const undecided = groups.filter((g) => !decided(g, picks)).length;
           const wrong = all.some((i) => problems[i.key]);
           // 等人看过原因的不藏起来。
-          const open = wrong || (look[kind] ?? waiting > 0);
+          const open = wrong || (look[kind] ?? waiting + undecided > 0);
           const vendor = all.filter((i) => i.pins?.length && i.selectable);
           const left = vendor.filter((i) => !on.includes(i));
           return (
@@ -83,6 +119,9 @@ export function Items({
                   {all.length + outside.length === 0
                     ? "没有新的"
                     : summary(kind, all, on, outside.length)}
+                  {undecided > 0 && (
+                    <span className="mark">，{undecided} 组同名的还没定</span>
+                  )}
                   {waiting > 0 && (
                     <span className="mark">，{waiting} 条没勾，先看原因</span>
                   )}
@@ -114,6 +153,45 @@ export function Items({
                     </div>
                   )}
                   <ul>
+                    {groups.map((group) => (
+                      <Same
+                        key={group.key}
+                        group={group}
+                        picks={picks}
+                        problems={problems}
+                        busy={shared.busy}
+                        uses={
+                          said.some((g) => g.key === group.key)
+                            ? usesOf(group).map(
+                                ([i, use]) =>
+                                  `${configName(i)} 是${useName(use)}`,
+                              )
+                            : []
+                        }
+                        split={(some) => {
+                          // 定完了也留着，看得到新名字。
+                          setLook({ ...look, [kind]: true });
+                          split(group, some);
+                        }}
+                        just={(item) => {
+                          setLook({ ...look, [kind]: true });
+                          just(group, item);
+                        }}
+                        drop={(item) => {
+                          setLook({ ...look, [kind]: true });
+                          set(item, { on: false });
+                        }}
+                        row={(item, actions) => (
+                          <Row
+                            key={item.key}
+                            item={item}
+                            first={false}
+                            actions={actions}
+                            {...shared}
+                          />
+                        )}
+                      />
+                    ))}
                     {[...first, ...rest].map((item) => (
                       <Row
                         key={item.key}
@@ -172,6 +250,7 @@ const placesOf = (item: Item) =>
 function Row({
   item,
   first,
+  actions,
   found,
   picks,
   problems,
@@ -181,7 +260,14 @@ function Row({
   busy,
   set,
   update,
-}: Shared & { item: Item; first: boolean }) {
+  instances,
+  fresh,
+}: Shared & {
+  item: Item;
+  first: boolean;
+  /** 同名的一组里的一份：用位置认它，收不收用这几个按钮。 */
+  actions?: ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   const pick = pickOf(item, picks[item.key]);
   const problem = problems[item.key];
@@ -190,13 +276,18 @@ function Row({
   const vendor = item.sources.some((s) => s.origin === "vendor");
   const effects = effectNames(item.effects);
   const targets = reach?.get(item.key);
+  const label = actions
+    ? places.map((s) => place(s.source.path)).join("、")
+    : item.id;
+  const also =
+    actions && fresh && pick.on ? alsoOf(instances, found, item, pick) : [];
   const toggle = () =>
     set(item, {
       on: !pick.on,
       ...(item.quote && { quote_description: !pick.on }),
     });
   const notes = [
-    pick.id !== item.id && `存成 ${oneLine(pick.id)}`,
+    (actions ? pick.on : pick.id !== item.id) && `存成 ${oneLine(pick.id)}`,
     item.column.column === "local"
       ? "只留在这台电脑，不进库"
       : pick.on && whoText(pick),
@@ -210,36 +301,56 @@ function Row({
     item.unreadable &&
       `${item.unreadable}。${pick.on ? "" : "只有它先不收，不影响其他的。"}`,
     item.column.reason &&
-      first &&
+      (first || actions) &&
+      // 一组里已经说过的，密钥另外有地方问的，改了名字就没事的，不再说。
+      !(
+        actions &&
+        (item.column.reason === SAME_NAME ||
+          (item.selectable && item.secrets.length > 0) ||
+          pick.id !== item.id)
+      ) &&
       (!item.unreadable || item.quote) &&
       whyText(item.column.reason),
     item.grant_warning && `换过去以后会用不了：${item.grant_warning}`,
     ...item.warnings.filter((w) => w !== item.grant_warning),
   ].filter((text) => !!text) as string[];
+  const tags = (
+    <>
+      {effects.map((name) => (
+        <span key={name} className="mark small">
+          {name}
+        </span>
+      ))}
+      <span className="sub small clip">{notes.join(" · ")}</span>
+    </>
+  );
   return (
-    <li className="pick-row" aria-label={item.id}>
+    <li className="pick-row" aria-label={label}>
       <div className="line">
-        <label className="line grow">
-          <input
-            type="checkbox"
-            className="box"
-            checked={pick.on}
-            disabled={busy || !item.selectable || (!!item.quote && !pick.on)}
-            onChange={toggle}
-          />
-          <span className="clip title" title={item.id}>
-            {item.id}
+        {actions ? (
+          <span className="grow">
+            <span className="wrap mono small">{label}</span>
+            <span className="line">{tags}</span>
           </span>
-          {effects.map((name) => (
-            <span key={name} className="mark small">
-              {name}
+        ) : (
+          <label className="line grow">
+            <input
+              type="checkbox"
+              className="box"
+              checked={pick.on}
+              disabled={busy || !item.selectable || (!!item.quote && !pick.on)}
+              onChange={toggle}
+            />
+            <span className="clip title" title={item.id}>
+              {item.id}
             </span>
-          ))}
-          <span className="sub small clip">{notes.join(" · ")}</span>
-        </label>
-        {item.selectable && (
+            {tags}
+          </label>
+        )}
+        {actions}
+        {item.selectable && (pick.on || !actions) && (
           <More
-            label={`${item.id} 更多`}
+            label={`${label} 更多`}
             items={[
               pick.on && {
                 text: open ? "收起" : "改名字、给谁用",
@@ -266,6 +377,12 @@ function Row({
         ))}
         {pick.on && targets && !targets.length && (
           <p className="mark">这台电脑上哪儿都装不到，只会存进库里。</p>
+        )}
+        {also.length > 0 && (
+          <p className="mid">
+            也会装到 {also.map(configName).join("、")}
+            。想各用各的，在上面把它们的「平时用来」改成不一样的。
+          </p>
         )}
         {pick.encrypt && item.encryption_prompt && (
           <p className="sub">{item.encryption_prompt}</p>
@@ -304,7 +421,7 @@ function Row({
                     disabled={vendor || busy}
                     spellCheck={false}
                     autoCapitalize="off"
-                    aria-label={`${item.id} 的名字`}
+                    aria-label={`${label} 的名字`}
                     aria-invalid={!!problem}
                     onChange={(event) => set(item, { id: event.target.value })}
                   />
@@ -314,7 +431,7 @@ function Row({
                     className="pick auto"
                     value={pick.set}
                     disabled={busy}
-                    aria-label={`${item.id} 哪种配置用`}
+                    aria-label={`${label} 哪种配置用`}
                     onChange={(event) => set(item, { set: event.target.value })}
                   >
                     {[
@@ -349,7 +466,7 @@ function Row({
               </>
             )}
             <Field label="来自">
-              <ul aria-label={`${item.id} 的来源`}>
+              <ul aria-label={`${label} 的来源`}>
                 {places.map((s, index) => (
                   <li key={index}>
                     {agentName(s.agent)}

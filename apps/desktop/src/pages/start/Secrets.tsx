@@ -2,13 +2,22 @@ import {
   desktopAvailable,
   oneLine,
   outcomeUnknown,
+  PathText,
   useLocalAction,
 } from "../../common";
 import { Button, Fold, Icon, Segmented } from "../../design";
 import type { Pick } from "../../onboarding/progress";
 import { useChange } from "../../onboarding/steps";
 import type { Destination, Item } from "../../onboarding/types";
-import { type Doubt, fieldText, type Kept, plainOf } from "./model";
+import {
+  byItem,
+  type Doubt,
+  fieldsText,
+  fieldText,
+  insideOf,
+  type Kept,
+  plainOf,
+} from "./model";
 import { Recheck, saidOf, useMissing } from "./parts";
 
 /** 认不出是不是密钥的，放在最上面，一处一处当场定。没说完不能收。 */
@@ -34,6 +43,13 @@ export function Doubts({
   const open = doubts.filter((d) => d.answer === null).length;
   const yes = doubts.filter((d) => d.answer === "yes").length;
   const lockable = doubts.filter((d) => !d.plainOnly && d.answer === null);
+  // 说成密钥也没地方放的几处，办法只说一次。
+  const fixed = doubts.filter((d) => d.plainOnly).flatMap((d) => d.fields);
+  const ways = ["环境变量", "请求头"].filter((way) =>
+    fixed.some(
+      (f) => (f.notice?.includes("请求头") ? "请求头" : "环境变量") === way,
+    ),
+  );
   return (
     <section
       id="start-doubts"
@@ -55,65 +71,80 @@ export function Doubts({
           </Button>
         )}
       </div>
+      <p className="sub small">
+        {fixed.length > 0 && (
+          <>
+            {fixed.some((f) => /参数/.test(f.field)) && "参数"}
+            {fixed.some((f) => /参数/.test(f.field)) &&
+              fixed.some((f) => !/参数/.test(f.field)) &&
+              "和网址这类地方"}
+            {!fixed.some((f) => /参数/.test(f.field)) && "网址这类地方"}
+            没法加密：真是密钥的话先别收，把它挪到
+            {ways.join("或")}里再来。
+          </>
+        )}
+        原文可能是密钥，所以不显示，照每条写的文件去对。
+      </p>
       <ul>
-        {doubts.map((doubt, index) => {
-          const same = doubts.filter(
-            (d) => d.item === doubt.item && d.answer === null,
-          );
-          const { item, fields, plainOnly } = doubt;
-          const names = fields.map((f) => fieldText(f.field)).join("、");
-          const label = `${item.id} 的${names}`;
+        {byItem(doubts).map(({ item, doubts: mine }) => {
+          const left = mine.filter((d) => d.answer === null);
+          const at = item.sources[0].source;
+          const inside = insideOf(at.locator);
           return (
-            <li key={doubt.key} className="line apart" aria-label={label}>
-              <span className="grow wrap">
-                <span className="firm">{item.id}</span> 的{names}
-                {plainOnly && (
-                  <>
-                    <br />
-                    <span className="sub small">
-                      这里没法加密。是密钥的话先别收，把它挪到
-                      {fields.some((f) => f.notice?.includes("请求头"))
-                        ? "请求头"
-                        : "环境变量"}
-                      里再来
-                    </span>
-                  </>
+            <li key={item.key} className="tight" aria-label={item.id}>
+              <div className="line apart">
+                <span className="grow wrap">
+                  <span className="firm">{item.id}</span>{" "}
+                  <span className="sub small">
+                    在 <PathText path={at.path} />
+                    {inside && ` 的 ${inside} 里`}
+                  </span>
+                </span>
+                {left.length > 1 && (
+                  <Button
+                    kind="txt"
+                    disabled={busy}
+                    aria-label={`${item.id} 剩下的都不是密钥`}
+                    onClick={() => rest(left)}
+                  >
+                    剩下的都不是
+                  </Button>
                 )}
-              </span>
-              {same.length > 1 && doubts[index - 1]?.item !== doubt.item && (
                 <Button
                   kind="txt"
                   disabled={busy}
-                  aria-label={`${item.id} 剩下的都不是密钥`}
-                  onClick={() => rest(same)}
+                  aria-label={`${item.id} 这条不收`}
+                  onClick={() => drop(item)}
                 >
-                  剩下的都不是
+                  这条不收
                 </Button>
-              )}
-              <Segmented
-                label={`${label}是密钥吗`}
-                value={doubt.answer}
-                disabled={busy}
-                options={
-                  plainOnly
-                    ? [{ id: "no" as const, text: "不是密钥" }]
-                    : [
-                        { id: "yes" as const, text: "是密钥" },
-                        { id: "no" as const, text: "不是" },
-                      ]
-                }
-                onChange={(to) =>
-                  answer(doubt, to === "yes" ? "encrypted" : "plain")
-                }
-              />
-              <Button
-                kind="txt"
-                disabled={busy}
-                aria-label={`${item.id} 这条不收`}
-                onClick={() => drop(item)}
-              >
-                这条不收
-              </Button>
+              </div>
+              <div className="line apart">
+                {mine.map((doubt) => {
+                  const names = fieldsText(doubt.fields);
+                  return (
+                    <span key={doubt.key} className="line">
+                      <span className="wrap">{names}</span>
+                      <Segmented
+                        label={`${item.id} 的${names}是密钥吗`}
+                        value={doubt.answer}
+                        disabled={busy}
+                        options={
+                          doubt.plainOnly
+                            ? [{ id: "no" as const, text: "不是密钥" }]
+                            : [
+                                { id: "yes" as const, text: "是密钥" },
+                                { id: "no" as const, text: "不是" },
+                              ]
+                        }
+                        onChange={(to) =>
+                          answer(doubt, to === "yes" ? "encrypted" : "plain")
+                        }
+                      />
+                    </span>
+                  );
+                })}
+              </div>
             </li>
           );
         })}
@@ -227,7 +258,7 @@ export function Secrets({
           <ul className="tight dots">
             {plain.map(({ item, fields }) => (
               <li key={item.key}>
-                {item.id} 的{fields.map((f) => fieldText(f.field)).join("、")}
+                {item.id} 的{fieldsText(fields)}
               </li>
             ))}
           </ul>

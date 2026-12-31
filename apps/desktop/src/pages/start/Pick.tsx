@@ -15,6 +15,7 @@ import { COMMON, landingName, SKIPS } from "../../onboarding/labels";
 import {
   choicesOf,
   nameProblems,
+  pickOf,
   sourcesOf,
   unbound,
   undecidedSecrets,
@@ -47,6 +48,7 @@ import {
   sendAll,
   startPicks,
 } from "./model";
+import { apart, type Group } from "./apart";
 import { Body, Now, saidOf, show, useMissing } from "./parts";
 import {
   Doubts,
@@ -124,7 +126,23 @@ export function PickStep({
   const items = shown?.preview.items ?? [];
   const differences = shown?.preview.differences ?? {};
   const picks = startPicks(items, progress.picks, differences);
+  const library = useFresh(sync && `names@${sync.head}`, () =>
+    call<{ entries: { kind: string; id: string }[] }>("library.list"),
+  );
+  const used = new Set(library.data?.entries.map((e) => `${e.kind}/${e.id}`));
+  // 核心不让用、又不说是哪一个的名字，问出来以后写在那一条下面。
+  const [gone, setGone] = useState<Record<string, string>>({});
   const problems = nameProblems(items, picks, differences);
+  for (const item of items) {
+    const { on, id } = pickOf(item, picks[item.key]);
+    if (!on || problems[item.key]) continue;
+    if (used.has(`${item.kind}/${id}`))
+      problems[item.key] =
+        "库里已经有这个名字。换一个名字，两份就都留着；库里的那份不会被改。";
+    else if (gone[item.key] === id)
+      problems[item.key] =
+        "这个名字不能用，多半是以前从库里删掉过同名的。换一个名字。";
+  }
   const undecided = undecidedSecrets(items, picks);
   const choices = choicesOf(items, picks);
   const joining = more ? unbound(shown?.preview.sources ?? []) : [];
@@ -158,6 +176,31 @@ export function PickStep({
       ...(!picked.length && { connect: true }),
     }),
   );
+  // 改过名字的一条一条问，找出是哪个名字不行。
+  const renamed = picked.filter((item) => choices[item.key].id !== item.id);
+  const asks =
+    plan.error instanceof ServiceError && plan.error.code === "invalid_params"
+      ? wanted
+      : null;
+  useEffect(() => {
+    if (!asks) return;
+    let live = true;
+    void (async () => {
+      const bad: Record<string, string> = {};
+      for (const { key } of renamed) {
+        const choice = choices[key];
+        await call("import.batch_preview", {
+          ...{ sources, vendors, choices: { [key]: choice } },
+        }).catch((error) => {
+          if (error instanceof ServiceError && error.code === "invalid_params")
+            bad[key] = choice.id;
+        });
+        if (!live) return;
+      }
+      setGone(bad);
+    })();
+    return () => void (live = false);
+  }, [asks]);
   const ready = settled && !!plan.data && !plan.loading;
   const last = useKept(plan.data);
   const nothing = ready && !plan.data!.changes.length;
@@ -181,6 +224,38 @@ export function PickStep({
             ...Object.fromEntries(keys.map((key) => [key, to])),
           },
         } as Partial<Picked>,
+      },
+    }));
+  /** 同名的几份都收：名字、给谁用、那几份配置的用途，一次定好。 */
+  function split(group: Group, some: Item[]) {
+    if (!shown) return;
+    const others = new Set(used);
+    for (const item of items)
+      if (choices[item.key] && !some.includes(item))
+        others.add(`${item.kind}/${choices[item.key].id}`);
+    const next = apart({
+      ...{ instances, found: shown, group, items: some, picks },
+      used: others,
+    });
+    update((old) => ({
+      picks: { ...old.picks, ...next.picks },
+      personas: { ...old.personas, ...next.personas },
+    }));
+  }
+  const just = (group: Group, one: Item) =>
+    update((old) => ({
+      picks: {
+        ...old.picks,
+        ...Object.fromEntries(
+          group.items.map((item) => [
+            item.key,
+            {
+              ...old.picks[item.key],
+              on: item === one,
+              ...(item === one && { id: item.id }),
+            },
+          ]),
+        ),
       },
     }));
   const drop = (item: Item) => set(item, { on: false });
@@ -469,6 +544,11 @@ export function PickStep({
                     agents={[...new Set(instances.map((i) => i.agent))]}
                     busy={busy}
                     set={set}
+                    split={split}
+                    just={just}
+                    personas={progress.personas}
+                    instances={instances}
+                    fresh={fresh}
                     update={update}
                     grants={progress.vendors}
                     reload={found.reload}
