@@ -3,7 +3,6 @@ import {
   useId,
   useRef,
   useState,
-  type AnchorHTMLAttributes,
   type ButtonHTMLAttributes,
   type KeyboardEvent,
   type ReactNode,
@@ -46,15 +45,6 @@ export const TextButton = ({
   ...rest
 }: ButtonHTMLAttributes<HTMLButtonElement>) => (
   <button type="button" className={`link ${className}`} {...rest} />
-);
-/** 打开外部网页。 */
-export const Out = ({
-  children,
-  ...rest
-}: AnchorHTMLAttributes<HTMLAnchorElement>) => (
-  <a className="link" target="_blank" rel="noopener noreferrer" {...rest}>
-    {children}
-  </a>
 );
 
 /** 2 到 4 个互斥的看法。`value` 可以是 `null`：哪个都不是。 */

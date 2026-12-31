@@ -13,19 +13,10 @@ import {
   type ReactNode,
 } from "react";
 import { useLeave } from "../common/drafts";
+import type { PageId as MainPage } from "../common/shell";
 
-export type PageId =
-  | "todo"
-  | "prompts"
-  | "skills"
-  | "connections"
-  | "agents"
-  | "sync"
-  | "settings"
-  /** 第一次打开、收进来、从仓库恢复。 */
-  | "start"
-  /** 旧界面，新页面都做完后删掉。 */
-  | "old";
+/** 侧栏的 7 个，加上「开始」：第一次打开、收进来、从仓库恢复。 */
+export type PageId = MainPage | "start";
 const PAGES: readonly string[] = [
   "todo",
   "prompts",
@@ -35,7 +26,6 @@ const PAGES: readonly string[] = [
   "sync",
   "settings",
   "start",
-  "old",
 ] satisfies PageId[];
 const HOME: PageId = "todo";
 
@@ -68,11 +58,17 @@ export function parse(hash: string): Place {
 interface Options {
   /** 顶掉当前这一条，后退时不再经过它。改名以后、第一次打开时用。 */
   replace?: boolean;
-  /** 已经问过了，或者刚存好：不再问没保存的内容。 */
+  /** 已经问过了：不再问没保存的内容。 */
   asked?: boolean;
+  /** 还在这个地址上才去。 */
+  from?: string;
 }
 type Go = (address: string, options?: Options) => Promise<boolean>;
-const RouteContext = createContext<{ place: Place; go: Go } | null>(null);
+const RouteContext = createContext<{
+  place: Place;
+  address: string;
+  go: Go;
+} | null>(null);
 function useRouter() {
   const route = useContext(RouteContext);
   if (!route) throw new Error("Router is missing");
@@ -81,6 +77,15 @@ function useRouter() {
 export const useRoute = () => useRouter().place;
 /** 用代码换页（存好以后、按了快捷键）。回答去了没有：有没保存的内容又选了继续编辑，就没去。 */
 export const useGo = () => useRouter().go;
+/**
+ * 做完一件要等的事（存好、改名、删掉）以后换页。等的时候人已经去了别处，就不把他拽回来：
+ * 以画这一页时的地址为准，所以要在做事的那个组件或者它的上层里取。
+ */
+export function useGoAfter() {
+  const { address: from, go } = useRouter();
+  return (address: string, options?: Pick<Options, "replace">) =>
+    go(address, { ...options, asked: true, from });
+}
 
 /** 前面还有没有自己的页：没有时别退出去。 */
 export const canGoBack = () => (numberOf(history.state) ?? 0) > 0;
@@ -92,7 +97,10 @@ const numberOf = (state: unknown): number | undefined =>
 
 export function Router({ children }: { children: ReactNode }) {
   const leave = useLeave();
-  const [place, setPlace] = useState(() => parse(location.hash));
+  const [{ place, address }, setAt] = useState(() => ({
+    place: parse(location.hash),
+    address: location.hash,
+  }));
   const at = useRef({ n: 0, address: location.hash });
   /** 正在问要不要离开；这期间浏览器再动，问完一起对账。 */
   const asking = useRef(false);
@@ -100,14 +108,16 @@ export function Router({ children }: { children: ReactNode }) {
   const own = useRef(0);
 
   const show = useCallback((n: number) => {
-    at.current = { n, address: location.hash };
-    setPlace(parse(location.hash));
+    const address = location.hash;
+    at.current = { n, address };
+    setAt({ place: parse(address), address });
   }, []);
   const go = useCallback<Go>(
-    async (address, { replace, asked } = {}) => {
+    async (address, { replace, asked, from } = {}) => {
+      if (from !== undefined && from !== at.current.address) return false;
       if (address === at.current.address) {
-        // 还是这一页，也当成重新打开一次：旧页面靠它回到指定的那一块。
-        setPlace(parse(address));
+        // 还是这一页，也当成重新打开一次。
+        setAt({ place: parse(address), address });
         return true;
       }
       if (asking.current) return false;
@@ -168,7 +178,7 @@ export function Router({ children }: { children: ReactNode }) {
     };
   }, [go, leave, show]);
 
-  const value = useMemo(() => ({ place, go }), [place, go]);
+  const value = useMemo(() => ({ place, address, go }), [place, address, go]);
   return (
     <RouteContext.Provider value={value}>{children}</RouteContext.Provider>
   );

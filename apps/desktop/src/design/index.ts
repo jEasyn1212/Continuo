@@ -1,4 +1,4 @@
-/** 新页面只从这里拿组件。有写死的颜色、字号、圆角、间距会被 design.test.ts 拦下。 */
+/** 页面只从这里拿组件。有写死的颜色、字号、圆角、间距会被 design.test.ts 拦下。 */
 export * from "./Cells";
 export * from "./controls";
 export * from "./Diff";

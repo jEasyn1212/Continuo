@@ -3,9 +3,7 @@
  * （`src/common`），顺序也一样；这里只管换页和把读来的东西交下去。
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { call, connect, ServiceError } from "../api";
-import { Frame } from "../App";
-import { desktopAvailable } from "../api";
+import { call, connect, desktopAvailable, ServiceError } from "../api";
 import { AgentRegistry, useAgents } from "../common/agents";
 import { LocalConfirmation } from "../common/confirm";
 import { ConnectionProvider, useConnection } from "../common/connection";
@@ -13,20 +11,25 @@ import { DraftGuard } from "../common/drafts";
 import { ErrorNotice } from "../common/errors";
 import { useLoad, type Loaded } from "../common/requests";
 import type { SyncStatus } from "../common/saveStates";
-import { ShellContext, useShell, type EntryId } from "../common/shell";
+import {
+  ShellContext,
+  useShell,
+  type EntryId,
+  type PageId,
+  type Shell,
+} from "../common/shell";
 import { useTheme } from "../common/ui";
 import { DataProvider, useAfterSync } from "../data";
 import { readFirst, readLater } from "../data/order";
 import { Logo, Reused, ToastPlace, Toasts } from "../design";
 import { useKept } from "../common/entry/reading";
 import type { Listing } from "../common/entry/types";
-import { Onboarding, unfinishedEntry } from "../onboarding";
-import { OldPages, useOldPart } from "./Old";
+import { unfinishedEntry } from "../pages/start/progress";
 import { Palette } from "./Palette";
-import { addressOf, MAIN, Start, startReady, type MainPage } from "./pages";
+import { MAIN, Start } from "./pages";
 import { canGoBack, Router, to, useGo, useRoute } from "./route";
 import { Side } from "./Side";
-import { ThemeContext, type Theme } from "./theme";
+import { ThemeContext } from "./theme";
 
 export function App() {
   const connection = useLoad("connection", connect);
@@ -50,7 +53,7 @@ export function App() {
           <LocalConfirmation>
             <Toasts>
               <Router>
-                <Workspace theme={theme} />
+                <Workspace />
               </Router>
             </Toasts>
           </LocalConfirmation>
@@ -76,7 +79,7 @@ const Alone = ({ children }: { children: ReactNode }) => (
 );
 
 /** 先问有没有库：没有就只有「开始」，有才读列表和 agent。 */
-function Workspace({ theme }: { theme: Theme }) {
+function Workspace() {
   const status = useLoad("sync", () => call<SyncStatus>("sync.status"));
   const known = !!status.data || !!status.error;
   // 只有这个回答才是「没有库」；别的错由页面写出来。
@@ -100,13 +103,7 @@ function Workspace({ theme }: { theme: Theme }) {
     );
   return (
     <AgentRegistry library={!missing} listing={listing} later={readLater}>
-      <Pages
-        theme={theme}
-        status={status}
-        round={round}
-        list={list}
-        missing={missing}
-      />
+      <Pages status={status} round={round} list={list} missing={missing} />
     </AgentRegistry>
   );
 }
@@ -130,13 +127,11 @@ const ENTRIES: readonly string[] = [
 ] satisfies EntryId[];
 
 function Pages({
-  theme,
   status,
   round,
   list,
   missing,
 }: {
-  theme: Theme;
   status: Loaded<SyncStatus>;
   round: number;
   list: Loaded<Listing>;
@@ -154,27 +149,16 @@ function Pages({
   }, [round, reloadAgents]);
   useAfterSync(refresh);
 
-  const old = place.page === "old";
-  const part = useOldPart(place);
-  const shell = useMemo(
+  const shell = useMemo<Shell>(
     () => ({
       sync: data ?? null,
       syncError: error,
       refresh,
       refreshing: loading,
-      part,
-      // 在旧界面里点的还留在旧界面；新页面里点的，去已经做好的新页面。
-      openPage: (...where: Parameters<typeof addressOf>) => {
-        const [page, part, item] = where;
-        const stay = to(
-          "old",
-          ...[page, part, item].filter((x) => x !== undefined),
-        );
-        void go(old ? stay : addressOf(...where));
-      },
-      openEntry: (entry: EntryId) => void go(to("start", entry)),
+      openPage: (page, ...path) => void go(to(page, ...path)),
+      openEntry: (entry) => void go(to("start", entry)),
     }),
-    [data, error, refresh, loading, part, go, old],
+    [data, error, refresh, loading, go],
   );
 
   // 引导做到一半关掉的，下次打开接着做。
@@ -199,53 +183,13 @@ function Pages({
         <DataProvider list={list} round={round}>
           <Main />
         </DataProvider>
-      ) : startReady ? (
+      ) : (
         <div className="ui">
           <Start entry={entry} onDone={done} />
           <ToastPlace />
         </div>
-      ) : (
-        <OldStart theme={theme} entry={entry} onDone={done} />
       )}
     </ShellContext.Provider>
-  );
-}
-
-function OldStart({
-  theme,
-  entry,
-  onDone,
-}: {
-  theme: Theme;
-  entry: EntryId | null;
-  onDone: () => void;
-}) {
-  const go = useGo();
-  const main = useRef<HTMLElement>(null);
-  useEffect(() => {
-    document.title = "开始使用 · Continuo";
-    main.current?.scrollTo?.(0, 0);
-    main.current?.querySelector<HTMLElement>("h1")?.focus();
-  }, [entry]);
-  return (
-    <div className="old">
-      <Frame theme={theme} mainRef={main}>
-        <Onboarding
-          entry={entry}
-          onEntry={(next) =>
-            // 「再收一批」是从里面打开的，退出来回到里面。
-            void go(
-              next
-                ? to("start", next)
-                : entry === "import_more"
-                  ? to("prompts")
-                  : to("start"),
-            )
-          }
-          onDone={onDone}
-        />
-      </Frame>
-    </div>
   );
 }
 
@@ -260,8 +204,8 @@ function Main() {
   const go = useGo();
   const { refresh } = useShell();
   const [finding, setFinding] = useState(false);
-  const old = page === "old";
-  const at = old ? null : (page as MainPage);
+  // 「开始」盖住整个窗口，走到这里的只有侧栏那几页。
+  const at = page as PageId;
   const { Page, title } = MAIN.find((p) => p.id === at) ?? MAIN[0];
 
   useEffect(() => {
@@ -299,32 +243,27 @@ function Main() {
   }, [go, refresh]);
 
   // 换了页而焦点没有落处时，放到页名上，读屏的人知道到了哪里。
-  const shown = old ? "old" : [page, ...path].join("/");
+  const shown = [page, ...path].join("/");
   const first = useRef(shown);
   useEffect(() => {
-    document.title = `${old ? "旧界面" : title} · Continuo`;
+    document.title = `${title} · Continuo`;
     if (first.current === shown) return;
     first.current = shown;
-    if (old) return;
     const { activeElement } = document;
     if (!activeElement || activeElement === document.body)
       document
         .querySelector<HTMLElement>(".app-page h1[tabindex]")
         ?.focus({ preventScroll: true });
-  }, [shown, old, title]);
+  }, [shown, title]);
 
   return (
     <div className="app-frame">
       <Side at={at} onFind={() => setFinding(true)} />
       <div className="app-main">
         <NotSyncingYet />
-        {old ? (
-          <OldPages />
-        ) : (
-          <main className="ui app-page" key={page}>
-            <Page />
-          </main>
-        )}
+        <main className="ui app-page" key={page}>
+          <Page />
+        </main>
         <ToastPlace />
       </div>
       {finding && <Palette onClose={() => setFinding(false)} />}
@@ -349,7 +288,7 @@ function NotSyncingYet() {
         <button
           type="button"
           className="btn sec"
-          onClick={() => openPage("sync", "disclosure")}
+          onClick={() => openPage("settings", "general")}
         >
           看说明
         </button>

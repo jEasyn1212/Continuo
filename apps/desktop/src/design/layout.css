@@ -490,7 +490,7 @@
   }
 }
 
-/* 外壳：左边侧栏，右边一页。旧页面也放在右边，所以这两层不在 .ui 里。 */
+/* 外壳：左边侧栏，右边一页。 */
 .app-frame {
   display: grid;
   grid-template-columns: var(--w-side) minmax(0, 1fr);
@@ -508,9 +508,6 @@
 .app-main > .app-page {
   flex: 1;
   min-height: 0;
-}
-.app-page.old > main {
-  height: 100%;
 }
 
 @media (max-width: 1100px) {

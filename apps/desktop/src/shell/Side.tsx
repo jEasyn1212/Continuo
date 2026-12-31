@@ -1,10 +1,10 @@
 import type { ReactNode } from "react";
 import { useConnection } from "../common/connection";
-import { useShell } from "../common/shell";
+import { useShell, type PageId } from "../common/shell";
 import { useConfigs, useLibrary, useTodos } from "../data";
 import { agoText, Icon, Logo } from "../design";
 import type { Status } from "../common/sync/model";
-import { MAIN, unfinishedPages, type MainPage } from "./pages";
+import { MAIN } from "./pages";
 import { to } from "./route";
 
 /** 「同步」右边那几个字。`due`：停着了，只有人能让它接着走。 */
@@ -18,14 +18,7 @@ export function syncWord(sync: Status | null): { text: string; due?: boolean } {
   return { text: sync.fetched_at ? agoText(sync.fetched_at) : "" };
 }
 
-export function Side({
-  at,
-  onFind,
-}: {
-  /** `null`：在旧界面里。 */
-  at: MainPage | null;
-  onFind: () => void;
-}) {
+export function Side({ at, onFind }: { at: PageId; onFind: () => void }) {
   const { sync } = useShell();
   const { connection } = useConnection();
   const { notes, skills, connections, ready } = useLibrary();
@@ -35,7 +28,7 @@ export function Side({
   // 没读到就不写数字，不写成 0。
   const n = (value: number, known = ready) =>
     known && <span className="n">{value}</span>;
-  const end: Record<MainPage, ReactNode> = {
+  const end: Record<PageId, ReactNode> = {
     todo:
       count === null ? null : count > 0 ? (
         <span className="n due" aria-label={`${count} 件`}>
@@ -51,7 +44,7 @@ export function Side({
     sync: text && <span className={due ? "n mark" : "n"}>{text}</span>,
     settings: null,
   };
-  const link = (id: MainPage) => {
+  const link = (id: PageId) => {
     const { title, icon } = MAIN.find((page) => page.id === id)!;
     return (
       <a
@@ -100,15 +93,7 @@ export function Side({
               网页，没开：{off.join("、")}
             </p>
           )}
-          <div className="nav">
-            {unfinishedPages && (
-              <a href={to("old", "library")} title="旧界面">
-                <Icon name="undo" />
-                <span className="word">旧界面</span>
-              </a>
-            )}
-            {link("settings")}
-          </div>
+          <div className="nav">{link("settings")}</div>
         </div>
       </nav>
     </div>

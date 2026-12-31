@@ -1,12 +1,11 @@
 /*
- * 公用逻辑组件（src/common 里的确认弹窗、出错提示、差异、放行清单等）在新界面里的样子。
- * 逻辑和结构都没动，只有样子在这里。新页面里直接用到它们时，外面包一层 <Reused>。
+ * 公用逻辑组件（src/common 里的确认弹窗、出错提示、差异、放行清单等）的样子，只有样子在这里。
+ * 页面里直接用到它们时，外面包一层 <Reused>。
  */
 :where(.ui) {
   /* 这些组件里的按钮没有类名，默认是次按钮；带 role 的是分段和菜单里的，自己有样子 */
   :where(.modal, .notice, .reused, .inset) button:not([class], [role]),
-  :where(.modal, .notice, .reused, .inset)
-    button:is(.primary, .danger, .text-button) {
+  :where(.modal, .notice, .reused, .inset) button:is(.primary, .danger) {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -30,11 +29,6 @@
   }
   :where(.modal, .notice, .reused, .inset) button.primary:hover {
     background: var(--solid-hover);
-  }
-  :where(.modal, .notice, .reused, .inset) button.text-button {
-    color: var(--brand);
-    box-shadow: none;
-    padding: 0 var(--s2);
   }
   :where(.modal, .notice, .reused, .inset) button:disabled {
     opacity: 0.4;
@@ -238,24 +232,13 @@
     gap: var(--s2);
   }
 
-  /* 放行清单 */
-  .release-many label {
-    display: flex;
-    flex: 1 1 260px;
-    align-items: flex-start;
-    gap: var(--s2);
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
+  /* 密钥交给哪个程序 */
   .release-program {
     display: grid;
     flex: 1 1 100%;
     gap: var(--s1);
     min-width: 0;
     overflow-wrap: anywhere;
-  }
-  .release-many label ~ .release-program {
-    margin-left: var(--s5);
   }
   .release-which {
     display: flex;
@@ -265,15 +248,6 @@
   }
   .release-args code + code {
     margin-left: var(--s1);
-  }
-  .release-many,
-  .release-all {
-    justify-self: stretch;
-  }
-  .release-all {
-    display: flex;
-    align-items: center;
-    gap: var(--s2);
   }
 
   /* 旧工具的链接 */
@@ -327,25 +301,6 @@
   }
   .facts dt {
     color: var(--ink-3);
-  }
-
-  .help-tip-trigger {
-    display: inline-flex;
-    vertical-align: middle;
-    color: var(--ink-3);
-  }
-  .help-tip {
-    position: fixed;
-    z-index: 100;
-    width: max-content;
-    max-width: min(300px, calc(100vw - var(--s4)));
-    padding: var(--s2) var(--s3);
-    border-radius: var(--r2);
-    background: var(--paper);
-    box-shadow: var(--lift);
-    font-size: var(--t1);
-    line-height: var(--l1);
-    overflow-wrap: anywhere;
   }
 }
 
