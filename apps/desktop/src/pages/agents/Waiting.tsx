@@ -101,7 +101,7 @@ export function Waiting({
         !r.same &&
         r.state.about &&
         r.state.text !== "一致" &&
-        !r.due.length &&
+        (!r.due.length || r.barred) &&
         !needSet && <p>{r.state.about}</p>
       )}
       {needSet && (

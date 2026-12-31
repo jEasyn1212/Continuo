@@ -78,7 +78,8 @@ export type Todo = Base &
     | { kind: "outside"; count: number; paths?: string[] }
     | { kind: "apart"; places: Beside[] }
     | { kind: "links"; links: { path: string; reason: string; next: string }[] }
-    | { kind: "left"; left: LeftBehind }
+    /** 一份配置搬走以后留下的，搬过几次就有几行；移除是一份计划。 */
+    | { kind: "left"; target: string; rows: LeftBehind[] }
   );
 export type TodoKind = Todo["kind"];
 /**
@@ -202,7 +203,15 @@ export function todosOf(sources: Sources, say: Say): Todo[] {
 
   const keys = keysOf(secrets, machine, allowed);
   const edits = editedPlaces(machine, sync?.held);
-  out.push(...changesOf(held, keys, edits, say, where));
+  // 现在不由这里写的那份，服务不收对它的决定。已经不在这一套里的不算：拿掉它写过的，正要人点头。
+  const closed = (machine?.targets ?? [])
+    .map((t) => t.target)
+    .filter((id) => idle(machine, id));
+  const decidable = held && {
+    ...held,
+    held: held.held.filter((h) => !closed.includes(h.key.target)),
+  };
+  out.push(...changesOf(decidable, keys, edits, say, where));
   for (const { region, targets } of edits) {
     const { path, locator } = region.region;
     const file = fileName(path);
@@ -321,16 +330,21 @@ export function todosOf(sources: Sources, say: Say): Todo[] {
       configs: unique(places.map((p) => p.target)),
       places,
     });
-  for (const left of machine?.left ?? [])
-    if (left.state === "left" && left.removable)
-      out.push({
-        id: `left:${left.target}`,
-        kind: "left",
-        title: "搬走以后，旧文件夹里还留着东西",
-        from: oneLine(left.home),
-        configs: [],
-        left,
-      });
+  const behind = machine?.left?.filter((l) => l.state === "left") ?? [];
+  for (const target of unique(
+    behind.filter((l) => l.removable).map((l) => l.target),
+  )) {
+    const rows = behind.filter((l) => l.target === target);
+    out.push({
+      id: `left:${target}`,
+      kind: "left",
+      title: "搬走以后，旧文件夹里还留着东西",
+      from: rows.map((l) => oneLine(l.home)).join("、"),
+      configs: [],
+      target,
+      rows,
+    });
+  }
 
   return out.sort(
     (a, b) =>

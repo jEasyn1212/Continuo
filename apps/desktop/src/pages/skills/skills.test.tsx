@@ -571,6 +571,114 @@ it("地址读不到时说清楚，能再试；离开前没存的要问", async (
   await waitFor(() => expect(location.hash).toBe("#/skills"));
 });
 
+it("作者那边拉不到、没有这个技能了：各说各的，都说现在用的没有动，能再看一次", async () => {
+  fake.answers["vendor.preview_update"] = () => no("git_failed");
+  await open("/pdf-tools");
+  await screen.findByText(/MIT 许可/);
+  await click(await menu(/来源和更新/));
+  await click(button("看有没有新版本"));
+  const said = async () => (await screen.findByRole("alert")).textContent!;
+  expect(await said()).toMatch(/拉不到/);
+  expect(await said()).toContain("现在用的版本没有动，照常能用");
+  expect(fake.calls("vendor.preview_update")[0].params).toEqual({
+    id: "pdf-tools",
+  });
+  fake.answers["vendor.preview_update"] = () => no("not_found");
+  await click(button("看有没有新版本"));
+  expect(await said()).toMatch(/没有这个技能了/);
+  expect(await said()).toContain("现在用的版本没有动，照常能用");
+  fake.answers["vendor.preview_update"] = () => ok(update({ unchanged: true }));
+  await click(button("看有没有新版本"));
+  await screen.findByText(/没有新的，作者的默认分支上就是这一版/);
+  expect(screen.queryByRole("button", { name: "更新" })).toBeNull();
+});
+
+/** 贴一个地址，里面有这几个。 */
+const paste = async (...skills: Offer[]) => {
+  fake.answers["vendor.preview_add"] = (params) =>
+    ok(params.skills ? { ...update(), plan: "p" } : { ...seen, skills });
+  fake.answers["vendor.add"] = () =>
+    ok({ written: true, version: "v", apply: { applied: [] } });
+  await open("/+add");
+  await type("GitHub 地址", PIN.repo);
+  await click(button("看看里面有什么"));
+};
+
+it("地址里只有一个：已经替你勾上。名字被占、写法不对、以前删过的，都要先换", async () => {
+  await paste(offer("pdf-tools", { taken: "used" }));
+  const name = "pdf-tools 的英文名";
+  expect(
+    (await screen.findByLabelText<HTMLInputElement>("要 pdf-tools")).checked,
+  ).toBe(true);
+  screen.getByText("已经有这个名字了，换一个。");
+  // 名字没起好以前，不去算会改到哪。
+  expect(fake.calls("vendor.preview_add")).toHaveLength(1);
+  await type(name, "Paper");
+  expect(screen.getByLabelText(name).getAttribute("aria-invalid")).toBe("true");
+  expect((button("添加") as HTMLButtonElement).disabled).toBe(true);
+  await type(name, "paper-fold");
+  await ready("添加");
+  await click(button("添加"));
+  await waitFor(() => expect(fake.calls("vendor.add")).toHaveLength(1));
+  expect(fake.calls("vendor.add")[0].params.skills).toEqual([
+    { path: "skills/pdf-tools", id: "paper-fold" },
+  ]);
+  cleanup();
+  await paste(offer("snip", { taken: "deleted" }));
+  await screen.findByText("库里删掉过叫这个的，不能再用，换一个。");
+});
+
+it("已经有的不能再加一份，带去它那里更新；不能加的说为什么", async () => {
+  await paste(
+    offer("fold", { stored_as: "pdf-tools" }),
+    offer("keyed", { problem: "「notes.md」里有像密钥的内容" }),
+  );
+  await screen.findByText("不能添加：「notes.md」里有像密钥的内容");
+  for (const one of ["fold", "keyed"]) {
+    const box = screen.getByLabelText<HTMLInputElement>(`要 ${one}`);
+    expect([box.disabled, box.checked]).toEqual([true, false]);
+  }
+  expect(document.body.textContent).toContain("你已经有它了，叫「pdf-tools」");
+  await click(screen.getByRole("link", { name: "打开它" }));
+  await waitFor(() => expect(location.hash).toBe("#/skills/pdf-tools"));
+});
+
+it("地址哪里不对，用本机服务的原话说；正在拉取时能停下，地址还在", async () => {
+  fake.answers["vendor.preview_add"] = () =>
+    no(
+      "git_failed",
+      { reason: "link", next: "检查网络，过几分钟再试一次" },
+      "连不上来源",
+    );
+  await open("/+add");
+  await type("GitHub 地址", PIN.repo);
+  await click(button("看看里面有什么"));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("连不上来源");
+  expect(alert.textContent).toContain("检查网络，过几分钟再试一次。");
+
+  const before = invoke.getMockImplementation()!;
+  let stop = (_: unknown) => {};
+  invoke.mockImplementation(async (command: string, args) => {
+    if (command === "api_cancel") return stop(args.ticket);
+    if (args?.method !== "vendor.preview_add") return before(command, args);
+    return new Promise((resolve) => {
+      stop = (ticket) => {
+        expect(ticket).toBe(args.ticket);
+        resolve({ api_version: "2", ...no("cancelled") });
+      };
+    });
+  });
+  await click(within(alert).getByRole("button", { name: "重试" }));
+  await screen.findByText(/正在拉取，慢的时候要几分钟/);
+  await click(button("停下"));
+  await screen.findByRole("button", { name: "看看里面有什么" });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByLabelText<HTMLInputElement>("GitHub 地址").value).toBe(
+    PIN.repo,
+  );
+});
+
 it("开头写坏了的，列表和里面都说；地址里的不在了也说", async () => {
   at("release-check").unreadable = "开头少了 name";
   await open();

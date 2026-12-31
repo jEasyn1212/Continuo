@@ -621,6 +621,8 @@ it("读的时候撞上别的操作会自己再问，写的时候不会", async (
 it.each([
   ["waiting", "去处理共用文件的差异", "#/todo"],
   ["behind", "去同步", "#/sync"],
+  ["kept", "去同步", "#/sync"],
+  ["layout", "去处理共用文件的差异", "#/todo"],
 ])(
   "共用一个文件的另一份配置不一样（%s）：说是哪份，带去处理",
   async (why, name, at) => {
@@ -638,8 +640,107 @@ it.each([
       });
     await left();
     await screen.findByRole("button", { name: "重新预览" });
-    await says("codex 的「a」");
+    await says(why === "layout" ? "codex 的内容和这里不一样" : "codex 的「a」");
     expect(link(name)).toBe(at);
     expect(screen.queryByRole("button", { name: "重新写入" })).toBeNull();
   },
 );
+
+it("换了文件夹等你决定：说清是换位置，不当成手改过，决定以前不预览", async () => {
+  const held = ["claude-work:always:rules", "claude-work:mcp:press"];
+  machine({
+    regions: [region("a.md", "blocked"), region("b.json", "blocked")],
+  });
+  waits(
+    held.map((item) => ({
+      item,
+      base: "a",
+      candidate: "a",
+      reasons: [
+        { reason: "effect", kind: "layout_change" },
+        { reason: "layout" },
+      ],
+    })),
+  );
+  await left();
+  await waitFor(() =>
+    expect(screen.getAllByRole("link", { name: "去处理" })).toHaveLength(2),
+  );
+  await says("决定前先用上次同意的版本");
+  expect(text()).not.toMatch(/认不出来|在外面被改过/);
+  expect(fake.calls("local.plan")).toHaveLength(0);
+  expect(screen.queryByRole("button", { name: /写/ })).toBeNull();
+});
+
+it("还没写进去过的，不管有什么在等，点一次写进去就行", async () => {
+  machine({ not_started: true });
+  waits([{ item: "claude-work:always:rules", reasons: [] }]);
+  fake.answers["local.plan"] = () =>
+    ok(plan([file("a.md", "@@ -0,0 +1 @@\n+new", "create")]));
+  await left();
+  await screen.findByRole("region", { name: "写入预览" });
+  await says("还没写进去过");
+  expect(text()).not.toMatch(/等你决定|去处理/);
+});
+
+it("差异和路径里看不见的字都写出来", async () => {
+  machine({ regions: [region("a.md", "update")] });
+  fake.answers["local.plan"] = () =>
+    ok(plan([file("a\u202egnp.md", "@@ -1 +1 @@\n-ok\n+ok\u200b \u202egnp")]));
+  await left();
+  await screen.findByRole("region", { name: "写入预览" });
+  await says("a\\u{202e}gnp.md");
+  await says("ok\\u{200b} \\u{202e}gnp");
+  expect(text()).not.toMatch(/[\u200b\u202e]/);
+});
+
+it("要先手工改的写在这一份的最前面，不叫人去别的配置决定", async () => {
+  const step = `${HOME}/config.yaml 的「mcp_servers」里有两条「press」，只留下一条`;
+  machine({
+    regions: [region("config.yaml", "blocked", { other_targets: ["codex"] })],
+    manual_steps: [step],
+  });
+  await left();
+  await says("需要你手动改");
+  await says(step.replace(HOME, "~"));
+  expect(text()).not.toContain("请到那");
+});
+
+it("上次同步没写成的，说是哪个文件夹、怎么就能好，不叫人决定", async () => {
+  machine({ regions: clean() });
+  const item = "claude-work:skill:fold";
+  waits([{ item, reasons: [] }]);
+  fake.held.held = [];
+  fake.sync.last_error = {
+    ...{ at: 1, code: "blocked", message: "raw" },
+    landings: [
+      {
+        ...{ target, agent: "claude-code", path: "~/.claude/skills" },
+        reason: "这个目录现在不能写；改成可以写就能继续",
+      },
+    ],
+  };
+  await left();
+  await says(/上次同步没有更新这里。~\/\.claude\/skills：这个目录/);
+  expect(text()).not.toMatch(/等你决定|去处理/);
+});
+
+it("和停着的那份共用一处的，也停着，只有别的那一处要人决定", async () => {
+  const where = {
+    ...{ target: "elsewhere", agent: "codex", path: "~/.agents/skills" },
+    reason: "没有权限读这个目录；改好权限就能继续",
+  };
+  machine({ regions: clean() });
+  waits([
+    { item: "claude-work:skill:fold", reasons: [], unreachable: where },
+    { item: "claude-work:always:rules", reasons: [] },
+  ]);
+  fake.sync.last_error = {
+    ...{ at: 1, code: "blocked", message: "raw", landings: [where] },
+  };
+  await left();
+  await says(/~\/\.agents\/skills：没有权限/);
+  await waitFor(() =>
+    expect(screen.getAllByRole("link", { name: "去处理" })).toHaveLength(1),
+  );
+});

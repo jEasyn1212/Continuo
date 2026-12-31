@@ -19,6 +19,7 @@ import {
 } from "../../design";
 import { WritePlan } from "../../machine/LandingDetail";
 import { LocalEdit } from "../../machine/LocalEdit";
+import type { Alert } from "../../machine/types";
 import { unfinished } from "../../machine/states";
 import { to } from "../../shell/route";
 import { duration } from "../../sync/model";
@@ -232,18 +233,19 @@ export function Other({
       return (
         <>
           <Body>
-            {t.alerts.map((a, i) => (
-              <section className="todo-stack" key={i}>
+            {byFile(t.alerts).map((a) => (
+              <section className="todo-stack" key={a.path}>
                 <h2>{a.targets.map(config).join("、")}</h2>
                 <PathText path={a.path} />
-                <p>认出了 {oneLine(a.marker)}</p>
-                <p>
-                  {a.stop ? (
-                    <Said text={a.stop} />
-                  ) : (
-                    "先停掉原来写这个文件的工具，再检查文件。"
-                  )}
-                </p>
+                <p>认出了 {a.markers.map(oneLine).join("、")}</p>
+                {(a.stops.length
+                  ? a.stops
+                  : ["先停掉原来写这个文件的工具，再检查文件。"]
+                ).map((stop) => (
+                  <p key={stop}>
+                    <Said text={stop} />
+                  </p>
+                ))}
               </section>
             ))}
             <p>
@@ -397,32 +399,38 @@ export function Other({
         </>
       );
     case "left": {
-      const row = t.left,
+      const { target, rows } = t,
         blocked = unfinished(machine);
-      const current = layout?.targets.some((c) => c.id === row.target);
-      const edits = row.regions.filter(
+      const current = layout?.targets.some((c) => c.id === target);
+      const regions = rows.flatMap((row) => row.regions);
+      const edits = regions.filter(
         (r) => r.status !== "blocked" && r.actions.length > 0,
       );
       return (
         <Body>
           <Paths
             title="还留着的文件"
-            paths={[...new Set(row.regions.map((r) => r.region.path))]}
+            paths={[...new Set(regions.map((r) => r.region.path))]}
           />
-          {row.manual_steps.map((m) => (
+          {[...new Set(rows.flatMap((row) => row.manual_steps))].map((m) => (
             <p key={m}>
               <Said text={m} />
             </p>
           ))}
           <Reused>
-            <KeptPackages items={row.kept_packages} />
+            <KeptPackages
+              items={rows.flatMap((row) => row.kept_packages ?? [])}
+            />
           </Reused>
-          {row.error && (
-            <p>
-              <Said text={row.error.message} />
-            </p>
+          {rows.map(
+            ({ home, error }) =>
+              error && (
+                <p key={home}>
+                  <Said text={error.message} />
+                </p>
+              ),
           )}
-          {row.regions.some((r) => r.status === "blocked") && (
+          {regions.some((r) => r.status === "blocked") && (
             <a href={to("agents", "removed")} className="link">
               查看认不出来的文件
             </a>
@@ -433,7 +441,7 @@ export function Other({
               <Reused key={when + i}>
                 <LocalEdit
                   region={region}
-                  left={row.state}
+                  left="left"
                   round={0}
                   change={{ ...local, busy }}
                 />
@@ -446,7 +454,7 @@ export function Other({
               <WritePlan
                 key={when}
                 round={0}
-                target={row.target}
+                target={target}
                 removing={!current}
                 settled={false}
                 change={{ ...local, busy }}
@@ -460,6 +468,33 @@ export function Other({
       );
     }
   }
+}
+
+/** 一个文件一段：旧工具的记号成对出现，同一处也会报好几次。 */
+function byFile(alerts: Alert[]) {
+  const files = new Map<
+    string,
+    Record<"targets" | "markers" | "stops", Set<string>>
+  >();
+  for (const { path, targets, marker, stop } of alerts) {
+    const file = files.get(path) ?? {
+      targets: new Set(),
+      markers: new Set(),
+      stops: new Set(),
+    };
+    files.set(path, file);
+    for (const target of targets) file.targets.add(target);
+    file.markers.add(
+      /^<!--\s*(.+?)(?::(?:start|end))?\s*-->$/.exec(marker)?.[1] ?? marker,
+    );
+    if (stop) file.stops.add(stop);
+  }
+  return [...files].map(([path, { targets, markers, stops }]) => ({
+    path,
+    targets: [...targets],
+    markers: [...markers],
+    stops: [...stops],
+  }));
 }
 
 // 和本机确认框一致，取公钥 SHA-256 的前 128 位。名单变化时不沿用上一台的指纹。

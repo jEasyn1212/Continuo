@@ -310,7 +310,7 @@ const PARTS = [
 export function useTodos(): Todos {
   const data = useData();
   const { sync } = useShell();
-  const { layout, loading } = useAgents();
+  const { layout, layoutsError, loading } = useAgents();
   const { can } = useConnection();
   const entry = useNames();
   const config = useConfigName();
@@ -335,8 +335,11 @@ export function useTodos(): Todos {
       return loading && !data && !error;
     });
   const unread = PARTS.flatMap(([name, what]) => {
-    const { data, error } = parts[name];
+    const { data } = parts[name];
     if (data !== undefined) return [];
+    // 读不出用的是哪一套，本机状态就没去读：那不是没有事。
+    const error =
+      parts[name].error ?? (name === "machine" ? layoutsError : null);
     // 还没选用哪一套时，本来就没有写给 agent 的东西。
     const off =
       name === "held"

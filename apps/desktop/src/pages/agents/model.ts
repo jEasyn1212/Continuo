@@ -1,5 +1,6 @@
 import {
   byWaiting,
+  sharersOf,
   call,
   useAgents,
   useConnection,
@@ -64,6 +65,11 @@ export function useOverview() {
     held.error ||
     syncError
   );
+  // 和停着的那份共用一个文件夹的，跟着它停。
+  const unreached = [
+    ...(sync?.last_error?.landings ?? []),
+    ...sharersOf(held.data?.held),
+  ];
   const reading =
     !known || registry.loading || machine.loading || count === null;
   const targets = known ? (registry.layout?.targets ?? []) : [];
@@ -97,7 +103,7 @@ export function useOverview() {
       sync?.held,
       held.data,
       sync?.declined,
-      sync?.last_error?.landings,
+      unreached,
     );
     const due = items.filter(
       (t) =>
@@ -107,7 +113,7 @@ export function useOverview() {
         t.kind === "lost" ||
         t.kind === "revert" ||
         t.kind === "damaged" ||
-        (t.kind === "left" && t.left.target === id),
+        (t.kind === "left" && t.target === id),
     );
     const exposed =
       status?.readable_by_others?.paths.filter((p) =>
@@ -197,6 +203,7 @@ export function useOverview() {
       broken,
       declined,
       pending,
+      barred: unreached.some((l) => l.target === id),
       unavailable,
       back,
       fresh,

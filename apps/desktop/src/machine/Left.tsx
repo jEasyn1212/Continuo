@@ -461,9 +461,9 @@ function Place({
               </li>
             ))}
           </ul>
-          <p>收回要到同步页的「设备与密钥」里点「收回」。</p>
-          <button type="button" onClick={() => openPage("sync")}>
-            去同步页
+          <p>收回要到「设置」的「密钥」里点「收回」。</p>
+          <button type="button" onClick={() => openPage("sync", "secrets")}>
+            去密钥
           </button>
         </div>
       )}

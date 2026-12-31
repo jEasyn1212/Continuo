@@ -217,6 +217,42 @@ it("历史显示共同写入，交接不能单退，退回预览保留其他配�
   });
   await screen.findByText("重新打开");
 });
+it("别的配置写的共用文件，说清是谁写的；看过以后又变了，重新预览才能退", async () => {
+  const receipt = {
+    ...{ id: "r-3", kind: "apply", at: 105, latest: true },
+    ...{ targets: ["codex"], files: [file] },
+  };
+  fake.answers["local.receipts"] = () => ok({ receipts: [receipt] });
+  let binding = "b1";
+  fake.answers["local.rollback_preview"] = () =>
+    ok({
+      ...{ receipt: "r-3", targets: ["codex"], binding, effects: [] },
+      files: [file],
+    });
+  fake.answers["local.rollback"] = ({ plan }) =>
+    plan === "b2"
+      ? ok({ writes: 1, files: [], receipt: "undo" })
+      : no("plan_changed");
+  open(target, "history");
+  await screen.findByText("写的是 Codex · 默认");
+  expect(screen.queryByText(/同时写了/)).toBeNull();
+  await click("退回到这之前…");
+  await screen.findByText(/涉及 Codex · 默认/);
+  binding = "b2";
+  await click("退回这次写入");
+  await click("重新预览");
+  await waitFor(() =>
+    expect(fake.calls("local.rollback_preview").length).toBeGreaterThan(1),
+  );
+  expect(screen.queryByText(/已退回，/)).toBeNull();
+  await click("退回这次写入");
+  await screen.findByText(/已退回，写回了 1/);
+  // 只给回执：再给配置的话，服务会要求这一次只写过它。
+  expect(fake.calls("local.rollback").map((c) => c.params)).toEqual([
+    { receipt: "r-3", plan: "b1" },
+    { receipt: "r-3", plan: "b2" },
+  ]);
+});
 it("历史加载失败不说没有，重试才给空状态", async () => {
   fake.answers["local.receipts"] = () => no("not_found");
   open(target, "history");
