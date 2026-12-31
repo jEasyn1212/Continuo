@@ -260,6 +260,11 @@ export function useMissing(methods: Method[]): ReactNode {
 }
 
 const NEW_WORDS: [RegExp, string][] = [
+  [
+    /在知识库页「再导入」，把它接进布局/g,
+    "去「Agent」里点「接上新装的 agent」",
+  ],
+  [/布局里/g, "现在用的那一套里"],
   [/接管(完成)?(以)?后/g, "换完以后"],
   [/接管前/g, "换之前"],
   [/受影响的落点/g, "受影响的那几份配置"],

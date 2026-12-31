@@ -146,6 +146,9 @@ test.runIf(ownerDouble())(
       expect(desk.read(".claude.json")).not.toContain(token);
     expect(JSON.parse(desk.read(".claude.json")).account).toBe("paper");
 
+    await press("关掉");
+    await waitFor(() => expect(location.hash).not.toContain("start"), LONG);
+
     desk.put(".claude/skills/kite/SKILL.md", skill("kite"));
     go("/import_more");
     await at("挑要加进来的");
@@ -155,7 +158,7 @@ test.runIf(ownerDouble())(
         expect(desk.read("library/skills/kite/SKILL.md")).toBe(skill("kite")),
       LONG,
     );
-    await at("让 agent 换用这一份");
+    await at("写进 agent");
     await confirmed(/^(再)?换/);
     await at("换好了");
     desk.cli("sync");
@@ -166,13 +169,12 @@ test.runIf(ownerDouble())(
     await type("文件夹", "~/library");
     await type("这台电脑叫", "travel-mac");
     await confirmed("取回来");
-    await yes();
     await at("打开密钥");
     await confirmed("改存成文件", true);
     await confirmed("输入口令");
     await confirmed("知道了，同步");
     await at("写进这台电脑");
-    await press("用这一套");
+    await press(/^用这一套/);
     await yes();
     await confirmed("写进去");
     await at("都写好了");

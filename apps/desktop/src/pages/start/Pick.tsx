@@ -548,8 +548,11 @@ export function PickStep({
                   )}
                   {layout!.selects && (
                     <p>
-                      这台电脑会用「{oneLine(layout!.layout)}」这一套，管：
-                      {names(layout!.targets)}。
+                      这台电脑会用「{oneLine(layout!.layout)}」这一套，管
+                      {layout!.targets.length === sources.length
+                        ? `上面勾的 ${sources.length} 份配置`
+                        : `：${names(layout!.targets)}`}
+                      。
                     </p>
                   )}
                   {layout!.filled.length > 0 && (

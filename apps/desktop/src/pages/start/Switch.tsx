@@ -164,11 +164,13 @@ function Choose({ progress, update, way }: Props) {
             ) : (
               preview.data && (
                 <p className="mid">
-                  选它以后，这台电脑由 Continuo 写：
-                  {preview.data.added
-                    .map((t) => title(t.id, picked))
-                    .join("、") || "没有新的"}
-                  。
+                  {preview.data.added.length === picked?.targets.length
+                    ? "选它以后，上面这几份都由 Continuo 写。"
+                    : `选它以后，这台电脑由 Continuo 写：${
+                        preview.data.added
+                          .map((t) => title(t.id, picked))
+                          .join("、") || "没有新的"
+                      }。`}
                 </p>
               )
             )}
