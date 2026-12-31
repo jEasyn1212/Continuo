@@ -189,7 +189,18 @@ export function useCatchUp({ byHand }: Progress, update: Update) {
   const missing = useMissing(["sync.run"]);
   const behind = !!sync && sync.checkout !== sync.head;
   const busy = change.busy || read.change.busy;
+  async function start() {
+    if (!(await read.first())) return;
+    await change.go(
+      () => run<SyncRun>("sync.run"),
+      ({ apply }) =>
+        update((old) => ({
+          byHand: [...new Set([...old.byHand, ...(apply?.manual_steps ?? [])])],
+        })),
+    );
+  }
   return {
+    start,
     behind,
     busy,
     said: read.said || saidOf(change, "这台电脑还没有换到最新的内容。"),
@@ -200,24 +211,7 @@ export function useCatchUp({ byHand }: Progress, update: Update) {
             这台电脑用的那一份还不是最新的，先同步一次。
           </p>
           {!missing && (
-            <Button
-              disabled={busy}
-              onClick={async () => {
-                if (!(await read.first())) return;
-                await change.go(
-                  () => run<SyncRun>("sync.run"),
-                  ({ apply }) =>
-                    update((old) => ({
-                      byHand: [
-                        ...new Set([
-                          ...old.byHand,
-                          ...(apply?.manual_steps ?? []),
-                        ]),
-                      ],
-                    })),
-                );
-              }}
-            >
+            <Button disabled={busy} onClick={() => void start()}>
               {read.asks ? "知道了，同步" : "同步"}
             </Button>
           )}

@@ -1590,6 +1590,40 @@ describe("换过去", () => {
       },
     );
   });
+  test("库和仓库里的不一样时，说不准哪些在等允许，不当成没有", async () => {
+    const finish = async () => {
+      await click("换过去");
+      await confirm();
+      await at("换好了");
+    };
+    await planned(
+      (_, usual) => usual,
+      async () => {
+        world.unsynced = true;
+        await finish();
+        await says("这台电脑上有改动还没同步");
+        expect(buttons(/条连接要用密钥/)).toHaveLength(0);
+        await click("先同步");
+        await waitFor(
+          () => expect(buttons(/^1 条连接要用密钥/)).toHaveLength(1),
+          LATE,
+        );
+        expect(all()).not.toContain("这台电脑上有改动还没同步");
+      },
+    );
+    cleanup();
+    Object.assign(world, { taken: false });
+    await planned(
+      (_, usual) => usual,
+      async () => {
+        world.back = { items: ["codex:mcp:crane"], next: "新代码在等你决定" };
+        await finish();
+        await says("新代码在等你决定");
+        expect(buttons("先同步")).toHaveLength(0);
+        expect(buttons("去「等你处理」")).toHaveLength(1);
+      },
+    );
+  });
   test("旧的脚本、重复的原文、会改的链接、要留意的影响都说到", async () => {
     await planned(
       (_, usual) => ({

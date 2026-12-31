@@ -1,4 +1,5 @@
 import {
+  BeforeReleases,
   call,
   ErrorNotice,
   outcomeUnknown,
@@ -19,6 +20,7 @@ import { useFresh } from "../../onboarding/steps";
 import type { Plan } from "../../onboarding/types";
 import { Door, Hello, Lines, Told, useConfigName, useMissing } from "./parts";
 import { Untried, useWhom } from "./Plan";
+import { useCatchUp } from "./Switch";
 
 interface Secrets extends Releasable {
   uses?: (NonNullable<Releasable["uses"]>[number] & { status?: string })[];
@@ -57,16 +59,20 @@ export function Done({
       : null,
     () => call<Secrets>("secret.list"),
   );
+  const catching = useCatchUp(progress, update);
+  /** 这台电脑的库和仓库里的不一样时，服务说不准哪些在等允许，名单是空的，那不是没有。 */
+  const blind = !!(secrets.data?.sync_first || secrets.data?.held_back);
   // 服务说得出哪些在等允许就照它的；读不到时照这几步里看到的，不当成没有。
-  const asked = secrets.data
-    ? [
-        ...(secrets.data.first ?? []),
-        ...(secrets.data.again ?? []),
-        ...(secrets.data.alone ?? []),
-      ].map((row) => row.entry)
-    : progress.connections
-        .filter((d) => !progress.granted.includes(dependentKey(d)))
-        .map((d) => d.connection);
+  const asked =
+    secrets.data && !blind
+      ? [
+          ...(secrets.data.first ?? []),
+          ...(secrets.data.again ?? []),
+          ...(secrets.data.alone ?? []),
+        ].map((row) => row.entry)
+      : progress.connections
+          .filter((d) => !progress.granted.includes(dependentKey(d)))
+          .map((d) => d.connection);
   const waiting = [...new Set(asked)];
   const go = (open: () => void) => {
     finish();
@@ -111,7 +117,7 @@ export function Done({
       }
       doors={
         <>
-          {!locked && (done || some) && waiting.length > 0 && (
+          {!locked && !blind && (done || some) && waiting.length > 0 && (
             <Door
               icon="key"
               title={`${waiting.length} 条连接要用密钥`}
@@ -146,6 +152,16 @@ export function Done({
           <Reused>
             <p>没读出来有没有连接在等密钥，到「待处理」里再看一次。</p>
             <ErrorNotice error={secrets.error} retry={secrets.reload} />
+          </Reused>
+        )}
+        {blind && !locked && (done || some) && (
+          <Reused>
+            <BeforeReleases
+              list={secrets.data!}
+              busy={catching.busy}
+              sync={() => void catching.start()}
+            />
+            {catching.said}
           </Reused>
         )}
         {locked && (
