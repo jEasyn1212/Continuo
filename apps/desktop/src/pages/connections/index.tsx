@@ -385,6 +385,9 @@ export function Page() {
                 >
                   <ul>
                     {part.map(({ row, info, given }) => {
+                      const description = oneLine(
+                        info?.description || row.description || "",
+                      );
                       const where = row.encrypted
                         ? "整份加密"
                         : row.unreadable
@@ -403,18 +406,21 @@ export function Page() {
                             aria-current={id === row.id ? "true" : undefined}
                           >
                             <span className="grow">
-                              <span className="line">
+                              <span className="line mcp-name">
                                 <span
                                   className="t clip"
                                   title={oneLine(row.id)}
                                 >
                                   {oneLine(row.id)}
                                 </span>
-                                <span className="sub clip small">
-                                  {oneLine(
-                                    info?.description || row.description || "",
-                                  )}
-                                </span>
+                                {description && (
+                                  <span
+                                    className="sub clip small"
+                                    title={description}
+                                  >
+                                    {description}
+                                  </span>
+                                )}
                               </span>
                               <span className="line sub small">
                                 {!!info && (

@@ -273,7 +273,7 @@ export function Connection({
           ) : !fits(entry) && !dirty ? (
             <div className="block">
               <p>
-                这份设置的写法比较特别，从表单保存会丢内容。这里只能看，要改请直接编辑知识库里的文件。
+                这份设置的写法比较特别，从表单保存会丢内容。这里只能看，要改请直接改库里的文件。
               </p>
               <Fold title="完整设置">
                 <pre className="src scroll">{visible(entry.content ?? "")}</pre>

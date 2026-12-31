@@ -254,6 +254,7 @@ it("填新密钥只传名字，发布另行确认", async () => {
   open();
   await fill("Authorization用哪个密钥", "+new");
   await fill("新密钥的名字", "new-key");
+  await ready("下一步");
   await click("下一步");
   await accept("secret.set", { id: "new-key" });
   expect(fake.calls("secret.set")[0].params).toEqual({ id: "new-key" });
@@ -490,14 +491,17 @@ it.each(["改英文名…", "加密…", "删掉…"])(
   },
 );
 it("加密过的不读正文，仍能改给谁用和收回允许", async () => {
-  fake.entries[0].encrypted = true;
-  fake.secrets.uses = [{ ...use, status: "granted" }];
-  open();
+  fake.entries[0] = { ...server, id: "sealed", encrypted: true };
+  fake.sets.common.mcp = ["sealed"];
+  fake.secrets.uses = [{ ...use, entry: "sealed", status: "granted" }];
+  open("sealed");
   await screen.findByText("加密过了，这里看不到内容");
   await screen.findByRole("link", { name: "不再允许用密钥" });
-  expect(fake.calls("library.read").some((c) => c.params.kind === "mcp")).toBe(
-    false,
-  );
+  expect(
+    fake
+      .calls("library.read")
+      .some((c) => c.params.kind === "mcp" && c.params.id === "sealed"),
+  ).toBe(false);
   await click(/给全部 4 份配置/);
   fireEvent.click(await screen.findByRole("radio", { name: "都不给" }));
   await ready("改好了");
@@ -534,5 +538,63 @@ it("新请求头只有 Authorization 默认加 Bearer，普通文字与引用互
   await fill("X-Key用哪个密钥", "+text");
   expect((screen.getByLabelText("X-Key的内容") as HTMLInputElement).value).toBe(
     "",
+  );
+});
+it("长说明不替换连接名，名称、说明和命令都有原文可看", async () => {
+  const description = "一段很长的说明".repeat(80);
+  fake.answers["library.read"] = ({ kind }) =>
+    kind === "mcp"
+      ? ok({ ...server, fields: { ...fields, description }, version: "v1" })
+      : undefined;
+  open();
+  const list = within(await screen.findByRole("region", { name: "MCP 连接" }));
+  await list.findByTitle(description);
+  expect(list.getByTitle("paper").textContent).toBe("paper");
+  expect(list.getByTitle(fields.url!).textContent).toBe(fields.url);
+});
+it("路线图把文件路径与用途分开，额外读者和权限变化另行提醒", async () => {
+  needs();
+  fake.secrets.first = [
+    {
+      ...place,
+      writes: [
+        "放在环境变量 AUTH_HEADER；密钥写进 ~/.claude.json，这个文件只有你的账户能读",
+      ],
+      message: "这台电脑上没有放行它的记录",
+      beside: ["另一个 agent 也能读取"],
+    },
+  ];
+  open("paper/allow");
+  await screen.findByText("这台电脑还没允许过它");
+  const file = screen.getByText("~/.claude.json").closest("li")!;
+  expect(file.querySelector(".stop")?.textContent).toBe("~/.claude.json");
+  expect(file.querySelector(".what")?.textContent).toContain(
+    "放在 AUTH_HEADER 里，只有你的账户能读",
+  );
+  expect(
+    within(file)
+      .getByText(/也读得到密钥/)
+      .classList.contains("mark"),
+  ).toBe(true);
+  expect(
+    within(file)
+      .getByText(/另一个 agent/)
+      .classList.contains("mark"),
+  ).toBe(true);
+  cleanup();
+  fake.secrets.first = [
+    {
+      ...place,
+      writes: [
+        "放在请求头 Authorization；~/file 里只写环境变量名 CODE，不写密钥",
+      ],
+      message: "配置文件的权限不再是只有你能读",
+    },
+  ];
+  open("paper/allow");
+  const risk = await screen.findByText(/权限不再是只有你能读/);
+  expect(risk.closest(".mark")).not.toBeNull();
+  expect(screen.getByText("~/file").closest("li")?.textContent).toContain(
+    "只写环境变量名 CODE，不写密钥",
   );
 });

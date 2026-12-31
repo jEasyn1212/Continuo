@@ -143,7 +143,7 @@ function headline(
   if (report?.recorded === false)
     return ["推上去了，这台电脑没记下来", "下次同步会补记。"];
   if (status.external_changes)
-    return ["有改动还没存进知识库", "直接改过的文件不会一起备份。"];
+    return ["有改动还没存进库", "直接改过的文件不会一起备份。"];
   if (status.unpushed)
     return [
       `还有 ${status.unpushed} 次提交没推上去`,

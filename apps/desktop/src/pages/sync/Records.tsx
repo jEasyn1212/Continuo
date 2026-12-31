@@ -431,7 +431,7 @@ function Undo({
           ...(everywhere && { revert_repository: true }),
         }),
       everywhere
-        ? "这台电脑和知识库都撤回了。点「立即同步」推上去后，别的电脑同步时才会跟着撤回。"
+        ? "这台电脑和库都撤回了。点「立即同步」推上去后，别的电脑同步时才会跟着撤回。"
         : "这台电脑已撤回。这几项先不跟着更新，可以在记录里重新开启。",
     );
   }
@@ -451,7 +451,7 @@ function Undo({
         <span className="sub grow">
           {everywhere
             ? "推上去以后，别的电脑同步时也会跟着撤回。"
-            : "知识库和别的电脑不变。这几项有新改动会先问你。"}
+            : "库和别的电脑不变。这几项有新改动会先问你。"}
         </span>
         <Button
           icon={everywhere ? "finger" : "undo"}

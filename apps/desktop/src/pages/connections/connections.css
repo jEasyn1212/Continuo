@@ -1,4 +1,14 @@
 :where(.ui) {
+  .mcp-name {
+    gap: 0;
+  }
+  .mcp-name .t {
+    flex: none;
+    max-width: 100%;
+  }
+  .mcp-name .sub {
+    text-indent: var(--s2);
+  }
   .mcp-form,
   .mcp-access,
   .mcp-notes {

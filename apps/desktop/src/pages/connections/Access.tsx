@@ -53,7 +53,37 @@ const matches = (a: Place, b: Place) =>
   a.entry === b.entry &&
   (a.target === b.target || !!a.with?.includes(b.target));
 
-/** 放行给同一文件的配置一起处理。仅读到文件的也要告诉人。 */
+// secret.list 给出的写入说明没有单独的路径字段。只拆已知的两种写法，其他原样展示。
+function writePlace(line: string) {
+  const direct = /^放在(.+?)；密钥写进 (.+)，这个文件只有你的账户能读$/.exec(
+    line,
+  );
+  if (direct) {
+    const [, slot, path] = direct;
+    const env = /^环境变量 ([A-Za-z_][A-Za-z0-9_]*)$/.exec(slot);
+    return {
+      path,
+      note:
+        (env ? "放在 " + env[1] + " 里" : "放在" + slot) + "，只有你的账户能读",
+    };
+  }
+  const indirect = /^放在(.+?)；(.+) 里只写环境变量名 (.+)，不写密钥$/.exec(
+    line,
+  );
+  if (indirect)
+    return {
+      path: indirect[2],
+      note:
+        "用在" +
+        indirect[1] +
+        "，文件里只写环境变量名 " +
+        indirect[3] +
+        "，不写密钥",
+    };
+  return { path: null, note: line };
+}
+
+/** 同一文件的配置一起处理。仅读到文件的也要告诉人。 */
 export function KeyRoute({
   use,
   ids,
@@ -74,14 +104,18 @@ export function KeyRoute({
   const { program } = use;
   const form = entry?.fields ? toForm(entry.fields) : null;
   const path = programs ? programs.pathOf(use) : program?.selected;
+  const destinations = row?.writes?.map(writePlace) ?? [];
+  const paths = destinations.flatMap((d) => (d.path ? [d.path] : []));
   const files = [
     ...new Set(
-      machine?.targets
-        ?.find((t) => t.target === use.target)
-        ?.regions.filter((r) =>
-          r.candidates?.some((c) => c.kind === "mcp" && c.id === use.entry),
-        )
-        .map((r) => r.region.path),
+      paths.length
+        ? paths
+        : machine?.targets
+            ?.find((t) => t.target === use.target)
+            ?.regions.filter((r) =>
+              r.candidates?.some((c) => c.kind === "mcp" && c.id === use.entry),
+            )
+            .map((r) => r.region.path),
     ),
   ];
   const only =
@@ -98,31 +132,44 @@ export function KeyRoute({
   ];
   const stops: Stop[] = [
     {
-      what: ids.map((id) => secretName(id, data?.uses, name)).join("、"),
+      what: ids
+        .map((id) =>
+          secretName(id, data?.uses, name).replace(
+            /^导入的密钥/,
+            "收进来的密钥",
+          ),
+        )
+        .join("、"),
       fact: "密钥，只显示名字",
     },
     {
-      what: row?.writes?.length
-        ? row.writes.map((line, i) => (
-            <span className="mcp-line" key={i}>
-              <Said text={line} />
+      what: files.length
+        ? files.map((file) => (
+            <span className="mcp-line" key={file}>
+              <PathText path={file} />
             </span>
           ))
-        : files.length
-          ? files.map((file) => (
-              <span className="mcp-line" key={file}>
-                <PathText path={file} />
-              </span>
-            ))
-          : "文件路径还不知道，下一步再核对",
+        : "文件路径还不知道，下一步再核对",
       fact: (
         <>
-          {users.map(title).join("、")}{" "}
-          {users.length > 1 ? "共用这个文件" : "的配置文件"}
-          {only.length > 0 &&
-            "。" + only.map(title).join("、") + " 没有这条连接，也读得到密钥"}
+          {users.map(title).join("、")}
+          {users.length > 1 ? " 共用这个文件" : " 的配置文件"}
+          {destinations.map(({ path, note }, i) =>
+            path ? (
+              <span key={i}>，{oneLine(note)}</span>
+            ) : (
+              <span key={i} className="mcp-line mark">
+                <Said text={note} />
+              </span>
+            ),
+          )}
+          {only.length > 0 && (
+            <span className="mcp-line mark">
+              {only.map(title).join("、")} 没有这条连接，也读得到密钥
+            </span>
+          )}
           {row?.beside?.map((line, i) => (
-            <span key={i} className="mcp-line">
+            <span key={i} className="mcp-line mark">
               <Said text={line} />
             </span>
           ))}
@@ -388,7 +435,8 @@ export function Access({
   const old = !list?.uses && !rows.length;
   const busy = !!keys.error || keys.loading || change.busy || !!list?.paused;
   const blocked = busy || !!list?.held_back || !!list?.sync_first || !!changeId;
-  const named = (id: string) => secretName(id, list?.uses, nameOf);
+  const named = (id: string) =>
+    secretName(id, list?.uses, nameOf).replace(/^导入的密钥/, "收进来的密钥");
   const who = (use: Place, targets?: string[]) =>
     (targets?.length ? targets : [use.target]).map(title).join("、");
   const grant = (use: Place, key: string) =>
@@ -561,8 +609,18 @@ export function Access({
                     entry={entry}
                     programs={programs}
                   />
-                  <p className="mid">
-                    <Said text={r.message} />
+                  <p
+                    className={
+                      r.message.includes("权限不再是只有你能读")
+                        ? "mark"
+                        : "mid"
+                    }
+                  >
+                    {r.message === "这台电脑上没有放行它的记录" ? (
+                      "这台电脑还没允许过它"
+                    ) : (
+                      <Said text={r.message} />
+                    )}
                     {"new_value" in r &&
                       (r.new_value === null
                         ? " 换没换新值还没比过，确认时会列出来。"

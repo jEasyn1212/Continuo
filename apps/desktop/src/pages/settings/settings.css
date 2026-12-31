@@ -48,6 +48,30 @@
   .machine-choices legend {
     padding-bottom: var(--s2);
   }
+  .plan > h3 + .rows:has(.agent-label) > li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 3fr);
+  }
+  .hand-files > .fold > summary,
+  .hand-files > p {
+    display: grid;
+    grid-template-columns: var(--s3) minmax(0, 1fr) minmax(0, 3fr);
+    gap: var(--s2);
+    min-height: var(--ctl);
+    align-items: center;
+  }
+  .hand-files > p::before {
+    content: "";
+  }
+  .hand-files .files {
+    gap: var(--s1);
+  }
+  .hand-files .files small {
+    padding-inline-start: var(--s5);
+  }
+  .hand-files .files .fold > summary {
+    flex-wrap: wrap;
+  }
   .hand-left:empty,
   .reused:empty {
     display: none;

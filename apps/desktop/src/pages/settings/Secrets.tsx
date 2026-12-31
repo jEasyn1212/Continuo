@@ -233,7 +233,7 @@ function Keys({ list, stale }: { list: SecretList; stale: boolean }) {
                   <div className="inset">
                     <span className="mono">{oneLine(id)}</span>
                     {!stored.has(id) && (
-                      <p>知识库里没有它，agent 的文件里可能还有。</p>
+                      <p>库里没有它，agent 的文件里可能还有。</p>
                     )}
                     {!uses?.length && <p>{users}</p>}
                     {uses?.map((u) => (

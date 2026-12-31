@@ -42,6 +42,7 @@ import {
   timeText,
 } from "../../design";
 import { to } from "../../shell/route";
+import { FileTree } from "../../common/FileTree";
 import { Left } from "../../machine/Left";
 import { Alerts } from "../../machine/Takeover";
 
@@ -101,7 +102,7 @@ function Preview({
   if (again && same && !resumed.length)
     return (
       <>
-        <p role="status">没有要换的，agent 的文件已经和知识库一致。</p>
+        <p role="status">没有要换的，agent 的文件已经和库一致。</p>
         <Skipped plan={data} skip={skip} />
       </>
     );
@@ -115,7 +116,15 @@ function Preview({
         </p>
       )}
       <TakeoverPlan
+        handover
         plan={data}
+        renderFiles={(files) => (
+          <FileTree
+            name={title}
+            files={files}
+            targets={data.targets.map((t) => t.id)}
+          />
+        )}
         skip={skip}
         retry={
           <button type="button" onClick={reload}>
@@ -342,7 +351,7 @@ function Revert({
           <legend>这个链接的固定副本被改过</legend>
           <p>
             <PathText path={one.link} />{" "}
-            指向上次还原时留的一份副本。这些文件和那时不一样，改动没有进知识库：
+            指向上次还原时留的一份副本。这些文件和那时不一样，改动没有进库：
           </p>
           <Paths paths={one.files} />
           {(
@@ -412,8 +421,7 @@ function Revert({
           {!!data.gives_back?.length && (
             <p>
               还原以后，{data.gives_back.map(title).join("、")}{" "}
-              先不自动写，知识库照常同步。重新写进 agent
-              或者再交接一次以后才恢复。
+              先不自动写，库照常同步。重新写进 agent 或者再交接一次以后才恢复。
             </p>
           )}
           {!!data.read_along?.length && (
@@ -431,7 +439,7 @@ function Revert({
             <>
               <h3>会改为指向一份固定副本的链接</h3>
               <p className="muted">
-                它们原来指向知识库的文件夹。内容和交接前一样，以后同步也不会改变它。
+                它们原来指向库的文件夹。内容和交接前一样，以后同步也不会改变它。
               </p>
               <Paths paths={data.fixed_links} />
             </>
@@ -494,9 +502,7 @@ function Revert({
                             </p>
                           )}
                           {done.apply?.error && (
-                            <p>
-                              知识库在这台电脑上还没跟到最新，下次同步会再试。
-                            </p>
+                            <p>库在这台电脑上还没跟到最新，下次同步会再试。</p>
                           )}
                           <p>
                             备份还在 <PathText path={done.backup_preserved} />
@@ -593,14 +599,14 @@ export function Handover() {
           <Part title="agent 的配置现在归谁写">
             {takeover?.lost && (
               <p className="mark" role="alert">
-                交接记录不见了，所有配置先不写，知识库照常同步。可以从备份放回状态目录里的
+                交接记录不见了，所有配置先不写，库照常同步。可以从备份放回状态目录里的
                 takeover/state.json，也可以在这里重新交接。
               </p>
             )}
             {takeover && <Alerts takeover={takeover} />}
             {!!takeover?.edited_copies?.length && (
               <div className="notice">
-                还原时留下的固定副本改过，只在这台电脑上。要长期留着，请在知识库里改同一条。
+                还原时留下的固定副本改过，只在这台电脑上。要长期留着，请在库里改同一条。
                 <Paths
                   paths={takeover.edited_copies.flatMap((c) => [
                     c.link,
@@ -641,7 +647,7 @@ export function Handover() {
                         <PathText path={active.backup_path} />
                       </>
                     ) : back.length ? (
-                      `${back.map((row) => title(row.target)).join("、")}。知识库照常同步，可以逐份重新写进 agent，也可以再交接一次。`
+                      `${back.map((row) => title(row.target)).join("、")}。库照常同步，可以逐份重新写进 agent，也可以再交接一次。`
                     ) : (
                       "先备份，再替换旧工具写的内容。以后可以一起还原。"
                     )

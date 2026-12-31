@@ -373,3 +373,100 @@ it("背景重读失败，不能操作旧地址，重读成功草稿还在", asyn
     value,
   );
 });
+it("交接预览按配置列文件，父目录排在后面也能折叠，文件数量和差异都不丢", async () => {
+  const file = (path: string, targets: string[], diff?: string) => ({
+    path,
+    targets,
+    diff,
+    before_sha256: null,
+    after_sha256: path,
+    legacy_blocks_replaced: [],
+    imported_duplicates_removed: 0,
+  });
+  const folder = "~/skills/weekly-report";
+  const list = [
+    file(folder + "/SKILL.md", ["codex"], "+body"),
+    file(folder + "/scripts/run", ["codex"], "+run"),
+    file(folder + "/refs/a", ["codex"], "+reference"),
+    file(folder + "/scripts", ["codex"]),
+    file(folder + "/refs", ["codex"]),
+    file(folder, []),
+    {
+      ...file("~/rules.md", ["codex"], "-old\n+new"),
+      before_sha256: "old",
+      imported_duplicates_removed: 1,
+    },
+    file("~/other.md", ["claude-work"], "+other"),
+    file("~/shared.md", ["codex", "claude-work"], "+shared"),
+    {
+      ...file("~/removed.md", ["codex"], "-removed"),
+      before_sha256: "old",
+      after_sha256: null,
+    },
+    { ...file("~/same.md", ["codex"]), before_sha256: "~/same.md" },
+  ];
+  const targets = [
+    ["codex", "codex"],
+    ["claude-work", "claude-code"],
+  ].map(([id, agent]) => ({
+    id,
+    agent,
+    home: "~/" + id,
+    always_notes: ["rules"],
+    on_demand_notes: [],
+    skills: [],
+    vendor_skills: [],
+    mcp: [],
+    degradations: [],
+  }));
+  fake.answers["local.takeover_preview"] = () =>
+    ok({
+      ready: true,
+      plan: "take",
+      targets,
+      resources: list,
+      blockers: [],
+      links: [],
+      effects: [],
+      legacy_entries: [],
+      manual_steps: [],
+      reload_required: [],
+      unverified_native_capabilities: [],
+    });
+  open("handover");
+  await click("看看会怎么变…");
+  await screen.findByText("一起交接 2 份配置");
+  const summary = await screen.findByText("新建 3 个、修改 1 个、删除 1 个");
+  const preview = summary.closest(".hand-files")!;
+  const group = summary.closest("details")!;
+  expect(group.open).toBe(false);
+  expect(group.querySelector("strong")?.textContent).toContain("Codex");
+  fireEvent.click(summary);
+  const tree = screen.getByText(folder).closest("details")!;
+  expect(tree.querySelector("summary")?.textContent).toContain("3 个文件");
+  expect(tree.querySelectorAll("pre")).toHaveLength(3);
+  expect(preview.querySelectorAll("pre")).toHaveLength(7);
+  expect(preview.textContent).not.toContain("same.md");
+  expect(
+    screen.getByText(/会替换掉 1 处已经收进来的原文/).closest("li")
+      ?.textContent,
+  ).toContain("~/rules.md");
+  for (const details of preview.querySelectorAll("details")) {
+    if (!details.open) fireEvent.click(details.querySelector("summary")!);
+  }
+  for (const text of [
+    "body",
+    "run",
+    "reference",
+    "new",
+    "other",
+    "shared",
+    "removed",
+  ]) {
+    expect(
+      [...preview.querySelectorAll("pre")].filter((p) =>
+        p.textContent?.includes(text),
+      ),
+    ).toHaveLength(1);
+  }
+});

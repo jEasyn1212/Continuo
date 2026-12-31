@@ -127,7 +127,7 @@ function Reason({ error }: Stop) {
   if (drafts.length)
     return (
       <div className="notice error" role="alert">
-        <strong>你在知识库文件夹里没存好的改动，和取回来的内容撞上了</strong>
+        <strong>你在库文件夹里没存好的改动，和取回来的内容撞上了</strong>
         <ul>
           {drafts.map((draft) => (
             <li key={draft}>
@@ -289,13 +289,13 @@ const REPAIRS: Record<
 > = {
   review_main: {
     title: "有改动不是 Continuo 存的",
-    what: "本机的知识库里有提交来路不明，可能是你直接用 Git 改过。继续的话，会先检查这些内容，通过后当成正常改动收下。",
+    what: "这台电脑的库里有提交来路不明，可能是你直接用 Git 改过。继续的话，会先检查这些内容，通过后当成正常改动收下。",
     button: "检查并收下",
     done: "收下了。再点一次「立即同步」。",
   },
   resume_import: {
     title: "上次只收进来了一部分",
-    what: "内容已经存进知识库，但本机这边没有收尾，所以同步先停着。用同样的选项再收进来一次，就会接着做完。如果对不上，先点「核对上一次」，它会退回到能接着做的状态。",
+    what: "内容已经存进库，但本机这边没有收尾，所以同步先停着。用同样的选项再收进来一次，就会接着做完。如果对不上，先点「核对上一次」，它会退回到能接着做的状态。",
     button: "核对上一次",
     done: "核对好了。现在用同样的选项再收进来一次，就会接着做完。",
   },
@@ -415,7 +415,7 @@ function Record({ change }: { change: Change }) {
       <div className="inset">
         <h3>本机的加密和设备记录坏了</h3>
         <p>
-          同步、密钥和设备都要用它，所以先停着。重建以后，坏的那份会改名留在原处；没发布的密钥要重新填，能解开密钥的设备要重新核对一次。知识库里的内容不受影响。
+          同步、密钥和设备都要用它，所以先停着。重建以后，坏的那份会改名留在原处；没发布的密钥要重新填，能解开密钥的设备要重新核对一次。库里的内容不受影响。
         </p>
         <div className="actions">
           <button
@@ -604,9 +604,9 @@ export function Rebuild({
       <div className="inset">
         <h3>从私有仓库重建</h3>
         <p>
-          本机的知识库会回到私有仓库里最后一个干净的版本。还没推送的{" "}
+          这台电脑的库会回到私有仓库里最后一个干净的版本。还没推送的{" "}
           {status.unpushed}{" "}
-          次提交会移到本机的隔离区，不会删除，也不会推送。之后再同步一次，没带回来的文件就会从知识库文件夹里消失。
+          次提交会移到本机的隔离区，不会删除，也不会推送。之后再同步一次，没带回来的文件就会从库文件夹里消失。
         </p>
         <label>
           要带回来的文件，每行一个
@@ -623,7 +623,7 @@ export function Rebuild({
           {paths.length
             ? `会带回 ${paths.length} 个文件，其他没推送的改动都不带回来。`
             : "不填就一个都不带回来。"}
-          带回的是最后一次保存进知识库的版本。
+          带回的是最后一次保存进库的版本。
           {stuck.length > 0 &&
             "这些文件出过问题，里面还有不该进的内容就不要带："}
           {[...new Set(stuck.map((finding) => visible(finding.path)))].join(
@@ -638,7 +638,7 @@ export function Rebuild({
             onClick={async () => {
               const result = await change.change(
                 () => change.run("sync.rebuild", paths.length ? { paths } : {}),
-                "重建好了。再点「立即同步」，知识库文件夹才会换成重建后的内容。",
+                "重建好了。再点「立即同步」，库文件夹才会换成重建后的内容。",
               );
               if (result?.status === "done") setText("");
             }}
