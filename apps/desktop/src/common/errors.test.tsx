@@ -61,10 +61,10 @@ test("New content that is not on this machine yet names what stops it", () => {
       }),
     );
   const said = behind("x", {});
-  expect(said.title).toContain("还没有做完");
+  expect(said.title).toContain("还没做完");
   expect(said.next).toContain("立即同步");
   const cause = { code: "blocked", message: "~/.claude 是一个链接" };
-  const why = `知识库的新内容还没写完，卡在这一处：${cause.message}。先处理它，再同步一次`;
+  const why = `库的新内容还没写完，卡在这一处：${cause.message}。先处理它，再同步一次`;
   expect(behind(why, { cause }).next).toContain(cause.message);
 });
 
@@ -74,7 +74,7 @@ test("A directory that was moved during a write is named", () => {
       new ServiceError("journal_pending", "", { paths: ["~/a"], moved }),
     );
   expect(pending(["~/.claude/skills"]).next).toContain("~/.claude/skills");
-  expect(pending(["~/.claude/skills"]).next).toContain("「本机应用」页");
+  expect(pending(["~/.claude/skills"]).next).toContain("「待处理」");
   expect(pending([]).title).toBe(ERRORS.journal_pending[0]);
 });
 
@@ -100,7 +100,7 @@ test("A write that failed halfway says what became of the files", () => {
   });
   expect(stuck.title).toContain("有文件退不回去");
   expect(stuck.next).toContain("~/lib/3.md 等 5 个");
-  expect(stuck.next).toContain("「同步」页");
+  expect(stuck.next).toContain("然后同步一次");
   expect(stuck.detail).toContain("~/lib/5.md");
 
   const lock = "~/.config/continuo/staging/worktrees/library/index.lock";
@@ -111,12 +111,12 @@ test("A write that failed halfway says what became of the files", () => {
     next: "wait",
   };
   const waits = said("journal_pending", held);
-  expect(waits.title).toContain("知识库被别的程序占着");
+  expect(waits.title).toContain("库文件夹被别的程序占着");
   expect(waits.next).toContain("git（进程 71）");
   expect(waits.next).toContain(`要手工删 ${lock}，先确认没有程序在用`);
   const unknown = said("git_failed", { paths: [lock], git: [] });
   expect(unknown.title).toContain("没有做任何改动");
-  expect(unknown.next).toContain("先关掉正在用这个知识库的 Git 程序");
+  expect(unknown.next).toContain("先关掉正在用这个文件夹的 Git 程序");
 });
 
 test("A record of our own that got too large says so, and what helps", () => {
@@ -145,7 +145,7 @@ test("A file changed after it was written says what to put back, and where that 
     { path: "~/c", was: "nothing" },
   ]);
   expect(title).toContain("后来又被改过");
-  expect(next).toContain("到「本机应用」页最上面处理：改过的留着，其余的退回");
+  expect(next).toContain("到「待处理」里处理：改过的留着，其余的退回");
   expect(next).toContain("那次写入之前的样子");
   expect(next).toContain(`~/my notes/a.md 的原文在 ${body}`);
   expect(next).toContain("复制回去后将权限恢复为 0644");
@@ -190,7 +190,7 @@ test("Landings that want something else at one place are named with what they wa
   expect(said.next).toContain(
     "codex/trip 没有这一项，因为你在这台电脑上选过不要这次改动",
   );
-  expect(said.next).toContain("点「恢复跟随」");
+  expect(said.next).toContain("到「同步」的记录里对它点「重新跟着更新」");
   expect(said.next).toContain("codex/desk 要什么现在还判断不了，");
   expect(text({ conflicts, others: others.slice(0, 2) }).next).toContain(
     "或者先决定它们在等的改动",
@@ -231,7 +231,7 @@ test("What keeps the library folder at its code is named, and so is what has to 
   const named = (landing: string) => ({ codex: "Codex" })[landing] ?? landing;
   const said = (code: string, message: string, details: object) =>
     describeError(new ServiceError(code, message, { ...details }), named);
-  const holds = said("blocked", "知识库目录现在换不到这份代码，所以……", {
+  const holds = said("blocked", "库文件夹现在换不到这份代码，所以……", {
     item: "codex:mcp:crane",
     next: "deal with what `holding` names",
     holding: [
@@ -239,7 +239,7 @@ test("What keeps the library folder at its code is named, and so is what has to 
       { path: "~/library/skills/tool/server.py", reason: "里面有改动" },
     ],
   });
-  expect(holds.title).toBe("知识库目录现在换不到这份代码，没有做任何改动");
+  expect(holds.title).toBe("库文件夹现在换不到这份代码，没有做任何改动");
   expect(holds.next).toBe(
     "Codex 的 press：它被手改过；~/library/skills/tool/server.py：里面有改动。先处理这些，再试一次。",
   );
@@ -267,7 +267,7 @@ test("A step that needs the latest code leads to what keeps the old one", () => 
       next: "sync.unpin",
     }),
   );
-  expect(title).toContain("要用知识库里最新的代码，没有做任何改动");
+  expect(title).toContain("要用库里最新的代码，没有做任何改动");
   expect(next).toContain("重新决定");
 });
 
@@ -293,16 +293,16 @@ test("A place that keeps the library back is named, and nothing is asked to be d
   expect(only.next).toBe(`${away}。处理好以后再同步一次就行，不用你决定什么。`);
   // Several things may be in the way at once, and each is told.
   const links = [
-    { path: "/Users/me/bin/a", reason: "它指着知识库", next: "删掉它。" },
+    { path: "/Users/me/bin/a", reason: "它指着库文件夹", next: "删掉它。" },
   ];
   const all = said("逐条接受或拒绝（sync.decide）", {
     unreachable: [place],
     links,
   }).next;
   expect(all).toContain(
-    `${away}；以前装的链接 ~/bin/a：它指着知识库。删掉它。处理好以后再同步一次。`,
+    `${away}；以前装的链接 ~/bin/a：它指着库文件夹。删掉它。处理好以后再同步一次。`,
   );
-  expect(all).toContain("另外，到同步页的「等你处理」里，先决定还在等的改动");
+  expect(all).toContain("另外，先到「待处理」决定还在等的改动");
 });
 
 test("A directory that is not there is not something deleted from the library", () => {
@@ -327,7 +327,7 @@ test("Why a landing is not written has its own words, and what to do", () => {
       new ServiceError("blocked", "raw words", { reason, target: "codex" }),
     );
     expect(title).not.toBe(ERRORS.blocked[0]);
-    expect(next).toContain("本机应用页");
+    expect(next).toMatch(/「Agent」|「设置」/);
   }
 });
 
@@ -339,7 +339,7 @@ test("A write whose backup is lost says that the others still go back", () => {
   );
   expect(title).toContain("备份丢了或者不完整");
   expect(next).toContain("别的写入照常能退");
-  expect(next).toContain("重新应用");
+  expect(next).toContain("到「Agent」里打开这份配置重新写入");
 });
 
 test("A write that cannot go back because the library moved on says what to do there", () => {
@@ -353,7 +353,7 @@ test("A write that cannot go back because the library moved on says what to do t
   );
   expect(title).toContain("没有撤回");
   expect(next).toContain("改回当时的内容");
-  expect(next).toContain("重新应用");
+  expect(next).toContain("到「Agent」里打开这份配置重新写入");
 });
 
 test("What has to be taken back first is named with its time, its entries and where", () => {
@@ -378,20 +378,20 @@ test("What has to be taken back first is named with its time, its entries and wh
   const one = said([round]);
   expect(one.title).toBe("后来还有 1 次写入要先撤回，没有做任何改动");
   expect(one.next).toBe(
-    "2026年12月24日 10:35 的同步后写入（Codex 的 house、claude-desk 的 house），到「同步」页「最近的应用记录」里撤回。然后再来撤回这一次。",
+    "2026年12月24日 10:35 的同步后写入（Codex 的 house、claude-desk 的 house），到「同步」的记录里撤回。然后再来撤回这一次。",
   );
   const two = said([
     { kind: "takeover", batch: "b", at, items: ["codex:skill:fold"] },
     { kind: "apply", receipt: "a", items: ["codex:always:house"] },
   ]);
   expect(two.title).toContain("还有 2 次写入");
-  expect(two.next).toMatch(/^从最近的一次开始：2026年12月24日 10:35 的接管/);
+  expect(two.next).toMatch(/^从最近的一次开始：2026年12月24日 10:35 的交接/);
   const many = said(Array.from({ length: 5 }, () => round));
   expect(many.title).toContain("还有 5 次写入");
   expect(many.next.split("同步后写入")).toHaveLength(4);
   expect(many.next).toContain("；再往前还有 2 次，");
   // No time is known for this one.
-  expect(two.next).toContain("整批退回；写入（Codex 的 house），");
+  expect(two.next).toContain("全部还原；写入（Codex 的 house），");
 });
 
 test("A shared connection that cannot be released says what differs or what is missing", () => {
@@ -402,7 +402,7 @@ test("A shared connection that cannot be released says what differs or what is m
     targets: ["codex", "codex/work"],
     differs: ["命令：codex 是 a，codex/work 是 b"],
   });
-  expect(differs.title).toContain("没有放行");
+  expect(differs.title).toContain("没有允许它用密钥");
   expect(differs.next).toContain("命令：codex 是 a，codex/work 是 b。");
   const missing = said({
     reason: "program_not_mapped",
@@ -420,7 +420,7 @@ test("Why nothing could be released is told in the service's words", () => {
     "program_invalid",
     "secret_too_common",
   ]) {
-    const own = "密钥「press」太短，放行以后分不清哪里是它。换一个再放行。";
+    const own = "密钥「press」太短，允许以后分不清哪里是它。换一个再允许。";
     const said = describeError(new ServiceError("blocked", own, { reason }));
     expect(said.title).toMatch(/，没有做任何改动$/);
     expect(said.title).not.toBe(ERRORS.blocked[0]);
@@ -471,8 +471,8 @@ test("What stands in the way of a release or of taking it back is told in plain 
       ...{ path: "/Users/ann/.codex/config.toml", ...more },
     });
   for (const [more, ...words] of [
-    [{ why: "own" }, "不是 Continuo 写的", "接管", "~/.codex/config.toml"],
-    [{ why: "not_applied" }, "还没有对它应用过", "应用这个落点"],
+    [{ why: "own" }, "不是 Continuo 写的", "交接", "~/.codex/config.toml"],
+    [{ why: "not_applied" }, "还没有写进去过", "「Agent」里打开这份配置"],
     [{ why: "edited" }, "手改过", "选好留哪一份", "~/.codex/config.toml"],
     [
       {
@@ -483,8 +483,8 @@ test("What stands in the way of a release or of taking it back is told in plain 
       ...["它的配置文件现在不能写", "它在别处还有一个硬链接。"],
     ],
     [{ reason: "native_mode" }, "它的配置文件现在不能写", "是不是你自己的"],
-    [{ reason: "no_route" }, "没有用到这个密钥", "不用放行"],
-    [{ reason: "no_route", why: "not_here" }, "停用", "放回布局"],
+    [{ reason: "no_route" }, "没有用到这个密钥", "不用允许"],
+    [{ reason: "no_route", why: "not_here" }, "停用", "放回这一套"],
   ] as [object, ...string[]][]) {
     const { title, next } = why(more);
     expect(title).toContain("codex/work");
@@ -513,14 +513,14 @@ test("A backup that is gone after 30 days says so, and what helps instead", () =
     describeError(
       new ServiceError(
         "not_found",
-        "那次写入的备份已经到期，不能逐字节退回，什么都没改。要让文件回到知识库里的内容，重新应用这个落点（命令行是 local.apply）",
+        "那次写入的备份已经到期，不能逐字节退回，什么都没改。要让文件回到库里的内容，重新写入这份配置（命令行是 local.apply）",
         { path: "~/.codex/AGENTS.md", ...details },
       ),
     );
   const { title, next } = gone({ reason: "backup_expired" });
   expect(title).toContain("备份已经到期");
   expect(next).toContain("什么都没改");
-  expect(next).toMatch(/重新应用这个落点。$/);
+  expect(next).toMatch(/重新写入这份配置。$/);
   // Anything else that is not there is said as before.
   expect(gone({}).title).toBe("没有找到要看的内容");
 });
@@ -626,17 +626,17 @@ test("Each way an interrupted push can end says what the person can do", () => {
   const reason = "publication_unsettled";
   for (const [stop, what] of [
     ["built_on", "没有推上去"],
-    ["taken_back", "私有仓被退回去了"],
+    ["taken_back", "私有仓库被退回去了"],
     ["replaced", "现在里面没有它"],
   ]) {
     const text = said({ reason, stop, operation: "device.approve" });
     expect(text).toContain(what);
-    expect(text).toContain("「需要修复」");
+    expect(text).toContain("到「同步」里选怎么处理");
     expect(text).not.toContain("立即同步");
   }
   const undo = "要取消信任，另外移除这台设备";
   expect(said({ reason: "publication_arrived", undo })).toContain(undo);
-  expect(said({ reason: "publication_unasked" })).toContain("连不上私有仓");
+  expect(said({ reason: "publication_unasked" })).toContain("连不上私有仓库");
   const asked = said({
     publication: "unknown",
     reason: "publication_unfinished",
@@ -695,7 +695,7 @@ test("One place that is in the way is named with what helps there", () => {
   const said = (code: string, more = {}) =>
     describeError(new ServiceError(code, "raw", { ...details, ...more }));
   expect(said("blocked")).toMatchObject({
-    title: "hermes 现在停着，没有写",
+    title: "hermes 现在写不了，没有动它",
     next: `${details.path}：${details.reason}。`,
   });
   expect(said("io_error", { rolled_back: true })).toMatchObject({

@@ -205,10 +205,10 @@ it("选之前就说清每一边对分组的影响", async () => {
   expect(half("identity", MINE)).toContain("用在 「共用」");
   expect(half("identity", THEIRS)).toContain("还没有分组在用");
   expect(half("git-flow", MINE)).toContain(
-    "删掉它，也从 「共用」、「新加的」 去掉。",
+    "删掉它，也从「共用」、「新加的」去掉。",
   );
   const kept = () => half("git-flow", THEIRS);
-  expect(kept()).toContain("会放回 「共用」。");
+  expect(kept()).toContain("会放回「共用」。");
   expect(kept()).toContain("「出差」、「旧的」 也删了，放不回去。");
   expect(kept()).toContain("工作 里已经换成 shelving，不再放回。");
   for (const id of ["common", "extra", "trip", "work"])

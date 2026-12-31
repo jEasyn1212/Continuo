@@ -41,7 +41,6 @@ it("交接文件插槽逐条传递后端的变更，保留配置、差异、截�
   );
   render(
     <TakeoverPlan
-      handover
       plan={plan}
       skip={{ agents: [], set: vi.fn() }}
       retry={null}

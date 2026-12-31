@@ -4,7 +4,7 @@ import { StillPlain } from "./StillPlain";
 
 afterEach(cleanup);
 const STILL =
-  "历史里的明文仍然看得到，这台电脑和私有仓的 Git 历史里都有。Continuo 的备份里也还有，满 30 天清掉，接管时留的备份不会自动删；本机清单里记着正在用的和能撤回的版本。这两处只有这个账户能读。agent 的文件里照旧是明文，它们要读。";
+  "历史里的明文仍然看得到，这台电脑和私有仓库的 Git 历史里都有。Continuo 的备份里也还有，满 30 天清掉，交接时留的备份不会自动删；本机清单里记着正在用的和能撤回的版本。这两处只有这个账户能读。agent 的文件里照旧是明文，它们要读。";
 const said = (text: string, done?: boolean) => {
   cleanup();
   return render(<StillPlain text={text} done={done} />).container.textContent!;
@@ -19,10 +19,12 @@ test("Where the plain text still is comes as a list, and what goes at once apart
 
 test("What could not be cleared is never said to be gone", () => {
   const text = said(
-    `${STILL}库工作目录里的原文或者等你决定的那份，这次没清掉（还有改动在等你决定），下一次同步成功后才没有`,
+    `${STILL}库工作目录里的原文或者等你决定的那份，这次没清掉：还有别的改动在等你决定，决定以后才没有`,
     true,
   );
-  expect(text).toContain("这次没清掉：还有改动在等你决定");
+  expect(text).toContain(
+    "这次没清掉：还有别的改动在等你决定，决定以后才没有。",
+  );
   expect(text).not.toContain("已经清掉");
 });
 

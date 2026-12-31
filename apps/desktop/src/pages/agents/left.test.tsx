@@ -120,7 +120,7 @@ afterEach(cleanup);
 it("每一种停法在表里各说各的，有事要办的才标出来", async () => {
   const states: [string, object, string, object?][] = [
     ["fine", { regions: clean() }, "已写入"],
-    ["new", { not_started: true }, "还没写入"],
+    ["new", { not_started: true }, "还没写进去"],
     ["leaving", { regions: [region("a", "remove")] }, "会移除"],
     ["newer", { regions: [region("a", "something_new")] }, "状态看不懂"],
     [
@@ -133,7 +133,7 @@ it("每一种停法在表里各说各的，有事要办的才标出来", async (
     ],
     ["undone", { regions: clean() }, "停在你选的版本"],
     ["back", { regions: clean() }, "已还原"],
-    ["old-tool", { regions: clean() }, "旧工具写回，已暂停"],
+    ["old-tool", { regions: clean() }, "旧工具又写了，先停着"],
   ];
   const lost: [string, object, string][] = [
     ["broken", { code: "io_error" }, "读不出来"],
@@ -148,7 +148,7 @@ it("每一种停法在表里各说各的，有事要办的才标出来", async (
     [
       "away",
       { code: "not_found", details: { missing_directory: "~/paper/hm" } },
-      "目录不在",
+      "文件夹不在",
     ],
     ["absent", { code: "not_found" }, "本机没找到"],
   ];
@@ -207,7 +207,7 @@ it("每一种停法在表里各说各的，有事要办的才标出来", async (
   for (const [id, , words] of [...states, ...lost])
     expect([id, said(id)]).toEqual([id, words]);
   expect(said("unset")).toContain("desk");
-  expect(said("off")).toBe("本机已停用");
+  expect(said("off")).toBe("这台电脑停用了");
   cleanup();
   // 点进去说清楚是哪里、怎么办；不在的文件夹可能只是挪走了，不说成没装。
   await open("linked", "left");
@@ -510,8 +510,8 @@ it.each([
   await left();
   await says(`${said}：crane、fold。`);
   expect(text()).not.toContain("等你决定");
-  await click("重新决定");
-  expect(decodeURIComponent(location.hash)).toContain("#/todo");
+  await click("去同步记录重新决定");
+  expect(location.hash).toBe("#/sync");
 });
 
 it("和停着的那份用同一份代码：说是哪里停着，不问人", async () => {
@@ -619,10 +619,10 @@ it("读的时候撞上别的操作会自己再问，写的时候不会", async (
 });
 
 it.each([
-  ["waiting", "去处理共用文件的差异", "#/todo"],
+  ["waiting", "去决定", "#/todo"],
   ["behind", "去同步", "#/sync"],
   ["kept", "去同步", "#/sync"],
-  ["layout", "去处理共用文件的差异", "#/todo"],
+  ["layout", "去看库里的内容", "#/skills/a"],
 ])(
   "共用一个文件的另一份配置不一样（%s）：说是哪份，带去处理",
   async (why, name, at) => {

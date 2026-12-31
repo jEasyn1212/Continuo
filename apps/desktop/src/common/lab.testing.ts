@@ -479,6 +479,8 @@ export class Lab {
   ): Promise<Answer> => {
     // The App's own window, not the service.
     if (command === "drafts") return { ok: true };
+    // It has not looked by itself yet.
+    if (command === "last_check") return null as never;
     const { method, params, binding } = args;
     this.sent.push({ method, params });
     let answer = await this.ask(method, params);

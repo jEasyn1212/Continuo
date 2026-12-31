@@ -6,21 +6,26 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { type ComponentProps } from "react";
-import { type Releasable, ReleaseMany as Many } from "./ReleaseMany";
+import { type Releasable, useReleaseSelection } from "./releases";
 import { type LocalProgram, usePrograms } from "./ReleaseProgram";
 
 vi.mock("./agents", () => ({
   useNames: () => (_kind: string, id: string) => id,
   useTitle: () => (id: string) => id,
 }));
-vi.mock("./connection", () => ({
-  useConnection: () => ({ can: () => "ready" }),
-}));
 afterEach(cleanup);
-const ReleaseMany = (props: Omit<ComponentProps<typeof Many>, "programs">) => (
-  <Many {...props} programs={usePrograms()} />
-);
+/** The page draws the rows; which of them are ticked is only decided here. */
+function List({ list }: { list: Releasable }) {
+  const { rows, on, choose } = useReleaseSelection(list, usePrograms());
+  return rows.map((item) => (
+    <input
+      key={item.row.entry}
+      type="checkbox"
+      checked={on(item)}
+      onChange={(event) => choose([item], event.target.checked)}
+    />
+  ));
+}
 
 const ROW = {
   ...{ target: "codex", entry: "press", with: ["codex/work"] },
@@ -60,14 +65,7 @@ test.each(KINDS)(
   "A row that says something else is not ticked any more: %s",
   (_, ticked, list) => {
     for (const change of CHANGES) {
-      const show = (row: Row) => (
-        <ReleaseMany
-          list={list(row)}
-          busy={false}
-          release={() => {}}
-          alone={() => {}}
-        />
-      );
+      const show = (row: Row) => <List list={list(row)} />;
       const box = () => screen.getByRole<HTMLInputElement>("checkbox");
       const { rerender, unmount } = render(show(ROW));
       expect(box().checked).toBe(ticked);
@@ -90,9 +88,7 @@ test.each(KINDS)(
 );
 
 test("A place that was released and taken back is not ticked by what was chosen before", () => {
-  const show = (list: Releasable) => (
-    <ReleaseMany list={list} busy={false} release={() => {}} alone={() => {}} />
-  );
+  const show = (list: Releasable) => <List list={list} />;
   const box = () => screen.getByRole<HTMLInputElement>("checkbox");
   const listed = { first: [{ ...ROW, before: false }] };
   const { rerender } = render(show(listed));

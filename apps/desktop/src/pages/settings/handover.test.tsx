@@ -614,7 +614,10 @@ it("还原时，别的程序改过的文件逐个问，选了才动", async () =
   await click("全部还原到交接之前");
   const dialog = await screen.findByRole("dialog");
   // The service keeps the record of the batch, but none is in force any more.
-  fake.machine.takeover = { ...ACTIVE, active: null };
+  fake.machine = {
+    ...fake.machine,
+    takeover: { ...ACTIVE, active: null },
+  };
   await click("去确认", dialog);
   await screen.findByText(/已全部还原/);
   await screen.findByRole("button", { name: "看看会怎么变…" });

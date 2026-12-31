@@ -72,10 +72,10 @@ test("Nothing written, partly written and unreadable are not called written", ()
 
 test("Abandoned landings need takeover even if the library checkout is current", () => {
   const here = local([], ["clean"]);
-  here.targets[0].abandoned = "放弃过，要重新接管才会继续写";
+  here.targets[0].abandoned = "放弃过，要重新交接才会继续写";
   const written = saveStates(sync(), here).written;
   expect(written.tone).toBe("warn");
-  expect(written.text).toContain("重新接管");
+  expect(written.text).toContain("重新交接");
 });
 
 test("A landing the library has nothing for was written all the same", () => {
@@ -85,7 +85,7 @@ test("A landing the library has nothing for was written all the same", () => {
   });
   expect(saveStates(sync(), local(["clean"], [])).written).toEqual({
     tone: "done",
-    text: "原生文件已写",
+    text: "配置文件已写",
   });
 });
 
@@ -94,7 +94,7 @@ test("A landing nobody applied yet is neither a failure nor a backlog", () => {
   for (const t of all.targets) t.not_started = true;
   expect(saveStates(sync(), all).written).toEqual({
     tone: "unknown",
-    text: "还没有写进 agent，应用或接管以后才会自动更新",
+    text: "还没有写进 agent，写入或交接以后才会自动更新",
   });
   const one = local(["clean"], ["update"]);
   one.targets[1].not_started = true;

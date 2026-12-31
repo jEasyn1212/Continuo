@@ -366,7 +366,7 @@ it.each([
   await click(/还用旧的/);
   // 单独一项拿不回来。
   expect(screen.queryByRole("button", { name: "重新跟着更新" })).toBeNull();
-  await click("再问我一次");
+  await click("重新决定");
   await click("去确认");
   expect(confirmed("sync.unpin")[0].params).toEqual({ items });
   expect(page()).toContain(says);

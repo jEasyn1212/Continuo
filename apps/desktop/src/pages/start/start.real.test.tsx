@@ -190,3 +190,50 @@ test.runIf(ownerDouble())(
       expect(heard.filter((said) => said.includes(secret))).toEqual([]);
   },
 );
+
+test.runIf(ownerDouble())(
+  "库里已经有了，又装了一家：只接上它，不收内容",
+  async () => {
+    const lab = new Lab();
+    labs.push(lab);
+    localStorage.clear();
+    invoke.mockImplementation(lab.invoke);
+    lab.put(".claude/skills/fold/SKILL.md", skill("fold"));
+    lab.cli("init", "--repo", "~/library", "--device", "paper-desk");
+    const sources = [{ agent: "claude-code", root: "~/.claude" }];
+    const preview = async (params: object) =>
+      (
+        (await lab.invoke("api_call", {
+          method: "import.batch_preview",
+          params: { sources, ...params },
+        })) as { data: Record<string, any> }
+      ).data;
+    const choices = Object.fromEntries(
+      (await preview({})).items.map((i: Record<string, string>) => [
+        i.key,
+        { id: i.id, set: "common", only: ["claude-code"] },
+      ]),
+    );
+    await lab.confirmed("import.batch_commit", {
+      ...{ sources, choices, preview: (await preview({ choices })).digest },
+    });
+    const entries = () =>
+      (lab.cli("call", "library.list").entries as Record<string, string>[])
+        .filter((e) => ["note", "skill", "mcp"].includes(e.kind))
+        .map((e) => `${e.kind}/${e.id}`)
+        .sort();
+    const held = ["note/claude-code-instructions", "skill/fold"];
+    expect(entries()).toEqual(held);
+
+    // 新装的那家读着同样的字，没有别的要收。
+    lab.codex();
+    lab.put(".codex/AGENTS.md", lab.read(".claude/CLAUDE.md"));
+    go("/import_more");
+    await at("挑要加进来的");
+    await says("新的，会接上");
+    await confirmed("只接上，不收内容");
+    await at("写进 agent");
+    expect(entries()).toEqual(held);
+    expect(lab.read("library/layouts/default.toml")).toContain("~/.codex");
+  },
+);

@@ -188,6 +188,25 @@ it("改了先看影响，算好才能存；存完说到哪了，能撤销", asyn
   ).toBe("先问再做。\n");
 });
 
+it("能复制正文，不带开头的设置；复制不了就说怎么办", async () => {
+  const writeText = vi.fn((_: string) => Promise.resolve());
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  try {
+    await open();
+    await screen.findByRole("radio", { name: "写" });
+    await click(await menu(/^复制正文/));
+    await screen.findByText("正文复制好了");
+    expect(writeText.mock.calls).toHaveLength(1);
+    expect(writeText.mock.calls[0][0]).toContain("先问再做");
+    expect(writeText.mock.calls[0][0]).not.toContain("---");
+    writeText.mockRejectedValueOnce(new Error("no"));
+    await click(await menu(/^复制正文/));
+    await screen.findByText("复制不了，选中以后按 ⌘C");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("标题就是一个输入框，开头别的设置不动；标题不能空着", async () => {
   await open("/weekly");
   await click(await screen.findByRole("radio", { name: "写" }));

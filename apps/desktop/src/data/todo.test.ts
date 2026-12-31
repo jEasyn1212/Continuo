@@ -107,7 +107,7 @@ it("同一处代码变了的几条一起决定，是一件", () => {
     ),
   });
   expect(found).toHaveLength(1);
-  expect(found[0].title).toBe("「x」 等 2 条 里会运行的东西变了");
+  expect(found[0].title).toBe("「x」 等 2 条里会运行的东西变了");
 });
 
 it("在等 agent 版本、等某个位置放行的，不用人决定，不算", () => {
@@ -133,6 +133,48 @@ it("说清楚是哪一种", () => {
   expect(
     one({ base: null, effects: [{ kind: "executable_content", detail: "" }] }),
   ).toBe("「x」 带着会运行的东西");
+});
+
+it("只是换了文件夹：说换位置，不说内容或连接变了", () => {
+  const items = ["a:always:x", "a:mcp:y"];
+  const reasons = [{ reason: "effect", kind: "layout_change" }];
+  const title = (more: object = {}) =>
+    todos({
+      held: list(
+        items.map((i) =>
+          held(i, { candidate: "1", reasons, with: items, ...more }),
+        ),
+      ),
+    })[0].title;
+  expect(title()).toBe("「x」 等 2 条要换到新位置");
+  // 内容也变了的，照内容说。
+  expect(title({ candidate: "2" })).toBe("「x」 等 2 条的连接方式变了");
+});
+
+it("停在半路的还原和交接只算一件，是能接着做的那件", () => {
+  const half = (method: string) =>
+    todos({
+      sync: status({ interrupted: { method, changed: 1 } }),
+      machine: machine(
+        {},
+        {
+          interrupted: { method, changed: 1 },
+          takeover: {
+            alerts: [],
+            revert_incomplete: {
+              ...{ batch_id: "1", reason: "", paths: ["~/.a/RULES.md"] },
+              recorded_at: 1,
+            },
+          },
+        },
+      ),
+    }).map((t) => [t.kind, t.title, t.from]);
+  expect(half("local.takeover_revert")).toEqual([
+    ["revert", "上次还原没有做完", "还剩 1 个文件"],
+  ]);
+  expect(half("local.takeover")).toEqual([
+    ["revert", "上次交接没有做完", "还剩 1 个文件"],
+  ]);
 });
 
 it("两份配置读同一个文件，被改过只算一件；没写过、退回了的不算", () => {

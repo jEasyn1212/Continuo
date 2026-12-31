@@ -1762,7 +1762,7 @@ describe("换过去", () => {
         await finish();
         await says("新代码在等你决定");
         expect(buttons("先同步")).toHaveLength(0);
-        expect(buttons("去「等你处理」")).toHaveLength(1);
+        expect(buttons("去「待处理」")).toHaveLength(1);
       },
     );
   });
@@ -2010,7 +2010,7 @@ describe("从私有仓库恢复", () => {
     );
     render(<App />);
     await at("写进这台电脑");
-    await click("去同步页决定");
+    await click("去决定");
     await waitFor(() => expect(location.hash).not.toContain("start"), LATE);
   });
 });

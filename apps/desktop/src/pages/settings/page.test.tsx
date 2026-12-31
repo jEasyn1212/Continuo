@@ -175,6 +175,20 @@ it("填、换、发布、移除各自核对，密钥值不经页面", async () =
       .every((r) => Object.keys(r.params).join() === "id"),
   ).toBe(true);
 });
+it("还没允许用的密钥，在表里就看得到", async () => {
+  Object.assign(fake.secrets, {
+    published: ["paper-key", "map-key"],
+    uses: [
+      { target: "codex", id: "paper-key", entry: "wiki", status: "pending" },
+      { target: "codex", id: "map-key", entry: "maps", status: "granted" },
+    ],
+  });
+  open("secrets");
+  const row = async (name: string) =>
+    (await screen.findByRole("button", { name })).closest(".tr")!.textContent;
+  expect(await row("paper-key")).toContain("，还没允许");
+  expect(await row("map-key")).not.toContain("还没允许");
+});
 it("读取失败不会报空，密钥暂停时没有写入口", async () => {
   fake.answers["secret.list"] = () => no("internal_error");
   open("secrets");

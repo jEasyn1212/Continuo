@@ -214,7 +214,7 @@ it("手改先读差异，再预览。收进库里但写文件失败也要告诉�
     action: "reclaim",
     plan: "plan-edit",
   });
-  await screen.findByText(/已收进知识库/);
+  await screen.findByText(/已收进库里/);
 });
 it("命令型必须选程序，两条一次确认，半成功列出失败原因", async () => {
   const program = {

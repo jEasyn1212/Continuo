@@ -98,6 +98,24 @@ it("库里有新代码等着决定时读不到内容，说清去哪决定，不�
   expect(screen.getByRole("link", { name: "去待处理" })).toBeTruthy();
   expect(screen.queryByText(/下面是库里安排的内容/)).toBeNull();
 });
+it("新代码都选过不要：不说等你决定，带去同步记录", async () => {
+  const items = ["claude-work:mcp:wiki", "codex:mcp:wiki"];
+  fake.answers["compose.preview"] = () =>
+    no("blocked", { checkout: "a", commit: "b", items });
+  fake.sync.declined = [
+    {
+      ...{ items: items.map((item) => ({ item })), together: [items] },
+      ...{ connections: ["wiki"], skills: [], targets: [] },
+      ...{ by: "revoke", at: 1, record: null },
+    },
+  ];
+  open();
+  await screen.findByText(/库里的新代码没换上，还在用旧的/);
+  const links = screen.getAllByRole("link", { name: "同步记录" });
+  expect(links[0].getAttribute("href")).toBe("#/sync");
+  expect(screen.queryByText(/等你决定/)).toBeNull();
+  expect(screen.queryByRole("link", { name: "去待处理" })).toBeNull();
+});
 it("接上新装的 agent 进入再导入", async () => {
   open();
   await click("接上新装的 agent");

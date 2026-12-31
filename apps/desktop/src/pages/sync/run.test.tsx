@@ -36,7 +36,7 @@ it("推上去和写进本机分开说，不说成两边都好了", async () => {
   };
   await open("sync");
   await sync();
-  expect(page()).toContain("已经推到私有仓。别的电脑要等它自己同步");
+  expect(page()).toContain("已经推到私有仓库。别的电脑要等它自己同步");
   expect(page()).toContain("写进这台电脑的 agent 时停下了");
   expect(page()).toContain("文件被其他程序改过");
   expect(page()).not.toContain("两端");
@@ -93,11 +93,11 @@ it.each([
   [
     { pushed: false, sent: 0, unpushed: 1, recorded: true },
     ["这次没有推送", "还有 1 次提交没推"],
-    ["已经是最新的", "已经推到私有仓。"],
+    ["已经是最新的", "已经推到私有仓库。"],
   ],
   [
     { pushed: false, sent: 0, unpushed: 0, recorded: true },
-    ["私有仓里已经是最新的"],
+    ["私有仓库里已经是最新的"],
     ["还有", "这次推了"],
   ],
 ])("推了多少、还剩多少都说（%o）", (more, says, never) => {
@@ -138,7 +138,7 @@ it("取消了的那一次，说清取回的已经合进来", async () => {
 it.each([
   ["git_failed", "remote_unreachable", "连不上 GitHub"],
   ["git_failed", "remote_unverified", "看不懂 GitHub 的回答"],
-  ["git_failed", "local_git", "保存的知识库历史读不出来"],
+  ["git_failed", "local_git", "保存的库历史读不出来"],
   ["blocked", "github_login", "gh auth login"],
   ["blocked", "remote_empty", "换回原来那个"],
   ["blocked", "github_cli_missing", "brew install gh"],
@@ -502,7 +502,7 @@ it("不能放过的，说退回到哪一次", async () => {
   world.answers["sync.run"] = new No(code, details, "先作废，再退回到那天");
   await open("sync");
   await sync();
-  expect(page()).toContain("私有仓的历史里有不能放过的内容");
+  expect(page()).toContain("私有仓库的历史里有不能放过的内容");
   expect(page()).toContain("先作废，再退回到那天。");
   expect(page()).toContain("a".repeat(40));
   expect(page()).not.toContain("跳过这几处");

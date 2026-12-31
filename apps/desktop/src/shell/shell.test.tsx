@@ -1,4 +1,4 @@
-// 外壳：换页、前进后退、没保存就离开、快捷键、待处理的数字、旧界面还在。
+// 外壳：换页、前进后退、没保存就离开、快捷键、待处理的数字。
 import {
   act,
   cleanup,
@@ -14,7 +14,7 @@ import { DraftGuard, useDraft } from "../common";
 import { App } from "./App";
 import { Fake, no } from "./fake.testing";
 import { MAIN } from "./pages";
-import { parse, Router, to, useGo, useRoute } from "./route";
+import { parse, Router, to, useGoAfter, useRoute } from "./route";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -118,26 +118,15 @@ it("⌘K 找得到条目、配置和设置，回车打开", async () => {
   expect(screen.queryByRole("combobox")).toBeNull();
 });
 
-it("旧的三页都还能打开；在里面点「去…」仍留在旧界面", async () => {
-  render(<App />);
-  await click(within(await nav()).getByTitle("旧界面"));
-  await screen.findByRole("heading", { level: 1, name: "知识库" });
-  await click(screen.getByRole("radio", { name: "本机应用" }));
-  await screen.findByRole("heading", { level: 1, name: "本机应用" });
-  await click(screen.getByRole("radio", { name: "同步" }));
-  await screen.findByRole("heading", { level: 1, name: "同步" });
-  expect(location.hash).toBe("#/old/sync");
-});
-
 it("没有库时只有「开始」", async () => {
   fake.answers["sync.status"] = () => no("not_found");
   render(<App />);
-  await screen.findByRole("button", { name: /从这台电脑导入/ });
+  await screen.findByRole("button", { name: /从这台电脑开始/ });
   expect(screen.queryByRole("navigation")).toBeNull();
-  await click(screen.getByRole("button", { name: /从私有仓恢复/ }));
+  await click(screen.getByRole("button", { name: /从私有仓库恢复/ }));
   expect(location.hash).toBe("#/start/restore");
   await back();
-  await screen.findByRole("button", { name: /从这台电脑导入/ });
+  await screen.findByRole("button", { name: /从这台电脑开始/ });
 });
 
 it("深浅色在设置里换，记在这台电脑上", async () => {
@@ -149,9 +138,10 @@ it("深浅色在设置里换，记在这台电脑上", async () => {
 });
 
 /** 一个只有草稿的小页面，专看「没保存就离开」。 */
+let saved: () => void;
 function Draft() {
   const { page, path } = useRoute();
-  const go = useGo();
+  const goAfter = useGoAfter();
   const [dirty, setDirty] = useState(false);
   useDraft(dirty, "「规矩」");
   return (
@@ -159,8 +149,16 @@ function Draft() {
       <p>{[page, ...path].join("/")}</p>
       <a href={to("skills")}>技能</a>
       <button onClick={() => setDirty(true)}>改</button>
-      <button onClick={() => void go(to("agents"), { asked: true })}>
-        存好了
+      <a href={to("settings")}>去设置</a>
+      <button onClick={() => void goAfter(to("agents"))}>存好了</button>
+      <button
+        onClick={async () => {
+          setDirty(false);
+          await new Promise<void>((done) => (saved = done));
+          void goAfter(to("agents"));
+        }}
+      >
+        存一会儿
       </button>
     </>
   );
@@ -197,6 +195,18 @@ it("有没保存的内容，点链接先问；选继续编辑就留在原地", a
   expect(location.hash).toBe("#/prompts");
 });
 
+it("存的时候人已经去了别处，存好也不拽回来", async () => {
+  await draft();
+  await answer("存一会儿");
+  await click(screen.getByText("技能"));
+  await click(screen.getByText("去设置"));
+  await act(async () => saved());
+  screen.getByText("settings");
+  // 还在原来那一页的，照常带过去。
+  await answer("存一会儿");
+  await act(async () => saved());
+  screen.getByText("agents");
+});
 it("刚存好的那一次换页不再问", async () => {
   await draft();
   await answer("存好了");

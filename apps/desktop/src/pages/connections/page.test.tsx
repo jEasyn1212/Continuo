@@ -101,8 +101,15 @@ async function click(name: string | RegExp) {
   const node = await screen.findByRole("button", { name });
   await act(async () => void fireEvent.click(node));
 }
-const fill = async (name: string, value: string) =>
-  fireEvent.change(await screen.findByLabelText(name), { target: { value } });
+/** 下拉框要等选项读到了才选得上，人也一样。 */
+const fill = async (name: string, value: string) => {
+  const field = await screen.findByLabelText(name);
+  if (field instanceof HTMLSelectElement)
+    await waitFor(() =>
+      expect([...field.options].map((o) => o.value)).toContain(value),
+    );
+  fireEvent.change(field, { target: { value } });
+};
 async function ready(label: string) {
   await waitFor(
     () =>

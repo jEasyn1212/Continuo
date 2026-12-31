@@ -426,7 +426,7 @@ it("还有改动没同步时，先同步再允许", async () => {
   world.answers["secret.list"] = { ...list, sync_first: true };
   world.answers["sync.run"] = REPORT;
   await open("todo/keys");
-  expect(page()).toMatch(/有改动还没同步，(放行|允许)现在说不准/);
+  expect(page()).toContain("有改动还没同步，现在说不准哪些连接能用密钥");
   expect(screen.queryByRole("checkbox")).toBeNull();
   world.answers["secret.list"] = { ...list, sync_first: false };
   await click("先同步");

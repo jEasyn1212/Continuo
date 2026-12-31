@@ -1,9 +1,7 @@
-// Taking over and giving the batch back in the App, against the real service (see
-// `real.testing.tsx`). Both need the device owner, so this runs only with a CLI that has the
-// owner test double; any other would show the real macOS dialog, and is never asked:
+// 换过去和全部还原，接真实服务。两样都要机主验证，所以只在带替身的 CLI 上跑，别的会弹出真的系统验证框：
 //   cargo build -p continuo-cli --target-dir DIR \
 //     --features continuo-core/test-owner-auth,continuo-core/test-halfway
-//   CONTINUO_TEST_CLI=DIR/debug/continuo npx vitest run src/machine/takeover.real.test.tsx
+//   CONTINUO_TEST_CLI=DIR/debug/continuo npx vitest run src/pages/settings/handover.real.test.tsx
 import {
   existsSync,
   mkdirSync,
@@ -28,18 +26,19 @@ import {
   test,
   vi,
 } from "vitest";
-import { Lab, ownerDouble } from "../common/lab.testing";
+import { Lab, ownerDouble } from "../../common/lab.testing";
 import {
   answer,
   choose,
   click,
+  holds,
   LONG,
-  machine,
+  open,
   page,
   region,
   same,
   says,
-} from "../common/real.testing";
+} from "../../common/real.testing";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -47,8 +46,9 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
 const FILES = [".claude/CLAUDE.md", ".codex/AGENTS.md", ".hermes/SOUL.md"];
 const [CLAUDE, CODEX, HERMES] = FILES;
 const OTHER = "Changed by another program.\n";
+const ALL = "全部还原到交接之前";
 
-describe.runIf(ownerDouble())("With the owner test double", () => {
+describe.runIf(ownerDouble())("带机主验证的替身", () => {
   let lab: Lab;
   const files = () =>
     Object.fromEntries(FILES.map((file) => [file, lab.read(file)]));
@@ -67,64 +67,70 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
   });
   afterEach(cleanup);
   afterAll(() => lab.close());
+  const handover = () => open("settings/handover");
+  /** 展开「看看会怎么变…」：没交接时是换过去的，交接了以后是还原的。 */
+  const look = () => click("看看会怎么变…");
 
-  test("Three agents are taken over, and all given back exactly as they were", async () => {
+  test("三家一起换过去，一个字节不差地还原，再交给它", async () => {
     lab.use("three");
-    await machine();
-    await click("预览接管");
-    const plan = await region("接管计划");
+    handover();
+    await look();
+    const plan = await region("交接计划");
     for (const name of ["Claude Code", "Codex", "Hermes"])
       expect(plan.textContent).toContain(name);
-    // Refused by macOS: said so, and nothing is different.
+    // macOS 没让过：照实说，什么都没变。
     lab.owner = "fail";
-    await click("接管这 3 个");
+    await click(/换过去（3 份）/);
     await answer("去确认");
     const refused = await screen.findByRole("alertdialog", {}, LONG);
     expect(refused.textContent).toContain("macOS 没有验证通过");
     await click("关闭", refused);
     same(lab, original);
     lab.owner = "pass";
-    await click("接管这 3 个");
+    await click(/换过去（3 份）/);
     await answer("去确认");
-    await says(/^接管完成，写了 \d+ 个文件/);
+    await says(/^交接完成，写了 \d+ 个文件/);
     expect(files()).not.toEqual(original);
 
-    await click("预览整批退回");
-    const preview = await region("整批退回预览");
-    await click("整批退回接管前", preview);
+    await look();
+    const preview = await region("全部还原预览");
+    await click(ALL, preview);
     await answer("取消");
     expect(files()).not.toEqual(original);
-    await click("整批退回接管前");
+    await click(ALL);
     await answer("去确认");
-    await says(/^已整批退回，恢复了 \d+ 个文件/);
+    await says(/^已全部还原，恢复了 \d+ 个文件/);
     same(lab, original);
-    // Tools a person runs by hand are never said to be started again.
+    // 要人自己运行的工具，不说会替人重新启用。
     expect(page()).not.toContain("会重新启用");
-    // Nothing is written there by itself; from each landing there are two ways back.
-    await screen.findByRole("button", { name: "预览重新接管" }, LONG);
-    expect(await screen.findAllByText("已退回接管", {}, LONG)).toHaveLength(3);
-    await click(/^Hermes/);
-    const hermes = await region("Hermes");
-    await click("重新应用到这个 agent", hermes);
+
+    // 以后不自动写；每一份都有两条路回来。
+    open("agents");
+    expect(await screen.findAllByText("已还原", {}, LONG)).toHaveLength(3);
+    open("agents/hermes/left");
+    await click("重新写入");
     await answer("取消");
     same(lab, original);
-    await click("重新应用到这个 agent", hermes);
+    await click("重新写入");
     await answer("去确认");
-    await says(/^已写入 1 个文件/);
+    await says(/^写了 1 个文件/);
+    open("agents");
     await waitFor(
-      () => expect(screen.getAllByText("已退回接管")).toHaveLength(2),
+      () => expect(screen.getAllByText("已还原")).toHaveLength(2),
       LONG,
     );
     same(lab, { [CLAUDE]: original[CLAUDE], [CODEX]: original[CODEX] });
-    await click(/^Codex/);
-    await click("重新接管", await region("Codex"));
-    await click("接管这 3 个");
+    handover();
+    await click("再交接一次");
+    await click(/换过去（3 份）/);
     await answer("去确认");
-    await says(/^接管完成，写了 \d+ 个文件/);
-    await waitFor(() => expect(page()).not.toContain("已退回"), LONG);
+    await says(/^交接完成，写了 \d+ 个文件/);
+    open("agents");
+    expect(await screen.findAllByText("已写入", {}, LONG)).toHaveLength(3);
+    expect(page()).not.toContain("已还原");
   });
 
-  /** Why the background, which cannot ask anybody, does nothing. */
+  /** 后台问不了人，为什么什么都没做。 */
   const refusal = (method: string): string => {
     try {
       lab.cli("call", method);
@@ -133,33 +139,35 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     }
     throw new Error(`${method} went through`);
   };
-  // Only those of the preview: the page asks about local edits with radios too.
-  const radios = async () =>
-    within(await region("整批退回预览")).findAllByRole<HTMLInputElement>(
+  const radios = async (where: string | RegExp) =>
+    within(await region(where)).findAllByRole<HTMLInputElement>(
       "radio",
       {},
       LONG,
     );
+  const checked = async (where: string | RegExp) =>
+    (await radios(where)).filter((one) => one.checked);
+  const REVERT = "全部还原预览";
   const fate = async (file: RegExp, name: string) => {
     const group = await screen.findByRole("group", { name: file }, LONG);
     fireEvent.click(within(group).getByRole("radio", { name }));
   };
 
-  test("A landing given up and put back is taken over again, though its file is right already", async () => {
+  test("放弃过记录的配置放回来以后，文件虽然已经对了，还是要再交接一次才归它写", async () => {
     lab.use("taken");
     const written = files();
     const layout = "layouts/default.toml";
     const three = lab.read(`library/${layout}`);
     const parts = three.split(/^(?=\[\[targets\]\])/m);
-    // What was written there cannot be read any more, and it leaves the layout.
+    // 写过什么读不出来了，它又离开了这一套。
     const config = ".config/continuo";
     const { landings } = JSON.parse(lab.read(`${config}/effective.json`));
     rmSync(path.join(lab.home, config, "state/texts", landings["claude-code"]));
     const others = parts.filter((p) => !p.includes('id = "claude-code"'));
     lab.reviewed({ [layout]: others.join("") });
     lab.cli("sync");
-    await machine();
-    // Not to be clicked before its preview is there.
+    handover();
+    // 影响没读出来以前按不下去。
     await says("放弃记录后的影响");
     await click("放弃损坏记录");
     await answer("去确认");
@@ -167,23 +175,22 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
 
     lab.reviewed({ [layout]: three });
     lab.cli("sync");
-    await machine();
-    await click(/^Claude Code/);
-    const claude = await region("Claude Code");
-    await within(claude).findByText(/要重新接管才会继续写/, {}, LONG);
-    await click("重新接管", claude);
+    open("agents/claude-code/left");
+    await says(/重新交给 Continuo 后才会继续写/);
+    await screen.findByRole("link", { name: "重新交接" }, LONG);
+    handover();
+    await click("再交接一次");
     await says(/的文件不用改，只是重新开始由 Continuo 管。$/);
-    await click("接管这 3 个");
+    await click(/换过去（3 份）/);
     await answer("取消");
-    await click("接管这 3 个");
+    await click(/换过去（3 份）/);
     await answer("去确认");
-    await says(/^接管完成/);
-    await waitFor(() => expect(page()).not.toContain("需要重新接管"), LONG);
+    await says(/^交接完成/);
     expect(files()).toEqual(written);
-    await click("再接管一次");
-    await says("没有要换的，agent 的文件已经和知识库一致。");
+    await click("再交接一次");
+    await says("没有要换的，agent 的文件已经和库一致。");
 
-    // It is written again by itself.
+    // 以后又自己写了。
     const { targets: rows } = lab.cli("call", "local.status");
     const [{ id }] = rows
       .find((t: { target: string }) => t.target === "claude-code")
@@ -193,13 +200,8 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     expect(lab.read(CLAUDE)).toContain("Write it down.");
   });
 
-  test("Links of an older tool go only when chosen, and come back with the batch", async (ctx) => {
+  test("旧工具留下的链接勾了才移走，全部还原时一起回来", async () => {
     lab.use("three");
-    const { operations } = lab.cli("call", "system.describe");
-    ctx.skip(
-      !JSON.stringify(operations).includes("replace_links"),
-      "this service does not take replace_links yet",
-    );
     const skill = (says: string) =>
       `---\nname: fold\ndescription: Fold paper\n---\n${says}\n`;
     lab.put("old-hub/fold/SKILL.md", skill("The old way."));
@@ -213,41 +215,41 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
       mkdirSync(path.dirname(at(dir)), { recursive: true });
       symlinkSync(old, at(dir));
     }
-    await machine();
-    await click("预览接管");
+    handover();
+    await look();
     const list = await region("旧链接");
     expect(list.textContent).toContain("有 2 个旧链接要你决定");
     await choose("checkbox", /fold/, 0);
     await says("已选 1 个，还有 1 个没决定");
     await click("全选");
-    await click("接管这 3 个");
+    await click(/换过去（3 份）/);
     await answer("去确认");
-    await says(/^接管完成，写了 \d+ 个文件/);
-    // Codex reads the library's from another folder.
+    await says(/^交接完成，写了 \d+ 个文件/);
+    // Codex 从另一个文件夹读库里的。
     expect(existsSync(at(".codex"))).toBe(false);
     for (const dir of [".claude", ".agents"])
       expect(lab.read(`${dir}/skills/fold/SKILL.md`)).toContain("the library");
-    // Only the links went.
+    // 只移走了链接。
     expect(lab.read("old-hub/fold/SKILL.md")).toBe(skill("The old way."));
 
-    await click("预览整批退回");
-    await click("整批退回接管前", await region("整批退回预览"));
+    await look();
+    await click(ALL, await region(REVERT));
     await answer("去确认");
-    await says(/^已整批退回，恢复了/);
+    await says(/^已全部还原，恢复了/);
     for (const dir of [".claude", ".codex"])
       expect(readlinkSync(at(dir))).toBe(old);
   });
 
-  test("A file changed since the takeover stays or goes back as chosen, one by one", async () => {
+  test("交接以后改过的文件，一个一个选留着还是换回去", async () => {
     lab.use("taken");
     lab.put(CODEX, OTHER);
     lab.put(HERMES, OTHER);
-    await machine();
-    await click("预览整批退回");
-    expect((await radios()).filter((one) => one.checked)).toHaveLength(0);
-    expect(await radios()).toHaveLength(4);
-    const go = () => screen.queryByRole("button", { name: "整批退回接管前" });
-    await says("上面列出的都处理好或者有了决定，才能整批退回。");
+    handover();
+    await look();
+    expect(await checked(REVERT)).toHaveLength(0);
+    expect(await radios(REVERT)).toHaveLength(4);
+    const go = () => screen.queryByRole("button", { name: ALL });
+    await says("上面列出的都处理好或者有了决定，才能全部还原。");
     expect(go()).toBeNull();
     await fate(/AGENTS\.md/, "留现在的");
     await waitFor(
@@ -257,59 +259,62 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
         ).toHaveLength(1),
       LONG,
     );
-    expect((await radios()).filter((one) => one.checked)).toHaveLength(1);
+    expect(await checked(REVERT)).toHaveLength(1);
     expect(go()).toBeNull();
-    await fate(/SOUL\.md/, "换回接管前的");
-    await click("整批退回接管前");
+    await fate(/SOUL\.md/, "换回交接前的");
+    await click(ALL);
     await answer("去确认");
-    await says(/^已整批退回，恢复了/);
+    await says(/^已全部还原，恢复了/);
     expect(page()).toContain("保留现状、以后不归 Continuo 管");
-    expect(page()).toMatch(/SOUL\.md 换回了接管前的.*换掉的内容在/);
+    expect(page()).toMatch(/SOUL\.md 换回了交接前的.*换掉的内容在/);
     same(lab, { ...original, [CODEX]: OTHER });
   });
 
   test.each([
     ["留现在的", OTHER],
-    ["换回接管前的", undefined],
+    ["换回交接前的", undefined],
   ])(
-    "A revert cut short says so, and is finished after choosing for the file: %s",
+    "还原到一半停了就照实说，选好那个文件留哪份再做完：%s",
     async (choice, left) => {
       lab.use("taken");
-      await machine();
-      await click("预览整批退回");
-      await screen.findByRole("button", { name: "整批退回接管前" }, LONG);
-      // It stops once the last of the files is written, and that one changes. One it had not
-      // come to would be in nobody's way.
+      handover();
+      await look();
+      await screen.findByRole("button", { name: ALL }, LONG);
+      // 写完最后一个文件才停，改的就是它；还没写到的，改了也不碍事。
       lab.midway(HERMES, OTHER, { writes: FILES.length });
-      await click("整批退回接管前");
+      await click(ALL);
       await answer("去确认");
-      await says("上次退回没有做完，两边的自动写入都停着");
-      expect(page()).not.toContain("已整批退回");
+      await says("上次还原没有做完，两边都先不自动写");
+      expect(page()).not.toContain("已全部还原");
       expect(lab.read(HERMES)).toBe(OTHER);
       const journal = ".config/continuo/state/writer/journal.json";
       expect(lab.read(journal)).not.toBe("");
 
-      // A sync in between writes to none of them and leaves the journal.
+      // 中间同步一次，三个文件都不写，那份记录也留着。
       const stopped = files();
       expect(refusal("sync.run")).toMatch(/^(journal_pending|blocked)$/);
       expect(files()).toEqual(stopped);
       expect(lab.read(journal)).not.toBe("");
 
-      // Opened again later: it is still the first thing to settle, and nothing is chosen.
-      await machine();
-      await says("上次退回没有做完，两边的自动写入都停着");
-      expect((await radios()).filter((one) => one.checked)).toHaveLength(0);
-      // What is back already, what goes back first, what is not and what was changed.
-      await says(/^\d+ 个已经是接管前的样子$/);
+      // 待处理也把它排在最前，别的按钮先按不了。
+      open("todo");
+      await holds("上次还原没有做完", await region("这一件"));
+
+      // 以后再打开：还是第一件要收拾的，什么都没有替人选。
+      handover();
+      await says("上次还原没有做完，两边都先不自动写");
+      expect(await checked(REVERT)).toHaveLength(0);
+      // 哪些已经回去了，哪些先恢复，哪些还没有，哪个又被改过。
+      await says(/^\d+ 个已经是交接前的样子$/);
       await says("上次写到一半停了，要先恢复这些文件");
       expect(page()).toContain("SOUL.md");
       expect(files()).toEqual(stopped);
       await fate(/SOUL\.md/, choice);
-      await click("整批退回接管前");
+      await click(ALL);
       await answer("去确认");
-      await says(/^已整批退回，恢复了/);
+      await says(/^已全部还原，恢复了/);
       same(lab, { ...original, ...(left && { [HERMES]: left }) });
-      await waitFor(() => expect(page()).not.toContain("退回没有做完"), LONG);
+      await waitFor(() => expect(page()).not.toContain("还原没有做完"), LONG);
     },
   );
 });

@@ -273,7 +273,7 @@ it("配置换了位置：内容没变就照实说，不给一段空的差异，�
   expect(page()).toContain("会写到新位置，内容没变。原来那里的会移除。");
   expect(page()).not.toMatch(/看不到改了哪些字|不显示/);
   // 服务还没说 `with` 的，同一份配置的布局改动一起走，内容也一起给看。
-  expect(page()).toMatch(/还会一起接受 规矩 · Claude Code/);
+  expect(page()).toMatch(/还会一起换掉 规矩 · Claude Code/);
   expect(page()).toContain("会写到新位置，内容也变了");
   expect(page()).toContain("new");
   await click("换成新的");
@@ -291,7 +291,7 @@ it("几份配置共用的一起换：之前列出来，之后说真换了哪几�
   world.answers["sync.decide"] = new Ask({ applied: [key], with: [shared[0]] });
   await open("todo");
   expect(page()).toMatch(
-    /还会一起接受 a · Codex · 默认、fold · Codex · 工作、fold · Claude Code · 个人/,
+    /还会一起换掉 a · Codex · 默认、fold · Codex · 工作、fold · Claude Code · 个人/,
   );
   await click("换成新的");
   await click("去确认");

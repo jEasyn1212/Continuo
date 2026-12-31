@@ -202,7 +202,7 @@ it("没有值的填好，看过影响，确认，别的文件先不动", async (
   });
   // 只算这次改出来的。
   expect(page()).toContain("有 1 项等你决定");
-  expect(page()).toMatch(/还没写过的.*先?看过差异，再写入/);
+  expect(page()).toMatch(/还没写进去过的配置，到「Agent」里看过差异再写进去/);
   expect(page()).toContain("~/other");
   await click("去决定");
   expect(location.hash).toBe("#/todo");
@@ -229,7 +229,9 @@ it("会停下的配置说出名字；不能用的值被拒；看过以后又变�
   await open(at);
   await type("desk", "");
   await click("预览影响");
-  expect(page()).toMatch(/Claude Code.*会停下，已有的文件先留着：缺.*「desk」/);
+  expect(page()).toMatch(
+    /Claude Code.*会停下，已有的文件先留着：还没填.*「desk」/,
+  );
   expect(page()).toMatch(
     /Codex.*现在写不了：那个位置没有这个 agent 的配置文件夹/,
   );
