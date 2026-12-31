@@ -4,7 +4,7 @@ import { agentName, useAgentOf, useAgents, useNames, useTitle } from "./agents";
 import { changesOf, type CodeChange, type Declined } from "./decisions";
 import { Said } from "./plain";
 import { useShell } from "./shell";
-import { rightNow, SyncAgain, type Sorted } from "./stopped";
+import { rightNow, type Sorted } from "./stopped";
 import type { LocalStatus } from "./saveStates";
 import { oneLine, visible } from "./visible";
 
@@ -41,8 +41,8 @@ export const isMove = ({ base, candidate, reasons }: HeldEntry) =>
 export const isSameText = (h: HeldEntry) => h.base === h.candidate;
 
 const SLOTS: Record<string, string> = {
-  always: "常驻内容",
-  on_demand: "按需内容",
+  always: "每次都读的文字",
+  on_demand: "用到再读的文字",
   skill: "技能",
   mcp: "MCP",
 };
@@ -91,11 +91,13 @@ export interface Unreached {
   reason: string;
   /** The library of this machine waits for this place as well. */
   library?: boolean;
+  /** Nothing is wrong with the landing itself: it shares this place with the one that is. */
+  shared?: boolean;
 }
 /** What else there is to say of a round that left such places out. */
 export const besides = (items: Unreached[]) =>
   items.some((i) => i.library)
-    ? "知识库也先停在这台电脑确认过的版本"
+    ? "库也先停在这台电脑确认过的版本"
     : "别的都正常";
 /** Landings that stand still only because they share the place of another one. */
 type Standing = Pick<HeldEntry, "item" | "unreachable">;
@@ -103,7 +105,7 @@ export const sharersOf = (entries: Standing[] = []): Unreached[] =>
   entries.flatMap(({ item, unreachable }) => {
     const target = item.split(":")[0];
     return unreachable && unreachable.target !== target
-      ? [{ ...unreachable, target }]
+      ? [{ ...unreachable, target, shared: true }]
       : [];
   });
 /** What becomes of entries that wait for a place on this machine, once it is right again. */
@@ -131,7 +133,7 @@ export function UnreachedLandings({
   return (
     <div className="notice warn">
       <strong>
-        {held ? `${all.size} 个` : "有"}落点这次没有更新，{besides(items)}
+        {held ? `${all.size} 份` : "有"}配置这次没有更新，{besides(items)}
       </strong>
       <ul className="bullets">
         {items.map(({ target, path, reason }) => (
@@ -213,7 +215,7 @@ export function LinksInTheWay({
   };
   return (
     <section className="notice warn" aria-label="挡着更新的链接">
-      <strong>知识库的更新还没有在这台电脑上生效</strong>
+      <strong>库里的更新还没有在这台电脑上生效</strong>
       <p>要先处理{links.length > 1 && `这 ${links.length} 处`}：</p>
       <ul className="bullets">
         {links.map(({ path, reason, next }) => {
@@ -223,7 +225,7 @@ export function LinksInTheWay({
               {owner && `${owner} 的 `}
               <PathText path={path} />
               <br />
-              为什么停着：这里直接读知识库文件夹里的内容，一更新就会跟着变。本来可以先替它留一份现在的内容，但{" "}
+              为什么停着：这里直接读库文件夹里的内容，一更新就会跟着变。本来可以先替它留一份现在的内容，但{" "}
               <Said text={reason} />。
               <br />
               怎么处理：
@@ -287,20 +289,6 @@ export function StandsStill({
     </ul>
   );
 }
-/** The agents are right again, and nothing goes on before the next round. */
-export function RightAgain({ targets }: { targets: string[] }) {
-  const agents = new Set(targets.map(useAgentOf()));
-  return (
-    <div className="notice">
-      <strong>{[...agents].join("、")} 的版本已经可以用了，还没再同步</strong>
-      <p>再同步一次，能自动写入的就会接着写，带命令或引用这类的会先问你。</p>
-      <SyncAgain />
-    </div>
-  );
-}
-export const SAME_COPY =
-  "它们用的是同一份代码，只能一起换，所以有一处停着，别处也先用旧的。处理好以后，下一次同步会先问你。";
-
 /**
  * Where what stops a landing is decided: each change of library code has a button that leads
  * right to it, the rest one to the list.
@@ -319,18 +307,14 @@ export function ToDecide({
     (item) => !groups.some((g) => g.items.some((i) => i.item === item)),
   );
   const go = (item: string, text: string) => (
-    <button
-      key={item}
-      type="button"
-      onClick={() => openPage("sync", "waiting", item)}
-    >
+    <button key={item} type="button" onClick={() => openPage("todo", item)}>
       {text}
     </button>
   );
   return (
     <>
       {groups.map((g) => go(g.items[0].item, "去处理这一处代码变化"))}
-      {rest.length > 0 && go(rest[0], "去同步页决定")}
+      {rest.length > 0 && go(rest[0], "去决定")}
     </>
   );
 }
@@ -342,14 +326,7 @@ export const declinedText = ({ by }: Pick<Declined, "by">) =>
     ? "这处代码你撤回了，还在用旧的"
     : "这处代码你选了不要，还在用旧的";
 /** Stays for as long as the old code is in use. Nobody has to do anything about it. */
-export function StillOld({
-  changes,
-  together,
-}: {
-  changes?: DeclinedHere[];
-  /** Where the other entries follow again one by one: why these do not. */
-  together?: boolean;
-}) {
+export function StillOld({ changes }: { changes?: DeclinedHere[] }) {
   const { openPage } = useShell();
   const nameOf = useNames();
   return changes?.map((change) => {
@@ -362,12 +339,9 @@ export function StillOld({
       <div key={item} className="notice" role="note">
         <p>
           {declinedText(change)}：{names.join("、")}。
-          {together &&
-            change.items.length > 1 &&
-            "这几项不能单独恢复，要一起重新决定。"}
         </p>
-        <button type="button" onClick={() => openPage("sync", "waiting", item)}>
-          重新决定
+        <button type="button" onClick={() => openPage("sync")}>
+          去同步记录重新决定
         </button>
       </div>
     );

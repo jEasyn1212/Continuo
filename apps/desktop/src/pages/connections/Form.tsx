@@ -253,7 +253,7 @@ function Pairs({
   const drafts = (list?.drafts ?? []).filter((id) => !keys.includes(id));
   const named = (id: string) => {
     const shown = secretName(id, list?.uses, nameOf).replace(
-      "导入的密钥 · 用在 ",
+      "收进来的密钥 · 用在 ",
       "",
     );
     return shown === oneLine(id)

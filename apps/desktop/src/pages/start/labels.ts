@@ -1,6 +1,7 @@
 import {
   agentName,
   effectName,
+  purposeName,
   type Effect,
   type TakeoverPreview,
 } from "../../common";
@@ -8,16 +9,12 @@ import type { Item, Kind, Landing } from "./types";
 import type { Dependent } from "./progress";
 
 export const KINDS: Record<Kind, string> = {
-  note: "文字",
+  note: "提示词",
   skill: "技能",
   mcp: "MCP 连接",
 };
 /** What a set is for, in the words the two entries use. */
 export const COMMON = "common";
-const USES: Record<string, string> = { work: "工作", personal: "个人" };
-export const useName = (set: string) => USES[set] ?? set;
-export const setName = (set: string) =>
-  set === COMMON ? "所有用途共用" : `只给${useName(set)}用`;
 export const agentNames = (ids: string[]) => ids.map(agentName).join("、");
 
 /** Why the service suggests this place, from what it rests on. */
@@ -36,14 +33,14 @@ export function suggestionText({
   if (basis === "one_agent")
     return `只在 ${found} 里有，建议只给 ${agentNames(only)}。`;
   return only.length
-    ? `只在 ${found} 的「${useName(set)}」配置里有，建议只给它的${useName(set)}用。`
-    : `来自 ${found} 的「${useName(set)}」配置，建议只给${useName(set)}用。`;
+    ? `只在 ${found} 的「${purposeName(set)}」配置里有，建议只给它的${purposeName(set)}用。`
+    : `来自 ${found} 的「${purposeName(set)}」配置，建议只给${purposeName(set)}用。`;
 }
 
 /** A place content is installed to, as people tell them apart; the ID only when they cannot. */
 export function landingName(landing: Landing, all: Landing[]): string {
   const name = (l: Landing) =>
-    `${agentName(l.agent)}${l.persona ? `（${useName(l.persona)}）` : ""}`;
+    `${agentName(l.agent)}${l.persona ? `（${purposeName(l.persona)}）` : ""}`;
   return all.filter((l) => name(l) === name(landing)).length > 1
     ? `${name(landing)} ${landing.id}`
     : name(landing);
@@ -57,7 +54,7 @@ export const SKIPS: Record<string, string> = {
   unsupported: "这一版还不支持",
   too_large: "文件太大",
   managed: "已经由 Continuo 管理",
-  existing: "库里已经有一样的，不会重复导入",
+  existing: "库里已经有一样的，不会重复收进来",
 };
 /** Effects that deserve a look before they are let in. */
 const LOOK = [
@@ -72,8 +69,6 @@ export const effectNames = (effects: Effect[]) => [
     effects.filter((e) => LOOK.includes(e.kind)).map((e) => effectName(e.kind)),
   ),
 ];
-export const plural = (n: number, what: string) => `${n} ${what}`;
-
 export const encryptable = (item: Item) =>
   item.kind !== "mcp" &&
   item.encryption_prompt !== null &&

@@ -116,7 +116,6 @@ function Preview({
         </p>
       )}
       <TakeoverPlan
-        handover
         plan={data}
         renderFiles={(files) => (
           <FileTree

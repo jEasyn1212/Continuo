@@ -401,7 +401,7 @@ function RecordRow({
                     )
                   }
                 >
-                  再问我一次
+                  重新决定
                 </Button>
               </Can>
             </Reused>

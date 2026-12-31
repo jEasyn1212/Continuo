@@ -89,7 +89,8 @@ export function Waiting({
       !r.due.length &&
       !r.tied.length &&
       !r.version.length &&
-      !r.stopped,
+      !r.stopped &&
+      !r.barred,
   );
   return (
     <div className="stack agent-content">
@@ -100,7 +101,7 @@ export function Waiting({
       ) : (
         !r.same &&
         r.state.about &&
-        r.state.text !== "一致" &&
+        !r.state.same &&
         (!r.due.length || r.barred) &&
         !needSet && <p>{r.state.about}</p>
       )}
@@ -292,18 +293,9 @@ function Write({ profile: r, view: v, change }: Props) {
     return (
       <Reused>
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
-        {beside?.length ? (
-          <a
-            className="link"
-            href={
-              step === "records" || step === "overview"
-                ? to("sync")
-                : to("todo")
-            }
-          >
-            {step === "records" || step === "overview"
-              ? "去同步"
-              : "去处理共用文件的差异"}
+        {step ? (
+          <a className="link" href={to(step.page, ...step.path)}>
+            {step.text}
           </a>
         ) : (
           Array.isArray(details.items) && (

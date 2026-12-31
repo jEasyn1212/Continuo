@@ -11,7 +11,7 @@ import {
   useToast,
 } from "../../design";
 import { useEditable } from "../../common/entry/acting";
-import { to, useGo, useRoute } from "../../shell/route";
+import { to, useGo, useGoAfter, useRoute } from "../../shell/route";
 import { Locked, type After } from "../entry";
 import { Add } from "./Add";
 import { List } from "./List";
@@ -20,8 +20,6 @@ import { Skill } from "./Skill";
 import { Update } from "./Update";
 import "./skills.css";
 
-export const ready = true;
-
 /** 英文名和文件夹里都不会有加号开头的，和哪个技能、哪个文件都不重名。 */
 const ADD = "+add";
 const UPDATE = "+update";
@@ -29,6 +27,7 @@ const UPDATE = "+update";
 export function Page() {
   const { path } = useRoute();
   const go = useGo();
+  const goAfter = useGoAfter();
   const tell = useToast();
   const { busy } = useRefresh();
   const { skills, ready, error, reload } = useLibrary();
@@ -54,11 +53,8 @@ export function Page() {
   function show(next: string, after: After, writing?: boolean) {
     setMaking(false);
     setDone({ id: next, after, writing });
-    void go(to("skills", next), {
-      // 从列表里新建的，后退回到列表；添加、更新、改名的页不用再回去。
-      replace: !!id,
-      asked: true,
-    });
+    // 从列表里新建的，后退回到列表；添加、更新、改名的页不用再回去。
+    void goAfter(to("skills", next), { replace: !!id });
   }
 
   if (!id)
@@ -140,7 +136,7 @@ export function Page() {
       onRemoved={(what) => {
         tell(what);
         kept.current = undefined;
-        void go(to("skills"), { replace: true, asked: true });
+        void goAfter(to("skills"), { replace: true });
       }}
     />
   );

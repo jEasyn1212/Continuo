@@ -1,5 +1,5 @@
 /** 第一次打开这几步共用的框子，和「做完没有、现在怎样、接下来点什么」的说法。 */
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import {
   agentName,
   describeError,
@@ -13,12 +13,13 @@ import {
   useAgents,
   useConnection,
   useShell,
+  ConfigNames,
+  purposeName,
   useTitle,
   type Method,
 } from "../../common";
 import { configsOf } from "../../data/configs";
 import { Button, Fold, Icon, Logo, Reused, type IconName } from "../../design";
-import { useName } from "./labels";
 import type { Change } from "./turns";
 
 /** 顶上一条：到哪一步了，右边随时能关掉。`at` 从 1 数，全做完了比步数大。 */
@@ -265,10 +266,10 @@ const NEW_WORDS: [RegExp, string][] = [
     "去「Agent」里点「接上新装的 agent」",
   ],
   [/布局里/g, "现在用的那一套里"],
-  [/接管(完成)?(以)?后/g, "换完以后"],
-  [/接管前/g, "换之前"],
-  [/受影响的落点/g, "受影响的那几份配置"],
-  [/接管/g, "换过去"],
+  [/(?:接管|交接)(完成)?(以)?后/g, "换完以后"],
+  [/(?:接管|交接)前/g, "换之前"],
+  [/受影响的(?:落点|配置)/g, "受影响的那几份配置"],
+  [/接管|交接/g, "换过去"],
   [/落点/g, "配置"],
   [/知识库那份/g, "库里的那份"],
   [/知识库/g, "库"],
@@ -312,20 +313,27 @@ export function Lines({
   );
 }
 
-/** 一份配置叫什么，和别的页面一样是「Claude Code · 工作」。还算不出它怎么用时，用本机服务给的名字。 */
-export function useConfigName() {
+/** 每份配置叫什么，和别的页面一样是「Claude Code · 工作」。还算不出它怎么用时，用本机服务给的名字。 */
+export function Named({ children }: { children: ReactNode }) {
   const { layout, personas } = useAgents();
-  const title = useTitle();
-  const configs = configsOf(
-    layout?.targets ?? [],
-    personas,
-    [],
-    useName,
-    agentName,
+  const names = useMemo(
+    () =>
+      new Map(
+        configsOf(
+          layout?.targets ?? [],
+          personas,
+          [],
+          (set) => purposeName(set),
+          agentName,
+        )
+          .filter((c) => personas.has(c.id))
+          .map((c) => [c.id, c.name]),
+      ),
+    [layout, personas],
   );
-  return (id: string) =>
-    (personas.has(id) && configs.find((c) => c.id === id)?.name) || title(id);
+  return <ConfigNames.Provider value={names}>{children}</ConfigNames.Provider>;
 }
+export const useConfigName = useTitle;
 
 /** 滚到这一步里要人看的那一处。 */
 export const show = (id: string) =>

@@ -144,7 +144,7 @@ export function KeyRoute({
         ))
       : "写入位置待核对";
   const key = write
-    ? secret === "导入的密钥"
+    ? secret === "收进来的密钥"
       ? write[1]
       : `${secret}（${write[1]}）`
     : secret;

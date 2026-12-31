@@ -1,6 +1,6 @@
-import { asksAfterwards, waitsForAgent } from "../../common";
+import { asksAfterwards, effectName, waitsForAgent } from "../../common";
 import type { Class, Kind, Reason, Use } from "../../common/entry/types";
-import { reasonText as known, validId } from "../../common/entry/words";
+import { validId } from "../../common/entry/words";
 
 /** 一类东西在话里怎么叫。 */
 export const KIND: Record<Kind, string> = {
@@ -16,19 +16,30 @@ export const FATE: Record<Class, string> = {
 };
 const REASONS: Record<string, string> = {
   off: "这台电脑关掉了自动写进",
+  pinned: "这台电脑上撤回过它",
   own: "那里已经有 agent 自己的内容，先不动它",
   hand_edit: "那个文件在外面被改过",
   double_edit: "两台电脑都改过它",
   layout: "这份配置还没写进去过，或者刚变过",
   not_granted: "要用的密钥还没允许",
+  no_answer: "这次没有问到 agent 的版本",
+  version_unknown: "认不出 agent 的版本",
+  version_unsupported: "不支持 agent 现在的版本",
+  unreadable: "它的开头写坏了，读不了，先不写它，agent 里现有的那份不动",
+  unisolated: "现在没法单独留住旧版本",
+  order: "文字的先后变了，会让其中某一行开始起作用",
   shared: "别的配置也在用同一份，要一起决定",
   summary: "有一批离线时的改动等你先看",
   abandoned: "之前选了不再管它，重新交给 Continuo 才会接着写",
   given_back: "交接已经退回，在 Agent 里再写一次才会接着写",
   not_started: "还没写进去过，先在 Agent 里写一次",
   takeover_lost: "这台电脑的交接记录不见了，先不写",
+  written_back: "旧工具又写了它的文件，停掉旧工具、删掉它写的内容以后才写",
 };
-const reasonText = (one: Reason) => REASONS[one.reason] ?? known(one);
+const reasonText = ({ reason, kind }: Reason) =>
+  reason === "effect"
+    ? `涉及${effectName(kind ?? "")}`
+    : (REASONS[reason] ?? "需要你看一眼");
 /** 为什么不是自动写进，一句一个原因。 */
 export function reasonTexts(reasons: Reason[]): string[] {
   const then = asksAfterwards({ reasons })

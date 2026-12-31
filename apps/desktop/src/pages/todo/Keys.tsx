@@ -229,7 +229,7 @@ export function Keys({ item }: { item: Item<"keys"> }) {
           programs={programs}
           secret={row.ids
             .map((id) =>
-              named(id).replace(`导入的密钥 · 用在 ${title}`, "导入的密钥"),
+              named(id).replace(`收进来的密钥 · 用在 ${title}`, "收进来的密钥"),
             )
             .join("、")}
         />

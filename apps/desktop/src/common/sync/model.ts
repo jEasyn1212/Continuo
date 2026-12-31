@@ -233,14 +233,14 @@ export interface SecretList extends Releasable {
 }
 
 const LAYERS: Record<string, string> = {
-  notes: "文字",
+  notes: "提示词",
   skills: "技能",
   "skills.d": "技能设置",
   mcp: "MCP",
-  sets: "组合",
-  layouts: "布局",
+  sets: "给谁用",
+  layouts: "用哪一套",
   secrets: "密钥",
-  vendor: "第三方技能",
+  vendor: "别人写的技能",
 };
 /** `notes/x` as people read it. */
 export function useEntryName() {
@@ -257,7 +257,7 @@ export const CHANGES = { create: "新增", modify: "修改", remove: "删除" };
 export const UNAVAILABLE: Record<Unavailable, string> = {
   encrypted: "这个文件是加密的，这里不显示内容。",
   binary: "这不是文本文件，这里不显示内容。",
-  too_large: "文件太大，没有显示全。请到知识库文件夹里看完整内容再决定。",
+  too_large: "文件太大，没有显示全。请到库文件夹里看完整内容再决定。",
 };
 
 export const time = (seconds: number | null | undefined) =>
@@ -294,7 +294,7 @@ const EFFECT_REASONS: Record<string, string> = {
   mcp_connection: "MCP 的连接方式变了，它会运行程序或连到别处。",
   secret_destination: "密钥会被交给新的去处。",
   deletion: "这一项会从本机删除。",
-  layout_change: "布局变了。",
+  layout_change: "这台电脑用哪一套变了。",
   takeover: "会替换 agent 自己的内容，原来的先备份。",
   visibility_expansion: "能看到这份内容的 agent 变多了。",
 };
@@ -305,20 +305,20 @@ const EFFECT_REASONS: Record<string, string> = {
 export const mayBeRead = (held: Pick<Held, "effects">[]) =>
   held.some((h) => h.effects.some((e) => e.kind === "visibility_expansion"));
 const REASONS: Record<string, string> = {
-  off: "你设置了不自动应用这类改动。",
+  off: "你设置了不自动写进这类改动。",
   pinned: "你在本机撤回过它，之后的改动都先问你。",
   own: "那个位置上已经有 agent 自己的内容。选「不要这次改动」，就一直留着它。",
-  hand_edit: "本机的原生文件被手工改过，自动写入会盖掉那份改动。",
+  hand_edit: "本机的配置文件被手工改过，自动写入会盖掉那份改动。",
   double_edit: "两台电脑都改过这一项。",
-  layout: "这个落点是新的、被去掉了，或者它的位置和设置变了。",
-  not_granted: "它要用的密钥还没有在这台电脑上放行。",
+  layout: "这份配置是新的、被去掉了，或者它的位置和设置变了。",
+  not_granted: "它要用的密钥还没有在这台电脑上允许。",
   no_answer:
     "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问版本。",
   version_unknown: "同步时认不出这个 agent 的版本，所以先不写它。",
   version_unsupported: "Continuo 不支持这个 agent 同步时的版本，所以先不写它。",
   unreadable: "它的开头写坏了，读不了，改好之前不会写进 agent。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
-  shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
+  shared: "另一份配置也在用同一个文件，并且那边还在等确认。",
   order: "几篇文字换了先后，这样排会让其中某一行开始起作用。",
   summary: "它是离线期间积下的改动，要先看过汇总。",
 };
@@ -326,7 +326,7 @@ const REASONS: Record<string, string> = {
 const RULES: Record<string, [what: string, fix: string]> = {
   secret_value: [
     "里面像是有密钥或口令",
-    "把它从文件里拿掉，改到「设备与密钥」里填写。已经泄露过的要去对方网站换一个。",
+    "把它从文件里拿掉，改到「设置」的「密钥」里填写。已经泄露过的要去对方网站换一个。",
   ],
   absolute_path: [
     "写了这台电脑上的完整路径",
@@ -336,19 +336,19 @@ const RULES: Record<string, [what: string, fix: string]> = {
   submodule: ["是嵌套的 Git 仓库", "移走它，只留需要的文件。"],
   unreviewed_binary: [
     "是没有审过的程序或二进制文件",
-    "移走它，或者重新导入并审一遍。",
+    "移走它，或者重新收进来并审一遍。",
   ],
   unexpected_executable: ["被标成了可以直接运行", "去掉可执行标记。"],
-  unknown_path: ["不是知识库认识的位置", "移到正确的文件夹，或者移出知识库。"],
-  git_metadata: ["是 Git 自己的文件", "移出知识库。"],
+  unknown_path: ["不是库里认识的位置", "移到正确的文件夹，或者移出库。"],
+  git_metadata: ["是 Git 自己的文件", "移出库。"],
   gitattributes: ["会改变 Git 处理文件的方式", "移走这个文件。"],
-  too_large: ["太大了", "拆小，或者移出知识库。"],
+  too_large: ["太大了", "拆小，或者移出库。"],
   invalid_ciphertext: [
     "应该是加密内容，但读出来不是",
-    "到「设备与密钥」里重新填写。",
+    "到「设置」的「密钥」里重新填写。",
   ],
   invalid_format_v1: ["格式不对", "按格式改正后再检查。"],
-  repo_mismatch: ["属于另一个知识库", "确认仓库没有被换掉。"],
+  repo_mismatch: ["属于另一个库", "确认仓库没有被换掉。"],
 };
 export const ruleText = (rule: string) =>
   RULES[rule] ?? ["没有通过检查", "打开这个文件看一下，处理后再检查。"];

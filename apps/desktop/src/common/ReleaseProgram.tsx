@@ -248,7 +248,7 @@ export function ReleaseProgram({
         <small className="warn-text">
           这里的 {others.join("、")} 也用 {command}，会一起
           {selected
-            ? "换成这一个。其中放行过的会失效，要再重新放行一次。"
+            ? "换成这一个。其中允许过的会失效，要再允许一次。"
             : "用这一个。"}
         </small>
       )}
@@ -286,7 +286,7 @@ export function ReleaseProgram({
       )}
       {error && !programs.changed(place) && (
         <small className="warn-text">
-          现在不能放行：
+          现在不能允许：
           <Said text={error} />
         </small>
       )}

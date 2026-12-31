@@ -88,7 +88,7 @@ function Sealed({ after: { what, encrypted = {} } }: { after: After }) {
             {targets.map(nameOf).join("、")}
             的文件要换，先等你决定。在那以前 agent 读的还是原来的。
           </p>
-          <Button onClick={() => openPage("sync", "waiting")}>去决定</Button>
+          <Button onClick={() => openPage("todo")}>去决定</Button>
         </div>
       )}
       {apply?.error && (

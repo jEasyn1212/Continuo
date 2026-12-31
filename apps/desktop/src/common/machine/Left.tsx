@@ -18,7 +18,7 @@ import {
   visible,
 } from "..";
 import { useChange } from "./change";
-import { Receipts } from "./History";
+import { Removals } from "./Removals";
 import { WritePlan } from "./WritePlan";
 import { ACTIONS, LocalEdit, ReclaimReceipt } from "./LocalEdit";
 import { keyOf, Outcome, WritesOff } from "./parts";
@@ -86,7 +86,7 @@ export function Left({
   )
     return null;
   return (
-    <Panel title="离开布局后留下的内容">
+    <Panel title="搬走以后留下的内容">
       <Outcome change={change} />
       {!stuck &&
         damaged.map(({ target }) => (
@@ -95,7 +95,7 @@ export function Left({
       {rows.length > 0 && (
         <p className="muted">
           这些内容是 Continuo
-          以前写的，现在的布局不再用它们。没有你确认，不会移除。
+          以前写的，现在这一套不再用它们。没有你确认，不会移除。
         </p>
       )}
       {stuck && rows.length > 0 && <p>{stuck}</p>}
@@ -123,14 +123,13 @@ export function Left({
             ))}
             {removable && inLayout && (
               <p>
-                这个落点换了目录。写入它的时候，旧目录里能移除的会一起移除，写入前会先列给你看。
+                这份配置换了文件夹。写进去的时候，旧文件夹里能移除的会一起移除，写之前会先列给你看。
               </p>
             )}
             {removable && !inLayout && !stuck && (
               <WritePlan
                 target={target}
                 removing
-                settled={false}
                 round={round}
                 change={change}
               />
@@ -142,9 +141,8 @@ export function Left({
       {removed.length > 0 && (
         <section className="machine-left" aria-label="最近移除的">
           <h3>最近移除的</h3>
-          <Receipts
+          <Removals
             receipts={removed}
-            removed
             picked={picked}
             round={round}
             change={change}
@@ -172,7 +170,7 @@ function Abandon({
   );
   return (
     <section className="inset">
-      <h3>{target} 已移出布局，落点记录丢失或损坏</h3>
+      <h3>{target} 已经不在这一套里，它的记录丢了或者坏了</h3>
       {!!error && <ErrorNotice error={error} retry={reload} />}
       {data && <Listed title="放弃记录后的影响" items={data.manual_steps} />}
       {can("local.apply") === "ready" ? (
@@ -187,7 +185,7 @@ function Abandon({
               () => (
                 <p>
                   已放弃 {target}{" "}
-                  的损坏记录，文件和放行记录都保留了。请再同步一次。
+                  的损坏记录，文件和允许过的密钥都留着。请再同步一次。
                 </p>
               ),
             )
@@ -235,7 +233,7 @@ function reasonOf([path, why]: Step, within: boolean, may: boolean): string {
     case "是空的":
       return `${here}现在是空的，可能有程序正在写它。等内容回来就能继续清理${drop}。`;
     default:
-      return `${here}现在读不到，或者内容读不懂。先让它能正常打开，再点「刷新」${drop}。`;
+      return `${here}现在读不到，或者内容读不懂。先让它能正常打开，再按 ⌘R 重新读一遍${drop}。`;
   }
 }
 
@@ -299,7 +297,7 @@ function Unseen({
         <div className="inset machine-wide">
           <p>
             Continuo
-            只去掉自己的记录，本机的文件和链接都不动。这个落点以后换回来，也不会再写这里。
+            只去掉自己的记录，本机的文件和链接都不动。这份配置以后换回来，也不会再写这里。
           </p>
           {loading && <p role="status">正在预览…</p>}
           {!!error && (
@@ -386,7 +384,7 @@ function Place({
   return (
     <>
       <p className="muted">
-        原来的目录：
+        原来的文件夹：
         <PathText path={row.home} />
       </p>
       {stopped?.reason === "asking" && <AgentStops items={[stopped]} />}
@@ -394,7 +392,7 @@ function Place({
         <div className="notice warn">
           <strong>{visible(stopped.what)}，所以现在还不能移除</strong>
           <p>
-            布局里已经没有它了，一共 {row.waiting.length}{" "}
+            这一套里已经没有它了，一共 {row.waiting.length}{" "}
             项要移除，现在不用你决定。{visible(stopped.next)}
             改好以后再同步一次，会先问你。在那之前，内容都还在用。
           </p>
@@ -404,14 +402,14 @@ function Place({
         <div className="notice">
           <p>
             {undone
-              ? "布局里已经没有它了，不过你撤销过这次移除，所以内容都还在用。想移除，到同步页的「记录」里点「恢复跟随」。"
-              : `布局里已经没有它了，但移除还在等你决定，一共 ${row.waiting.length} 项。决定之前，内容都还在用。`}
+              ? "这一套里已经没有它了，不过你撤销过这次移除，所以内容都还在用。想移除，到「同步」的记录里点「重新跟着更新」。"
+              : `这一套里已经没有它了，但移除还在等你决定，一共 ${row.waiting.length} 项。决定之前，内容都还在用。`}
           </p>
           <button
             type="button"
-            onClick={() => openPage("sync", undone ? undefined : "waiting")}
+            onClick={() => openPage(undone ? "sync" : "todo")}
           >
-            {undone ? "去同步页" : "去同步页决定"}
+            {undone ? "去同步" : "去决定"}
           </button>
         </div>
       )}
@@ -453,7 +451,7 @@ function Place({
       <KeptPackages items={kept} />
       {released.length > 0 && (
         <div className="notice">
-          <strong>文件里可能还有放行过的密钥</strong>
+          <strong>文件里可能还有允许用过的密钥</strong>
           <ul className="bullets">
             {released.map((step) => (
               <li key={step}>
@@ -462,7 +460,7 @@ function Place({
             ))}
           </ul>
           <p>收回要到「设置」的「密钥」里点「收回」。</p>
-          <button type="button" onClick={() => openPage("sync", "secrets")}>
+          <button type="button" onClick={() => openPage("settings", "secrets")}>
             去密钥
           </button>
         </div>
@@ -470,7 +468,7 @@ function Place({
       <Listed title="还要你自己做" items={steps} />
       {row.state === "left" && kept.length + steps.length > 0 && (
         <p className="muted">
-          处理好以后点「刷新」，能移除的会列出来，等你确认。
+          处理好以后按 ⌘R 重新读一遍，能移除的会列出来，等你确认。
         </p>
       )}
     </>

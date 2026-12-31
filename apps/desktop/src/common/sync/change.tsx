@@ -73,7 +73,7 @@ export function useChange(reread: () => void, about?: unknown) {
     if (outcome.status === "elsewhere")
       setResult({
         kind: "elsewhere",
-        text: "这里还没有做任何改动。在 App 或终端里做完后，点右上角「刷新」看结果。",
+        text: "这里还没有做任何改动。在 App 或终端里做完后，按 ⌘R 重新读一遍看结果。",
       });
     if (outcome.status === "failed")
       setResult({
@@ -144,9 +144,4 @@ export function Can({
       {flags}，或者打开 Continuo App。
     </p>
   );
-}
-
-/** What the service of this version does not tell yet. */
-export function Unseen({ children }: { children: ReactNode }) {
-  return <p className="muted">{children}这一版还看不到。</p>;
 }

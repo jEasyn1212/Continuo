@@ -44,6 +44,7 @@ function Paragraph({ id }: { id: string }) {
         ) : (
           <>
             <Prose
+              close
               text={
                 !open && lines.length > 9 ? lines.slice(0, 8).join("\n") : text
               }
@@ -74,7 +75,7 @@ export function Reads({
     !!v.stuck ||
     !!r.pending.length ||
     r.back ||
-    r.state.text !== "一致";
+    !r.state.same;
   return (
     <div className="agent-read">
       {r.fresh ? (

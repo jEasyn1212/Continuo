@@ -24,18 +24,12 @@ import type { Applied, Plan } from "./types";
 export function WritePlan({
   target,
   removing = false,
-  settled,
-  back = false,
   round,
   change,
 }: {
   target: string;
   /** Of a landing that left the layout: nothing is written, what it left is taken away. */
   removing?: boolean;
-  /** Every place is recorded and the same as the library already. */
-  settled: boolean;
-  /** Given back: writing it is what has it written by itself again. */
-  back?: boolean;
   round: number;
   change: Change;
 }) {
@@ -55,27 +49,14 @@ export function WritePlan({
     const waits = !!beside?.length || Array.isArray(details.items);
     return (
       <>
-        {back && <h3>重新应用</h3>}
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
         {waits &&
-          (beside?.length && !step ? (
-            <button type="button" onClick={() => openPage("library")}>
-              去知识库
-            </button>
-          ) : step && step !== "waiting" ? (
+          (step ? (
             <button
               type="button"
-              onClick={() =>
-                step === "records"
-                  ? openPage("sync", "records")
-                  : openPage("sync")
-              }
+              onClick={() => openPage(step.page, ...step.path)}
             >
-              去同步页
-            </button>
-          ) : step ? (
-            <button type="button" onClick={() => openPage("sync", "waiting")}>
-              去同步页决定
+              {step.text}
             </button>
           ) : (
             <ToDecide
@@ -96,17 +77,9 @@ export function WritePlan({
     // The folders that stay are named above already.
     (step) => !data.kept_packages?.some((k) => step.includes(k.path)),
   );
-  if (!changes && settled)
-    return (
-      <>
-        <p className="muted">知识库里没有更新，不用写入。</p>
-        <Listed title="还要你自己做" items={steps} />
-      </>
-    );
   return (
     <section className="plan" aria-label={removing ? "移除预览" : "写入预览"}>
       <h3>
-        {back && "重新应用："}
         {removing
           ? "会从这些地方移除"
           : changes
@@ -129,7 +102,7 @@ export function WritePlan({
       )}
       {data.tier === "pause" ? (
         <p className="notice error">
-          里面有判断不了的影响，所以不能写入。先在知识库里改掉它。
+          里面有判断不了的影响，所以不能写入。先在库里改掉它。
         </p>
       ) : can("local.apply") === "ready" ? (
         <div className="actions">
@@ -145,11 +118,7 @@ export function WritePlan({
               )
             }
           >
-            {removing
-              ? "移除这些内容"
-              : back
-                ? "重新应用到这个 agent"
-                : "写入到这个 agent"}
+            {removing ? "移除这些内容" : "写进这个 agent"}
           </button>
         </div>
       ) : (
@@ -177,7 +146,7 @@ function AppliedReceipt({
             ? `已写入 ${done.writes} 个文件，并读回核对过`
             : done.receipt
               ? "已登记由 Continuo 管理，没有改动文件"
-              : "本来就一致，没有写任何文件"}
+              : "本来就一样，没有写任何文件"}
       </strong>
       {done.recovery != null && (
         <p>{removing ? "移除" : "写入"}前，先处理好了上次中断的写入。</p>

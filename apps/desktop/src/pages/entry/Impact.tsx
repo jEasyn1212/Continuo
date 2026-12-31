@@ -1,6 +1,5 @@
 import {
   describeError,
-  effectName,
   Effects,
   oneLine,
   PathText,
@@ -253,9 +252,6 @@ export function ImpactOf({
     </div>
   );
 }
-/** 需要留意的影响，一句话：「会运行程序，会改连接」。 */
-export const effectText = (preview: Preview) =>
-  [...new Set(preview.effects.map((e) => effectName(e.kind)))].join("、");
 
 /** 本机服务不收的写法，和它说的原因；别的错是空的。 */
 export function refusal(error: unknown): string {

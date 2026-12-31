@@ -21,6 +21,7 @@ import {
   Table,
   Title,
 } from "../../design";
+import type { DeclinedHere } from "../../common/held";
 import { useChange } from "../../common/machine/change";
 import { Left } from "../../common/machine/Left";
 import { Outcome } from "../../common/machine/parts";
@@ -31,7 +32,6 @@ import { Reads } from "./Reads";
 import { Waiting } from "./Waiting";
 import "./agents.css";
 
-export const ready = true;
 export function Page() {
   const {
     path: [id, section],
@@ -86,31 +86,48 @@ export function Page() {
     );
   return <List view={view} />;
 }
-/** 库里有新代码等你决定：这之前本机服务不说每份配置读到什么。这不是出错，也没有什么要重试。 */
-function undecided(error: unknown) {
-  if (!(error instanceof ServiceError) || error.code !== "blocked")
-    return false;
+/**
+ * 库里有新代码还没换上：这之前本机服务不说每份配置读到什么。这不是出错，也没有什么要重试。
+ * 都选过不要的，待处理里没有，要到同步记录里重新决定。
+ */
+function newCode(
+  error: unknown,
+  declined: DeclinedHere[] = [],
+): "waiting" | "kept" | null {
+  if (!(error instanceof ServiceError) || error.code !== "blocked") return null;
   const { checkout, commit, items, links, unreachable } = error.details;
-  return !!checkout && !!commit && !!items && !links && !unreachable;
+  if (!checkout || !commit || !Array.isArray(items) || links || unreachable)
+    return null;
+  const kept = declined.flatMap((d) => d.items.map(({ item }) => item));
+  return items.every((item) => kept.includes(item)) ? "kept" : "waiting";
 }
 function Errors({ view }: { view: Overview }) {
-  const waiting = undecided(view.composition.error);
+  const code = newCode(view.composition.error, view.sync?.declined);
   const errors = [
     view.registry.layoutsError,
     view.machine.data?.interrupted ? null : view.machine.error,
-    waiting ? null : view.composition.error,
+    code ? null : view.composition.error,
     view.held.error,
     view.syncError,
   ].filter(Boolean);
-  if (!waiting && !errors.length && !view.unread.length) return null;
+  if (!code && !errors.length && !view.unread.length) return null;
   return (
     <>
-      {waiting && (
+      {code === "waiting" && (
         <p className="mid">
           库里有新代码等你决定，决定以后才看得到每份配置读到什么。{" "}
           <a className="link" href={to("todo")}>
             去待处理
           </a>
+        </p>
+      )}
+      {code === "kept" && (
+        <p className="mid">
+          库里的新代码没换上，还在用旧的，所以看不到每份配置读到什么。要换，到{" "}
+          <a className="link" href={to("sync")}>
+            同步记录
+          </a>{" "}
+          里重新决定。
         </p>
       )}
       <Reused>
@@ -172,7 +189,7 @@ function List({ view: v }: { view: Overview }) {
                 : summary
                   ? summary + "。"
                   : "都写进去了，没有要你处理的事。"}
-              {v.composition.data && " 数量按库里安排的内容算。"}
+              {v.composition.data && "数量按库里安排的内容算。"}
             </p>
           )}
         </>

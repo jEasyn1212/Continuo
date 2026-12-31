@@ -36,7 +36,9 @@ export function Outcome({ change }: { change: Change }) {
       {result.kind === "done" ? (
         result.receipt
       ) : (
-        <p>还没有做改动。在 App 或终端里确认完以后，回到这里点「刷新」。</p>
+        <p>
+          还没有做改动。在 App 或终端里确认完以后，回到这里按 ⌘R 重新读一遍。
+        </p>
       )}
       <button type="button" onClick={change.clear}>
         知道了
@@ -92,39 +94,35 @@ export function NextStep({
       {waiting.length > 0 && (
         <p>
           有 {waiting.length} 项等你决定
-          {going > 0 && `，其中 ${going} 项接受以后会从 agent 里移除`}。
+          {going > 0 && `，其中 ${going} 项同意以后会从 agent 里移除`}。
         </p>
       )}
       {version.length > 0 && (
         <p>
           有 {version.length} 项因为 agent
-          的版本先不写，不用你决定，怎么处理见这个落点的说明。
+          的版本先不写，不用你决定，到「Agent」里打开那份配置，能看到怎么处理。
         </p>
       )}
       {parked.length > 0 && (
         <p>
           有 {parked.length}{" "}
-          项因为有个位置现在读写不了先不写，不用你决定，是哪个位置见这个落点的说明。
+          项因为有个位置现在读写不了先不写，不用你决定，到「Agent」里打开那份配置，能看到是哪个位置。
         </p>
       )}
       {!!apply?.not_started?.length && (
-        <p>还没写过的落点请在上面看过差异，再写入。</p>
+        <p>还没写进去过的配置，到「Agent」里看过差异再写进去。</p>
       )}
       {!!apply?.written_back?.length && (
-        <p>旧工具又写过文件的落点先不自动写，怎么处理写在最上面。</p>
+        <p>旧工具又写过文件的配置先不自动写，怎么处理写在「待处理」里。</p>
       )}
       {!!apply?.left?.length && (
-        <p>
-          有落点离开以后，还留着一些内容，列在下面的「离开布局后留下的内容」里。
-        </p>
+        <p>有配置搬走以后，旧文件夹里还留着一些内容，列在「待处理」里。</p>
       )}
       {(waiting.length > 0 || apply?.error) && (
         <button
           type="button"
           className="primary"
-          onClick={() =>
-            waiting.length ? openPage("sync", "waiting") : openPage("sync")
-          }
+          onClick={() => openPage(waiting.length ? "todo" : "sync")}
         >
           {waiting.length ? "去决定" : "去同步"}
         </button>

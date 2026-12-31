@@ -33,7 +33,6 @@ import { Keys } from "./Keys";
 import { Other } from "./Other";
 import "./todo.css";
 
-export const ready = true;
 const icon = (t: Todo): IconName => {
   switch (t.kind) {
     case "change":

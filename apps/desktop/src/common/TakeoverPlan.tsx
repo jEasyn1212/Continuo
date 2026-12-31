@@ -3,6 +3,7 @@ import {
   AgentLabel,
   agentName,
   LandingLabel,
+  useNames,
   useReopen,
   useTitle,
 } from "./agents";
@@ -115,13 +116,13 @@ export interface TakenOver {
   unverified_native_capabilities: { agent: string; reason: string }[];
 }
 
-const legacy = (takeover: string): Record<LegacyEntry["state"], string> => ({
+const LEGACY: Record<LegacyEntry["state"], string> = {
   manual_only: "要你自己停用",
-  active: `${takeover}时会暂停`,
+  active: "交接时会暂停",
   writing: "正在写，等它结束",
   paused: "已经停了",
   unknown: "看不出停没停",
-});
+};
 
 /** The agents the person leaves out of this one takeover, and how to change that. */
 export interface Skip {
@@ -163,31 +164,23 @@ export function Skipped({ plan, skip }: { plan: TakeoverPreview; skip: Skip }) {
 }
 
 /** Which old content of a file the managed text takes the place of. */
-const replacedIn = (
-  r: TakeoverPreview["resources"][number],
-  imported: string,
-) =>
+const replacedIn = (r: TakeoverPreview["resources"][number]) =>
   [
     ...r.legacy_blocks_replaced.map((b) => `${oneLine(b.tool)} 写的一段`),
     ...(r.imported_duplicates_removed
-      ? [`${r.imported_duplicates_removed} 处${imported}的原文`]
+      ? [`${r.imported_duplicates_removed} 处已经收进来的原文`]
       : []),
   ].join("、");
 
-/**
- * The whole plan of a takeover, the same in the first-start wizard and on 本机应用: why not
- * yet, or what every agent gets, each file, the backup, and what is left to the person. The
- * button that takes over belongs to the page.
- */
 /** Why the whole takeover waits, said for this page; core's sentence stays under 「详细」. */
 const BLOCKED: Record<string, string> = {
-  revert_incomplete: "上次整批退回没有做完，先把它做完",
+  revert_incomplete: "上次还原没有做完，先把它做完",
   pending_transaction: "上一次写入没有做完，先恢复它",
   legacy_writer_unverified: "看不出旧的同步工具停没停，先确认它停了",
-  unreviewed_worktree: "知识库文件夹里有还没存好的改动，先处理它们",
-  invalid_library: "知识库的内容没有通过检查，先修好它",
-  incomplete_snapshot: "有第三方技能还没有导入完整，先把它补全",
-  merge_driver_mismatch: "布局里用到的合并程序没有通过检查",
+  unreviewed_worktree: "库文件夹里有还没存好的改动，先处理它们",
+  invalid_library: "库里的内容没有通过检查，先修好它",
+  incomplete_snapshot: "有别人写的技能还没有收完整，先把它补全",
+  merge_driver_mismatch: "这一套里用到的合并程序没有通过检查",
   auto_memory_forbidden: "这里是 agent 自己的记忆，Continuo 不能写",
   render_failed: "算不出要写给这个 agent 的内容",
   blocked_plan: "有一处现在不能写",
@@ -206,6 +199,10 @@ function Blocker({ of }: { of: TakeoverPreview["blockers"][number] }) {
   );
 }
 
+/**
+ * The whole plan of a takeover: why not yet, or what every agent gets, each file, the backup, and
+ * what is left to the person. The button that takes over belongs to the page.
+ */
 export function TakeoverPlan({
   plan,
   skip,
@@ -218,7 +215,6 @@ export function TakeoverPlan({
       <Files files={files} />
     </div>
   ),
-  handover = false,
 }: {
   plan: TakeoverPreview;
   skip: Skip;
@@ -230,10 +226,7 @@ export function TakeoverPlan({
   renderEffects?: (effects: Effect[]) => ReactNode;
   /** Draws the files that change, e.g. grouped by the configurations in `targets`. */
   renderFiles?: (files: PlanFile[]) => ReactNode;
-  /** Says it in the words of the new pages: 交接, and 收进来. */
-  handover?: boolean;
 }) {
-  const takeover = handover ? "交接" : "接管";
   const reopen = useReopen();
   const replaced = plan.replaced_links ?? [];
   const kept = plan.kept_links ?? [];
@@ -247,7 +240,7 @@ export function TakeoverPlan({
         : !r.after_sha256
           ? ("remove" as const)
           : ("modify" as const),
-      note: replacedIn(r, handover ? "已经收进来" : "已经导入知识库"),
+      note: replacedIn(r),
     }));
   const repeats = plan.resources.flatMap((r) =>
     (r.imported_duplicates ?? []).map((d) => ({ ...d, path: r.path })),
@@ -277,12 +270,10 @@ export function TakeoverPlan({
       (e.kind !== "deletion" || !e.path || !chosen.has(e.path)),
   );
   return (
-    <section className="plan" aria-label={`${takeover}计划`}>
+    <section className="plan" aria-label="交接计划">
       {!plan.ready && (blockers.length > 0 || !plan.blockers.length) && (
         <div className="notice error" role="alert">
-          <strong>
-            还不能{takeover}，先解决这 {blockers.length} 处
-          </strong>
+          <strong>还不能交接，先解决这 {blockers.length} 处</strong>
           <Bullets
             items={blockers.map((blocker) => (
               <>
@@ -298,8 +289,7 @@ export function TakeoverPlan({
           {skippable.length > 0 && (
             <>
               <p>
-                也可以这次先跳过它：它的文件一个字不动，知识库也不写它，其他的照常
-                {takeover}。以后能用了，再{takeover}一次。
+                也可以这次先跳过它：它的文件一个字不动，也不写它，其他的照常交接。以后能用了，再交接一次。
               </p>
               <div className="actions">
                 {skippable.map((agent) => (
@@ -320,11 +310,7 @@ export function TakeoverPlan({
           {retry}
         </div>
       )}
-      <h3>
-        {handover
-          ? `一起交接 ${plan.targets.length} 份配置`
-          : `一起接管 ${plan.targets.length} 个`}
-      </h3>
+      <h3>一起交接 {plan.targets.length} 份配置</h3>
       <ul className="rows">
         {plan.targets.map((target) => (
           <li key={target.id}>
@@ -350,7 +336,7 @@ export function TakeoverPlan({
           title={`会删掉 ${repeats.reduce((n, r) => n + r.places, 0)} 处重复的原文`}
         >
           <p className="muted">
-            它们和知识库里的文字一模一样，或者是它以前的版本。留着的话 agent
+            它们和库里的文字一模一样，或者是它以前的版本。留着的话 agent
             会读两遍。备份里有原来的文件。
           </p>
           <ul className="files" aria-label="会删掉的原文">
@@ -363,7 +349,7 @@ export function TakeoverPlan({
                 {r.text ? (
                   <pre>{visible(r.text)}</pre>
                 ) : (
-                  <small>它在知识库里是加密的，这里不显示原文。</small>
+                  <small>它在库里是加密的，这里不显示原文。</small>
                 )}
               </li>
             ))}
@@ -420,9 +406,8 @@ export function TakeoverPlan({
         </Fold>
       )}
       <p className="muted">
-        文件里不归 Continuo 管的设置原样保留。
-        {handover ? "已经收进来" : "已经导入"}
-        的原文会换成受管的那一份，不会出现两遍。
+        文件里不归 Continuo 管的设置原样保留。已经收进来的原文会换成 Continuo
+        管的那一份，不会出现两遍。
       </p>
       {plan.ready &&
         (effects.length > 0 || !plan.effects.length) &&
@@ -430,8 +415,8 @@ export function TakeoverPlan({
       {waiting.length > 0 && (
         <>
           <p className="warn-text">
-            {takeover}后，{waiting.join("、")} 会先断开：这些文件里先不写密钥，
-            {takeover}以后放行了才能再用。
+            交接后，{waiting.join("、")}{" "}
+            会先断开：这些文件里先不写密钥，允许以后才能再用。
           </p>
           <ul className="files">
             {without.map((path) => (
@@ -471,7 +456,7 @@ export function TakeoverPlan({
                 <span
                   className={entry.state === "paused" ? "tag done" : "tag warn"}
                 >
-                  {legacy(takeover)[entry.state]}
+                  {LEGACY[entry.state]}
                 </span>
               </li>
             ))}
@@ -480,7 +465,7 @@ export function TakeoverPlan({
       )}
       <Listed title="要你自己做的" items={steps} />
       <Listed
-        title={`${takeover}后要重新加载`}
+        title="交接后要重新加载"
         items={plan.reload_required.map(reopen)}
       />
       {plan.unverified_native_capabilities.length > 0 && (
@@ -498,22 +483,24 @@ export function TakeoverPlan({
 
 /** What one agent gets: how much, and on request which. */
 function Contents({ target }: { target: TakeoverPreview["targets"][number] }) {
+  const nameOf = useNames();
   const parts = (
     [
-      ["条常驻", target.always_notes],
-      ["条按需", target.on_demand_notes],
-      ["个技能", [...target.skills, ...target.vendor_skills]],
-      ["个 MCP 连接", target.mcp],
+      ["条每次都读", "note", target.always_notes],
+      ["条用到再读", "note", target.on_demand_notes],
+      ["个技能", "skill", [...target.skills, ...target.vendor_skills]],
+      ["个 MCP 连接", "mcp", target.mcp],
     ] as const
-  ).filter(([, ids]) => ids.length);
+  ).filter(([, , ids]) => ids.length);
   if (!parts.length) return <span className="muted">没有内容</span>;
   return (
     <Fold
-      title={parts.map(([unit, ids]) => `${ids.length} ${unit}`).join(" · ")}
+      title={parts.map(([unit, , ids]) => `${ids.length} ${unit}`).join(" · ")}
     >
       <Bullets
         items={parts.map(
-          ([unit, ids]) => `${unit.slice(1).trim()}：${ids.join("、")}`,
+          ([unit, kind, ids]) =>
+            `${unit.slice(1).trim()}：${ids.map((id) => nameOf(kind, id)).join("、")}`,
         )}
       />
     </Fold>

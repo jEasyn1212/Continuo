@@ -29,12 +29,6 @@ export function useKept<T>(
   };
 }
 
-/** Parameters of `library.preview`. */
-export type Edit = Record<string, unknown> & {
-  action: "write" | "delete" | "rename_id" | "encrypt";
-  kind: string;
-  id: string;
-};
 /** Parameters of an operation that answers like `library.preview`. */
 export type Params = Record<string, unknown>;
 export interface Impact {

@@ -18,7 +18,7 @@ import {
 import { useText } from "../../common/entry/text";
 import type { Entry, Pin } from "../../common/entry/types";
 import { join, split } from "../../common/entry/words";
-import { to, useGo } from "../../shell/route";
+import { to, useGo, useGoAfter } from "../../shell/route";
 import {
   Choose,
   EditorBar,
@@ -85,6 +85,7 @@ export function Skill({
   const { id } = row;
   const at = path || HEAD;
   const go = useGo();
+  const goAfter = useGoAfter();
   const read = useEntry("skill", id);
   const entry = read.data;
   const newer = hasNew(lookOf(useUpdates(), row));
@@ -105,8 +106,7 @@ export function Skill({
   const hrefOf = (file: string) =>
     to("skills", id, ...(file === HEAD ? [] : file.split("/")));
   /** 换到另一个文件，顶掉现在这个地址：它已经不在了，或者只是还没存。 */
-  const swap = (file: string) =>
-    void go(hrefOf(file), { replace: true, asked: true });
+  const swap = (file: string) => void goAfter(hrefOf(file), { replace: true });
   const paths = useMemo(() => entry && pathsOf(entry), [entry]);
   const files: Leaf[] = [...(paths ?? [])].map(([path, { executable }]) => ({
     path,
@@ -250,7 +250,7 @@ export function Skill({
           onDone={(file) => {
             close();
             setFresh(file);
-            void go(hrefOf(file.path), { asked: true });
+            void goAfter(hrefOf(file.path));
           }}
         />
       )}

@@ -4,16 +4,11 @@ import {
   oneLine,
   PathText,
   place,
+  purposeName,
   type Instance,
 } from "../../common";
 import { Button, Check, Field, More } from "../../design";
-import {
-  COMMON,
-  effectNames,
-  encryptable,
-  suggestionText,
-  useName,
-} from "./labels";
+import { COMMON, effectNames, encryptable, suggestionText } from "./labels";
 import { pickOf } from "./picks";
 import type { Pick, Progress, Update } from "./progress";
 import { isExternal } from "./links";
@@ -164,7 +159,7 @@ export function Items({
                           said.some((g) => g.key === group.key)
                             ? usesOf(group).map(
                                 ([i, use]) =>
-                                  `${configName(i)} 是${useName(use)}`,
+                                  `${configName(i)} 是${purposeName(use)}`,
                               )
                             : []
                         }

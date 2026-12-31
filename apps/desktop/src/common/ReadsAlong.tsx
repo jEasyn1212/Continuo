@@ -13,15 +13,15 @@ export function ReadsAlong({
     <>
       {use?.why && (
         <small className="warn-text">
-          现在不能放行：
+          现在不能允许：
           <Said text={use.why} />
         </small>
       )}
       {newcomers.map((who) => (
         <small key={who} className="warn-text">
-          放行以后多了一个读得到密钥的：
+          允许以后多了一个读得到密钥的：
           <Said text={who} />
-          。重新放行就是同意它读；不同意，先去掉那个链接
+          。再允许一次就是同意它读；不同意，先去掉那个链接
         </small>
       ))}
       {known.map((who) => (

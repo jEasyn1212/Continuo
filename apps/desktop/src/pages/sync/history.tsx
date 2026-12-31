@@ -70,9 +70,9 @@ export function Slips({ error }: { error: ServiceError }) {
   if (!error.details.now)
     return (
       <div className="notice error" role="alert">
-        <strong>私有仓的历史里有写坏过的内容，最新的一版已经改好了</strong>
+        <strong>私有仓库的历史里有写坏过的内容，最新的一版已经改好了</strong>
         <p>
-          每次提交都要检查，所以同步先停在这里。看过下面这些，在「需要修复」里确认跳过，就能接着同步。
+          每次提交都要检查，所以同步先停在这里。看过下面这些，点「跳过这几处」，就能接着同步。
         </p>
         <Rows slips={slips} />
       </div>
@@ -80,11 +80,11 @@ export function Slips({ error }: { error: ServiceError }) {
   const removed = slips.every((slip) => slip.kind === "removed");
   return (
     <div className="notice error" role="alert">
-      <strong>私有仓里最新的一版有写错的地方，同步先停下</strong>
+      <strong>私有仓库里最新的一版有写错的地方，同步先停下</strong>
       <Rows slips={slips} />
       <p>
         {removed
-          ? "到仓库网页上把那一次删除退回去，再同步。真要删，再到「知识库」里删。"
+          ? "到仓库网页上把那一次删除退回去，再同步。真要删，再到「提示词」「技能」或「MCP 连接」里删。"
           : "到仓库网页上把它改对，或者退回那一次改动，再同步。"}
         改好以前不收取也不推送，这台电脑上的内容没有变，照常能用。
       </p>
@@ -101,7 +101,7 @@ export function NotSkipped({ error }: { error: ServiceError }) {
       <strong>
         {error.details.reason === "note_unsealed"
           ? "有一篇整份加密的笔记被换成了明文，没有合进来"
-          : "私有仓的历史里有不能放过的内容，同步先停下"}
+          : "私有仓库的历史里有不能放过的内容，同步先停下"}
       </strong>
       <p>
         <Said text={error.message} />。

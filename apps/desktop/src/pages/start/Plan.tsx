@@ -477,7 +477,7 @@ function Contents({ target }: { target: TakeoverPreview["targets"][number] }) {
   const parts = (
     [
       ["条提示词", target.always_notes],
-      ["条按需读的", target.on_demand_notes],
+      ["条用到再读的", target.on_demand_notes],
       ["个技能", [...target.skills, ...target.vendor_skills]],
       ["条连接", target.mcp],
     ] as const

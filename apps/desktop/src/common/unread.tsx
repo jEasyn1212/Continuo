@@ -46,7 +46,7 @@ export function Versions(entry: Omit<Unread, "why">) {
     <>
       {broken?.at && (
         <p>
-          读不了的这一版是 {day(broken.at)} 存进知识库的，
+          读不了的这一版是 {day(broken.at)} 存进库里的，
           {broken.outside
             ? "没有经过 Continuo，是在网页上或者直接用 Git 改的"
             : "是用 Continuo 存的"}

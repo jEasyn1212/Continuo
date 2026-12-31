@@ -19,12 +19,13 @@ import {
   agentName,
   call,
   onChecked,
-  oneLine,
   patient,
   useAgents,
   useConnection,
   useNames,
   useShell,
+  ConfigNames,
+  purposeName,
   useTitle,
   type Loaded,
 } from "../common";
@@ -157,7 +158,7 @@ export function DataProvider({
   return (
     <DataContext.Provider value={data}>
       <KeepSeen />
-      {children}
+      <Named>{children}</Named>
     </DataContext.Provider>
   );
 }
@@ -243,7 +244,7 @@ export function useConfigs() {
   const { layout, layouts, layoutsError, loading, personas } = useAgents();
   const { sets } = useLibrary();
   const titleOf = useCallback(
-    (set: string) => oneLine(sets.find((s) => s.id === set)?.title ?? set),
+    (set: string) => purposeName(set, sets.find((s) => s.id === set)?.title),
     [sets],
   );
   const common = sets.find((s) => s.common)?.id;
@@ -273,13 +274,17 @@ export function useConfigs() {
     ...[written, titleOf, common, sets],
   ]);
 }
-/** 一份配置叫什么：「Claude Code · 工作」。不在这一套里的用本机服务给的名字。 */
-export function useConfigName() {
+/** 公用组件里也照这里的叫法称呼每份配置，不会一处「工作」一处「work」。 */
+function Named({ children }: { children: ReactNode }) {
   const { configs } = useConfigs();
-  const title = useTitle();
-  return (target: string) =>
-    configs.find((c) => c.id === target)?.name ?? title(target);
+  const names = useMemo(
+    () => new Map(configs.map((c) => [c.id, c.name])),
+    [configs],
+  );
+  return <ConfigNames.Provider value={names}>{children}</ConfigNames.Provider>;
 }
+/** 一份配置叫什么：「Claude Code · 工作」。不在这一套里的用本机服务给的名字。 */
+export const useConfigName = useTitle;
 
 /** `local.status`：每份配置写成什么样了。上次没写完时只有 `interrupted`。 */
 export const useMachine = () => useData().machine;

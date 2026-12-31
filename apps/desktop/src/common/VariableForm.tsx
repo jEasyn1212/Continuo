@@ -106,12 +106,12 @@ export function VariableForm({
             <small>
               {row.value === null ? (
                 <span className="warn-text">
-                  还没有值，用到它的落点写不了。{" "}
+                  还没有值，用到它的配置写不了。{" "}
                 </span>
               ) : (
                 <>
                   现在是 <PathText path={row.value} />
-                  {row.local === null && "，用的是布局里的默认值"}。{" "}
+                  {row.local === null && "，用的是默认值"}。{" "}
                 </>
               )}
               {row.targets.length || row.mcp.length
@@ -119,7 +119,7 @@ export function VariableForm({
                     ...row.targets.map(title),
                     ...row.mcp.map((id) => `MCP 连接「${nameOf("mcp", id)}」`),
                   ].join("、")}。`
-                : "现在没有落点用到它。"}
+                : "现在没有配置用到它。"}
               {row.local !== null &&
                 (row.default === null
                   ? "清空就没有值了。"
@@ -148,7 +148,7 @@ export function VariableForm({
         </div>
       )}
       {shown && (
-        <section className="inset" aria-label="变量预览">
+        <section className="inset" aria-label="改动预览">
           {preview.loading && <p role="status">正在预览…</p>}
           {!!preview.error && (
             <ErrorNotice
@@ -191,8 +191,8 @@ function Typed({ dirty, label }: { dirty: boolean; label: string }) {
 
 function VariableImpact({ preview }: { preview: Preview }) {
   const { targets, unresolved } = preview;
-  const name = (row: { title: string | null; target: string }) =>
-    oneLine(row.title ?? row.target);
+  const title = useTitle();
+  const name = (row: { target: string }) => title(row.target);
   const stops = unresolved.filter((u) => u.stops);
   if (preview.unchanged) return <p>和现在的值一样，不用改。</p>;
   return (
@@ -207,7 +207,7 @@ function VariableImpact({ preview }: { preview: Preview }) {
             ) : (
               <>
                 <PathText path={after.value} />
-                {after.local === null && "（布局里的默认值）"}
+                {after.local === null && "（默认值）"}
               </>
             )}
           </li>
@@ -243,8 +243,8 @@ function VariableImpact({ preview }: { preview: Preview }) {
       {!targets.length && !stops.length && (
         <p>
           {unresolved.length
-            ? "能算出来的落点都不受影响。"
-            : "这台电脑上没有落点受影响。"}
+            ? "能算出来的配置都不受影响。"
+            : "这台电脑上没有配置受影响。"}
         </p>
       )}
       <Effects effects={preview.effects} />

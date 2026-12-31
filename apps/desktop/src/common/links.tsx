@@ -112,10 +112,10 @@ export function OldLinks({
     <section className="notice old-links" aria-label="旧链接">
       <strong>有 {links.length} 个旧链接要你决定</strong>
       <p>
-        它们和知识库里的技能或文字同名，但不能确定指向的是同一份内容。勾上的会移走，用库里的；全部决定了才能接管。
+        它们和库里的技能或文字同名，但不能确定指向的是同一份内容。勾上的会移走，用库里的；全部决定了才能继续。
       </p>
       <p className="muted">
-        只移走链接本身，它指向的文件夹和文件不动，整批退回时会恢复。想留着哪个，先给它改个名字，再点「重新核对」。
+        只移走链接本身，它指向的文件夹和文件不动，全部还原到交接之前时会恢复。想留着哪个，先给它改个名字，再点「重新核对」。
       </p>
       <div className="old-links-bar">
         <span role="status">

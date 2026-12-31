@@ -3,10 +3,11 @@ import {
   agentName,
   oneLine,
   place,
+  purposeName,
   plainText,
   type Instance,
 } from "../../common";
-import { COMMON, useName } from "./labels";
+import { COMMON } from "./labels";
 import { answered, included, pickOf, sourceKey } from "./picks";
 import type { Pick, Progress } from "./progress";
 import type {
@@ -228,9 +229,9 @@ export function fieldText(field: string): string {
 export const useText = (set: string) =>
   set === COMMON
     ? "都用"
-    : /[a-z]/i.test(useName(set))
-      ? `只在 ${useName(set)} 用`
-      : `只在${useName(set)}用`;
+    : /[a-z]/i.test(purposeName(set))
+      ? `只在 ${purposeName(set)} 用`
+      : `只在${purposeName(set)}用`;
 /** 收进来以后给谁。 */
 export const whoText = ({ set, only }: Pick) =>
   [
@@ -249,5 +250,6 @@ const WHY: Record<string, string> = {
     "库里已经有它的另一个版本，要换版本到「技能」里更新",
   需提供来源锁: "是别人写的，还认不出从哪来，先补上来源",
   第三方来源锁和快照需确认: "是别人写的，看过来源再收",
+  "请核对别人写的技能的来源、锁定版本和保存的副本": "是别人写的，看过来源再收",
 };
 export const whyText = (reason: string) => WHY[reason] ?? plainText(reason);

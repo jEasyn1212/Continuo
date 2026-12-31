@@ -215,6 +215,20 @@ export function useAgents(): Registry {
   return registry;
 }
 
+/** What the pages call each landing, by ID: 「Claude Code · 工作」. They know which set it reads. */
+export const ConfigNames = createContext<ReadonlyMap<string, string>>(
+  new Map(),
+);
+const PURPOSES: Record<string, string> = {
+  work: "工作",
+  personal: "个人",
+  default: "默认",
+};
+/** What a set is for. It has a title of its own only where somebody wrote one; an ID that is not
+ * known stays as it is. */
+export const purposeName = (set: string, title?: string) =>
+  oneLine(title && title !== set ? title : (PURPOSES[set] ?? set));
+
 /** The service only gives IDs, so the name is the ID spelled for people: `my-agent` → My Agent. */
 export function agentName(id: string): string {
   return id.replace(
@@ -245,29 +259,19 @@ export function AgentLogo({
   );
 }
 
-/** Logo and name of one agent, with the landing ID when several share it. */
-export function AgentLabel({
-  agent,
-  landing,
-}: {
-  agent: string;
-  landing?: string;
-}) {
+/** Logo and name of one agent. */
+export function AgentLabel({ agent }: { agent: string }) {
   return (
     <span className="agent-label">
       <AgentLogo agent={agent} />
-      <span>
-        <strong>{agentName(agent)}</strong>
-        {/* Apart also where both are on one line. */}
-        {landing && landing !== agent && <small> {landing}</small>}
-      </span>
+      <strong>{agentName(agent)}</strong>
     </span>
   );
 }
 
 /**
- * What people call a landing: the service's title, or its agent and ID where it has none. The
- * service only names those of this machine's layout.
+ * What people call a landing: the name the pages give it, the service's title, or its agent and
+ * ID. The first two are only of this machine's layout.
  */
 export function useTitle() {
   const { layout } = useContext(RegistryContext) ?? {};
@@ -277,13 +281,14 @@ export function useTitle() {
 /** The same for a landing of any layout. */
 export function useTitleIn() {
   const registry = useContext(RegistryContext);
+  const names = useContext(ConfigNames);
   return (landing: string, of: Layout | undefined) => {
     const find = (layout?: Layout) =>
       layout?.targets.find((t) => t.id === landing);
     // One that left the layout may still be in another.
     const found =
       find(of) ?? registry?.layouts.map(find).find((t) => t !== undefined);
-    const title = registry?.titles.get(landing);
+    const title = names.get(landing) ?? registry?.titles.get(landing);
     if (title && (!found || find(registry?.layout)?.agent === found.agent))
       return oneLine(title);
     if (!found) return oneLine(landing);
@@ -314,6 +319,10 @@ export function useReopen() {
 function namesOf(entries: { kind: string; id: string; title: string }[]) {
   const names = new Map<string, string>();
   for (const { kind, id, title } of entries) {
+    if (kind === "set") {
+      names.set(`set/${id}`, purposeName(id, title));
+      continue;
+    }
     const shared = entries.some(
       (e) => e.kind === kind && e.id !== id && e.title === title,
     );
@@ -345,7 +354,7 @@ export function useNames() {
     return oneLine(found.length === 1 ? found[0] : id);
   };
 }
-/** Logo and name of one landing of this machine's layout. */
+/** Logo and name of one landing. */
 export function LandingLabel({
   agent,
   landing,
@@ -353,13 +362,11 @@ export function LandingLabel({
   agent: string;
   landing: string;
 }) {
-  const title = useAgents().titles.get(landing);
-  return title ? (
+  const title = useTitle();
+  return (
     <span className="agent-label">
       <AgentLogo agent={agent} />
-      <strong>{oneLine(title)}</strong>
+      <strong>{title(landing)}</strong>
     </span>
-  ) : (
-    <AgentLabel agent={agent} landing={landing} />
   );
 }

@@ -33,12 +33,12 @@ function References({
   if (!sets || !/^(notes|skills|mcp)\//.test(entry)) return null;
   const other = conflict[side === "local" ? "remote" : "local"].sets ?? [];
   if (deleted)
-    return <p>删掉它{other.length > 0 && `，也从 ${named(other)} 去掉`}。</p>;
+    return <p>删掉它{other.length > 0 && `，也从${named(other)}去掉`}。</p>;
   const gone = keep?.gone.filter((s) => of(`sets/${s.id}`) !== side) ?? [];
   return (
     <div className="small">
       <p>{sets.length ? `用在 ${named(sets)}` : "还没有分组在用"}</p>
-      {!!keep?.back.length && <p>会放回 {named(keep.back)}。</p>}
+      {!!keep?.back.length && <p>会放回{named(keep.back)}。</p>}
       {!!gone.length && <p>{named(gone)} 也删了，放不回去。</p>}
       {keep?.replaced.map((s) => (
         <p key={s.id}>

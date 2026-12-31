@@ -1,16 +1,14 @@
 /**
  * 第一次打开、再收一批进来、从仓库恢复。它占整个窗口，没有侧栏。做到哪一步每次都问本机服务，
- * 记在这台电脑上的只有人填的和选的（`onboarding/progress`），所以关掉再打开还在没做完的那一步。
+ * 记在这台电脑上的只有人填的和选的（`progress.ts`），所以关掉再打开还在没做完的那一步。
  */
 import { useEffect } from "react";
 import { useShell } from "../../common";
 import { to, useGo } from "../../shell/route";
 import { Import, More } from "./Import";
-import { Door, Frame, Hello } from "./parts";
+import { Door, Frame, Hello, Named } from "./parts";
 import { Restore } from "./Restore";
 import "./start.css";
-
-export const ready = true;
 
 export interface StartProps {
   /** `null`：两个入口都还没选。地址是 `#/start/import`、`#/start/import_more`、`#/start/restore`。 */
@@ -26,7 +24,11 @@ export function Page({ entry, onDone }: StartProps) {
   }, []);
   if (!entry) return <Choose />;
   const View = VIEWS[entry];
-  return <View key={entry} onDone={onDone} />;
+  return (
+    <Named>
+      <View key={entry} onDone={onDone} />
+    </Named>
+  );
 }
 
 function Choose() {

@@ -171,7 +171,9 @@ function Details({ rows, paths }: { rows: Held[]; paths?: string[] }) {
   ];
   const script = (p: string) =>
     paths?.includes(p) || /\.(sh|py|[cm]?js|ts|rb|exe|command)$/.test(p);
-  const files = unique(rows.flatMap((h) => h.changes ?? [])).sort(
+  // 库里还有的，只是不再给这份配置：库里一个文件都不删，不照「删除」列出来。
+  const shown = rows.filter((h) => !(layout(h) && h.candidate === null));
+  const files = unique(shown.flatMap((h) => h.changes ?? [])).sort(
     (a, b) => Number(script(b.path)) - Number(script(a.path)),
   );
   const connection = rows.some((h) => h.key.slot === "mcp");
@@ -219,7 +221,7 @@ function Details({ rows, paths }: { rows: Held[]; paths?: string[] }) {
           ))}
         </section>
       ) : (
-        rows.some((h) => !isSameText(h)) && (
+        shown.some((h) => !isSameText(h)) && (
           <p className="mid">这里看不到改了哪些字。请先打开库里的内容核对。</p>
         )
       )}
@@ -476,8 +478,10 @@ export function Decide({ item }: { item: Item<"change"> }) {
         )}
         {!!along.length && (
           <p className="mark">
-            换成新的还会一起接受 {along.map(display).join("、")}
-            ，因为它们写在同一处。
+            {about === "remove"
+              ? "拿掉它还会一起拿掉 "
+              : "换成新的还会一起换掉 "}
+            {along.map(display).join("、")}，因为它们写在同一处。
           </p>
         )}
       </Body>

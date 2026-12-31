@@ -161,7 +161,7 @@ function Reason({ error }: Stop) {
         <strong>
           {details.reason === "not_recipient"
             ? "这台电脑还不能解开密钥，同步先停下"
-            : "能解开密钥的设备名单变了，要你先核对"}
+            : "能打开密钥的电脑名单变了，要你先核对"}
         </strong>
         <p>
           本机的改动都还在。
@@ -274,7 +274,7 @@ function Findings({ findings }: { findings: Finding[] }) {
             <p>
               {commit
                 ? "它已经存进还没推送的历史里，光改文件不够，要用下面的「从私有仓库重建」。"
-                : fix.replace("设备与密钥", "设置 › 密钥")}
+                : fix}
             </p>
           </li>
         );
@@ -415,7 +415,7 @@ function Record({ change }: { change: Change }) {
       <div className="inset">
         <h3>本机的加密和设备记录坏了</h3>
         <p>
-          同步、密钥和设备都要用它，所以先停着。重建以后，坏的那份会改名留在原处；没发布的密钥要重新填，能解开密钥的设备要重新核对一次。库里的内容不受影响。
+          同步、密钥和设备都要用它，所以先停着。重建以后，坏的那份会改名留在原处；没发布的密钥要重新填，能打开密钥的电脑要重新核对一次。库里的内容不受影响。
         </p>
         <div className="actions">
           <button

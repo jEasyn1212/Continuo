@@ -96,7 +96,7 @@ export function Degradations({ items }: { items: Degradation[] }) {
   const shown = items.filter((d) => d.support !== "native");
   if (!shown.length) return null;
   return (
-    <Fold title={`${shown.length} 处和知识库里不完全一样`}>
+    <Fold title={`${shown.length} 处和库里不完全一样`}>
       <ul className="confirm-effects">
         {shown.map((d, index) => (
           <li key={index}>

@@ -73,7 +73,7 @@ export function Variables({
                       done();
                       return (
                         <NextStep
-                          title="变量已设好，agent 的文件还没有动"
+                          title="已经设好，agent 的文件还没有动"
                           apply={apply}
                         />
                       );

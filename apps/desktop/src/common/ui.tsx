@@ -1,12 +1,4 @@
-import {
-  type ReactNode,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
-import { createPortal } from "react-dom";
+import { type ReactNode, useEffect, useId, useState } from "react";
 
 export type IconName =
   | "library"
@@ -104,140 +96,6 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   );
 }
 
-/** Auxiliary guidance stays out of the document flow; keyboard and touch users can open it too. */
-export function HelpTip({
-  label,
-  children,
-}: {
-  label: string;
-  children: ReactNode;
-}) {
-  const id = useId(),
-    trigger = useRef<HTMLButtonElement>(null),
-    tip = useRef<HTMLDivElement>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [open, setOpen] = useState(false),
-    [position, setPosition] = useState({ left: 8, top: 8 });
-  const show = () => {
-    clearTimeout(timer.current);
-    setOpen(true);
-  };
-  const hide = () => {
-    clearTimeout(timer.current);
-    timer.current = setTimeout(() => setOpen(false), 150);
-  };
-  useEffect(() => () => clearTimeout(timer.current), []);
-  useLayoutEffect(() => {
-    if (!open) return;
-    const place = () => {
-      if (!trigger.current || !tip.current) return;
-      const anchor = trigger.current.getBoundingClientRect(),
-        box = tip.current.getBoundingClientRect();
-      setPosition({
-        left: Math.max(
-          8,
-          Math.min(anchor.left, window.innerWidth - box.width - 8),
-        ),
-        top: Math.max(
-          8,
-          anchor.bottom + box.height + 8 <= window.innerHeight
-            ? anchor.bottom + 8
-            : anchor.top - box.height - 8,
-        ),
-      });
-    };
-    place();
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        clearTimeout(timer.current);
-        setOpen(false);
-      }
-    };
-    const outside = (event: PointerEvent) => {
-      if (
-        !trigger.current?.contains(event.target as Node) &&
-        !tip.current?.contains(event.target as Node)
-      )
-        setOpen(false);
-    };
-    document.addEventListener("keydown", escape, true);
-    document.addEventListener("pointerdown", outside);
-    return () => {
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
-      document.removeEventListener("keydown", escape, true);
-      document.removeEventListener("pointerdown", outside);
-    };
-  }, [open]);
-  return (
-    <>
-      <button
-        ref={trigger}
-        type="button"
-        className="help-tip-trigger"
-        aria-label={`${label}说明`}
-        aria-describedby={open ? id : undefined}
-        aria-expanded={open}
-        onMouseEnter={show}
-        onMouseLeave={hide}
-        onFocus={show}
-        onBlur={hide}
-        onClick={() => {
-          clearTimeout(timer.current);
-          setOpen(true);
-        }}
-      >
-        <Icon name="help" size={15} />
-      </button>
-      {open &&
-        createPortal(
-          <div
-            ref={tip}
-            id={id}
-            role="tooltip"
-            className="help-tip"
-            style={position}
-            onMouseEnter={show}
-            onMouseLeave={hide}
-          >
-            {children}
-          </div>,
-          trigger.current?.closest("dialog[open], .old, .ui") ?? document.body,
-        )}
-    </>
-  );
-}
-
-/** The frame of every page: one heading, its actions, and an optional second row of tabs. */
-export function Page({
-  title,
-  help,
-  actions,
-  tabs,
-  children,
-}: {
-  title: string;
-  help?: ReactNode;
-  actions?: ReactNode;
-  tabs?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <div className="page">
-      <header className="page-header">
-        <h1 tabIndex={-1}>{title}</h1>
-        {help && <HelpTip label={title}>{help}</HelpTip>}
-        {actions && <div className="page-actions">{actions}</div>}
-      </header>
-      {tabs}
-      {children}
-    </div>
-  );
-}
 /** A titled block of a page. */
 export function Panel({
   title,
@@ -259,25 +117,6 @@ export function Panel({
     </section>
   );
 }
-/** Reload button of a page; says while it is reading. */
-export function Reload({
-  loading,
-  onClick,
-}: {
-  loading: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      aria-disabled={loading}
-      onClick={() => !loading && onClick()}
-    >
-      <Icon name="refresh" size={14} />
-      {loading ? "读取中…" : "刷新"}
-    </button>
-  );
-}
 /** Says plainly what a page cannot do yet. Never put a dead button there instead. */
 export function NotYet({ children }: { children: ReactNode }) {
   return (
@@ -285,20 +124,6 @@ export function NotYet({ children }: { children: ReactNode }) {
       <span className="tag">尚未提供</span>
       <span>{children}</span>
     </p>
-  );
-}
-export function Empty({
-  title,
-  children,
-}: {
-  title: string;
-  children?: ReactNode;
-}) {
-  return (
-    <div className="empty">
-      <strong>{title}</strong>
-      {children}
-    </div>
   );
 }
 export function useTheme() {
@@ -324,66 +149,11 @@ export function useTheme() {
     toggleTheme: () => setTheme((t) => (t === "light" ? "dark" : "light")),
   };
 }
-export function Tabs<T extends string>({
-  items,
-  value,
-  onChange,
-  label,
-  disabled,
-}: {
-  items: { value: T; label: string }[];
-  value: T;
-  onChange: (value: T) => void;
-  label: string;
-  disabled?: boolean;
-}) {
-  return (
-    <div className="ui-tabs" role="tablist" aria-label={label}>
-      {items.map((item, index) => (
-        <button
-          key={item.value}
-          role="tab"
-          aria-selected={value === item.value}
-          tabIndex={value === item.value ? 0 : -1}
-          disabled={disabled}
-          onClick={() => onChange(item.value)}
-          onKeyDown={(event) => {
-            const direction =
-              event.key === "ArrowRight"
-                ? 1
-                : event.key === "ArrowLeft"
-                  ? -1
-                  : 0;
-            const next = direction
-              ? (index + direction + items.length) % items.length
-              : event.key === "Home"
-                ? 0
-                : event.key === "End"
-                  ? items.length - 1
-                  : -1;
-            if (next < 0) return;
-            event.preventDefault();
-            // Focus only; activation still uses the guarded onChange path, so an
-            // unsaved draft can cancel the tab change without being discarded.
-            (
-              event.currentTarget.parentElement?.children[
-                next
-              ] as HTMLButtonElement
-            )?.focus();
-            onChange(items[next].value);
-          }}
-        >
-          {item.label}
-        </button>
-      ))}
-    </div>
-  );
-}
 
 /** Versions from before the field refuse the whole library once a lock names a branch. */
 export const BranchNote = () => (
   <p className="warn-text">
-    分支名会记进知识库。先把所有电脑上的 Continuo
-    都升级：旧版读到它，会把整个知识库当成无效，停在原来的内容上。
+    分支名会记进库里。先把所有电脑上的 Continuo
+    都升级：旧版读到它，会把整个库当成无效，停在原来的内容上。
   </p>
 );

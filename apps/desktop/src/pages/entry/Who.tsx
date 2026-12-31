@@ -468,7 +468,7 @@ export function WhoFields({
           <button
             type="button"
             className="link"
-            onClick={() => openPage("machine")}
+            onClick={() => openPage("settings", "plan")}
           >
             去选
           </button>

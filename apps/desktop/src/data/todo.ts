@@ -10,6 +10,8 @@ import {
   type Beside,
   type CodeChange,
   cutShort,
+  isMove,
+  isSameText,
   oneLine,
   type ReleaseRow,
   type SyncStatus,
@@ -127,7 +129,9 @@ export function todosOf(sources: Sources, say: Say): Todo[] {
   const where = (targets: string[]) => some(targets.map(say.config));
 
   const cut = sync?.interrupted ?? machine?.interrupted;
-  if (cut)
+  const takeover = machine?.takeover;
+  // 停在半路的交接和还原，服务两处都答，只有接着还原那一处走得下去：算一件。
+  if (cut && !takeover?.revert_incomplete)
     out.push({
       id: "cut",
       kind: "cut",
@@ -148,12 +152,11 @@ export function todosOf(sources: Sources, say: Say): Todo[] {
       damaged: sync.damaged,
     });
 
-  const takeover = machine?.takeover;
   if (takeover?.revert_incomplete)
     out.push({
       id: "revert",
       kind: "revert",
-      title: "上次还原没有做完",
+      title: `上次${cut?.method === "local.takeover" ? "交接" : "还原"}没有做完`,
       from: `还剩 ${takeover.revert_incomplete.paths.length} 个文件`,
       at: takeover.revert_incomplete.recorded_at,
       configs: [],
@@ -487,8 +490,9 @@ function changesOf(
       about,
       title: titleOf(
         about,
-        names.length > 1 ? `${names[0]} 等 ${names.length} 条` : names[0],
+        names.length > 1 ? `${names[0]} 等 ${names.length} 条` : `${names[0]} `,
         rows.every((h) => h.base === null),
+        rows.every((h) => isMove(h) && isSameText(h)),
       ),
       from: `影响 ${where(configs)}`,
       at: Math.min(...rows.map((h) => h.since)),
@@ -512,18 +516,25 @@ function aboutOf(rows: Held[]): About {
     return "program";
   return rows.some((h) => h.key.slot === "mcp") ? "connection" : "other";
 }
-function titleOf(about: About, name: string, fresh: boolean): string {
+/** `name` 后面要不要空一格，已经写在它自己末尾。 */
+function titleOf(
+  about: About,
+  name: string,
+  fresh: boolean,
+  moved: boolean,
+): string {
+  if (moved) return `${name}要换到新位置`;
   switch (about) {
     case "remove":
-      return `要拿掉 ${name}`;
+      return `要拿掉 ${name.trimEnd()}`;
     case "own":
-      return `${name} 那里已经有 agent 自己的一份`;
+      return `${name}那里已经有 agent 自己的一份`;
     case "program":
-      return fresh ? `${name} 带着会运行的东西` : `${name} 里会运行的东西变了`;
+      return fresh ? `${name}带着会运行的东西` : `${name}里会运行的东西变了`;
     case "connection":
-      return fresh ? `新连接 ${name} 等你同意` : `${name} 的连接方式变了`;
+      return fresh ? `新连接 ${name}等你同意` : `${name}的连接方式变了`;
     default:
-      return fresh ? `${name} 等你同意再写进去` : `${name} 的改动等你看一眼`;
+      return fresh ? `${name}等你同意再写进去` : `${name}的改动等你看一眼`;
   }
 }
 

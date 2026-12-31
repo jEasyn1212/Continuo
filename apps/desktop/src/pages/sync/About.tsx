@@ -46,7 +46,7 @@ export function About({ change }: { change: CodeChange }) {
           </div>
         )}
         <div>
-          <dt>在这 {targets.length} 个落点上</dt>
+          <dt>在这 {targets.length} 份配置上</dt>
           <dd className="sync-item">
             {targets.map((id) => (
               <LandingName key={id} id={id} />
@@ -73,7 +73,7 @@ function Paths({ paths, total }: { paths: string[]; total: number }) {
           <ul className="sync-paths">{rest.map(line)}</ul>
           {total > paths.length && (
             <p className="muted">
-              太多了，这里只列前 {paths.length} 个。其余的在知识库里看。
+              太多了，这里只列前 {paths.length} 个。其余的在库文件夹里看。
             </p>
           )}
         </Fold>

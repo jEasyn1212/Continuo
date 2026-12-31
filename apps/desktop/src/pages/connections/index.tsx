@@ -32,13 +32,12 @@ import { useKept } from "../../common/entry/reading";
 import type { Entry } from "../../common/entry/types";
 import { useEditable } from "../../common/entry/acting";
 import { toForm, destination } from "../../common/entry/connection";
-import { to, useGo, useRoute } from "../../shell/route";
+import { to, useGo, useGoAfter, useRoute } from "../../shell/route";
 import { Locked, marksOf, type After } from "../entry";
 import { Connection } from "./Connection";
 import { NewConnection } from "./New";
 import { Access } from "./Access";
 import "./connections.css";
-export const ready = true;
 const NEW = "+new";
 const READING = 7;
 /** 上次每条在哪一组。没读全以前先照它摆，读到了多半一样，行不会跳。 */
@@ -125,6 +124,7 @@ export function Page() {
   const { busy } = useRefresh();
   const { openEntry } = useShell();
   const go = useGo(),
+    goAfter = useGoAfter(),
     tell = useToast();
   const editable = useEditable();
   const [q, search] = useState("");
@@ -260,7 +260,7 @@ export function Page() {
   function show(id: string, after: After) {
     setDone({ id, after });
     remove(null);
-    void go(to("connections", id), { replace: true, asked: true });
+    void goAfter(to("connections", id), { replace: true });
   }
   const make = () => void go(to("connections", NEW));
   const bring = () => openEntry("import_more");
@@ -363,7 +363,7 @@ export function Page() {
           remove(row.id);
           prev.current = undefined;
           initial.current = undefined;
-          void go(to("connections"), { asked: true, replace: true });
+          void goAfter(to("connections"), { replace: true });
         }}
       />
     );

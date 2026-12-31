@@ -1,13 +1,18 @@
-import { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Tabs } from "./ui";
 
-/** Library text, rendered: no raw HTML, no remote images, links only to http(s). */
-export function MarkdownView({ text }: { text: string }) {
+/** Library text, rendered: no raw HTML, no remote images, links only to http(s). `close` is the
+ * same setting at the size of a list, where the text is one of many. */
+export function MarkdownView({
+  text,
+  close,
+}: {
+  text: string;
+  close?: boolean;
+}) {
   const content = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
   return (
-    <article className="markdown">
+    <article className={close ? "markdown close" : "markdown"}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         skipHtml
@@ -28,45 +33,5 @@ export function MarkdownView({ text }: { text: string }) {
         {content}
       </ReactMarkdown>
     </article>
-  );
-}
-
-/** Edit or preview one Markdown text. Pair it with `useDraft` for the unsaved state. */
-export function MarkdownEditor({
-  label,
-  value,
-  onChange,
-  disabled,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  disabled?: boolean;
-}) {
-  const [mode, setMode] = useState<"edit" | "view">("edit");
-  return (
-    <div className="editor">
-      <Tabs
-        label={`${label}：编辑或预览`}
-        items={[
-          { value: "edit", label: "编辑" },
-          { value: "view", label: "预览" },
-        ]}
-        value={mode}
-        onChange={setMode}
-      />
-      {mode === "edit" ? (
-        <textarea
-          aria-label={label}
-          value={value}
-          disabled={disabled}
-          spellCheck={false}
-          rows={18}
-          onChange={(event) => onChange(event.target.value)}
-        />
-      ) : (
-        <MarkdownView text={value} />
-      )}
-    </div>
   );
 }

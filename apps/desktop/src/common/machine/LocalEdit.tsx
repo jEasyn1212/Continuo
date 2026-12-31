@@ -31,16 +31,16 @@ export const ACTIONS: Record<
   { name: string; about: string; go: string; done: string }
 > = {
   reclaim: {
-    name: "收进知识库",
-    about: "本机这份改动是对的，把它写回知识库，别的 agent 也会跟着更新。",
-    go: "收进知识库",
-    done: "已收进知识库，存在本机，还没推送",
+    name: "收进库里",
+    about: "用这里的改动更新库里那份，其他用它的配置也会跟着变。",
+    go: "收进库里",
+    done: "已收进库里，存在本机，还没推送",
   },
   restore: {
-    name: "恢复成知识库的样子",
+    name: "恢复成库里的样子",
     about: "本机这份改动不要了。现在的内容会先备份。",
     go: "恢复这一处",
-    done: "已恢复成知识库的样子，原来的内容有备份",
+    done: "已恢复成库里的样子，原来的内容有备份",
   },
   unmanage: {
     name: "不再管理这一处",
@@ -50,69 +50,38 @@ export const ACTIONS: Record<
   },
 };
 
-/** What 恢复 means here: the library may want nothing, or its newer version may still wait. */
-const RESTORE = {
-  gone: {
-    name: "从本机移除",
-    about: "知识库里已经没有这处内容。现在的内容会先备份，再移除。",
-    go: "从本机移除",
-    done: "已从本机移除，原来的内容有备份",
-  },
+/** What 恢复 means where the configuration is no longer used here. */
+const RESTORE: Record<LeftBehind["state"], (typeof ACTIONS)["restore"]> = {
   left: {
     name: "从本机移除",
-    about: "布局已经不用这处内容。现在的内容会先备份，再移除。",
+    about: "已经没有配置用这处内容。现在的内容会先备份，再移除。",
     go: "从本机移除",
     done: "已从本机移除，原来的内容有备份",
   },
-  leaving: {
-    name: "恢复成上次批准的样子",
-    about: "本机这份改动不要了。现在的内容会先备份。",
-    go: "恢复这一处",
-    done: "已恢复成上次批准的样子，原来的内容有备份。现在可以去同步页接受移除",
-  },
   waiting: {
-    name: "恢复成上次批准的样子",
+    name: "恢复成上次同意的样子",
     about: "本机这份改动不要了。现在的内容会先备份。",
     go: "恢复这一处",
-    done: "已恢复成上次批准的样子，原来的内容有备份。再同步一次，新版本就会接着处理",
+    done: "已恢复成上次同意的样子，原来的内容有备份。现在可以到「待处理」里同意移除",
   },
 };
 const LEFT = {
   left: "这一处被手改过，所以没有跟着移除。可以移除，也可以留给自己管。",
   waiting:
-    "这一处被手改过。先恢复成上次批准的样子，才能在同步页接受这个落点的移除。",
+    "这一处被手改过。先恢复成上次同意的样子，才能到「待处理」里同意移除这份配置。",
 };
-/** Why the edit cannot simply go into the library, when it cannot. */
-function limits(
-  actions: ReclaimAction[],
-  candidates: number,
-  shared: boolean,
-): string | null {
-  if (actions.includes("reclaim")) return null;
-  if (!actions.length)
-    return shared
-      ? "别的落点还在用这一处，请到那个落点决定。"
-      : "这里现在不能决定。先同步一次，再点「刷新」。";
-  if (!actions.includes("unmanage"))
-    return "这一处还有知识库的新版本在等你决定，或者你选过不要，所以现在只能恢复成上次批准的样子。你改的内容会被换掉，要留的字请先抄出来。恢复以后，在等决定的，同步一次就会接着处理；选过不要的，到同步页重新决定。";
-  return candidates > 1
-    ? `这一处由 ${candidates} 条内容拼成，认不出手改的是哪一条，所以不能直接收进知识库。要留的字请先抄进知识库里对应的那一条。`
-    : "这一处的改动不能直接收进知识库。要留的字请先抄出来。";
-}
 
-/** One place changed by hand: what changed, the ways to settle it, then the real preview. */
+/** One place a configuration left that was changed by hand: what changed, the ways to settle it,
+ * then the real preview. What is changed in one that is in use is settled in 待处理. */
 export function LocalEdit({
-  region: { region, actions, other_targets, candidates, desired },
+  region: { region, actions, other_targets, candidates },
   left,
-  byHand,
   round,
   change,
 }: {
   region: Region;
-  /** The layout no longer has this landing here: what became of the rest of it. */
-  left?: LeftBehind["state"];
-  /** The file has to be put right by hand first; the landing says how. */
-  byHand?: boolean;
+  /** What became of the rest of the configuration. */
+  left: LeftBehind["state"];
   round: number;
   change: Change;
 }) {
@@ -127,17 +96,8 @@ export function LocalEdit({
   };
   const previewing = can("local.reclaim_preview") === "ready";
   const settleable = actions.length > 0 && previewing;
-  const waiting = actions.length === 1 && actions[0] === "restore";
   const about = (action: ReclaimAction) =>
-    action !== "restore"
-      ? ACTIONS[action]
-      : left
-        ? RESTORE[left === "waiting" ? "leaving" : "left"]
-        : waiting
-          ? RESTORE.waiting
-          : desired === null
-            ? RESTORE.gone
-            : ACTIONS.restore;
+    action === "restore" ? RESTORE[left] : ACTIONS[action];
   // What was changed is the same whichever way it is settled, so it is shown before choosing;
   // without an action the service answers nothing else.
   const seen = useLoad(previewing ? `edit#${round}` : null, () =>
@@ -156,11 +116,6 @@ export function LocalEdit({
         }),
       ),
   );
-  const limit = left
-    ? LEFT[left]
-    : byHand
-      ? "先照上面写的手工改这个文件，再点「刷新」。"
-      : limits(actions, candidates.length, other_targets.length > 0);
   const name = `处理 ${place(region.path)}`;
   return (
     <section className="inset" aria-label={name}>
@@ -169,8 +124,7 @@ export function LocalEdit({
       </h3>
       <p className="muted">
         {keyOf(region.locator)}
-        来自{" "}
-        {candidates.map((c) => nameOf(c.kind, c.id)).join("、") || "知识库"}
+        来自 {candidates.map((c) => nameOf(c.kind, c.id)).join("、") || "库里"}
         {/* Nobody uses what a landing left; there it names who has the same entry elsewhere. */}
         {left !== "left" &&
           other_targets.length > 0 &&
@@ -193,9 +147,9 @@ export function LocalEdit({
           {edit.truncated && <p className="muted">差异太长，没有全部显示。</p>}
         </>
       )}
-      {limit && <p>{limit}</p>}
+      <p>{LEFT[left]}</p>
       {actions.length > 0 && !settleable && (
-        <NotYet>看清楚手改了什么，再收进知识库、恢复或不再管理。</NotYet>
+        <NotYet>看清楚手改了什么，再收进库里、恢复或不再管理。</NotYet>
       )}
       {settleable && (
         <fieldset className="machine-choices" disabled={change.busy}>
@@ -224,7 +178,7 @@ export function LocalEdit({
         <>
           {data.source.length > 0 && (
             <>
-              <h4>知识库里会改</h4>
+              <h4>库里会改</h4>
               <Files files={data.source} />
             </>
           )}
@@ -275,7 +229,7 @@ export function ReclaimReceipt({
       <strong>{what}</strong>
       {failure && (
         <>
-          <p>改动已经留在知识库里，但接着写到各个 agent 时没有完成：</p>
+          <p>改动已经留在库里，但接着写到各个 agent 时没有完成：</p>
           <ErrorNotice
             error={new ServiceError(failure.code, failure.message)}
           />

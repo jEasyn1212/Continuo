@@ -194,7 +194,7 @@ function Keys({ list, stale }: { list: SecretList; stale: boolean }) {
                       setOpen(open === id ? null : id);
                     }}
                   >
-                    {named(id).replace("导入的密钥 · 用在 ", "收进来的 · ")}
+                    {named(id).replace("收进来的密钥 · 用在 ", "收进来的 · ")}
                   </button>
                   <span className="clip" title={users}>
                     {uses?.[0]?.entry &&
@@ -207,6 +207,9 @@ function Keys({ list, stale }: { list: SecretList; stale: boolean }) {
                       </a>
                     ) : (
                       users
+                    )}
+                    {uses?.some((u) => u.status === "pending") && (
+                      <span className="mark">，还没允许</span>
                     )}
                   </span>
                   <span className="sub">{where}</span>

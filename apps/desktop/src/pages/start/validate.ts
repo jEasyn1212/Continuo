@@ -25,7 +25,7 @@ export function deviceProblem(value: string): string | null {
 }
 
 export function remoteProblem(value: string): string | null {
-  if (!value) return "请填私有仓地址。";
+  if (!value) return "请填私有仓库地址。";
   if (HIDDEN.test(value) || /\s/.test(value))
     return "地址里有空格或看不见的字符，请重新输入。";
   if (

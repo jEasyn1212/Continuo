@@ -128,7 +128,6 @@ export function Remove({
   onDone,
 }: Props & { onDone: (after: After) => void }) {
   const { kind, id, version, layouts, required_by = [] } = row;
-  const { sets } = useLibrary();
   const { when } = useRefresh();
   const nameOf = useNames();
   const saving = useSaving(row);
@@ -199,7 +198,7 @@ export function Remove({
               ],
               !!row.sets.length && [
                 "一起拿掉",
-                `${row.sets.map((s) => `「${oneLine(sets.find((x) => x.id === s.id)?.title ?? s.id)}」`).join("、")}里的它`,
+                `${row.sets.map((s) => `「${nameOf("set", s.id)}」`).join("、")}里的它`,
               ],
               ["英文名", `${id} 不能再用`],
               ["旧内容", "还在 Git 历史里，这里没有恢复的地方"],

@@ -249,7 +249,7 @@ export function Other({
               </section>
             ))}
             <p>
-              停掉旧工具，删掉它写回的那一段，再同步一次。也可以整批还原到交接前。
+              停掉旧工具，删掉它写回的那一段，再同步一次。也可以全部还原到交接之前。
             </p>
             {handover}
           </Body>
@@ -456,7 +456,6 @@ export function Other({
                 round={0}
                 target={target}
                 removing={!current}
-                settled={false}
                 change={{ ...local, busy }}
               />
             </Reused>

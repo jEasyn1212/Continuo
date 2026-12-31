@@ -9,12 +9,11 @@ import { Button, Fold, SaveBar, Steps, TextButton } from "../../design";
 import type { Line } from "./outcome";
 import { useOutcome, type After } from "./saving";
 
-/** 去处理那一句说的事：那一页还没做好时，去旧界面里对应的地方。 */
+/** 去处理那一句说的事。 */
 export function useThere() {
   const { openPage } = useShell();
   return ({ at, item }: Line) => {
-    if (at === "todo") openPage("sync", "waiting", item);
-    else openPage(at === "sync" ? "sync" : "machine");
+    if (at) openPage(at, ...(item ? [item] : []));
   };
 }
 const GO = { todo: "去决定", agents: "去看看", sync: "去同步" };

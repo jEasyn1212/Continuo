@@ -5,11 +5,12 @@ import {
   oneLine,
   PathText,
   place,
+  purposeName,
   useAgents,
   type Instance,
 } from "../../common";
 import { AgentMark, Bones, Button, Reused, Table } from "../../design";
-import { COMMON, useName } from "./labels";
+import { COMMON } from "./labels";
 import { included, sourceKey } from "./picks";
 import type { Progress, Update } from "./progress";
 import type { LayoutConflict, SourceView } from "./types";
@@ -22,7 +23,7 @@ const ASIDE: Record<NonNullable<Instance["aside"]>, string> = {
   unclear: "看不出是不是在用，先没勾",
 };
 const useOf = (set: string | null | undefined) =>
-  !set || set === COMMON ? "都用" : useName(set);
+  !set || set === COMMON ? "都用" : purposeName(set);
 export const configName = (i: Instance) => i.native_profile ?? place(i.home);
 
 /** 找到的配置，一行一份：收不收、平时用来做什么、里面有多少。 */
@@ -166,7 +167,7 @@ export function Configs({
               {conflict && (
                 <p className="mark at-name" role="alert">
                   {conflict.kind === "shared_root"
-                    ? `它的几份配置都会读这里，不能只在${useName(conflict.wanted ?? "")}用。`
+                    ? `它的几份配置都会读这里，不能只在${purposeName(conflict.wanted ?? "")}用。`
                     : `现在用的那一套里，它是「${useOf(conflict.bound)}」，这次选的是「${useOf(conflict.wanted)}」。已经写好的不会被盖掉，先定下来用哪个。`}{" "}
                   <button
                     type="button"

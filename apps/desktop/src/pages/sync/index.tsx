@@ -50,32 +50,6 @@ import { Records } from "./Records";
 import { StatusArea, checkOnly, located, Repair, Stopped } from "./Repair";
 import "./sync.css";
 
-export const ready = true;
-
-// saveStates supplies display text, not a status code. Keep other messages intact.
-export function writtenText(text: string) {
-  switch (text) {
-    case "原生文件已写":
-      return "配置文件已写";
-    case "接管记录不见了，先不写任何落点":
-      return "交接记录不见了，先不写任何配置";
-    case "有放弃过的落点，要重新接管才会继续写":
-      return "有放弃过的配置，要重新交接才会继续写";
-    case "你退回了接管，先不自动写":
-      return "已经还原到交接前，先不自动写";
-    case "还没有写进 agent，应用或接管以后才会自动更新":
-      return "还没有写进 agent，写入或交接以后才会自动更新";
-    case "有落点停着，没有写":
-      return "有配置暂停写入";
-  }
-  return text
-    .replace(/^有 (\d+) 个落点停着，没有写$/, "有 $1 份配置暂停写入")
-    .replace(
-      /^旧工具又写了 (\d+) 个落点的文件，先不写它们$/,
-      "旧工具又写了 $1 份配置的文件，先不写它们",
-    );
-}
-
 function useOnline() {
   const [online, set] = useState(navigator.onLine);
   useEffect(() => {
@@ -407,7 +381,7 @@ function Overview({ status }: { status: Status }) {
               "正在读取…"
             ) : (
               <a className="link" title={reload.text} href={to("agents")}>
-                {writtenText(written.text)}
+                {written.text}
               </a>
             ),
           ],

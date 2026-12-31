@@ -48,7 +48,7 @@ interface Switch {
 }
 type Fate = "release" | "keep" | "drop_reader";
 const FATES: Record<Fate, string> = {
-  release: "接受以后会移除",
+  release: "同意以后会移除",
   keep: "不会移除：被手改过、文件夹里有别人的文件，或者现在判断不了",
   drop_reader: "别的 agent 还在用，留着",
 };
@@ -229,7 +229,7 @@ export function Plan() {
                     <KeptPackages items={preview.kept_packages} />
                     <p className="muted">
                       这一步只改本机的选择，agent
-                      的文件先不动。切换以后，要移除和要改的内容会列出来，你接受了才会动。
+                      的文件先不动。切换以后，要移除和要改的内容会列出来，你同意了才会动。
                     </p>
                   </>
                 )}
@@ -275,7 +275,7 @@ function retiring(retire: Switch["retire"]): string {
   const going = retire.filter((r) => r.fate === "release").length;
   const staying = retire.length - going;
   return [
-    going && `接受以后会移除 ${going} 处`,
+    going && `同意以后会移除 ${going} 处`,
     staying && `留下 ${staying} 处`,
   ]
     .filter(Boolean)

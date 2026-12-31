@@ -22,13 +22,11 @@ import {
   useToast,
 } from "../../design";
 import { useEditable } from "../../common/entry/acting";
-import { to, useGo, useRoute } from "../../shell/route";
+import { to, useGo, useGoAfter, useRoute } from "../../shell/route";
 import { Locked, Marks, placedOf, READ_ONLY, type After } from "../entry";
 import { NewPrompt } from "./New";
 import { Prompt } from "./Prompt";
 import "./prompts.css";
-
-export const ready = true;
 
 /** 新建时的地址。英文名里不会有加号，和哪一条都不重名。 */
 const NEW = "+new";
@@ -44,6 +42,7 @@ function later(row: Item): string {
 export function Page() {
   const { path } = useRoute();
   const go = useGo();
+  const goAfter = useGoAfter();
   const tell = useToast();
   const { openEntry } = useShell();
   const { grid, outline } = useConfigs();
@@ -98,7 +97,7 @@ export function Page() {
   function show(next: string, after: After) {
     setDone({ id: next, after });
     setRemoved(null);
-    void go(to("prompts", next), { replace: true, asked: true });
+    void goAfter(to("prompts", next), { replace: true });
   }
   const bring = () => openEntry("import_more");
   const make = () => void go(to("prompts", NEW));
@@ -219,7 +218,7 @@ export function Page() {
           tell(what);
           setRemoved(row.id);
           kept.current = undefined;
-          void go(to("prompts"), { replace: true, asked: true });
+          void goAfter(to("prompts"), { replace: true });
         }}
       />
     );

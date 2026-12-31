@@ -206,7 +206,7 @@ export function Revert({
       (done) => (
         <>
           <p>
-            已整批还原，恢复了 {done.restored_paths.length} 个文件。备份还在{" "}
+            已全部还原，恢复了 {done.restored_paths.length} 个文件。备份还在{" "}
             <PathText path={done.backup_preserved} />
           </p>
           <Paths title="这些保留现状，以后不自动写" paths={done.kept_paths} />
@@ -249,7 +249,7 @@ export function Revert({
       )}
       {(!copies || available || loading) && (
         <>
-          <p>这次会整批还原到交接前。保留现状的文件以后不自动写。</p>
+          <p>这次会全部还原到交接之前。保留现状的文件以后不自动写。</p>
           <div className="todo-restore">
             {files.map((f) => (
               <section

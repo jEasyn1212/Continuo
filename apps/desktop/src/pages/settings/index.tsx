@@ -13,8 +13,6 @@ import { Plan } from "./Plan";
 import { Handover } from "./Handover";
 import "./settings.css";
 
-export const ready = true;
-
 /** 设置里左边那几项。⌘K 也从这里拿名字和别的叫法。 */
 export const PARTS: { id: string; title: string; also?: string }[] = [
   { id: "general", title: "通用", also: "颜色 深色 浅色 版本" },

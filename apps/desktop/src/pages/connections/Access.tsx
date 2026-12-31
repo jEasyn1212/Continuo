@@ -140,14 +140,7 @@ export function KeyRoute({
   ];
   const stops: Stop[] = [
     {
-      what: ids
-        .map((id) =>
-          secretName(id, data?.uses, name).replace(
-            /^导入的密钥/,
-            "收进来的密钥",
-          ),
-        )
-        .join("、"),
+      what: ids.map((id) => secretName(id, data?.uses, name)).join("、"),
       fact: "密钥，只显示名字",
     },
     {
@@ -443,8 +436,7 @@ export function Access({
   const old = !list?.uses && !rows.length;
   const busy = !!keys.error || keys.loading || change.busy || !!list?.paused;
   const blocked = busy || !!list?.held_back || !!list?.sync_first || !!changeId;
-  const named = (id: string) =>
-    secretName(id, list?.uses, nameOf).replace(/^导入的密钥/, "收进来的密钥");
+  const named = (id: string) => secretName(id, list?.uses, nameOf);
   const who = (use: Place, targets?: string[]) =>
     (targets?.length ? targets : [use.target]).map(title).join("、");
   const grant = (use: Place, key: string) =>

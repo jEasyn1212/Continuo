@@ -66,13 +66,6 @@ export function Edit({ item }: { item: Item<"edited"> }) {
         go: "从本机移除",
         done: "已备份，再从本机移除",
       };
-    if (a === "reclaim")
-      return {
-        ...ACTIONS.reclaim,
-        name: "收进库里",
-        go: "收进库里",
-        about: "用这里的改动更新库里那份，其他用它的配置也会跟着变。",
-      };
     return ACTIONS[a];
   };
   const { edit } = seen.data ?? {};
@@ -115,7 +108,7 @@ export function Edit({ item }: { item: Item<"edited"> }) {
           <p>
             {other_targets.length
               ? `还有 ${other_targets.map(title).join("、")} 在用，请在那份配置里处理。`
-              : "现在不能直接改。先看文件和上面的提示，处理后再刷新。"}
+              : "现在不能直接改。先看文件和上面的提示，处理以后按 ⌘R 重新读一遍。"}
           </p>
         ) : (
           !actions.includes("reclaim") && (

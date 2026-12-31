@@ -153,20 +153,17 @@ export function useOverview() {
       !due.length &&
       !exposed.length &&
       !row?.manual_steps?.length &&
-      state.text === "一致" &&
+      !!state.same &&
       !row?.kept_packages?.length;
-    const stateText =
-      state.text === "一致"
-        ? missing
-          ? "还没读全"
-          : exposed.length
-            ? "文件权限需要收紧"
-            : row?.manual_steps?.length
-              ? "还有几步要手动做"
-              : "已写入"
-        : state.text === "冻结中"
-          ? "先用旧的"
-          : state.text.replace("已退回接管", "已还原").replace("接管", "交接");
+    const stateText = state.same
+      ? missing
+        ? "还没读全"
+        : exposed.length
+          ? "文件权限需要收紧"
+          : row?.manual_steps?.length
+            ? "还有几步要手动做"
+            : state.text
+      : state.text;
     const keyCount = due.flatMap((t) =>
       t.kind === "keys"
         ? t.rows.filter(
@@ -182,7 +179,7 @@ export function useOverview() {
           ? `${keyCount} 条连接要用密钥`
           : due[0].title
         : keyCount
-          ? `${due.length - 1} 件待处理，${keyCount} 条连接要用密钥`
+          ? `${due.length - 1} 件等你处理，${keyCount} 条连接要用密钥`
           : `${due.length} 件等你处理`
       : stateText;
     return {

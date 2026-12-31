@@ -1,14 +1,15 @@
 import { createContext, useContext } from "react";
 import type { SyncStatus } from "./saveStates";
 
-export type PageId = "library" | "machine" | "sync";
-/** Where on a page to start; only the sync page has more than one place. */
-export type Part =
-  | "overview"
-  | "waiting"
-  | "records"
-  | "disclosure"
-  | "secrets";
+/** The seven entries of the side bar. */
+export type PageId =
+  | "todo"
+  | "prompts"
+  | "skills"
+  | "connections"
+  | "agents"
+  | "sync"
+  | "settings";
 /** `import_more`: a later batch into a library that is in use. */
 export type EntryId = "import" | "import_more" | "restore";
 
@@ -22,11 +23,9 @@ export interface Shell {
   /** Read it again after a change; also reloads the agents and layouts. */
   refresh: () => void;
   refreshing: boolean;
-  /** Both ask about unsaved drafts first. `item`: the waiting entry it is about. */
-  openPage: (page: PageId, part?: Part, item?: string) => void;
+  /** Both ask about unsaved drafts first. `path`: where on the page, as its address has it. */
+  openPage: (page: PageId, ...path: string[]) => void;
   openEntry: (entry: EntryId) => void;
-  /** What the page now shown was opened for; another object each time it is opened. */
-  part?: { id: Part; item?: string };
 }
 /** What acknowledging the first-use text starts, in the App only. */
 export const SYNCS_ITSELF =

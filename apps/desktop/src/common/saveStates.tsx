@@ -67,10 +67,10 @@ export const cutShort = (method: string | undefined) => {
 };
 /** Why no sync writes a landing, by the reason a preview gives: the person starts it. */
 export const BY_HAND: Record<string, string> = {
-  abandoned: "你放弃过这个落点，要重新接管才会继续写",
-  given_back: "你退回了它的接管，重新应用或重新接管以后才写",
-  not_started: "还没有写进这个 agent，应用或接管以后才会自动更新",
-  takeover_lost: "这台电脑的接管记录不见了，先不写任何落点",
+  abandoned: "你放弃过这份配置，要重新交接才会继续写",
+  given_back: "你把它还原到了交接之前，重新写入或者再交接一次以后才写",
+  not_started: "还没有写进这个 agent，写进去或者交接以后才会自动更新",
+  takeover_lost: "这台电脑的交接记录不见了，先不写任何配置",
   written_back: "旧工具又写了它的文件，停掉旧工具、删掉它写的内容以后才写",
 };
 export type RegionStatus =
@@ -226,7 +226,7 @@ export interface SaveStateSet {
   saved: SaveState;
   /** 已推到 Git */
   pushed: SaveState;
-  /** 原生文件已写 */
+  /** 配置文件已写 */
   written: SaveState;
   /** 需在 agent 中重新加载 */
   reload: SaveState;
@@ -294,36 +294,36 @@ function native(
     return { tone: "warn", text: "有一份记录读不了，先不写新内容" };
   if (!local) {
     if (sync.last_error?.landings.length)
-      return { tone: "warn", text: "有落点停着，没有写" };
+      return { tone: "warn", text: "有配置暂停写入" };
     if (!sync.applied) return { tone: "unknown", text: "还没有写入记录" };
     return sync.applied === sync.head && !sync.held.length
-      ? { tone: "done", text: "原生文件已写" }
+      ? { tone: "done", text: "配置文件已写" }
       : { tone: "todo", text: "库里有更新还没写入" };
   }
   if (local.takeover?.lost)
-    return { tone: "warn", text: "接管记录不见了，先不写任何落点" };
+    return { tone: "warn", text: "交接记录不见了，先不写任何配置" };
   const again = local.takeover?.paused_targets?.length;
   if (again)
     return {
       tone: "warn",
-      text: `旧工具又写了 ${again} 个落点的文件，先不写它们`,
+      text: `旧工具又写了 ${again} 份配置的文件，先不写它们`,
     };
   if (local.targets.some((t) => t.abandoned))
-    return { tone: "warn", text: "有放弃过的落点，要重新接管才会继续写" };
+    return { tone: "warn", text: "有放弃过的配置，要重新交接才会继续写" };
   // What only the person writes, given back or never applied, is not waiting for anything.
   const targets = local.targets.filter((t) => !t.given_back && !t.not_started);
   if (local.targets.length && !targets.length)
     return {
       tone: "unknown",
       text: local.targets.some((t) => t.given_back)
-        ? "你退回了接管，先不自动写"
-        : "还没有写进 agent，应用或接管以后才会自动更新",
+        ? "已经还原到交接前，先不自动写"
+        : "还没有写进 agent，写入或交接以后才会自动更新",
     };
   const barred = standStill(sync.last_error?.landings, held);
   if (barred.size && local.unavailable.every((u) => barred.has(u.target)))
     return {
       tone: "warn",
-      text: `有${held ? ` ${barred.size} 个` : ""}落点停着，没有写`,
+      text: `有${held ? ` ${barred.size} 份` : ""}配置暂停写入`,
     };
   const stopped = targets.filter((t) => t.stopped);
   const regions = targets
@@ -372,30 +372,5 @@ function native(
   if (!targets.length) return { tone: "unknown", text: "还没有写入过" };
   // Those never written are left out above: the library has nothing for these now.
   if (!regions.length) return { tone: "done", text: "现在没有要写的内容" };
-  return { tone: "done", text: "原生文件已写" };
-}
-
-const ROWS: [keyof SaveStateSet, string][] = [
-  ["saved", "本机知识库"],
-  ["pushed", "Git 私有仓"],
-  ["written", "agent 的原生文件"],
-  ["reload", "agent 里重新加载"],
-];
-const MARKS = { done: "✓", todo: "↓", warn: "!", unknown: "–" };
-
-/** The four states side by side. One being done never stands in for another. */
-export function SaveStates({ states }: { states: SaveStateSet }) {
-  return (
-    <dl className="save-states" aria-label="改动到了哪一步">
-      {ROWS.map(([key, name]) => (
-        <div key={key} className={`save-${states[key].tone}`}>
-          <dt>{name}</dt>
-          <dd>
-            <span aria-hidden="true">{MARKS[states[key].tone]}</span>
-            {states[key].text}
-          </dd>
-        </div>
-      ))}
-    </dl>
-  );
+  return { tone: "done", text: "配置文件已写" };
 }

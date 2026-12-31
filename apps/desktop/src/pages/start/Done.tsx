@@ -83,7 +83,7 @@ export function Done({
     ...new Set([
       // 换之前该关掉的，换完了就只剩重新打开，下面有名单。
       ...(result?.manual_steps ?? []).filter(
-        (step) => !step.startsWith("建议接管前"),
+        (step) => !/^建议(?:接管|交接)前/.test(step),
       ),
       ...progress.byHand,
     ]),
@@ -121,7 +121,7 @@ export function Done({
             <Door
               icon="key"
               title={`${waiting.length} 条连接要用密钥`}
-              onClick={() => go(() => openPage("sync", "waiting", "keys"))}
+              onClick={() => go(() => openPage("todo", "keys"))}
             >
               允许以后密钥才会写进去，在那之前这些连接不能用
             </Door>
@@ -138,7 +138,7 @@ export function Done({
           <Door
             icon="agent"
             title="看看每个 agent 读到什么"
-            onClick={() => go(() => openPage("machine"))}
+            onClick={() => go(() => openPage("agents"))}
           >
             {layout
               ? `${layout.targets.length} 份配置，一份一份看`
@@ -199,7 +199,7 @@ export function Done({
           )}
         {result?.backup_path && (
           <p className="mid">
-            要还原，到「设置」里点「全部还原」。原来的文件在{" "}
+            要还原，到「设置」的「交接和还原」里点「全部还原到交接之前」。原来的文件在{" "}
             {/* 服务给的是清单那个文件，原来的文件和它放在一起。 */}
             <PathText path={result.backup_path.replace(/\/[^/]+$/, "")} />
           </p>

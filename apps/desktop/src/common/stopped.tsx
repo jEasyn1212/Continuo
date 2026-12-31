@@ -1,5 +1,4 @@
 import { decisions, type CodeChange } from "./decisions";
-import { useShell } from "./shell";
 import { visible } from "./visible";
 
 /**
@@ -94,15 +93,6 @@ export const rightNow = (item: string, stopped?: { target: string }[]) =>
 /** What becomes of an entry that waits for its agent: the same words on every page. */
 export const agentText = (entry: Pick<Waits, "reasons">, right = false) =>
   `先停着，现在不用你决定。${right ? "版本已经可以用了，" : "版本对了"}再同步一次，${asksAfterwards(entry) ? "之后会先问你" : "就会自动写入"}。`;
-export function SyncAgain() {
-  const { openPage } = useShell();
-  return (
-    <button type="button" onClick={() => openPage("sync", "overview")}>
-      去再同步一次
-    </button>
-  );
-}
-
 /**
  * The one way to show it. Several landings of an agent are one thing to do. `byHand`: no round
  * writes this landing, with or without a version.
@@ -127,7 +117,7 @@ export function AgentStops({
           {visible(next)}
           内容没有问题，不用在这里决定什么。
           {byHand
-            ? "改好以后也不会自动写，要你自己应用或者接管。"
+            ? "改好以后也不会自动写，要你自己写进去或者交接。"
             : "改好以后再同步一次，能自动写入的就会接着写，带命令或引用这类的会先问你。"}
         </p>
       </div>
