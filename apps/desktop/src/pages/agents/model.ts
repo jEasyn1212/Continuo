@@ -48,7 +48,7 @@ export function useReceipts(target?: string) {
 
 export function useOverview() {
   const registry = useAgents();
-  const { configs } = useConfigs();
+  const { configs, known } = useConfigs();
   const machine = useMachine(),
     composition = useComposition(),
     held = useHeld();
@@ -64,8 +64,10 @@ export function useOverview() {
     held.error ||
     syncError
   );
-  const reading = registry.loading || machine.loading || count === null;
-  const rows = (registry.layout?.targets ?? []).map((landing) => {
+  const reading =
+    !known || registry.loading || machine.loading || count === null;
+  const targets = known ? (registry.layout?.targets ?? []) : [];
+  const rows = targets.map((landing) => {
     const { id } = landing;
     const config = configs.find((c) => c.id === id)!;
     const wanted = composition.data?.targets.find((c) => c.target === id);

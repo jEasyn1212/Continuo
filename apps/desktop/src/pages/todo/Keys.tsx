@@ -15,9 +15,18 @@ import {
   type ReleaseRow,
 } from "../../common";
 import { useConfigName, useSecrets } from "../../data";
-import { Button, Check, Reused, RouteLine, useToast, Fold } from "../../design";
+import {
+  Button,
+  Check,
+  Reused,
+  TextButton,
+  useToast,
+  Fold,
+  Facts,
+} from "../../design";
 import { to } from "../../shell/route";
 import { Can } from "../../sync/change";
+import { KeyRoute, PickProgram, downloads, directWrite } from "./KeyRoute";
 import { Actions, Body, type Item, useDesk } from "./desk";
 
 interface Granted {
@@ -137,12 +146,12 @@ export function Keys({ item }: { item: Item<"keys"> }) {
       row.program &&
       !row.program.fixed &&
       !row.program.error &&
+      (!row.program.selected || !!programs.edit(row)) &&
       !choices.has(programKey(row))
     )
       choices.set(programKey(row), row);
-  const outside = (r: ReleaseRow) =>
-    r.program?.warnings.some((w) => w.includes("下载并运行"));
-  const downloads = rows.some((p) => outside(p.row));
+  const outside = rows.some((p) => downloads(p.row));
+  const direct = rows.some((p) => directWrite(p.row));
   const selector = (row: ReleaseRow) => {
     const { program } = row;
     if (!program) return null;
@@ -168,10 +177,9 @@ export function Keys({ item }: { item: Item<"keys"> }) {
         <strong>{title}</strong> <span className="mid">{users}</span>
       </>
     );
-    const destination = programs.pathOf(row) ?? row.program?.command ?? row.to;
-    const compact = !!choice && outside(row);
+    const compact = !!choice && downloads(row);
     const warnings = row.program?.warnings ?? [];
-    // 只有明确是同一条「以后变了不会再问」的逐参数提醒，才把重复部分提到清单上方。
+    // 只有明确是同一条「以后变了不会再问」的逐参数提醒，才把重复部分提到清单下方。
     const extra = compact
       ? warnings.filter(
           (w) =>
@@ -184,44 +192,48 @@ export function Keys({ item }: { item: Item<"keys"> }) {
     return (
       <>
         {choice ? (
-          <Check
-            checked={on(choice)}
-            disabled={locked || !programs.ready(row)}
-            onChange={() => choose([choice], !on(choice))}
-          >
-            {label}
-          </Check>
+          <div className="line todo-key-head">
+            <Check
+              checked={on(choice)}
+              disabled={locked || !programs.ready(row)}
+              onChange={() => choose([choice], !on(choice))}
+            >
+              {label}
+            </Check>
+            {row.program?.selected &&
+              !row.program.error &&
+              !row.program.fixed &&
+              !programs.edit(row) && (
+                <TextButton
+                  className="small"
+                  disabled={locked}
+                  aria-label={`为 ${title} 换程序`}
+                  onClick={() =>
+                    programs.choose(row, {
+                      own: false,
+                      path: row.program!.selected!,
+                    })
+                  }
+                >
+                  换程序
+                </TextButton>
+              )}
+          </div>
         ) : (
           <h2>{label}</h2>
         )}
-        <RouteLine
-          stops={[
-            row.ids
-              .map((id) =>
-                named(id).replace(`导入的密钥 · 用在 ${title}`, "导入的密钥"),
-              )
-              .join("、"),
-            row.writes?.length
-              ? row.writes.map((w) => <Said key={w} text={w} />)
-              : "写入位置待核对",
-            destination ? (
-              <span className="mono">{oneLine(destination)}</span>
-            ) : (
-              "接收方待核对"
-            ),
-            ...(row.program?.args.length
-              ? [
-                  <span className={compact ? "mono mark" : "mono"}>
-                    {row.program.args
-                      .map((a) => JSON.stringify(oneLine(a)))
-                      .join(" ")}
-                  </span>,
-                ]
-              : []),
-          ]}
+        <KeyRoute
+          compact={!!choice}
+          row={row}
+          programs={programs}
+          secret={row.ids
+            .map((id) =>
+              named(id).replace(`导入的密钥 · 用在 ${title}`, "导入的密钥"),
+            )
+            .join("、")}
         />
         {extra.map((w, i) => (
-          <p className="mark small" key={i}>
+          <p className="small" key={i}>
             <Said text={w} />
           </p>
         ))}
@@ -253,74 +265,87 @@ export function Keys({ item }: { item: Item<"keys"> }) {
             电脑名单要核对，或者上一次还没做完。密钥暂时不能改。
           </p>
         )}
+        {[...choices.values()].map((row) => (
+          <PickProgram
+            row={row}
+            programs={programs}
+            locked={locked}
+            key={programKey(row)}
+            config={config(row.target)}
+          />
+        ))}
         {rows.length > 0 && (
-          <section className="block">
-            {[...choices.values()].map((row) => (
-              <div className="todo-program" key={programKey(row)}>
-                {choices.size > 1 && (
-                  <p className="mid">
-                    {rows
-                      .filter((p) => programKey(p.row) === programKey(row))
-                      .map((p) => name("mcp", p.row.entry))
-                      .join("、")}{" "}
-                    · {config(row.target)}
-                  </p>
-                )}
-                {selector(row)}
-              </div>
-            ))}
-            <h2>密钥会走到哪</h2>
-            {downloads && (
-              <p>
-                <span className="mark">红字参数涉及外部代码。</span>
-                程序会从网上下载并运行它，代码能看到密钥，以后变了也不会再问你。
-              </p>
-            )}
-            <p className="mid">
-              密钥会写进本机配置文件。勾上的一起验证，没勾的先不动。
-            </p>
-            {open.length > 1 && (
-              <label className="opt">
-                <input
-                  className="box"
-                  type="checkbox"
-                  ref={all}
-                  disabled={locked}
-                  checked={picked.length === open.length}
-                  onChange={(e) => choose(open, e.target.checked)}
-                />
-                全选能允许的 {open.length} 条
-              </label>
-            )}
-            {rows.map((p) => (
-              <section
-                key={JSON.stringify([p.row.target, p.row.entry])}
-                className="todo-stack todo-key"
-              >
-                {about(p.row, p)}
-              </section>
-            ))}
-            {downloads && (
-              <Fold title="按原文核对每个参数的提醒">
-                {rows
-                  .filter((p) => outside(p.row))
-                  .map(({ row }) => (
-                    <div
-                      className="block"
-                      key={JSON.stringify([row.target, row.entry])}
-                    >
-                      <strong>
-                        {name("mcp", row.entry)} · {config(row.target)}
-                      </strong>
-                      {row.program?.warnings.map((w, i) => (
-                        <p key={i}>
-                          <Said text={w} />
-                        </p>
-                      ))}
-                    </div>
+          <section className="todo-key-list">
+            <div className="line">
+              <h2 className="h grow">密钥会走到哪</h2>
+              {open.length > 1 && (
+                <label className="opt small">
+                  <input
+                    className="box"
+                    type="checkbox"
+                    ref={all}
+                    disabled={locked}
+                    checked={picked.length === open.length}
+                    onChange={(e) => choose(open, e.target.checked)}
+                  />
+                  全选能允许的 {open.length} 条
+                </label>
+              )}
+            </div>
+            <ul className="rows">
+              {rows.map((p) => (
+                <li
+                  key={JSON.stringify([p.row.target, p.row.entry])}
+                  className="todo-key"
+                >
+                  {about(p.row, p)}
+                </li>
+              ))}
+            </ul>
+            <Facts
+              items={[
+                outside && [
+                  <span className="mark">红字的代码</span>,
+                  "程序会从网上下载并运行这些代码。它能看到密钥，以后变了也不会再问你。",
+                ],
+                direct && ["配置文件", "密钥会写在里面，只有你的账户能读。"],
+              ]}
+            />
+            <Fold title="核对完整参数和写入位置">
+              {rows.map(({ row }) => (
+                <section
+                  key={JSON.stringify([row.target, row.entry])}
+                  className="todo-stack"
+                >
+                  <strong>
+                    {name("mcp", row.entry)} · {config(row.target)}
+                  </strong>
+                  <p>{row.ids.map(named).join("、")}</p>
+                  {row.writes?.map((w, i) => (
+                    <p key={i}>{oneLine(w)}</p>
                   ))}
-              </Fold>
-            )}
+                  {row.program && (
+                    <p className="mono">
+                      {oneLine(programs.pathOf(row) ?? row.program.command)}{" "}
+                      {row.program.args
+                        .map((arg) => JSON.stringify(oneLine(arg)))
+                        .join(" ")}
+                    </p>
+                  )}
+                  {row.to && (
+                    <p>
+                      {row.program && "原配置里的命令 "}
+                      {oneLine(row.to)}
+                    </p>
+                  )}
+                  {row.program?.warnings.map((w, i) => (
+                    <p key={i}>
+                      <Said text={w} />
+                    </p>
+                  ))}
+                </section>
+              ))}
+            </Fold>
           </section>
         )}
         {single.length > 0 && (
@@ -376,7 +401,17 @@ export function Keys({ item }: { item: Item<"keys"> }) {
         )}
       </Body>
       {!!rows.length && (
-        <Actions method="secret.grant_again" note={`已选 ${picked.length} 条`}>
+        <Actions
+          method="secret.grant_again"
+          note={
+            !picked.length &&
+            rows.some(
+              ({ row }) => !programs.ready(row) && !programs.barred(row),
+            )
+              ? "选好程序，再勾要允许的连接"
+              : `已选 ${picked.length} 条，没勾的先不写`
+          }
+        >
           <Button
             kind="txt"
             disabled={locked}

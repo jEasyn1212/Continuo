@@ -170,7 +170,7 @@ it("两边都改过，选全才交，带上同一批版本", async () => {
       .getByRole("button", { name: "按选好的合并" })
       .hasAttribute("disabled"),
   ).toBe(true);
-  fireEvent.click(screen.getAllByRole("radio", { name: "留私有仓的" })[1]);
+  fireEvent.click(screen.getAllByRole("radio", { name: "留私有仓库的" })[1]);
   await click("按选好的合并");
   await approve();
   expect(accepted("sync.resolve")[0].params).toEqual({
@@ -253,11 +253,11 @@ it("命令型必须选程序，两条一次确认，半成功列出失败原因"
       })),
     });
   open();
-  const select = await screen.findByRole("combobox", { name: /wiki 的密钥/ });
+  const select = await screen.findByRole("radio", { name: "/opt/bin/npx" });
   expect(
     (screen.getAllByRole("checkbox")[0] as HTMLInputElement).disabled,
   ).toBe(true);
-  fireEvent.change(select, { target: { value: "/opt/bin/npx" } });
+  fireEvent.click(select);
   fireEvent.click(await screen.findByRole("checkbox", { name: /全选/ }));
   await click("允许这 2 条");
   await approve();
@@ -359,6 +359,8 @@ it("整批还原没做完，选过手改和副本要重新预览", async () => {
   fake.answers["local.takeover_revert"] = () =>
     ok({ restored_paths: [], kept_paths: ["x"], backup_preserved: "backup" });
   open("revert");
+  const file = within(await screen.findByRole("region", { name: "x" }));
+  expect(file.getAllByRole("radio")).toHaveLength(2);
   await choose(/保留现状/);
   await choose(/留改过的/);
   await click("接着还原");
@@ -550,7 +552,7 @@ it("记录坏了先说要修哪一份，修复前不能同意写入", async () =
   await screen.findByText(/从备份放回这份记录/);
   await screen.findByText(/state.json/);
   const list = within(await screen.findByRole("region", { name: "待处理" }));
-  fireEvent.click(list.getByRole("link", { name: /连接方式变了/ }));
+  fireEvent.click(await list.findByRole("link", { name: /连接方式变了/ }));
   expect(
     (await screen.findByRole("button", { name: "换成新的" })).hasAttribute(
       "disabled",
@@ -567,4 +569,73 @@ it("手改只能恢复时不让选收进来，也不让停止管理", async () =
   await screen.findByText(/上次写的内容没留着/);
   expect(screen.getAllByRole("radio")).toHaveLength(1);
   expect(screen.getByRole("radio", { name: /恢复成上次同意/ })).toBeTruthy();
+});
+
+it("同一条技能用在两处，打开技能的链接只放一个", async () => {
+  const one = held("weekly-report", "skill");
+  const two = {
+    ...one,
+    key: { ...one.key, target: "codex" },
+    item: "codex:skill:weekly-report",
+  };
+  const rows = [one, two];
+  fake.held.held = rows;
+  fake.held.code_changes = [
+    {
+      items: rows.map(({ item, version }) => ({ item, version })),
+      together: [rows.map((h) => h.item)],
+      skills: ["weekly-report"],
+      connections: [],
+      targets: [target, "codex"],
+      files: { total: 1, paths: ["report.sh"] },
+    },
+  ];
+  open();
+  await screen.findByText(/同一处代码，影响/);
+  expect(
+    screen.getAllByRole("link", { name: "打开 weekly-report" }),
+  ).toHaveLength(1);
+});
+it("完整路径可自己填，选好的程序只给换程序入口，外部代码单独标红", async () => {
+  const first = ["wiki", "sales"].map((entry, i) => ({
+    target,
+    entry,
+    ids: [entry + "-key"],
+    before: false,
+    with: [],
+    message: "",
+    writes: [
+      `放在环境变量 TOKEN；密钥写进 /Users/demo/config.json，这个文件只有你的账户能读`,
+    ],
+    program: {
+      command: i ? "uvx" : "npx",
+      args: i
+        ? ["sales-code"]
+        : ["-y", "wiki-client", "https://wiki.example.test"],
+      candidates: i ? ["/opt/uvx"] : ["/bin/npx", "/opt/npx"],
+      selected: i ? "/opt/uvx" : null,
+      needs_choice: !i,
+      fixed: false,
+      error: null,
+      warnings: ["npx 会下载并运行代码"],
+    },
+  }));
+  fake.secrets.first = first;
+  open();
+  await screen.findByRole("heading", { name: "npx 用哪个" });
+  expect(screen.queryByRole("heading", { name: "uvx 用哪个" })).toBeNull();
+  expect(
+    Array.from(document.querySelectorAll(".hop .mark"), (n) => n.textContent),
+  ).toEqual(["wiki-client", "sales-code"]);
+  await choose(/自己填路径/);
+  const path = screen.getByRole("textbox", { name: "npx 的完整路径" });
+  fireEvent.change(path, { target: { value: "bad" } });
+  await screen.findByText(/要写完整路径/);
+  fireEvent.change(path, { target: { value: "/local/bin/npx" } });
+  fireEvent.click(await screen.findByRole("checkbox", { name: /全选/ }));
+  expect(screen.getByRole("button", { name: "允许这 2 条" })).toBeTruthy();
+  await click(/为 sales 换程序/);
+  await screen.findByRole("heading", { name: "uvx 用哪个" });
+  await click("不换了");
+  expect(screen.queryByRole("heading", { name: "uvx 用哪个" })).toBeNull();
 });

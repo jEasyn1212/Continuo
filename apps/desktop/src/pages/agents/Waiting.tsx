@@ -26,7 +26,7 @@ import {
   type Beside,
   type CodeChange,
 } from "../../common";
-import { Bones, Button, Empty, PathText, Reused } from "../../design";
+import { Bones, Button, Fold, Empty, PathText, Reused } from "../../design";
 import type { Change } from "../../machine/change";
 import { NextStep, ReceiptId, type Round } from "../../machine/parts";
 import type { Applied, Plan } from "../../machine/types";
@@ -313,10 +313,17 @@ function Write({ profile: r, view: v, change }: Props) {
     );
   }
   if (!p) return <Can method="local.plan" />;
-  const changes = p.files.some((f) => f.change !== "unchanged");
-  const steps = p.manual_steps.filter(
-    (s) => !p.kept_packages?.some((k) => s.includes(k.path)),
-  );
+  const changedFiles = p.files.filter((f) => f.change !== "unchanged");
+  const changes = changedFiles.length > 0;
+  const steps = p.manual_steps
+    .filter((s) => !p.kept_packages?.some((k) => s.includes(k.path)))
+    .map((s) =>
+      s
+        .replaceAll("接管前", "交接前")
+        .replaceAll("接管后", "交接后")
+        .replaceAll("接管以后", "交接以后")
+        .replaceAll("私有仓地址", "私有仓库地址"),
+    );
   const apply = () =>
     change.run<Applied>("local.apply", { target, plan: p.binding }, (done) => (
       <>
@@ -355,8 +362,17 @@ function Write({ profile: r, view: v, change }: Props) {
             : "内容已经一样，只登记由 Continuo 管理"}
       </h2>
       <Reused>
-        {changes && <Files files={p.files} />}
-        {!!p.effects.length && <Effects effects={p.effects} />}
+        {changes &&
+          (changedFiles.length > 5 && !!p.effects.length ? (
+            <Fold title={`核对 ${changedFiles.length} 处改动`}>
+              <Files files={changedFiles} />
+            </Fold>
+          ) : (
+            <Files files={changedFiles} />
+          ))}
+        {(!!p.effects.length || changes) && (
+          <Effects effects={p.effects} files={p.files} />
+        )}
         <Degradations items={p.degradations} />
         <KeptPackages items={p.kept_packages} />
         <Listed title="写入后还要你自己做" items={steps} />

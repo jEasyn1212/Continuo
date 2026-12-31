@@ -250,49 +250,67 @@ export function Revert({
       {(!copies || available || loading) && (
         <>
           <p>这次会整批还原到交接前。保留现状的文件以后不自动写。</p>
-          {files.map((f) => (
-            <section key={f.path} className="block">
-              <PathText path={f.path} />
-              {f.reason && <Said text={f.reason} />}
-              <Choice
-                name={f.path}
-                title="保留现状"
-                disabled={busy}
-                checked={selected[f.path] === "keep"}
-                onChange={() => choose({ ...selected, [f.path]: "keep" })}
-              />
-              {f.canRestore && !f.reason && (
+          <div className="todo-restore">
+            {files.map((f) => (
+              <section
+                key={f.path}
+                aria-label={oneLine(f.path)}
+                className="todo-file"
+              >
+                <PathText path={f.path} />
+                {f.reason && <Said text={f.reason} />}
                 <Choice
                   name={f.path}
-                  title="先备份，再恢复到交接前"
+                  title="保留现状"
                   disabled={busy}
-                  checked={selected[f.path] === "restore"}
-                  onChange={() => choose({ ...selected, [f.path]: "restore" })}
+                  checked={selected[f.path] === "keep"}
+                  onChange={() => choose({ ...selected, [f.path]: "keep" })}
                 />
-              )}
-            </section>
-          ))}
-          {touched.map((t) => (
-            <section key={t.link} className="block">
-              <PathText path={t.link} />
-              <PathText path={t.copy} />
-              <Paths title="副本里改过的文件" paths={t.files} />
-              <Choice
-                name={t.link}
-                title="留改过的"
-                checked={versions[t.link] === "edited"}
-                disabled={busy}
-                onChange={() => select({ ...versions, [t.link]: "edited" })}
-              />
-              <Choice
-                name={t.link}
-                title="用原来的，改过的那份留在原处"
-                checked={versions[t.link] === "original"}
-                disabled={busy}
-                onChange={() => select({ ...versions, [t.link]: "original" })}
-              />
-            </section>
-          ))}
+                {f.canRestore && !f.reason && (
+                  <Choice
+                    name={f.path}
+                    title="先备份，再恢复到交接前"
+                    disabled={busy}
+                    checked={selected[f.path] === "restore"}
+                    onChange={() =>
+                      choose({ ...selected, [f.path]: "restore" })
+                    }
+                  />
+                )}
+              </section>
+            ))}
+            {touched.map((t) => (
+              <section
+                key={t.link}
+                aria-label={oneLine(t.link)}
+                className="todo-file"
+              >
+                <p>
+                  原来的链接 <PathText path={t.link} />
+                </p>
+                <p>
+                  交接时留下的副本 <PathText path={t.copy} />
+                </p>
+                <p className="mid">
+                  改过的文件 {t.files.map(oneLine).join("、")}
+                </p>
+                <Choice
+                  name={t.link}
+                  title="留改过的"
+                  checked={versions[t.link] === "edited"}
+                  disabled={busy}
+                  onChange={() => select({ ...versions, [t.link]: "edited" })}
+                />
+                <Choice
+                  name={t.link}
+                  title="用原来的，改过的那份留在原处"
+                  checked={versions[t.link] === "original"}
+                  disabled={busy}
+                  onChange={() => select({ ...versions, [t.link]: "original" })}
+                />
+              </section>
+            ))}
+          </div>
           {data && (
             <>
               <Paths title="先恢复上次写到一半的文件" paths={data.taken_back} />

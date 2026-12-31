@@ -136,6 +136,8 @@ function Pieces({ row: c, profile: r }: { row: Composed; profile: Profile }) {
         ? `技能 ${name("skill", s.required_by)} 需要它`
         : `来自「${titleOf(s.set)}」`;
   };
+  const skillSources = new Set(c.skills.map(({ id }) => source("skill", id)));
+  const commonSource = skillSources.size === 1 ? [...skillSources][0] : "";
   const locations = [
     ...new Set(
       r.regions
@@ -254,6 +256,7 @@ function Pieces({ row: c, profile: r }: { row: Composed; profile: Profile }) {
       <div className="from">
         <h2 className="h">技能</h2>
         <p className="num sub">{c.skills.length} 个</p>
+        {commonSource && <p className="sub small">{commonSource}</p>}
       </div>
       <div className="piece cols">
         {c.skills.map(({ id }) => (
@@ -270,7 +273,9 @@ function Pieces({ row: c, profile: r }: { row: Composed; profile: Profile }) {
               .join(" · ")}
           >
             {name("skill", id)}{" "}
-            <span className="sub small">{source("skill", id)}</span>
+            {!commonSource && (
+              <span className="sub small">{source("skill", id)}</span>
+            )}
           </a>
         ))}
       </div>

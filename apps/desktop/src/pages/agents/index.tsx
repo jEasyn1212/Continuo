@@ -60,7 +60,7 @@ export function Page() {
   if (id)
     return (
       <Layout bar={<Back href={to("agents")}>Agent</Back>}>
-        {registry.loading ? (
+        {view.reading && !registry.layoutsError ? (
           <Bones rows={4} />
         ) : registry.layoutsError ? (
           <Reused>

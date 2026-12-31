@@ -116,35 +116,71 @@
     margin: 0;
     padding: 0;
   }
-  .todo-stack.todo-key {
-    gap: var(--s1);
-  }
-  .todo-key .hop {
-    margin-left: var(--s5);
-  }
-  .todo-key .hop .line {
-    display: inline;
-    overflow-wrap: anywhere;
-  }
-  .todo-program {
-    display: flex;
+  .todo-key-list {
+    display: grid;
     gap: var(--s3);
-    align-items: center;
-  }
-  .todo-program select,
-  .todo-program input {
-    max-width: 100%;
     min-width: 0;
   }
-  .todo-program .release-program > label {
-    display: flex;
-    align-items: center;
-    gap: var(--s3);
-    flex-wrap: wrap;
+  .todo-key-list .rows > .todo-key {
+    display: block;
+    padding: var(--s3) 0;
   }
-  .todo-program .release-program > label select,
-  .todo-program .release-program > label input {
-    flex: 1 1 180px;
+  .todo-key-head {
+    flex-wrap: wrap;
+    gap: var(--s3);
+  }
+  .todo-key-head .opt {
+    padding-block: 0;
+  }
+  .todo-key > :not(.todo-key-head),
+  .todo-custom,
+  .todo-program > p {
+    margin-left: var(--s5);
+  }
+  .todo-key > p:not(.hop) {
+    margin-top: var(--s1);
+  }
+  .todo-key .hop .line {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    min-width: 0;
+    gap: var(--s1);
+  }
+  .todo-key .hop .i {
+    flex: none;
+  }
+  .todo-key-list .kv {
+    margin-top: var(--s1);
+  }
+  .todo-custom {
+    margin-top: var(--s1);
+  }
+  .todo-program input.in {
+    width: 100%;
+    max-width: var(--w-read);
+  }
+  .todo-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s2) var(--s4);
+  }
+  .todo-file {
+    display: grid;
+    padding-block: var(--s4);
+    border-top: var(--hair) solid var(--line);
+  }
+  .todo-file:last-child {
+    border-bottom: var(--hair) solid var(--line);
+  }
+  .todo-file .opt {
+    margin-inline: 0;
+    padding-inline: 0;
+  }
+  .todo-file .opt:first-of-type {
+    margin-top: var(--s2);
+  }
+  .todo-restore:empty {
+    display: none;
   }
   .todo-failure {
     display: grid;

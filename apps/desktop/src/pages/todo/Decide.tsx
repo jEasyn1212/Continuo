@@ -411,11 +411,15 @@ export function Decide({ item }: { item: Item<"change"> }) {
           </section>
         )}
         <Details rows={subject} paths={group?.files.paths} />
-        {subject.map((h) => (
-          <a key={h.item} className="link" href={entry(h)}>
-            打开 {label(h.item).name}
-          </a>
-        ))}
+        <div className="todo-links">
+          {[...new Map(subject.map((h) => [entry(h), h])).entries()].map(
+            ([href, h]) => (
+              <a key={href} className="link" href={href}>
+                打开 {label(h.item).name}
+              </a>
+            ),
+          )}
+        </div>
         {edit && (
           <a className="link" href={to("todo", edit.id)}>
             先处理本机的改动

@@ -321,3 +321,41 @@ it("重复文件名标明父目录，两份配置的密钥数各自计算", asyn
   await screen.findByText(/wiki 要用密钥/);
   expect(screen.queryByText("other 要用密钥")).toBeNull();
 });
+
+it("技能来源相同只在标题下放一次，来源不同就在每条后面标明", async () => {
+  const skills = ["first", "second"].map((id) => ({ id }));
+  const compose = (same: boolean) =>
+    ok({
+      layout: "office",
+      targets: [
+        {
+          target,
+          agent: "claude-code",
+          always: [],
+          manual: [],
+          on_demand: [],
+          skills,
+          mcp: [],
+          budget: { resident_chars: 0, index_chars: 0 },
+          sources: skills.map(({ id }, i) => ({
+            kind: "skill",
+            id,
+            set: same || !i ? "work" : "other",
+          })),
+        },
+      ],
+    });
+  fake.answers["compose.preview"] = () => compose(true);
+  open(target);
+  const label = await screen.findByText("来自「工作」");
+  expect(label.closest(".from")).toBeTruthy();
+  cleanup();
+  fake.answers["compose.preview"] = () => compose(false);
+  open(target);
+  expect((await screen.findByText("来自「工作」")).closest("a")?.hash).toBe(
+    "#/skills/first",
+  );
+  expect(screen.getByText("来自「other」").closest("a")?.hash).toBe(
+    "#/skills/second",
+  );
+});

@@ -299,25 +299,36 @@ export function Other({
     case "revert":
       return (
         <Body>
-          <p>交接双方都已暂停自动写入。</p>
-          <Paths title="上次没还原完的文件" paths={t.revert.paths} />
-          <Said text={t.revert.reason} />
+          <div className="todo-stack">
+            <p>
+              交接双方都已暂停自动写入。
+              <Said text={t.revert.reason} />
+            </p>
+            <Fold title="核对上次没还原完的文件">
+              {t.revert.paths.map((path) => (
+                <p key={path}>
+                  <PathText path={path} />
+                </p>
+              ))}
+            </Fold>
+          </div>
           <Revert key={t.revert.batch_id} batch={t.revert.batch_id} />
         </Body>
       );
-    case "copies":
+    case "copies": {
+      const summary = t.copies.map((c) => (
+        <section className="todo-stack" key={c.link}>
+          <PathText path={c.link} />
+          <PathText path={c.copy} />
+          <Paths title="改过的文件" paths={c.files} />
+        </section>
+      ));
       return (
         <Body>
           <p>
             这些链接指向交接还原时留下的副本。改动只在本机，想同步请把改动收进库里对应的一条。
           </p>
-          {t.copies.map((c) => (
-            <section className="todo-stack" key={c.link}>
-              <PathText path={c.link} />
-              <PathText path={c.copy} />
-              <Paths title="改过的文件" paths={c.files} />
-            </section>
-          ))}
+          {batch ? <Fold title="核对改过的全部副本">{summary}</Fold> : summary}
           {batch ? (
             <Revert key={batch} batch={batch} copies={t.copies} />
           ) : (
@@ -327,6 +338,7 @@ export function Other({
           )}
         </Body>
       );
+    }
     case "apart":
       return (
         <>

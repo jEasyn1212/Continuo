@@ -187,7 +187,9 @@ export function Compare({
                   return (
                     <div key={side}>
                       <Choice
-                        title={side === "local" ? "留这台电脑的" : "留私有仓的"}
+                        title={
+                          side === "local" ? "留这台电脑的" : "留私有仓库的"
+                        }
                         name={e}
                         checked={of(e) === side}
                         disabled={busy}
