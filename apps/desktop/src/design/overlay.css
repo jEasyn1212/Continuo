@@ -1,0 +1,149 @@
+/* 弹窗、提示条、命令面板、空和读取中。 */
+:where(.ui) {
+  dialog.modal {
+    border: 0;
+    color: inherit;
+    font: inherit;
+    padding: 0;
+    margin: auto;
+  }
+  dialog.modal::backdrop {
+    background: var(--scrim);
+    animation: fade 120ms;
+  }
+  .modal {
+    background: var(--paper);
+    border-radius: var(--r2);
+    box-shadow: var(--lift);
+    width: 480px;
+    max-width: calc(100vw - 2 * var(--s5));
+    max-height: 86vh;
+    animation: pop 160ms var(--ease);
+    overflow: hidden;
+  }
+  .modal:is(:not(dialog), [open]) {
+    display: flex;
+    flex-direction: column;
+  }
+  .modal.big {
+    width: 640px;
+  }
+  .modal > h2 {
+    font-size: var(--t3);
+    line-height: var(--l3);
+    padding: var(--s5) var(--s5) 0;
+    overflow-wrap: anywhere;
+  }
+  .modal > .modal-body {
+    padding: var(--s3) var(--s5) var(--s5);
+    display: grid;
+    gap: var(--s4);
+    align-content: start;
+    min-height: 0;
+  }
+  .modal > .actions {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: var(--s2);
+    padding: var(--s3) var(--s5);
+    border-top: 1px solid var(--line);
+    flex: none;
+  }
+
+  /* 找任何东西 */
+  .modal.palette {
+    width: 560px;
+    margin-top: var(--drop);
+  }
+  .palette > .in {
+    height: 48px;
+    box-shadow: none;
+    font-size: var(--t3);
+    padding: 0 var(--s4);
+    border-radius: 0;
+    flex: none;
+  }
+  .palette > .res {
+    border-top: 1px solid var(--line);
+    padding: var(--s2);
+    max-height: 52vh;
+  }
+  .palette .name-of {
+    flex: none;
+    max-width: 60%;
+  }
+  .palette .none-found {
+    padding: var(--s2);
+  }
+
+  /* 做完了的提示，6 秒后自己收起来 */
+  .toast {
+    position: absolute;
+    left: 50%;
+    bottom: 64px;
+    transform: translateX(-50%);
+    background: var(--ink);
+    color: var(--paper);
+    border-radius: var(--r2);
+    padding: var(--s2) var(--s4);
+    display: flex;
+    gap: var(--s4);
+    align-items: center;
+    box-shadow: var(--lift);
+    z-index: 50;
+    width: max-content;
+    max-width: min(620px, 90%);
+    animation: rise 200ms var(--ease);
+  }
+  .toast button {
+    font-weight: var(--w3);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  /* 空、出错、读取中 */
+  .empty {
+    height: 100%;
+    display: grid;
+    place-content: center;
+    justify-items: start;
+    gap: var(--s3);
+    padding: var(--s6);
+    max-width: 440px;
+    margin: 0 auto;
+  }
+  .empty h2 {
+    font-size: var(--t4);
+    line-height: var(--l4);
+  }
+  .empty p {
+    color: var(--ink-2);
+    text-wrap: pretty;
+  }
+  .bone {
+    height: 10px;
+    border-radius: var(--r0);
+    background: var(--press);
+    animation: breathe 1.4s ease-in-out infinite;
+  }
+  .bones > div {
+    height: 34px;
+    display: flex;
+    align-items: center;
+    gap: var(--s5);
+    padding: 0 var(--s2);
+  }
+}
+
+@keyframes breathe {
+  50% {
+    opacity: 0.45;
+  }
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+}

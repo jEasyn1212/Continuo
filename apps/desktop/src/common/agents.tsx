@@ -6,7 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import { call } from "../api";
-import { useLoad } from "./requests";
+import { useLoad, type Loaded } from "./requests";
 import { useConnection } from "./connection";
 import { patient } from "./patient";
 import { oneLine } from "./visible";
@@ -76,6 +76,9 @@ export interface Registry {
   layout: Layout | undefined;
   /** What the service calls each landing of it, by ID; empty where it may not be asked. */
   titles: ReadonlyMap<string, string>;
+  /** Which set each landing reads besides the shared one, as the service resolves it here; `null`:
+   * none. Only landings that are ready are in it. */
+  personas: ReadonlyMap<string, string | null>;
   /** What the library calls its entries, sets and layouts, by `kind/id`. */
   names: ReadonlyMap<string, string>;
   loading: boolean;
@@ -85,17 +88,29 @@ export interface Registry {
   reload: () => void;
 }
 const RegistryContext = createContext<Registry | null>(null);
+interface Bound {
+  id: string;
+  title: string;
+  persona?: string | null;
+  status?: Landing["status"];
+}
+interface Named {
+  entries: { kind: string; id: string; title: string }[];
+}
 
 /**
  * What the service has registered: agents found on this machine and the landings of every
  * layout. Loaded once by the shell; `reload()` after a change that moves it. `library` is false
- * before a library exists, when only the machine can be searched.
+ * before a library exists, when only the machine can be searched. `listing`: `library.list`,
+ * where the shell reads it anyway.
  */
 export function AgentRegistry({
   library,
+  listing,
   children,
 }: {
   library: boolean;
+  listing?: Pick<Loaded<Named>, "data" | "reload">;
   children: ReactNode;
 }) {
   const { can } = useConnection();
@@ -109,18 +124,13 @@ export function AgentRegistry({
     library && can("adapter.list") === "ready" ? "titles" : null,
     () =>
       patient(() =>
-        call<{ adapters: { landings: { id: string; title: string }[] }[] }>(
-          "adapter.list",
-        ),
+        call<{ adapters: { landings: Bound[] }[] }>("adapter.list"),
       ),
   );
-  const entries = useLoad(library ? "entries" : null, () =>
-    patient(() =>
-      call<{ entries: { kind: string; id: string; title: string }[] }>(
-        "library.list",
-      ),
-    ),
+  const own = useLoad(library && !listing ? "entries" : null, () =>
+    patient(() => call<Named>("library.list")),
   );
+  const entries = listing ?? own;
   const { data: named, reload: nameAgain } = names;
   const { data: kept, reload: listEntries } = entries;
   const { data: found, error: scanError, reload: scanAgain } = scan;
@@ -141,6 +151,17 @@ export function AgentRegistry({
       ),
     [named],
   );
+  const personas = useMemo(
+    () =>
+      new Map(
+        named?.adapters.flatMap((a) =>
+          a.landings
+            .filter((l) => l.status?.state === "ready")
+            .map((l) => [l.id, l.persona ?? null] as const),
+        ),
+      ),
+    [named],
+  );
   const known = useMemo(() => namesOf(kept?.entries ?? []), [kept]);
   const value = useMemo<Registry>(() => {
     const instances = found?.instances ?? [];
@@ -157,13 +178,24 @@ export function AgentRegistry({
       layouts,
       layout: layouts.find((l) => l.selected),
       titles,
+      personas,
       names: known,
       loading,
       layoutsError,
       scanError,
       reload,
     };
-  }, [found, listed, titles, known, loading, layoutsError, scanError, reload]);
+  }, [
+    found,
+    listed,
+    titles,
+    personas,
+    known,
+    loading,
+    layoutsError,
+    scanError,
+    reload,
+  ]);
   return (
     <RegistryContext.Provider value={value}>
       {children}

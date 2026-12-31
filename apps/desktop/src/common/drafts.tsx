@@ -79,31 +79,33 @@ export function DraftGuard({ children }: { children: ReactNode }) {
     <DraftContext.Provider value={value}>
       {children}
       {asking && (
-        <Modal
-          title="放弃没保存的修改？"
-          role="alertdialog"
-          onCancel={() => finish(false)}
-          actions={
-            <>
-              <button
-                type="button"
-                data-autofocus
-                onClick={() => finish(false)}
-              >
-                继续编辑
-              </button>
-              <button
-                type="button"
-                className="danger"
-                onClick={() => finish(true)}
-              >
-                放弃修改
-              </button>
-            </>
-          }
-        >
-          <p>离开后，{asking.join("、")}里没保存的内容会丢失。</p>
-        </Modal>
+        <div className="ui">
+          <Modal
+            title="放弃没保存的修改？"
+            role="alertdialog"
+            onCancel={() => finish(false)}
+            actions={
+              <>
+                <button
+                  type="button"
+                  data-autofocus
+                  onClick={() => finish(false)}
+                >
+                  继续编辑
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  onClick={() => finish(true)}
+                >
+                  放弃修改
+                </button>
+              </>
+            }
+          >
+            <p>离开后，{asking.join("、")}里没保存的内容会丢失。</p>
+          </Modal>
+        </div>
       )}
     </DraftContext.Provider>
   );

@@ -1,0 +1,480 @@
+/*
+ * 「待处理」里有哪几件。侧栏的数字、待处理页、别的页上「有 N 件等你」都从这里来，只算一遍。
+ * 只有纯计算：读到了什么就算什么，读不到的由外面说明，不猜。
+ *
+ * 不算进来的：agent 版本不对先不写的、没联网、还没写进去过的配置、推不上去。它们不用人在这里决定，
+ * 写在各自的页上。
+ */
+import {
+  byWaiting,
+  type Beside,
+  type CodeChange,
+  cutShort,
+  oneLine,
+  type ReleaseRow,
+  type SyncStatus,
+  type TakeoverStatus,
+  together,
+} from "../common";
+import { editsOf, givenBack, heldOf, notStarted } from "../machine/states";
+import type {
+  Alert,
+  LeftBehind,
+  MachineStatus,
+  Region,
+} from "../machine/types";
+import type {
+  Conflict,
+  DeviceList,
+  Held,
+  HeldList,
+  Recipients,
+  SecretList,
+  Status,
+} from "../sync/model";
+
+interface Base {
+  /** 放进地址里的名字；同一件事再读一遍还是它。 */
+  id: string;
+  title: string;
+  /** 一行说哪来的、影响哪几份。 */
+  from: string;
+  /** 什么时候来的，秒。不知道就没有。 */
+  at?: number;
+  /** 影响哪几份配置。 */
+  configs: string[];
+  /** 它挡着别的事，排最前。 */
+  first?: boolean;
+}
+export type Todo = Base &
+  (
+    | { kind: "cut"; cut: NonNullable<SyncStatus["interrupted"]> }
+    | { kind: "damaged"; damaged: NonNullable<SyncStatus["damaged"]> }
+    | {
+        kind: "revert";
+        revert: NonNullable<TakeoverStatus["revert_incomplete"]>;
+      }
+    | { kind: "lost" }
+    | { kind: "old_tool"; alerts: Alert[] }
+    | { kind: "copies"; copies: NonNullable<TakeoverStatus["edited_copies"]> }
+    /** 一次同步里两边都改过的，一起选、一起交。`contents` 读不到时没有。 */
+    | { kind: "conflict"; entries: string[]; contents?: Conflict[] }
+    /**
+     * 停下来等你点头的一处改动。`rows` 里每一行交给 `sync.decide` 一次；`change` 有值时是同一处代码，
+     * 一次交完。`about`：连接变了、会运行的东西变了、要拿掉、那里已有 agent 自己的、别的。
+     */
+    | {
+        kind: "change";
+        about: "connection" | "program" | "remove" | "own" | "other";
+        rows: Held[];
+        change?: CodeChange;
+      }
+    /** 写进去以后在外面被改过的一处。几份配置共用一个文件时只算一处。 */
+    | { kind: "edited"; target: string; region: Region }
+    | { kind: "keys"; rows: KeyRow[] }
+    | { kind: "join"; device: NonNullable<DeviceList["pending"]>[number] }
+    | { kind: "roster"; review: Recipients }
+    | { kind: "offline"; summary: NonNullable<Status["summary"]> }
+    | { kind: "outside"; count: number; paths?: string[] }
+    | { kind: "apart"; places: Beside[] }
+    | { kind: "links"; links: { path: string; reason: string; next: string }[] }
+    | { kind: "left"; left: LeftBehind }
+  );
+export type TodoKind = Todo["kind"];
+/** 一条连接在一份配置里要用密钥。`group` 说它在 `secret.list` 的哪一组。 */
+export interface KeyRow {
+  target: string;
+  entry: string;
+  ids: string[];
+  group: "first" | "again" | "alone" | "pending";
+  row?: ReleaseRow;
+}
+
+export interface Sources {
+  sync: Status | null;
+  held?: HeldList;
+  machine?: MachineStatus;
+  devices?: DeviceList;
+  secrets?: SecretList;
+}
+/** 怎么称呼库里的一条和一份配置。 */
+export interface Say {
+  entry: (kind: string | null, id: string) => string;
+  config: (target: string) => string;
+}
+
+const unique = <T>(list: T[]) => [...new Set(list)];
+const fileName = (path: string) => path.split("/").pop() || path;
+const some = (names: string[]) =>
+  names.length > 2
+    ? `${names.slice(0, 2).join("、")} 等 ${names.length} 份配置`
+    : names.join("、");
+
+export function todosOf(sources: Sources, say: Say): Todo[] {
+  const { sync, held, machine, devices, secrets } = sources;
+  const out: Todo[] = [];
+  const where = (targets: string[]) => some(targets.map(say.config));
+
+  const cut = sync?.interrupted ?? machine?.interrupted;
+  if (cut)
+    out.push({
+      id: "cut",
+      kind: "cut",
+      title: "上次没写完，先收好它",
+      from: `${cutShort(cut.method)}，${cut.changed} 个文件可能只写了一部分`,
+      configs: [],
+      first: true,
+      cut,
+    });
+  if (sync?.damaged)
+    out.push({
+      id: "damaged",
+      kind: "damaged",
+      title: "有一份记录读不了",
+      from: "修好之前，什么都不写",
+      configs: [],
+      first: true,
+      damaged: sync.damaged,
+    });
+
+  const takeover = machine?.takeover;
+  if (takeover?.revert_incomplete)
+    out.push({
+      id: "revert",
+      kind: "revert",
+      title: "上次还原没有做完",
+      from: `还剩 ${takeover.revert_incomplete.paths.length} 个文件`,
+      at: takeover.revert_incomplete.recorded_at,
+      configs: [],
+      first: true,
+      revert: takeover.revert_incomplete,
+    });
+  if (takeover?.lost)
+    out.push({
+      id: "lost",
+      kind: "lost",
+      title: "交接的记录不见了",
+      from: "处理好之前，什么都不写",
+      configs: [],
+      first: true,
+    });
+  const tools = new Map<string, Alert[]>();
+  for (const alert of takeover?.alerts ?? []) {
+    const tool = alert.tool ?? alert.marker;
+    tools.set(tool, [...(tools.get(tool) ?? []), alert]);
+  }
+  for (const [tool, alerts] of tools) {
+    const configs = unique(alerts.flatMap((a) => a.targets));
+    out.push({
+      id: `old:${tool}`,
+      kind: "old_tool",
+      title: alerts[0].tool
+        ? `${oneLine(tool)} 又写回来了`
+        : "旧工具又写回来了",
+      from: `${where(configs)}，先不写它们`,
+      configs,
+      first: true,
+      alerts,
+    });
+  }
+
+  if (sync?.conflicts.length) {
+    const [entry] = sync.conflicts;
+    const [layer, ...rest] = entry.split("/");
+    out.push({
+      id: "conflict",
+      kind: "conflict",
+      title:
+        sync.conflicts.length > 1
+          ? `两台电脑都改了 ${sync.conflicts.length} 处`
+          : `两台电脑都改了「${say.entry(layer, rest.join("/"))}」`,
+      from: "选好之前，先不同步",
+      configs: [],
+      entries: sync.conflicts,
+      contents: held?.conflicts,
+    });
+  }
+
+  const keys = keysOf(secrets, machine);
+  const edits = editedPlaces(machine, sync?.held);
+  out.push(...changesOf(held, keys, edits, say, where));
+  for (const { region, targets } of edits) {
+    const { path, locator } = region.region;
+    const file = fileName(path);
+    const [only, more] = region.candidates ?? [];
+    const what =
+      locator && only && !more ? say.entry(only.kind, only.id) : file;
+    out.push({
+      id: `edited:${path}${locator ? `#${locator}` : ""}`,
+      kind: "edited",
+      title:
+        region.status === "deleted"
+          ? `${what} 不见了`
+          : region.status === "blocked"
+            ? `${what} 现在的样子认不出来`
+            : `${what} 在外面被改过`,
+      from:
+        where(targets) +
+        (region.status === "conflict" ? "，库里也有新的一版" : ""),
+      configs: targets,
+      target: targets[0],
+      region,
+    });
+  }
+
+  if (keys.length) {
+    const entries = unique(keys.map((k) => k.entry));
+    const configs = unique(keys.map((k) => k.target));
+    out.push({
+      id: "keys",
+      kind: "keys",
+      title:
+        entries.length > 1
+          ? `${entries.length} 条连接要用密钥`
+          : `${say.entry("mcp", entries[0])} 要用密钥`,
+      from: where(configs),
+      configs,
+      rows: keys,
+    });
+  }
+  for (const device of devices?.pending ?? [])
+    out.push({
+      id: `join:${device.device}`,
+      kind: "join",
+      title: `${oneLine(device.device)} 想加进来`,
+      from: "新电脑",
+      configs: [],
+      device,
+    });
+  if (devices?.review)
+    out.push({
+      id: "roster",
+      kind: "roster",
+      title: "能看密钥的电脑变了",
+      from: "核对过之前，先不发布密钥",
+      configs: [],
+      review: devices.review,
+    });
+  if (sync?.summary)
+    out.push({
+      id: "offline",
+      kind: "offline",
+      title: `离线这段时间来了 ${sync.summary.entries.length} 处改动`,
+      from: "看过以后才会写进去",
+      at: sync.summary.at,
+      configs: unique(sync.summary.entries.map((item) => item.split(":")[0])),
+      summary: sync.summary,
+    });
+  if (sync?.external_changes)
+    out.push({
+      id: "outside",
+      kind: "outside",
+      title: `仓库文件夹里有 ${sync.external_changes} 处改动不是这里存的`,
+      from: "它们不会一起备份",
+      configs: [],
+      count: sync.external_changes,
+      paths: sync.external_paths,
+    });
+  if (takeover?.edited_copies?.length)
+    out.push({
+      id: "copies",
+      kind: "copies",
+      title: "还原时留下的副本被改过",
+      from: `${takeover.edited_copies.length} 处`,
+      configs: [],
+      copies: takeover.edited_copies,
+    });
+  const links = machine?.held_back?.links;
+  if (links?.length)
+    out.push({
+      id: "links",
+      kind: "links",
+      title: "有链接挡着更新",
+      from: `${links.length} 处要先处理`,
+      configs: [],
+      links,
+    });
+  // 等决定的那几处已经在上面了，决定完它自己就好。
+  const asked = out.flatMap((t) =>
+    t.kind === "change" ? t.rows.map((r) => r.item) : [],
+  );
+  const places = (sync?.disagreeing ?? []).filter(
+    (one) => !one.items.length || !one.items.every((i) => asked.includes(i)),
+  );
+  if (places.length)
+    out.push({
+      id: "apart",
+      kind: "apart",
+      title: "共用一个文件的两份配置要的不一样",
+      from: `${where(unique(places.map((p) => p.target)))}，先不动这个文件`,
+      configs: unique(places.map((p) => p.target)),
+      places,
+    });
+  for (const left of machine?.left ?? [])
+    if (left.state === "left" && left.removable)
+      out.push({
+        id: `left:${left.target}`,
+        kind: "left",
+        title: "搬走以后，旧文件夹里还留着东西",
+        from: oneLine(left.home),
+        configs: [],
+        left,
+      });
+
+  return out.sort(
+    (a, b) =>
+      Number(!!b.first) - Number(!!a.first) || (a.at ?? 0) - (b.at ?? 0),
+  );
+}
+
+/** 这份配置现在根本不由这里写：没写过、退回过、放弃过。它的事不用现在决定。 */
+const idle = (machine: MachineStatus | undefined, target: string) =>
+  notStarted(machine, target) ||
+  givenBack(machine, target) ||
+  !!machine?.targets.find((t) => t.target === target)?.abandoned;
+
+function keysOf(
+  secrets: SecretList | undefined,
+  machine: MachineStatus | undefined,
+): KeyRow[] {
+  if (!secrets) return [];
+  const rows = (["first", "again", "alone"] as const).flatMap((group) =>
+    (secrets[group] ?? []).map((row): KeyRow => {
+      const { target, entry, ids } = row;
+      return { target, entry, ids, group, row };
+    }),
+  );
+  for (const { status, target, entry, id, with: also = [] } of secrets.uses ??
+    []) {
+    if (status !== "pending" || !entry) continue;
+    if (machine && idle(machine, target)) continue;
+    const known = rows.find(
+      (r) => r.entry === entry && [target, ...also].includes(r.target),
+    );
+    if (!known) rows.push({ target, entry, ids: [id], group: "pending" });
+    else if (known.group === "pending" && !known.ids.includes(id))
+      known.ids.push(id);
+  }
+  return rows;
+}
+
+interface Edited {
+  region: Region;
+  targets: string[];
+}
+function editedPlaces(
+  machine: MachineStatus | undefined,
+  waiting: string[] = [],
+): Edited[] {
+  const places = new Map<string, Edited>();
+  for (const { target, regions } of machine?.targets ?? []) {
+    if (idle(machine, target)) continue;
+    for (const region of editsOf(regions, heldOf(machine, target, waiting))) {
+      const key = `${region.region.path}\0${region.region.locator ?? ""}`;
+      const known = places.get(key);
+      if (known) known.targets.push(target);
+      else places.set(key, { region, targets: [target] });
+    }
+  }
+  return [...places.values()];
+}
+
+/** 同一处改动，只是给不同的配置：同一条、同一版旧的和新的、停下来的原因也一样。 */
+const sameAs = ({ key, base, candidate, reasons, changes }: Held) =>
+  JSON.stringify([key.slot, key.id, base, candidate, reasons, changes]);
+
+function changesOf(
+  list: HeldList | undefined,
+  keys: KeyRow[],
+  edits: Edited[],
+  say: Say,
+  where: (targets: string[]) => string,
+): Todo[] {
+  if (!list) return [];
+  const { decide } = byWaiting(list.held, list.code_changes);
+  // 只是在等别的那件事的，不另算一件：先处理被改过的文件，先允许用密钥。
+  const covered = ({ key, reasons }: Held) =>
+    reasons.length > 0 &&
+    reasons.every(({ reason }) =>
+      reason === "hand_edit"
+        ? edits.some(
+            (e) =>
+              e.targets.includes(key.target) &&
+              e.region.candidates?.some((c) => c.id === key.id),
+          )
+        : reason === "not_granted" &&
+          keys.some((k) => k.target === key.target && k.entry === key.id),
+    );
+  const rows = decide.filter((h) => !covered(h));
+  const at = new Map(rows.map((h) => [h.item, h]));
+  const groups = new Map<string, { rows: Held[]; change?: CodeChange }>();
+  for (const items of together(rows, list.code_changes)) {
+    const found = items.flatMap((item) => at.get(item) ?? []);
+    if (!found.length) continue;
+    const change = list.code_changes?.find((c) =>
+      c.items.some((i) => items.includes(i.item)),
+    );
+    const key = found.length > 1 || change ? found[0].item : sameAs(found[0]);
+    const known = groups.get(key);
+    if (known) known.rows.push(...found);
+    else groups.set(key, { rows: found, change });
+  }
+  const used = new Map<string, number>();
+  return [...groups.values()].map(({ rows, change }): Todo => {
+    const [{ key }] = rows;
+    const names = unique(rows.map((h) => say.entry(h.key.slot, h.key.id)));
+    const configs = unique(rows.map((h) => h.key.target));
+    const about = aboutOf(rows);
+    const id = `${key.slot}:${key.id}`;
+    const n = (used.get(id) ?? 0) + 1;
+    used.set(id, n);
+    return {
+      id: n > 1 ? `change:${id}:${n}` : `change:${id}`,
+      kind: "change",
+      about,
+      title: titleOf(
+        about,
+        names.length > 1 ? `${names[0]} 等 ${names.length} 条` : names[0],
+        rows.every((h) => h.base === null),
+      ),
+      from: `影响 ${where(configs)}`,
+      at: Math.min(...rows.map((h) => h.since)),
+      configs,
+      rows,
+      ...(change && { change }),
+    };
+  });
+}
+
+type About = Extract<Todo, { kind: "change" }>["about"];
+function aboutOf(rows: Held[]): About {
+  if (rows.every((h) => h.candidate === null)) return "remove";
+  if (rows.some((h) => h.reasons.some((r) => r.reason === "own"))) return "own";
+  const kinds = rows.flatMap((h) => h.effects.map((e) => e.kind));
+  if (
+    kinds.some((k) =>
+      ["executable_content", "executable_bit", "dynamic_command"].includes(k),
+    )
+  )
+    return "program";
+  return rows.some((h) => h.key.slot === "mcp") ? "connection" : "other";
+}
+function titleOf(about: About, name: string, fresh: boolean): string {
+  switch (about) {
+    case "remove":
+      return `要拿掉 ${name}`;
+    case "own":
+      return `${name} 那里已经有 agent 自己的一份`;
+    case "program":
+      return fresh ? `${name} 带着会运行的东西` : `${name} 里会运行的东西变了`;
+    case "connection":
+      return fresh ? `新连接 ${name} 等你同意` : `${name} 的连接方式变了`;
+    default:
+      return fresh ? `${name} 等你同意再写进去` : `${name} 的改动等你看一眼`;
+  }
+}
+
+/** 从别处带着 `sync.held` 里的一项跳过来时，是哪一件。 */
+export const findTodo = (todos: Todo[], id: string) =>
+  todos.find((t) => t.id === id) ??
+  todos.find((t) => t.kind === "change" && t.rows.some((r) => r.item === id));

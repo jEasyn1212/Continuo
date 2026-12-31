@@ -1,0 +1,546 @@
+/* 外壳和五种版式。 */
+:where(.ui) {
+  /* 侧栏 */
+  .side {
+    height: 100%;
+    background: var(--side);
+    display: flex;
+    flex-direction: column;
+    padding: var(--s4) var(--s2) var(--s2);
+    border-right: 1px solid var(--line);
+    min-height: 0;
+    min-width: 0;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    font-size: var(--t3);
+    line-height: var(--l3);
+    font-weight: var(--w4);
+    letter-spacing: -0.01em;
+    padding: 0 var(--s2) var(--s3);
+  }
+  .find {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    height: var(--ctl);
+    padding: 0 var(--s2);
+    border-radius: var(--r1);
+    background: var(--hover);
+    color: var(--ink-3);
+    width: 100%;
+    margin-bottom: var(--s4);
+    flex: none;
+  }
+  .find:hover {
+    background: var(--press);
+  }
+  .find kbd {
+    margin-left: auto;
+  }
+  .nav {
+    display: flex;
+    flex-direction: column;
+    gap: var(--hair);
+    margin-bottom: var(--s4);
+  }
+  .nav a {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    height: 30px;
+    padding: 0 var(--s2);
+    border-radius: var(--r1);
+    color: var(--ink-2);
+  }
+  .nav a:hover {
+    background: var(--hover);
+  }
+  .nav a[aria-current] {
+    background: var(--sel);
+    color: var(--brand);
+    font-weight: var(--w3);
+  }
+  .nav .n {
+    margin-left: auto;
+    color: var(--ink-3);
+    font-weight: 400;
+    font-size: var(--t1);
+    font-variant-numeric: tabular-nums;
+  }
+  .nav a[aria-current] .n:not(.due, .mark) {
+    color: inherit;
+  }
+  .nav .n.due {
+    background: var(--mark);
+    color: var(--on-mark);
+    border-radius: var(--r2);
+    min-width: 18px;
+    height: 18px;
+    line-height: var(--l1);
+    text-align: center;
+    padding: 0 var(--s1);
+    font-weight: var(--w3);
+  }
+  .nav .n.mark {
+    color: var(--mark);
+  }
+  .side .foot {
+    margin-top: auto;
+  }
+  .side .web-note {
+    padding: 0 var(--s2) var(--s2);
+  }
+  .side .foot .nav {
+    margin: 0;
+  }
+
+  /* 一：左列表 + 右内容 */
+  .split {
+    display: grid;
+    grid-template-columns: var(--w-list) minmax(0, 1fr);
+    height: 100%;
+    min-height: 0;
+  }
+  .split.wide {
+    grid-template-columns: var(--w-list-wide) minmax(0, 1fr);
+  }
+  .list {
+    background: var(--well);
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .list > .head {
+    padding: var(--s4) var(--s4) var(--s3);
+    display: grid;
+    gap: var(--s3);
+  }
+  .list > .body {
+    flex: 1;
+    padding: 0 var(--s2) var(--s5);
+  }
+  .pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    position: relative;
+  }
+  .pane > .body {
+    flex: 1;
+    min-height: 0;
+  }
+  .pane > .body.pad {
+    padding: var(--s5);
+  }
+  /* 要你做决定的：按钮紧跟在内容后面，内容太长时才贴底 */
+  .pane.flow > .body {
+    flex: 0 1 auto;
+  }
+  .pane.flow > .foot-bar {
+    margin: 0 var(--s5);
+    padding: var(--s3) 0;
+    max-width: var(--w-read);
+  }
+  .pane.flow.wide > .foot-bar {
+    max-width: none;
+  }
+
+  /* 二：整页，放表格或结论 */
+  .page {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .page > .body {
+    flex: 1;
+    min-height: 0;
+    padding: 0 var(--s5) var(--s6);
+  }
+  .page > .bar {
+    padding: var(--s4) var(--s5) var(--s3);
+    display: grid;
+    gap: var(--s3);
+  }
+
+  /* 页名一行 */
+  .title {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    min-height: var(--ctl);
+  }
+  .title h1 {
+    font-size: var(--t4);
+    line-height: var(--l4);
+    letter-spacing: -0.01em;
+  }
+  .title .count {
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+    padding-top: var(--s0);
+  }
+  .title .end {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+  }
+
+  /* 条目页头 */
+  .dh {
+    padding: var(--s4) var(--s5) var(--s3);
+    border-bottom: 1px solid var(--line);
+    position: relative;
+    z-index: 5;
+    flex: none;
+  }
+  .dh.open {
+    border: 0;
+    padding-bottom: var(--s2);
+  }
+  .dh.under {
+    padding-bottom: var(--s4);
+  }
+  .crumb {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s0);
+    color: var(--brand);
+    margin: 0 0 var(--s1) calc(-1 * var(--s1));
+    padding-right: var(--s1);
+    border-radius: var(--r1);
+    font-size: var(--t1);
+    line-height: var(--l1);
+  }
+  .crumb:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .name {
+    font-size: var(--t4);
+    line-height: var(--l4);
+    font-weight: var(--w4);
+    letter-spacing: -0.01em;
+    overflow-wrap: anywhere;
+  }
+  input.name {
+    border: 0;
+    background: none;
+    width: 100%;
+    padding: 0;
+    border-radius: 0;
+  }
+  input.name:hover {
+    box-shadow: 0 1px 0 var(--edge);
+  }
+  input.name:focus {
+    outline: none;
+    box-shadow: 0 2px 0 var(--focus);
+  }
+  .who {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s1);
+    max-width: 100%;
+    color: var(--brand);
+    height: 24px;
+    padding: 0 var(--s1);
+    margin: var(--s0) 0 0 calc(-1 * var(--s1));
+    border-radius: var(--r1);
+  }
+  .who:is(:hover, [aria-expanded="true"]) {
+    background: var(--hover);
+  }
+  .who:disabled {
+    color: var(--ink-2);
+    background: none;
+  }
+  .who .i {
+    width: 12px;
+    height: 12px;
+  }
+  .pop.who-form {
+    width: 344px;
+    left: calc(-1 * var(--s1));
+  }
+
+  /* 页头下面的一条：文件名、什么时候用 */
+  .strip {
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    padding: var(--s2) var(--s5);
+    border-bottom: 1px solid var(--line);
+    min-height: 48px;
+    flex: none;
+  }
+
+  /* 底部操作条 */
+  .foot-bar {
+    border-top: 1px solid var(--line);
+    min-height: 48px;
+    padding: var(--s2) var(--s5);
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    background: var(--paper);
+    flex: none;
+  }
+  .foot-bar .msg {
+    flex: 1;
+    min-width: 0;
+    color: var(--ink-3);
+  }
+  .foot-bar .msg.on {
+    color: var(--ink);
+  }
+  .steps-in {
+    display: inline-flex;
+    gap: 0 var(--s4);
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .steps-in > span {
+    display: inline-flex;
+    gap: var(--s1);
+    align-items: center;
+  }
+  .steps-in .i {
+    width: 14px;
+    height: 14px;
+  }
+  .drawer {
+    border-top: 1px solid var(--line);
+    max-height: 44%;
+    padding: var(--s4) var(--s5);
+    background: var(--well);
+    flex: none;
+    animation: fade 140ms;
+  }
+
+  /* 三：设置，左目录 + 右内容 */
+  .settings {
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr);
+    height: 100%;
+    min-height: 0;
+  }
+  .settings > nav {
+    padding: var(--s4) var(--s2);
+    background: var(--well);
+    border-right: 1px solid var(--line);
+  }
+  .settings > nav h1 {
+    font-size: var(--t4);
+    line-height: var(--l4);
+    padding: 0 var(--s2) var(--s3);
+  }
+  .settings > .cont {
+    padding: var(--s5) var(--s6) var(--s7);
+  }
+  .settings > .cont > * {
+    max-width: var(--w-form);
+  }
+  .part > .line {
+    padding-bottom: var(--s2);
+    border-bottom: 1px solid var(--line);
+  }
+  .part > .note {
+    color: var(--ink-3);
+    padding-top: var(--s3);
+  }
+  .set {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: var(--s5);
+    align-items: center;
+    padding: var(--s3) 0;
+    border-bottom: 1px solid var(--line);
+    min-height: 52px;
+  }
+  .set.top {
+    align-items: start;
+  }
+  .set.under {
+    display: block;
+    padding: var(--s4) 0;
+  }
+
+  /* 四：第一次打开和收进来，一步一屏 */
+  .start {
+    height: 100dvh;
+    display: grid;
+    grid-template-rows: 52px minmax(0, 1fr) auto;
+    background: var(--paper);
+  }
+  .start-top {
+    display: flex;
+    align-items: center;
+    padding: 0 var(--s5);
+    gap: var(--s5);
+    border-bottom: 1px solid var(--line);
+  }
+  .start-top .brand {
+    padding: 0;
+  }
+  .where {
+    display: flex;
+    gap: var(--s5);
+    margin: 0 auto;
+  }
+  .where li {
+    color: var(--ink-3);
+    display: flex;
+    align-items: center;
+    gap: var(--s1);
+  }
+  .where li[aria-current] {
+    color: var(--ink);
+    font-weight: var(--w3);
+  }
+  .mid-col {
+    max-width: 760px;
+    margin: 0 auto;
+    padding: var(--s6) var(--s5) var(--s7);
+  }
+  .mid-col > .stack {
+    margin-top: var(--s6);
+  }
+  .bot {
+    border-top: 1px solid var(--line);
+  }
+  .bot > div {
+    max-width: 760px;
+    margin: 0 auto;
+    padding: var(--s3) var(--s5);
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    min-height: 56px;
+  }
+  .hello {
+    height: 100%;
+    display: grid;
+    align-content: center;
+    justify-content: center;
+    gap: var(--s6);
+  }
+  .door {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr) 16px;
+    column-gap: var(--s4);
+    align-items: center;
+    padding: var(--s4) var(--s3);
+    width: 520px;
+    max-width: 100%;
+    border-top: 1px solid var(--line);
+  }
+  .door:last-child {
+    border-bottom: 1px solid var(--line);
+  }
+  .door:hover {
+    background: var(--hover);
+  }
+  .door b {
+    font-size: var(--t3);
+    line-height: var(--l3);
+    font-weight: var(--w3);
+    display: block;
+  }
+
+  /* 五：技能里的文件，左文件 + 右内容 */
+  .with-tree {
+    display: grid;
+    grid-template-columns: 216px minmax(0, 1fr);
+    flex: 1;
+    min-height: 0;
+  }
+  .tree {
+    border-right: 1px solid var(--line);
+    padding: var(--s3) var(--s2);
+    background: var(--well);
+  }
+  .tree .row {
+    min-height: var(--ctl);
+  }
+  .tree .dir {
+    padding: var(--s2) var(--s2) var(--s0);
+    color: var(--ink-3);
+    font-size: var(--t1);
+  }
+  .tree .i {
+    color: var(--ink-3);
+    width: 14px;
+    height: 14px;
+  }
+}
+
+/* 外壳：左边侧栏，右边一页。旧页面也放在右边，所以这两层不在 .ui 里。 */
+.app-frame {
+  display: grid;
+  grid-template-columns: var(--w-side) minmax(0, 1fr);
+  height: 100dvh;
+  background: var(--paper);
+}
+.app-main {
+  min-width: 0;
+  min-height: 0;
+  height: 100dvh;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+.app-main > .app-page {
+  flex: 1;
+  min-height: 0;
+}
+.app-page.old > main {
+  height: 100%;
+}
+
+@media (max-width: 1100px) {
+  .app-frame {
+    grid-template-columns: var(--w-rail) minmax(0, 1fr);
+  }
+  :where(.ui) {
+    .side :is(.word, .find kbd),
+    .nav .n:not(.due) {
+      display: none;
+    }
+    .brand {
+      justify-content: center;
+      padding: 0 0 var(--s3);
+    }
+    .nav a,
+    .find {
+      justify-content: center;
+      padding: 0;
+      position: relative;
+    }
+    .nav .n.due {
+      position: absolute;
+      right: calc(-1 * var(--s1));
+      top: calc(-1 * var(--s1));
+      transform: scale(0.85);
+    }
+    .split {
+      grid-template-columns: 304px minmax(0, 1fr);
+    }
+    .split.wide {
+      grid-template-columns: 320px minmax(0, 1fr);
+    }
+  }
+}
+
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}

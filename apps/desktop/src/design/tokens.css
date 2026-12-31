@@ -1,0 +1,128 @@
+/*
+ * 所有颜色、字号、圆角、间距只在这里写数。别处一律用变量，design.test.ts 会查。
+ * 蓝只给：主按钮、当前选中、焦点、能点的文字。红只给「等你处理」。
+ */
+:root {
+  /* 底色 */
+  --paper: #ffffff; /* 内容 */
+  --well: #fafafa; /* 中间的列表栏 */
+  --side: #f3f3f3; /* 侧栏 */
+  --hover: rgb(0 0 0 / 0.045);
+  --press: rgb(0 0 0 / 0.09);
+  /* 字 */
+  --ink: #1d1d1d;
+  --ink-2: #4a4a4a;
+  --ink-3: #676767;
+  /* 线 */
+  --line: #e6e6e6;
+  --edge: #cccccc;
+  --field: #8e8e8e; /* 输入框的边，和底色差 3 倍以上 */
+  /* 蓝 */
+  --brand: #005f92; /* 能点的文字 */
+  --solid: #006391; /* 主按钮、勾上的 */
+  --solid-hover: #00527a;
+  --on-solid: #ffffff;
+  --sel: #e0eef6; /* 当前选中 */
+  --focus: #0077ad;
+  /* 红 */
+  --mark: #ad2e15;
+  --on-mark: #ffffff;
+  /* 改动前后 */
+  --add: #1b6b45;
+  --add-wash: #e9f5ee;
+  --del: #9a3a26;
+  --del-wash: #faece8;
+  /* 浮起来的 */
+  --scrim: rgb(0 0 0 / 0.3);
+  --lift: 0 1px 2px rgb(0 0 0 / 0.08), 0 12px 32px rgb(0 0 0 / 0.16);
+  --raise: 0 0 0 0.5px rgb(0 0 0 / 0.16), 0 1px 2px rgb(0 0 0 / 0.08);
+
+  /* 字号只有五级 */
+  --t1: 12px; /* 次要信息、表头 */
+  --t2: 13px; /* 界面默认 */
+  --t3: 16px; /* 正文、小标题 */
+  --t4: 18px; /* 页名、条目名、正文里的标题 */
+  --t5: 24px; /* 只给「一句话结论」 */
+  /* 行高 */
+  --l1: 18px;
+  --l2: 20px;
+  --l3: 24px;
+  --l4: 26px;
+  --l5: 32px;
+  --read: 30px; /* 正文阅读 */
+  --inline-code: 0.9em; /* 夹在正文里的代码 */
+  --code: 21px; /* 等宽的代码 */
+  /* 字重 */
+  --w2: 500;
+  --w3: 600;
+  --w4: 650;
+
+  /* 间距 */
+  --s0: 2px;
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --s6: 32px;
+  --s7: 48px;
+  --hair: 1px; /* 挨着的两行之间 */
+  --nudge: 3px; /* 小图形对齐到第一行字 */
+  --drop: 12vh; /* 「找任何东西」离窗口顶 */
+
+  /* 圆角 */
+  --r0: 3px; /* 勾选框、行内代码 */
+  --r1: 5px; /* 行、按钮、输入框 */
+  --r2: 10px; /* 浮层、弹窗 */
+  --round: 50%;
+
+  /* 高度和宽度 */
+  --row: 32px;
+  --ctl: 28px;
+  --w-side: 208px;
+  --w-rail: 52px; /* 窄窗口的侧栏 */
+  --w-list: 336px;
+  --w-list-wide: 372px;
+  --w-read: 680px; /* 正文最宽 */
+  --w-form: 640px;
+
+  --ui:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Helvetica Neue", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, "PingFang SC", monospace;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* 画在控件里的小图形，当遮罩用，颜色跟着字走 */
+  --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.5 5 9l4.5-6'/%3E%3C/svg%3E");
+  --dash: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M3 6h6'/%3E%3C/svg%3E");
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23808080' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.5 6.5 8 10l3.5-3.5'/%3E%3C/svg%3E");
+}
+
+:root[data-theme="dark"] {
+  --paper: #202020;
+  --well: #1c1c1c;
+  --side: #171717;
+  --hover: rgb(255 255 255 / 0.07);
+  --press: rgb(255 255 255 / 0.13);
+  --ink: #f4f4f4;
+  --ink-2: #c6c6c6;
+  --ink-3: #a0a0a0;
+  --line: #343434;
+  --edge: #505050;
+  --field: #7d7d7d;
+  --brand: #9bd7fa;
+  --solid: #91d2f4;
+  --solid-hover: #b4e1f8;
+  --on-solid: #101010;
+  --sel: #203e50;
+  --focus: #91d2f4;
+  --mark: #ff8a69;
+  --on-mark: #171717;
+  --add: #84cda3;
+  --add-wash: #1d3127;
+  --del: #f0a08a;
+  --del-wash: #3a2620;
+  --scrim: rgb(0 0 0 / 0.55);
+  --lift: 0 0 0 1px rgb(255 255 255 / 0.1), 0 16px 40px rgb(0 0 0 / 0.5);
+  --raise: 0 0 0 0.5px rgb(255 255 255 / 0.18);
+}

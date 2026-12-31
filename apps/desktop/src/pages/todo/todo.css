@@ -1,0 +1,36 @@
+:where(.ui) {
+  /* 两份对着看 */
+  .both {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    border-top: 1px solid var(--line);
+  }
+  .both > div {
+    padding: var(--s4) var(--s5);
+    min-width: 0;
+  }
+  .both > div + div {
+    border-left: 1px solid var(--line);
+  }
+  .both .opt {
+    margin: 0 0 var(--s3) calc(-1 * var(--s2));
+  }
+  .both .off {
+    opacity: 0.45;
+  }
+  .both p {
+    padding: var(--s0) var(--s1);
+    margin: 0 calc(-1 * var(--s1));
+    border-radius: var(--r0);
+    min-height: 26px;
+    line-height: var(--l3);
+  }
+  .both p.diffs {
+    background: var(--press);
+  }
+  /* 两台电脑要对上的码 */
+  .match {
+    font: 400 var(--t5) / var(--l5) var(--mono);
+    letter-spacing: 0.06em;
+  }
+}

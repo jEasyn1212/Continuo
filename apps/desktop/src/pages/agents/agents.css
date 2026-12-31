@@ -1,0 +1,49 @@
+:where(.ui) {
+  .agents {
+    --cols: 212px minmax(0, 1fr) repeat(4, 62px) 112px;
+  }
+  .agents .tr {
+    min-height: 40px;
+  }
+
+  /* 它读到的：左边注明出处，右边是原文 */
+  .reads {
+    display: grid;
+    grid-template-columns: 176px minmax(0, 640px);
+    column-gap: var(--s5);
+  }
+  .reads .from {
+    text-align: right;
+  }
+  .reads .piece {
+    padding-bottom: var(--s5);
+  }
+  .reads .full {
+    grid-column: 1 / -1;
+    padding: var(--s5) 0 var(--s4);
+    border-top: 1px solid var(--line);
+  }
+  .cols {
+    columns: 3;
+    column-gap: var(--s5);
+  }
+  .cols a {
+    display: block;
+    line-height: var(--l4);
+    break-inside: avoid;
+  }
+
+  /* 每行都有的次要动作：平时只留第一行的，指到或选到哪行才出现 */
+  .past .late {
+    opacity: 0;
+  }
+  .past:is(:first-child, :hover, :focus-within) .late,
+  .past .late[aria-expanded="true"] {
+    opacity: 1;
+  }
+}
+@media (max-width: 1100px) {
+  :where(.ui) .agents {
+    --cols: 180px minmax(0, 1fr) repeat(4, 52px) 96px;
+  }
+}

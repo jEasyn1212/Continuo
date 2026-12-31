@@ -1,0 +1,383 @@
+/* 按钮、切换、输入、勾选、菜单。 */
+:where(.ui) {
+  /* 按钮三级：一块地方只有一个主按钮，没有红色的按钮 */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--s1);
+    height: var(--ctl);
+    padding: 0 var(--s3);
+    border-radius: var(--r1);
+    white-space: nowrap;
+    font-weight: var(--w2);
+    flex: none;
+    transition: background 120ms;
+  }
+  .btn.pri {
+    background: var(--solid);
+    color: var(--on-solid);
+  }
+  .btn.pri:hover {
+    background: var(--solid-hover);
+  }
+  .btn.sec {
+    box-shadow: inset 0 0 0 1px var(--edge);
+  }
+  .btn.sec:hover {
+    background: var(--hover);
+  }
+  .btn.txt {
+    color: var(--brand);
+    padding: 0 var(--s2);
+  }
+  .btn.txt:hover {
+    background: var(--hover);
+  }
+  .btn.ico {
+    width: var(--ctl);
+    padding: 0;
+    color: var(--ink-2);
+  }
+  .btn.ico:hover {
+    color: var(--ink);
+  }
+  .btn:active {
+    transform: translateY(0.5px);
+  }
+  .btn:disabled {
+    opacity: 0.4;
+    pointer-events: none;
+  }
+  .btn kbd {
+    color: inherit;
+    opacity: 0.7;
+  }
+  .btn.pri:focus-visible {
+    outline-offset: 2px;
+  }
+  kbd {
+    font: 400 var(--t1) / var(--s4) var(--ui);
+    color: var(--ink-3);
+  }
+
+  /* 能点的文字 */
+  .link {
+    color: var(--brand);
+    text-underline-offset: 3px;
+  }
+  .link:hover {
+    text-decoration: underline;
+  }
+  .link:disabled {
+    color: var(--ink-3);
+    text-decoration: none;
+  }
+
+  /* 几选一，摆成一排 */
+  .seg {
+    display: inline-flex;
+    justify-self: start;
+    background: var(--hover);
+    border-radius: var(--r1);
+    padding: var(--s0);
+    gap: var(--hair);
+    flex: none;
+  }
+  .seg button {
+    height: 24px;
+    padding: 0 var(--s2);
+    min-width: 36px;
+    text-align: center;
+    border-radius: var(--r0);
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .seg button:hover {
+    color: var(--ink);
+  }
+  .seg button[aria-checked="true"] {
+    background: var(--sel);
+    color: var(--brand);
+    font-weight: var(--w3);
+  }
+  .seg button:disabled {
+    opacity: 0.4;
+  }
+  .seg .n {
+    color: var(--ink-3);
+    font-weight: 400;
+    margin-left: var(--s1);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 输入 */
+  .in,
+  .area,
+  .pick {
+    height: var(--ctl);
+    border-radius: var(--r1);
+    border: 0;
+    box-shadow: inset 0 0 0 1px var(--field);
+    background: var(--paper);
+    padding: 0 var(--s2);
+    width: 100%;
+  }
+  .area {
+    height: auto;
+    padding: var(--s1) var(--s2);
+    resize: vertical;
+    display: block;
+  }
+  .in:focus,
+  .area:focus,
+  .pick:focus {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--focus);
+  }
+  .in[aria-invalid="true"]:not(:focus) {
+    box-shadow: inset 0 0 0 1px var(--mark);
+  }
+  .in:disabled,
+  .area:disabled,
+  .pick:disabled {
+    opacity: 0.5;
+  }
+  .in[readonly],
+  .area[readonly] {
+    box-shadow: inset 0 0 0 1px var(--line);
+    background: var(--well);
+  }
+  .pick {
+    appearance: none;
+    padding-right: var(--s5);
+    background-image: var(--chevron);
+    background-repeat: no-repeat;
+    background-position: right var(--s1) center;
+    background-size: 14px;
+  }
+  .pick.auto,
+  .in.auto {
+    width: auto;
+  }
+  .search {
+    position: relative;
+  }
+  .search > .i {
+    position: absolute;
+    left: var(--s2);
+    top: 6px;
+    color: var(--ink-3);
+    pointer-events: none;
+  }
+  .search .in {
+    padding-left: var(--s6);
+  }
+  .search .in:not(:focus) {
+    box-shadow: inset 0 0 0 1px var(--edge);
+  }
+  .search .in::-webkit-search-cancel-button {
+    display: none;
+  }
+  .search kbd {
+    position: absolute;
+    right: var(--s2);
+    top: 6px;
+  }
+
+  /* 一行一个要填的：左边名字，右边框 */
+  .form {
+    display: grid;
+    gap: var(--s4);
+  }
+  .f {
+    display: grid;
+    grid-template-columns: 104px minmax(0, 1fr);
+    column-gap: var(--s4);
+    align-items: start;
+  }
+  .f > .lab {
+    color: var(--ink-2);
+    padding-top: var(--s1);
+  }
+  .f .note {
+    color: var(--ink-3);
+    font-size: var(--t1);
+    line-height: var(--l1);
+    margin-top: var(--s1);
+  }
+  .f .note.mark {
+    color: var(--mark);
+  }
+  .pair {
+    display: grid;
+    grid-template-columns: 160px minmax(0, 1fr) var(--ctl);
+    gap: var(--s2);
+    align-items: center;
+  }
+  .pair + .pair {
+    margin-top: var(--s2);
+  }
+
+  /* 单选、勾选 */
+  .opt {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr);
+    column-gap: var(--s2);
+    padding: var(--s1) var(--s2);
+    border-radius: var(--r1);
+    align-items: start;
+    margin: 0 calc(-1 * var(--s2));
+  }
+  .opt:hover {
+    background: var(--hover);
+  }
+  input.dot {
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    margin: var(--nudge) 0 0 var(--hair);
+    border-radius: var(--round);
+    box-shadow: inset 0 0 0 1px var(--field);
+    background: var(--paper);
+    flex: none;
+  }
+  input.dot:checked {
+    box-shadow: inset 0 0 0 4.5px var(--solid);
+  }
+  input.box {
+    appearance: none;
+    display: inline-grid;
+    place-items: center;
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    border-radius: var(--r0);
+    box-shadow: inset 0 0 0 1px var(--field);
+    background: var(--paper);
+    flex: none;
+    vertical-align: -3px;
+  }
+  .opt input.box {
+    margin-top: var(--s0);
+  }
+  input.box:is(:checked, :indeterminate) {
+    box-shadow: none;
+    background: var(--solid);
+  }
+  input.box:is(:checked, :indeterminate)::before {
+    content: "";
+    width: 11px;
+    height: 11px;
+    background: var(--on-solid);
+    -webkit-mask: var(--tick) center / contain no-repeat;
+    mask: var(--tick) center / contain no-repeat;
+  }
+  input.box:indeterminate::before {
+    -webkit-mask-image: var(--dash);
+    mask-image: var(--dash);
+  }
+  input:is(.box, .dot):focus-visible {
+    border-radius: var(--r0);
+  }
+  input.dot:focus-visible {
+    border-radius: var(--round);
+  }
+  input:is(.box, .dot):disabled {
+    opacity: 0.4;
+  }
+
+  /* 浮层和菜单 */
+  .anchor {
+    position: relative;
+  }
+  .veil {
+    position: fixed;
+    inset: 0;
+    z-index: 25;
+  }
+  .pop {
+    position: absolute;
+    z-index: 30;
+    top: calc(100% + var(--s1));
+    background: var(--paper);
+    border-radius: var(--r2);
+    box-shadow: var(--lift);
+    padding: var(--s4);
+    animation: pop 140ms var(--ease);
+  }
+  .pop.left {
+    left: 0;
+  }
+  .pop.right {
+    right: 0;
+  }
+  .menu {
+    padding: var(--s1);
+    min-width: 188px;
+  }
+  .menu button {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    width: 100%;
+    height: var(--ctl);
+    padding: 0 var(--s2);
+    border-radius: var(--r1);
+    white-space: nowrap;
+  }
+  .menu button:is(:hover, :focus-visible) {
+    background: var(--press);
+    outline: none;
+  }
+  .menu button:disabled {
+    color: var(--ink-3);
+    background: none;
+  }
+  .menu hr {
+    border: 0;
+    border-top: 1px solid var(--line);
+    margin: var(--s1) var(--s2);
+  }
+
+  /* 折起来的 */
+  .fold > summary {
+    display: flex;
+    align-items: center;
+    gap: var(--s1);
+    min-height: var(--ctl);
+    color: var(--brand);
+    list-style: none;
+    cursor: default;
+  }
+  .fold > summary::-webkit-details-marker {
+    display: none;
+  }
+  .fold > summary::before {
+    content: "";
+    width: 14px;
+    height: 14px;
+    flex: none;
+    background: currentColor;
+    -webkit-mask: var(--chevron) center / contain no-repeat;
+    mask: var(--chevron) center / contain no-repeat;
+    transform: rotate(-90deg);
+  }
+  .fold[open] > summary::before {
+    transform: none;
+  }
+  .fold > summary:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .fold > div {
+    padding: var(--s1) 0 0 var(--s5);
+  }
+}
+
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}

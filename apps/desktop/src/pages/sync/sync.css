@@ -1,0 +1,3 @@
+:where(.ui) .records {
+  --cols: 56px 72px minmax(0, 1fr) max-content 64px;
+}

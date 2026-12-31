@@ -1,0 +1,233 @@
+import { expect, it } from "vitest";
+import type { MachineStatus } from "../machine/types";
+import type { Held, HeldList, SecretList, Status } from "../sync/model";
+import { findTodo, todosOf, type Sources, type Todo } from "./todo";
+
+const say = {
+  entry: (_: string | null, id: string) => `「${id}」`,
+  config: (target: string) => target,
+};
+const status = (more: object = {}) =>
+  ({
+    held: [],
+    conflicts: [],
+    external_changes: 0,
+    ...more,
+  }) as unknown as Status;
+const todos = (sources: Partial<Sources>): Todo[] =>
+  todosOf({ sync: status(), ...sources }, say);
+const titles = (sources: Partial<Sources>) =>
+  todos(sources).map((t) => t.title);
+
+const held = (item: string, more: Partial<Held> = {}): Held => {
+  const [target, slot, id] = item.split(":");
+  return {
+    item,
+    key: { target, slot: slot as Held["key"]["slot"], id },
+    base: "1",
+    candidate: "2",
+    class: "confirm",
+    commits: [],
+    since: 100,
+    reasons: [{ reason: "effect", kind: "mcp_connection" }],
+    effects: [{ kind: "mcp_connection", detail: "" }],
+    changes: [],
+    ...more,
+  };
+};
+const list = (rows: Held[], more: Partial<HeldList> = {}): HeldList => ({
+  held: rows,
+  pins: [],
+  records: [],
+  ...more,
+});
+const place = (target: string, state: string, more: object = {}) => ({
+  region: { target, path: "~/.a/RULES.md", locator: null },
+  status: state,
+  actions: ["reclaim"],
+  other_targets: [],
+  candidates: [],
+  ...more,
+});
+const machine = (
+  targets: Record<string, object[]>,
+  more: object = {},
+): MachineStatus =>
+  ({
+    targets: Object.entries(targets).map(([target, regions]) => ({
+      target,
+      agent: "a",
+      regions,
+    })),
+    unavailable: [],
+    ...more,
+  }) as unknown as MachineStatus;
+
+it("什么都没有就是没有", () => {
+  expect(
+    todos({ held: list([]), machine: machine({ a: [place("a", "clean")] }) }),
+  ).toEqual([]);
+});
+
+it("同一处改动给几份配置，是一件；内容不一样的各是一件", () => {
+  const found = todos({
+    held: list([
+      held("a:mcp:design"),
+      held("b:mcp:design"),
+      held("c:mcp:design", { candidate: "3" }),
+    ]),
+  });
+  expect(found.map((t) => [t.id, t.from])).toEqual([
+    ["change:mcp:design", "影响 a、b"],
+    ["change:mcp:design:2", "影响 c"],
+  ]);
+  // 带着其中任何一项跳过来，都找得到它。
+  expect(findTodo(found, "b:mcp:design")).toBe(found[0]);
+});
+
+it("同一处代码变了的几条一起决定，是一件", () => {
+  const items = ["a:mcp:x", "a:skill:y"];
+  const found = todos({
+    held: list(
+      items.map((i) =>
+        held(i, { effects: [{ kind: "executable_content", detail: "" }] }),
+      ),
+      {
+        code_changes: [
+          {
+            items: items.map((item) => ({ item })),
+            together: [items],
+            connections: ["x"],
+            skills: ["y"],
+            targets: ["a"],
+            files: { total: 1, paths: ["skills/y/run.py"] },
+          },
+        ],
+      },
+    ),
+  });
+  expect(found).toHaveLength(1);
+  expect(found[0].title).toBe("「x」 等 2 条 里会运行的东西变了");
+});
+
+it("在等 agent 版本、等某个位置放行的，不用人决定，不算", () => {
+  expect(
+    titles({
+      held: list([
+        held("a:mcp:x", { reasons: [{ reason: "version_unsupported" }] }),
+        held("b:mcp:x", {
+          unreachable: { target: "b", agent: "b", path: "~/b", reason: "" },
+        }),
+      ]),
+    }),
+  ).toEqual([]);
+});
+
+it("说清楚是哪一种", () => {
+  const one = (more: Partial<Held>) =>
+    todos({ held: list([held("a:skill:x", more)]) })[0].title;
+  expect(one({ candidate: null })).toBe("要拿掉 「x」");
+  expect(one({ reasons: [{ reason: "own" }] })).toBe(
+    "「x」 那里已经有 agent 自己的一份",
+  );
+  expect(
+    one({ base: null, effects: [{ kind: "executable_content", detail: "" }] }),
+  ).toBe("「x」 带着会运行的东西");
+});
+
+it("两份配置读同一个文件，被改过只算一件；没写过、退回了的不算", () => {
+  const edited = { a: [place("a", "edited")], b: [place("b", "edited")] };
+  expect(todos({ machine: machine(edited) })).toMatchObject([
+    { title: "RULES.md 在外面被改过", from: "a、b", configs: ["a", "b"] },
+  ]);
+  const status = machine(edited);
+  status.targets[0].not_started = true;
+  status.targets[1].given_back = { batch_id: "1", at: 1 };
+  expect(todos({ machine: status })).toEqual([]);
+});
+
+it("停着是因为文件被改过的，和那个文件是同一件事", () => {
+  const found = titles({
+    machine: machine({
+      a: [place("a", "edited", { candidates: [{ id: "x", kind: "note" }] })],
+    }),
+    held: list([held("a:always:x", { reasons: [{ reason: "hand_edit" }] })]),
+  });
+  expect(found).toEqual(["RULES.md 在外面被改过"]);
+});
+
+it("要用密钥的合成一件，按连接数；停着等它的不另算", () => {
+  const row = { target: "a", with: [], entry: "wiki", ids: ["t"], message: "" };
+  const secrets = {
+    first: [{ ...row, before: false }],
+    again: [{ ...row, target: "b", new_value: false }],
+    uses: [
+      { id: "s", target: "a", entry: "search", status: "pending" },
+      { id: "t", target: "a", entry: "wiki", status: "pending" },
+      { id: "z", target: "a", entry: "ok", status: "granted" },
+    ],
+  } as unknown as SecretList;
+  const found = todos({
+    secrets,
+    held: list([held("a:mcp:wiki", { reasons: [{ reason: "not_granted" }] })]),
+  });
+  expect(found).toMatchObject([
+    { id: "keys", title: "2 条连接要用密钥", from: "a、b" },
+  ]);
+});
+
+it("挡着别的事的排最前，其余按先来后到", () => {
+  const found = todos({
+    sync: status({
+      interrupted: { method: "sync.run", changed: 3 },
+      conflicts: ["notes/a", "notes/b"],
+      summary: { offline: 9, entries: ["a:always:x"], at: 50 },
+      external_changes: 2,
+    }),
+    machine: machine(
+      {},
+      {
+        takeover: {
+          alerts: [
+            {
+              batch_id: "1",
+              path: "~/x",
+              targets: ["a"],
+              marker: "m",
+              tool: "旧工具甲",
+            },
+            {
+              batch_id: "1",
+              path: "~/y",
+              targets: ["b"],
+              marker: "m",
+              tool: "旧工具甲",
+            },
+          ],
+        },
+      },
+    ),
+    devices: {
+      recipients: null,
+      review: { generation: 2, recovery: null, devices: [] },
+      paused: true,
+      pending: [{ device: "travel-air", pairing_code: "1" }],
+    },
+    held: list([held("a:mcp:x")]),
+  });
+  expect(found.map((t) => t.kind)).toEqual([
+    "cut",
+    "old_tool",
+    "conflict",
+    "join",
+    "roster",
+    "outside",
+    "offline",
+    "change",
+  ]);
+  expect(found[1]).toMatchObject({
+    title: "旧工具甲 又写回来了",
+    configs: ["a", "b"],
+  });
+  expect(found[2].title).toBe("两台电脑都改了 2 处");
+});

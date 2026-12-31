@@ -1,0 +1,29 @@
+:where(.ui) {
+  .scan {
+    --cols: 16px minmax(0, 1fr) 84px 56px 48px 48px;
+  }
+  .scan .tr {
+    min-height: 36px;
+  }
+  .picks {
+    max-height: 260px;
+    padding: 0 0 var(--s3) calc(2 * var(--s7) + var(--s1));
+  }
+  .picks label {
+    min-height: 26px;
+  }
+  /* 要先回答才能往下走的，放在这一步的最上面 */
+  .first-ask {
+    border-left: 3px solid var(--mark);
+    padding: var(--s1) 0 var(--s1) var(--s4);
+    display: grid;
+    gap: var(--s3);
+  }
+  .first-ask.done {
+    border-color: var(--line);
+  }
+  .first-ask > h2 {
+    font-size: var(--t3);
+    line-height: var(--l3);
+  }
+}

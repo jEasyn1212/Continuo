@@ -1,0 +1,329 @@
+/*
+ * 公用逻辑组件（src/common 里的确认弹窗、出错提示、差异、放行清单等）在新界面里的样子。
+ * 逻辑和结构都没动，只有样子在这里。新页面里直接用到它们时，外面包一层 <Reused>。
+ */
+:where(.ui) {
+  /* 这些组件里的按钮没有类名，默认是次按钮 */
+  :where(.modal, .notice, .reused, .inset) button:not([class]),
+  :where(.modal, .notice, .reused, .inset)
+    button:is(.primary, .danger, .text-button) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--s1);
+    height: var(--ctl);
+    padding: 0 var(--s3);
+    border-radius: var(--r1);
+    white-space: nowrap;
+    font-weight: var(--w2);
+    flex: none;
+    box-shadow: inset 0 0 0 1px var(--edge);
+  }
+  :where(.modal, .notice, .reused, .inset) button:not([class]):hover,
+  button.danger:hover {
+    background: var(--hover);
+  }
+  :where(.modal, .notice, .reused, .inset) button.primary {
+    background: var(--solid);
+    color: var(--on-solid);
+    box-shadow: none;
+  }
+  :where(.modal, .notice, .reused, .inset) button.primary:hover {
+    background: var(--solid-hover);
+  }
+  :where(.modal, .notice, .reused, .inset) button.text-button {
+    color: var(--brand);
+    box-shadow: none;
+    padding: 0 var(--s2);
+  }
+  :where(.modal, .notice, .reused, .inset) button:disabled {
+    opacity: 0.4;
+    pointer-events: none;
+  }
+
+  /* 输入框也一样 */
+  :where(.modal, .notice, .reused, .inset)
+    :is(input:not([type]), input[type="text"], textarea, select):not(.in) {
+    min-height: var(--ctl);
+    border-radius: var(--r1);
+    border: 0;
+    box-shadow: inset 0 0 0 1px var(--field);
+    background-color: var(--paper);
+    padding: var(--s1) var(--s2);
+    width: 100%;
+  }
+  :where(.modal, .notice, .reused, .inset)
+    :is(input:not([type]), input[type="text"], textarea, select):focus {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--focus);
+  }
+
+  .muted {
+    color: var(--ink-3);
+  }
+  .warn-text {
+    color: var(--mark);
+  }
+  .bullets {
+    display: grid;
+    gap: var(--s1);
+    padding-left: var(--s4);
+    overflow-wrap: anywhere;
+    list-style: disc;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--s2);
+  }
+  .tag {
+    flex: none;
+    color: var(--ink-3);
+  }
+  .tag.warn {
+    color: var(--ink);
+    font-weight: var(--w2);
+  }
+
+  /* 说一件事的一块：上下一条线，没有底色和竖条 */
+  .notice {
+    display: grid;
+    gap: var(--s2);
+    justify-items: start;
+    padding: var(--s3) 0;
+    border: solid var(--line);
+    border-width: 1px 0;
+    overflow-wrap: anywhere;
+  }
+  .notice > strong {
+    font-weight: var(--w3);
+  }
+  .notice.error > strong {
+    color: var(--mark);
+  }
+  .notice pre {
+    max-height: 220px;
+    margin-top: var(--s1);
+    overflow: auto;
+    white-space: pre-wrap;
+    color: var(--ink-3);
+    font: 400 var(--t1) / var(--l1) var(--mono);
+  }
+  .foot-bar .notice,
+  .strip .notice {
+    border: 0;
+    padding: 0;
+  }
+  .inset {
+    display: grid;
+    gap: var(--s2);
+    padding: var(--s3) var(--s4);
+    border-radius: var(--r1);
+    background: var(--well);
+    overflow-wrap: anywhere;
+  }
+  :where(.notice, .modal, .reused) details:not(.fold) > summary {
+    color: var(--brand);
+    min-height: var(--ctl);
+    line-height: var(--ctl);
+  }
+
+  /* 确认：核心给的摘要、影响、确认码 */
+  .confirm-summary,
+  .confirm-effects,
+  .confirm-details ul {
+    display: grid;
+    gap: var(--s1);
+  }
+  .confirm-effects {
+    margin-top: var(--s1);
+  }
+  .confirm-effects li {
+    display: grid;
+    grid-template-columns: 104px minmax(0, 1fr);
+    gap: var(--s4);
+  }
+  .confirm-effects code {
+    display: block;
+    color: var(--ink-3);
+    font-size: var(--t1);
+  }
+  .confirm-details ul {
+    color: var(--ink-3);
+    font-size: var(--t1);
+    line-height: var(--l1);
+  }
+  .confirm-code {
+    font-weight: var(--w3);
+    letter-spacing: 0.04em;
+  }
+
+  /* 计划和回执里的文件 */
+  .plan,
+  .files {
+    display: grid;
+    gap: var(--s2);
+    min-width: 0;
+  }
+  .files > li {
+    min-width: 0;
+  }
+  .files small,
+  .rows small {
+    display: block;
+    color: var(--ink-3);
+    font-size: var(--t1);
+    line-height: var(--l1);
+  }
+  .file {
+    display: flex;
+    align-items: baseline;
+    gap: var(--s2);
+  }
+  .plan-files {
+    max-height: 420px;
+    overflow: auto;
+  }
+  .path {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  button.path:hover code {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .copy-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s2);
+    width: 100%;
+  }
+  .copy-line code {
+    flex: 1 1 260px;
+    max-height: 120px;
+    padding: var(--s1) var(--s2);
+    overflow: auto;
+    border-radius: var(--r1);
+    background: var(--well);
+    box-shadow: inset 0 0 0 1px var(--line);
+    overflow-wrap: anywhere;
+  }
+  .agent-label {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s2);
+  }
+
+  /* 放行清单 */
+  .release-many label {
+    display: flex;
+    flex: 1 1 260px;
+    align-items: flex-start;
+    gap: var(--s2);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .release-program {
+    display: grid;
+    flex: 1 1 100%;
+    gap: var(--s1);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .release-many label ~ .release-program {
+    margin-left: var(--s5);
+  }
+  .release-which {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s1) var(--s3);
+  }
+  .release-args code + code {
+    margin-left: var(--s1);
+  }
+  .release-many,
+  .release-all {
+    justify-self: stretch;
+  }
+  .release-all {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+  }
+
+  /* 旧工具的链接 */
+  .old-links {
+    justify-items: stretch;
+  }
+  .old-links-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s2);
+  }
+  .old-links-bar > span {
+    margin-right: auto;
+  }
+  .old-links-list {
+    display: grid;
+    gap: var(--s3);
+    max-height: 420px;
+    overflow: auto;
+  }
+  .old-links li {
+    display: grid;
+    grid-template-columns: minmax(120px, 2fr) minmax(0, 5fr);
+    align-items: baseline;
+    gap: var(--s0) var(--s3);
+    padding: var(--s1) 0;
+    border-top: 1px solid var(--line);
+  }
+  .old-links label {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--s2);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .layout-vars label {
+    display: grid;
+    grid-template-columns: minmax(90px, 160px) minmax(0, 1fr);
+    align-items: center;
+    gap: var(--s1) var(--s3);
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
+  }
+  .facts > div {
+    display: grid;
+    grid-template-columns: 104px minmax(0, 1fr);
+    column-gap: var(--s4);
+    padding: var(--s1) 0;
+  }
+  .facts dt {
+    color: var(--ink-3);
+  }
+
+  .help-tip-trigger {
+    display: inline-flex;
+    vertical-align: middle;
+    color: var(--ink-3);
+  }
+  .help-tip {
+    position: fixed;
+    z-index: 100;
+    width: max-content;
+    max-width: min(300px, calc(100vw - var(--s4)));
+    padding: var(--s2) var(--s3);
+    border-radius: var(--r2);
+    background: var(--paper);
+    box-shadow: var(--lift);
+    font-size: var(--t1);
+    line-height: var(--l1);
+    overflow-wrap: anywhere;
+  }
+}

@@ -1,0 +1,152 @@
+/* 正文：看和写。 */
+:where(.ui) {
+  .write {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    resize: none;
+    background: none;
+    padding: var(--s5) var(--s5) var(--s7);
+    font: 400 var(--t3) / var(--read) var(--ui);
+    display: block;
+  }
+  .write:focus {
+    outline: none;
+  }
+  .write.code {
+    font: 400 var(--t2) / var(--code) var(--mono);
+    tab-size: 4;
+  }
+  .doc {
+    padding: var(--s5) var(--s5) var(--s7);
+  }
+  .src {
+    font: 400 var(--t2) / var(--code) var(--mono);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .markdown {
+    font-size: var(--t3);
+    line-height: var(--read);
+    max-width: var(--w-read);
+    overflow-wrap: anywhere;
+  }
+  .markdown > * + * {
+    margin-top: var(--s4);
+  }
+  .markdown :is(h1, h2, h3, h4) {
+    font-size: var(--t4);
+    line-height: var(--l4);
+    font-weight: var(--w4);
+  }
+  .markdown :is(h3, h4) {
+    font-size: var(--t3);
+  }
+  .markdown > * + :is(h1, h2) {
+    margin-top: var(--s6);
+  }
+  .markdown > * + :is(h3, h4) {
+    margin-top: var(--s5);
+  }
+  .markdown > :is(h1, h2, h3, h4) + * {
+    margin-top: var(--s3);
+  }
+  .markdown :is(ul, ol) {
+    display: grid;
+    gap: var(--s1);
+  }
+  .markdown li {
+    position: relative;
+    padding-left: var(--s5);
+  }
+  .markdown li > :is(ul, ol) {
+    margin-top: var(--s1);
+  }
+  .markdown ul > li::before {
+    content: "";
+    position: absolute;
+    left: 8px;
+    top: 13px;
+    width: 5px;
+    height: 5px;
+    border-radius: var(--round);
+    background: var(--ink-3);
+  }
+  .markdown ol {
+    counter-reset: n;
+  }
+  .markdown ol > li {
+    counter-increment: n;
+  }
+  .markdown ol > li::before {
+    content: counter(n) ".";
+    position: absolute;
+    left: 0;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .markdown li:has(> input)::before {
+    display: none;
+  }
+  .markdown a {
+    color: var(--brand);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .markdown code {
+    background: var(--hover);
+    padding: var(--s0) var(--s1);
+    border-radius: var(--r0);
+    font-size: var(--inline-code);
+  }
+  .markdown pre {
+    background: var(--well);
+    border-radius: var(--r1);
+    padding: var(--s3) var(--s4);
+    overflow: auto;
+    font: 400 var(--t2) / var(--code) var(--mono);
+  }
+  .markdown pre code {
+    background: none;
+    padding: 0;
+    font-size: inherit;
+  }
+  .markdown blockquote {
+    margin-inline: 0;
+    padding-left: var(--s4);
+    border-left: 2px solid var(--edge);
+    color: var(--ink-2);
+  }
+  .markdown hr {
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+  .markdown table {
+    border-collapse: collapse;
+    font-size: var(--t2);
+    line-height: var(--l2);
+  }
+  .markdown :is(th, td) {
+    border-bottom: 1px solid var(--line);
+    padding: var(--s2) var(--s4) var(--s2) 0;
+    text-align: left;
+    vertical-align: top;
+  }
+
+  /* 同一份排版，用在紧凑的地方 */
+  .markdown.close {
+    font-size: var(--t2);
+    line-height: var(--l3);
+  }
+  .markdown.close :is(h1, h2, h3, h4) {
+    font-size: var(--t2);
+    line-height: var(--l3);
+  }
+  .markdown.close > * + * {
+    margin-top: var(--s2);
+  }
+  .markdown.close ul > li::before {
+    top: 10px;
+  }
+}

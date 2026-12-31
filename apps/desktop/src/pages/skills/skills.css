@@ -1,0 +1,8 @@
+:where(.ui) .skills {
+  --cols: 196px minmax(0, 1fr) 190px max-content;
+}
+@media (max-width: 1100px) {
+  :where(.ui) .skills {
+    --cols: 160px minmax(0, 1fr) 140px max-content;
+  }
+}

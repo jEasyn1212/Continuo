@@ -189,7 +189,7 @@ function NotSyncingYet() {
   );
 }
 
-function Frame({
+export function Frame({
   theme,
   nav,
   mainRef,

@@ -206,7 +206,7 @@ export function HelpTip({
           >
             {children}
           </div>,
-          trigger.current?.closest("dialog[open]") ?? document.body,
+          trigger.current?.closest("dialog[open], .old, .ui") ?? document.body,
         )}
     </>
   );

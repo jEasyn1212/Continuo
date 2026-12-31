@@ -151,11 +151,13 @@ export function LocalConfirmation({ children }: { children: ReactNode }) {
     <ConfirmContext.Provider value={run}>
       {children}
       {view && (
-        <ConfirmDialog
-          key={`${view.kind}-${view.step}`}
-          view={view}
-          answer={(go) => answer.current?.(go)}
-        />
+        <div className="ui">
+          <ConfirmDialog
+            key={`${view.kind}-${view.step}`}
+            view={view}
+            answer={(go) => answer.current?.(go)}
+          />
+        </div>
       )}
     </ConfirmContext.Provider>
   );

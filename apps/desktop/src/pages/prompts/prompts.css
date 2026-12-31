@@ -1,0 +1,21 @@
+:where(.ui) {
+  /* 「什么时候读」放不下就整个不显示，不截成半句 */
+  .prompt-row .fit {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 var(--s2);
+    flex: 1;
+    min-width: 0;
+    height: var(--l2);
+    overflow: hidden;
+  }
+  .prompt-row .fit > .t {
+    max-width: 100%;
+  }
+  .prompt-row .hint {
+    flex: none;
+    font-size: var(--t1);
+    white-space: nowrap;
+  }
+}

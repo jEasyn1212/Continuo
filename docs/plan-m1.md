@@ -95,6 +95,16 @@ C1 先依照 M0 数组合并接口和 A0 契约用样本联调，B1 后复测真
 | D2e 两入口向导 | D2a、C5 | `UI/onboarding/` | ①⑥⑧⑨ | 导入与恢复均显示影响和需手动操作项，接管只确认一份完整计划，恢复可跳过密钥，缺失能力明确列出，浏览器需本机确认时引导到 App 或交互 CLI | 2 |
 | D3 联调和发布验收 | 全部上游 | `crates/continuo-core/tests/m1/`、`crates/continuo-cli/tests/`、`D/web/` 与 `UI` 联调测试 | ①–⑪ | 逐条保存预期与实际文件、摘要、回执、错误码和差异计数，跑双 HOME、失败注入、CLI 与 App 对照、真实本机桥接，再做获准的私有 GitHub 验收 | 3 |
 
+**导航改了**　上表 D2a–D2e 是按三页做的。2026-12-31 起主导航换成 7 个入口（见 `docs/decisions.md`），验收项不变，去新的地方看：
+
+| 原来的包 | 验收项现在在哪一页 |
+|---|---|
+| D2a 外壳 | 7 个入口和两条首次打开的路；真实接口、草稿保护、陈旧请求照旧 |
+| D2b 知识库 | 提示词、技能、MCP 连接 |
+| D2c 本机应用 | Agent 看状态、差异、历史和退回；手改归待处理；切换布局、交接和还原归设置 |
+| D2d 同步 | 同步看推送、积压和记录；冻结候选、逐项裁决归待处理；设备和密钥归设置 |
+| D2e 向导 | 第一次打开，内容不变 |
+
 D1 先交路由和类型，尚未实现的操作显式不可用。D2a 冻结导航、组件和 API 后，各页和向导可按表中依赖在独立目录并行，D3 最后运行。正式切换前保留旧版在归档的可追溯性。只在两端消费者都改接本机服务并编译后撤下 `continuo-client`，关联清理不改变旧数据。
 
 **避免合并冲突**　A0 先固定 `ImportSet / ResolvedTarget / Plan / FileOp / Effects / Receipt` 和操作请求、响应、错误码。接口变更串行交给集成人处理，A0 → A6 → D1 交接 `lib.rs`、`mod.rs`、服务注册表和正式入口。根清单、锁文件、依赖许可登记由同一集成人按顺序更新，特别是 C2 引入 `age` 前核对许可并登记 `THIRD_PARTY_NOTICES.md`。B1 独占 `K/format_v1/`（含 `assets.rs`），先定快照接口并接好调用方。B9 随后只改 `V/vendor/`，通过该接口提供快照验证。D1 留出 `C/v2/encrypt.rs` 给 C2。各包只改本列目录，复用旧实现采取提取方式，旧模块统一清理。
@@ -104,12 +114,12 @@ D1 先交路由和类型，尚未实现的操作显式不可用。D2a 冻结导�
 | 入口 | 共用操作 | 页面上的结果 |
 |---|---|---|
 | 扫描、导入 | `local.scan`、`import.preview / commit` | 首次导入向导展示来源与四栏候选，原生文件零变化 |
-| 编辑条目 | `library.read / write`、`compose.preview` | 知识库显示常驻与索引预算、来源和受影响的文件 |
-| 整文件加密 | `library.encrypt` | 知识库和导入向导预览范围、提交时机和历史明文提示 |
-| 接管、应用、回滚、收回 | `local.takeover / plan / apply / rollback / reclaim` | 本机应用页预览受管差异与回执，界面操作不绕过确认 |
-| 切换布局 | `layout.list / preview_switch / select` | 本机应用页先列新增、保留与移除，再确认 |
-| 同步、解冲突、撤回 | `sync.status / run / held / decide / resolve / undo_apply` | 同步页显示阻塞原因、冻结前后摘要和未推数量 |
-| 恢复口令和密钥 | `recovery.create`、`secret.list / grant / publish` | 恢复向导和同步页仅列名字与状态，创建、放行只在本机交互入口完成 |
+| 编辑条目 | `library.read / write`、`compose.preview` | 提示词、技能、MCP 连接各自的页上显示受影响的文件；常驻与索引预算在 Agent |
+| 整文件加密 | `library.encrypt` | 条目的「⋯」和导入向导预览范围、提交时机和历史明文提示 |
+| 接管、应用、回滚、收回 | `local.takeover / plan / apply / rollback / reclaim` | Agent 和待处理预览受管差异与回执，接管和整批退回在设置，界面操作不绕过确认 |
+| 切换布局 | `layout.list / preview_switch / select` | 设置的「这台电脑用什么」先列新增、保留与移除，再确认 |
+| 同步、解冲突、撤回 | `sync.status / run / held / decide / resolve / undo_apply` | 同步显示阻塞原因和未推数量，待处理显示冻结前后的差别并逐件决定 |
+| 恢复口令和密钥 | `recovery.create`、`secret.list / grant / publish` | 恢复向导和设置仅列名字与状态，放行在连接和待处理里发起，创建、放行只在本机交互入口完成 |
 
 ## 必跑演练
 
