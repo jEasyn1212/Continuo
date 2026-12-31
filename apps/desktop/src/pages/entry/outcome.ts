@@ -77,7 +77,6 @@ export function outcomeOf(
     row.new === undefined ? mine(row.key) : fresh.has(keyOf(row.key));
 
   const wrote = kept.flatMap((s) => s.written.apply?.applied ?? []);
-  const applied = list(wrote.filter(mine).map((a) => a.target));
   const { decide, version, parked } = byWaiting(
     last.written.apply?.held,
     last.written.apply?.code_changes,
@@ -85,6 +84,10 @@ export function outcomeOf(
   const targetsOf = (rows: typeof decide) =>
     list(rows.filter(own).map((h) => h.key.target));
   const held = targetsOf(decide);
+  // 一次存几条时，一份配置可能写进了一条、另一条还在等：算在等的里面。
+  const applied = list(wrote.filter(mine).map((a) => a.target)).filter(
+    (target) => !held.includes(target),
+  );
   const stopped = targetsOf(version.filter((h) => !h.tied));
   const barred = targetsOf(parked.filter((h) => !h.tied));
   const tied = targetsOf([...version, ...parked].filter((h) => h.tied));

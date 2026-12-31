@@ -11,9 +11,17 @@ function remembered(): View {
   }
 }
 
-/** 打开一条时是「看」还是「写」：第一次是看，以后跟上次一样。⌘E 换。`can` 是假的就只能看。 */
-export function useView(can: boolean): [View, (view: View) => void] {
-  const [kept, setKept] = useState(remembered);
+/**
+ * 打开一条时是「看」还是「写」：第一次是看，以后跟上次一样。⌘E 换。`can` 是假的就只能看。
+ * `writing`：刚新建的，这一次直接写，不算上次用的。
+ */
+export function useView(
+  can: boolean,
+  writing = false,
+): [View, (view: View) => void] {
+  const [kept, setKept] = useState<View>(() =>
+    writing ? "write" : remembered(),
+  );
   const view = can ? kept : "read";
   const change = useCallback((next: View) => {
     setKept(next);

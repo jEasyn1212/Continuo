@@ -1,3 +1,47 @@
 :where(.ui) .records {
   --cols: 56px 72px minmax(0, 1fr) max-content 64px;
 }
+:where(.ui) {
+  .sync-now {
+    padding: var(--s5) 0 var(--s2);
+  }
+  .sync-now > .mid {
+    margin-top: var(--s2);
+  }
+  .sync-now > .kv,
+  .sync-now > .reused:not(:empty),
+  .sync-now > .link {
+    margin-top: var(--s4);
+  }
+  .sync-now > .link {
+    display: block;
+  }
+  .sync-now .inset textarea {
+    display: block;
+    width: 100%;
+  }
+  .sync-now .sync-findings {
+    display: grid;
+    gap: var(--s3);
+  }
+  .record-heading {
+    padding: var(--s5) 0 var(--s3);
+    gap: var(--s4);
+  }
+  .records .undone {
+    text-decoration: line-through;
+    color: var(--ink-3);
+  }
+  .records .r .i {
+    vertical-align: middle;
+  }
+  .records .record-detail {
+    padding: var(--s1) 0 var(--s4) calc(var(--s6) * 2 + var(--s2));
+    max-width: 820px;
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+  .records .record-detail > * {
+    min-width: 0;
+  }
+}

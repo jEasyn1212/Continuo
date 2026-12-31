@@ -63,3 +63,7 @@ export function idProblem(id: string, taken: (id: string) => boolean): string {
 /** 字数：不算空白。 */
 export const charCount = (text: string) =>
   [...text.replace(/\s/g, "")].length.toLocaleString("zh-CN");
+
+/** 网页没开保存的权限时，条目页上说的。 */
+export const READ_ONLY =
+  "网页没开保存的权限，这里只能看。重启 Continuo Web 并加上 --allow-writes --allow-admin 就能改。";

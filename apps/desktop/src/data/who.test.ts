@@ -266,20 +266,19 @@ describe("列表怎么分组", () => {
   it("都用的在前，没给的在后", () => {
     expect(named(grid)).toEqual(groups);
   });
-  it("还没读到配置时，照列表自己说的分，分出来一样", () => {
-    const set = (id: string, ...layouts: string[]) => ({
-      ...{ id, layouts, common: id === "common" },
-    });
-    const sets = [
-      set("common", "home"),
-      set("personal", "home"),
-      set("work", "home"),
-      set("trip", "away"),
-    ];
-    const outline = sketchOf(sets, rows, "home", titleOf, ["work", "personal"]);
+  it("还没读到配置时照上次的样子分，分出来一样", () => {
+    const sets = ["common", "personal", "work", "trip"].map((id) => ({
+      ...{ id, common: id === "common" },
+    }));
+    const seen = grid.cells.map(({ agent, set }) => ({ agent, set }));
+    const outline = sketchOf(sets, titleOf, seen);
     expect(named(outline!)).toEqual(groups);
-    // 没记住先后：说还不知道，不猜。
-    expect(sketchOf(sets, rows, "home", titleOf)).toBeUndefined();
+    expect(outline!.agents).toEqual(grid.agents);
+    // 没有上次，或者那时的组合不在了：说还不知道，不猜。
+    expect(sketchOf(sets, titleOf, [])).toBeUndefined();
+    expect(sketchOf(sets.slice(0, 2), titleOf, seen)).toBeUndefined();
+    // 没有共用的那一份，本来就分不了。
+    expect(sketchOf(sets.slice(1), titleOf, seen)).toBeNull();
   });
   it("这台电脑没选用哪一套时不分", () => {
     expect(named(null)).toEqual([["全部", "abcdefgh"]]);

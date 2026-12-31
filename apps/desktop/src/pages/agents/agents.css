@@ -15,7 +15,7 @@
   .reads .from {
     text-align: right;
   }
-  .reads .piece {
+  .reads :is(.from, .piece) {
     padding-bottom: var(--s5);
   }
   .reads .full {
@@ -45,5 +45,80 @@
 @media (max-width: 1100px) {
   :where(.ui) .agents {
     --cols: 180px minmax(0, 1fr) repeat(4, 52px) 96px;
+  }
+}
+:where(.ui) {
+  .agents .group {
+    align-items: center;
+    font-size: var(--t2);
+    color: var(--ink);
+  }
+  .agent-config {
+    padding-left: var(--s4);
+  }
+  .agent-config .strong {
+    font-size: var(--t2);
+    font-weight: var(--w4);
+    flex-shrink: 0;
+    max-width: 60%;
+  }
+  .agent-earlier {
+    display: inline-block;
+    margin-top: var(--s5);
+  }
+  .agent-tabs {
+    margin-top: var(--s3);
+  }
+  .agent-content,
+  .agent-history,
+  .agent-read {
+    padding-top: var(--s4);
+    max-width: var(--w-read);
+    overflow-wrap: anywhere;
+  }
+  .agent-read {
+    max-width: 1000px;
+  }
+  .agent-read .reads {
+    padding-top: var(--s4);
+  }
+  .agent-read .full {
+    padding-bottom: 0;
+  }
+  .agent-read .piece > li {
+    min-height: 28px;
+    display: flex;
+    align-items: baseline;
+    gap: var(--s3);
+  }
+  .agent-read .piece > li > .link {
+    width: 150px;
+    flex: none;
+  }
+  .agent-history {
+    --date-width: 124px;
+    max-width: 800px;
+  }
+  .agent-history .past {
+    display: block;
+    padding: 0;
+  }
+  .agent-history .past > .line {
+    min-height: 44px;
+    gap: var(--s4);
+  }
+  .agent-date {
+    width: var(--date-width);
+    flex: none;
+  }
+  .agent-before {
+    padding: 0 0 var(--s4) calc(var(--date-width) + var(--s4));
+  }
+  .agent-before .files li {
+    min-width: 0;
+  }
+  .agent-read .piece,
+  .agent-read .from {
+    min-width: 0;
   }
 }

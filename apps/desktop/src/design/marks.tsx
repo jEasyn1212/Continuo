@@ -40,7 +40,7 @@ export const givenText = (given: Given[]) =>
 
 /**
  * 谁在用：一家一格，按 `agents` 的顺序对齐成列。给了是实心格子加图标，没给是空格子。
- * `due`：这里有事等你处理，图标变红。
+ * `due`：这里有事等你处理，图标变红。`given` 是 `null`：还没读到，先留着位置。
  */
 export function Reach({
   agents,
@@ -48,9 +48,17 @@ export function Reach({
   due,
 }: {
   agents: string[];
-  given: Given[];
+  given: Given[] | null;
   due?: boolean;
 }) {
+  if (!given)
+    return (
+      <span className="reach">
+        {agents.map((agent) => (
+          <span key={agent} />
+        ))}
+      </span>
+    );
   const said = givenText(given);
   return (
     <span className="reach" title={said}>

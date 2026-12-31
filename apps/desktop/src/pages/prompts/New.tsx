@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { describeError, useDraft } from "../../common";
+import { useDraft } from "../../common";
 import { configsIn, useConfigs, useLibrary, useRefresh } from "../../data";
 import { Head, SaveBar, Strip } from "../../design";
 import { useImpact } from "../../library/reading";
@@ -7,6 +7,7 @@ import {
   changesOf,
   idProblem,
   ImpactState,
+  notGiven,
   placedNew,
   placing,
   Trouble,
@@ -68,14 +69,7 @@ export function NewPrompt({
     ]);
     if (!ran.saved.length) return;
     const after: After = { what: "建好了", saved: ran.saved, head: ran.head };
-    if (ran.status !== "done") {
-      const { title: why } = describeError(ran.error);
-      after.left = {
-        state: "not",
-        text: "还没给 agent",
-        detail: `${ran.status === "failed" ? `${why}。` : "那一步没有确认。"}点名字下面那句，再选一次给谁用。`,
-      };
-    }
+    if (ran.status !== "done") after.left = notGiven(ran);
     onDone(id, after);
   }
   const wrong = id && idProblem(id, taken);

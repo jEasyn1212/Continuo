@@ -11,6 +11,7 @@ export * from "./Impact";
 export * from "./Locked";
 export * from "./outcome";
 export * from "./saving";
+export * from "./Settings";
 export * from "./Trouble";
 export * from "./view";
 export * from "./Who";

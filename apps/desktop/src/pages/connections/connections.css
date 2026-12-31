@@ -1,1 +1,54 @@
-/* MCP 连接页自己的样子。 */
+:where(.ui) {
+  .mcp-name {
+    gap: 0;
+  }
+  .mcp-name .t {
+    flex: none;
+    max-width: 100%;
+  }
+  .mcp-name .sub {
+    text-indent: var(--s2);
+  }
+  .mcp-form,
+  .mcp-access,
+  .mcp-notes {
+    max-width: var(--w-read);
+    overflow-wrap: anywhere;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mcp-form .pick,
+  .mcp-form .in,
+  .mcp-form .area,
+  .mcp-access .in {
+    min-width: 0;
+    width: 100%;
+  }
+  .mcp-pair {
+    margin-bottom: var(--s2);
+  }
+  .mcp-pair .pair {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) var(--ctl);
+  }
+  .mcp-access .opt,
+  .mcp-form .opt {
+    margin-inline: 0;
+    padding-inline: 0;
+  }
+  .mcp-release > .block + h2 {
+    margin-top: var(--s5);
+  }
+  .mcp-destination {
+    border-top: 1px solid var(--line);
+    padding-top: var(--s5);
+  }
+  .mcp-line {
+    display: block;
+  }
+  .mcp-notes {
+    margin-top: var(--s4);
+  }
+  .mcp-access .block,
+  .mcp-form .block {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

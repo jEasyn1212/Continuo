@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import {
   call,
+  describeError,
   desktopAvailable,
   patient,
   useShell,
@@ -158,10 +159,10 @@ export function useSaving(about?: unknown): Saving {
 export const undoing = (after: After): Step[] =>
   (after.undo ?? []).map((write) => async () => ({ write }));
 
-/** 改给谁用：一份组合一步，照 `planSets` 排好的先后。 */
+/** 改给谁用：一份组合一步，照 `planSets` 排好的先后。几条一起放时，一份组合还是只存一次。 */
 export const placing = (
   kind: Kind,
-  id: string,
+  id: string | string[],
   changes: SetChange[],
   seen?: { version: string; preview: Preview },
 ): Step[] =>
@@ -174,7 +175,9 @@ export const placing = (
       write: {
         kind: "set",
         id: change.set,
-        fields: fieldsAfter(before, kind, id, change),
+        fields: [id]
+          .flat()
+          .reduce((set, one) => fieldsAfter(set, kind, one, change), before),
         expected: set.version,
       },
       before: { fields: before },
@@ -182,6 +185,13 @@ export const placing = (
       preview: seen?.version === set.version ? seen.preview : undefined,
     };
   });
+
+/** 新建的已经存好，给 agent 的那一步没成。 */
+export const notGiven = ({ status, error }: Ran): Line => ({
+  state: "not",
+  text: "还没给 agent",
+  detail: `${status === "failed" ? `${describeError(error).title}。` : "那一步没有确认。"}点名字下面那句，再选一次给谁用。`,
+});
 
 /** 刚做完的那件事现在到哪一步了，库推上去以后会自己变。 */
 export function useOutcome(after: After | null): Line[] {

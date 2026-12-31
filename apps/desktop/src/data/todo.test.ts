@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import type { MachineStatus } from "../machine/types";
 import type { Held, HeldList, SecretList, Status } from "../sync/model";
-import { findTodo, todosOf, type Sources, type Todo } from "./todo";
+import { allowedIn, findTodo, todosOf, type Sources, type Todo } from "./todo";
 
 const say = {
   entry: (_: string | null, id: string) => `「${id}」`,
@@ -174,6 +174,43 @@ it("要用密钥的合成一件，按连接数；停着等它的不另算", () =
   expect(found).toMatchObject([
     { id: "keys", title: "2 条连接要用密钥", from: "a、b" },
   ]);
+});
+
+it("库和仓库不一样时服务对每条都答说不准：没允许过的还算一件，允许过的不冒出来", () => {
+  const use = (target: string, entry: string, status: string) => ({
+    ...{ id: "t", target, entry, status },
+  });
+  const sure = {
+    uses: [use("a", "wiki", "granted"), use("a", "search", "pending")],
+  } as unknown as SecretList;
+  const allowed = allowedIn(sure)!;
+  expect(allowed).toEqual(["a/wiki"]);
+  const unsure = {
+    sync_first: true,
+    ...{ first: [], again: [], alone: [] },
+    uses: [use("a", "wiki", "unknown"), use("a", "search", "unknown")],
+  } as unknown as SecretList;
+  // 这时候答的不算数，不能拿它盖掉上次记住的。
+  expect(allowedIn(unsure)).toBeUndefined();
+  expect(todos({ secrets: unsure, allowed })).toMatchObject([
+    {
+      ...{ id: "keys", title: "「search」 能不能用密钥还说不准" },
+      from: "先同步一次才知道",
+    },
+  ]);
+  expect(todos({ secrets: unsure, allowed: ["a/wiki", "a/search"] })).toEqual(
+    [],
+  );
+  // 只差一把也不算允许过。
+  expect(
+    allowedIn({
+      uses: [use("a", "wiki", "granted"), use("a", "wiki", "pending")],
+    } as unknown as SecretList),
+  ).toEqual([]);
+  // 说得准的时候答「说不准」的，在那条连接的页上写，不在这里决定。
+  expect(
+    todos({ secrets: { uses: unsure.uses } as unknown as SecretList }),
+  ).toEqual([]);
 });
 
 it("挡着别的事的排最前，其余按先来后到", () => {

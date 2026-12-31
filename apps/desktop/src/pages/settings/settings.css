@@ -1,3 +1,71 @@
 :where(.ui) .keys {
-  --cols: 180px minmax(0, 1fr) 96px var(--ctl);
+  --cols: 230px minmax(0, 1fr) 105px var(--ctl);
+}
+:where(.ui) .settings {
+  .setting-edit {
+    padding: var(--s4) 0;
+    display: grid;
+    gap: var(--s3);
+  }
+  .keys .tr {
+    margin: 0;
+    padding: 0;
+  }
+  .keys .mono {
+    text-align: left;
+  }
+  .stack,
+  .part,
+  .reused,
+  .inset,
+  .plan,
+  .machine-choices {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .stack,
+  .reused,
+  .plan {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .plan,
+  .machine-choices,
+  .machine-left,
+  .hand-left .panel,
+  .layout-vars {
+    display: grid;
+    gap: var(--s3);
+  }
+  .machine-choices {
+    border: 0;
+    padding: 0;
+  }
+  .machine-choices label {
+    display: flex;
+    align-items: baseline;
+    gap: var(--s2);
+  }
+  .machine-choices legend {
+    padding-bottom: var(--s2);
+  }
+  .plan > h3 + .rows:has(.agent-label) > li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 3fr);
+  }
+  .hand-left:empty,
+  .reused:empty {
+    display: none;
+  }
+  .layout-vars label {
+    display: grid;
+    grid-template-columns: 1fr 2fr;
+    align-items: center;
+    gap: var(--s2);
+  }
+  .layout-vars input {
+    min-width: 0;
+  }
+  .reused:not(:empty) {
+    margin-top: var(--s3);
+  }
 }

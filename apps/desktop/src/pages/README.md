@@ -69,18 +69,20 @@
 
 从 `../entry` 拿。用法看 `prompts/Prompt.tsx`（看和写）和 `prompts/New.tsx`（新建）。
 
-| 用                                                               | 做什么                                                                                                         |
-| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `<Who row locked editable onSaved>`                              | 名字下面那句「给谁用」，点开改。`locked`：正文没存，先不让改                                                   |
-| `<WhoDraft kind value onChange>` `placedNew()` `changesOf()`     | 新建时选给谁用；存的时候用 `placing(kind, id, changesOf(grid, { kind, sets: [] }, placed))`                    |
-| `useEditing({ draft, edit, before, gone, label })` `<EditorBar>` | 改一段内容从写到存：影响算好才能存、确认、存完到哪了、撤销、放弃先问。`draft` 是 `library/Editor` 的 `useText` |
-| `<Choose draft>`                                                 | 两边都改了（`editing.torn`），并排选一份                                                                       |
-| `<Rename>` `<Remove>` `<Encrypt>` `<Locked>`                     | 改英文名、删掉、加密的弹窗，加密过的条目页                                                                     |
-| `useSaving(about)`                                               | 上面都不合用时：`save([步骤])` 一步一步存，`act(方法, 参数)` 做别的。没做成的话画 `<Trouble saving>`           |
-| `<EntryBar after busy …>`                                        | 只有「存完到哪了」、没有编辑器的页。`After` 就是 `{ what, saved, head, undo }`                                 |
-| `<ImpactState>` `<ImpactOf>` `reachText()` `refusal()`           | 影响：算不出或填错、展开的全部、一句话、本机服务不收的原因                                                     |
-| `marksOf(grid, row)` 和 `data` 的 `groupsOf(grid, rows)`         | 列表里「谁在用」那几格，按给谁用分组                                                                           |
-| `useView(can)` `<ViewSwitch>`                                    | 看还是写，记着上次的，⌘E                                                                                       |
+| 用                                                                | 做什么                                                                                                         |
+| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `<Who row locked editable onSaved>`                               | 名字下面那句「给谁用」，点开改。`locked`：正文没存，先不让改                                                   |
+| `<WhoDraft kind value onChange>` `placedNew()` `changesOf()`      | 新建时选给谁用；存的时候用 `placing(kind, id, changesOf(grid, { kind, sets: [] }, placed))`                    |
+| `useEditing({ draft, edit, before, gone, label })` `<EditorBar>`  | 改一段内容从写到存：影响算好才能存、确认、存完到哪了、撤销、放弃先问。`draft` 是 `library/Editor` 的 `useText` |
+| `<Choose draft>`                                                  | 两边都改了（`editing.torn`），并排选一份                                                                       |
+| `<Rename>` `<Remove>` `<Encrypt>` `<Locked>`                      | 改英文名、删掉、加密的弹窗，加密过的条目页                                                                     |
+| `useSaving(about)`                                                | 上面都不合用时：`save([步骤])` 一步一步存，`act(方法, 参数)` 做别的。没做成的话画 `<Trouble saving>`           |
+| `<EntryBar after busy …>`                                         | 只有「存完到哪了」、没有编辑器的页。`After` 就是 `{ what, saved, head, undo }`                                 |
+| `<ImpactState>` `<ImpactOf>` `reachText()` `refusal()`            | 影响：算不出或填错、展开的全部、一句话、本机服务不收的原因                                                     |
+| `<Marks grid outline row>` 和 `data` 的 `groupsOf(outline, rows)` | 列表里「谁在用」那几格（没读到时留着位置），按给谁用分组                                                       |
+| `<WhoFields kind value onChange>` `placing()`                     | 弹窗和整页里直接摆出来的格子；几条一起放进去                                                                   |
+| `<Settings meta note onChange>` `valueIn()` `withValue()`         | 开头 `---` 里的设置：原文，和其中一项（标题、什么时候用）                                                      |
+| `useView(can)` `<ViewSwitch>`                                     | 看还是写，记着上次的，⌘E                                                                                       |
 
 ## 换页
 
