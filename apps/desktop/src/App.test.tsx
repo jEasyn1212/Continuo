@@ -131,6 +131,8 @@ test("A browser sees the request but can never confirm it", async () => {
   expect(
     within(dialog)
       .getAllByRole("button")
+      // What only folds and unfolds is not an answer.
+      .filter((b) => !b.hasAttribute("aria-expanded"))
       .map((b) => b.textContent),
   ).toEqual(["复制", "知道了"]);
   await click("知道了");

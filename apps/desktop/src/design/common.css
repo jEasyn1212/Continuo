@@ -177,6 +177,27 @@
     font-size: var(--t1);
     line-height: var(--l1);
   }
+  /* 新建的文件夹和里面的文件收成一棵（FileTree） */
+  .file-tree > .fold > summary,
+  .file-tree > p {
+    display: grid;
+    grid-template-columns: var(--s3) minmax(0, 1fr) minmax(0, 3fr);
+    gap: var(--s2);
+    min-height: var(--ctl);
+    align-items: center;
+  }
+  .file-tree > p::before {
+    content: "";
+  }
+  .file-tree .files {
+    gap: var(--s1);
+  }
+  .file-tree .files small {
+    padding-inline-start: var(--s5);
+  }
+  .file-tree .files .fold > summary {
+    flex-wrap: wrap;
+  }
   .file {
     display: flex;
     align-items: baseline;

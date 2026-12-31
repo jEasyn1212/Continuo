@@ -7,7 +7,6 @@ import {
   Degradations,
   Effects,
   ErrorNotice,
-  Files,
   KeptPackages,
   Listed,
   patient,
@@ -26,6 +25,7 @@ import {
   type Beside,
   type CodeChange,
 } from "../../common";
+import { FileList, filesIn } from "../../common/FileTree";
 import { Bones, Button, Fold, Empty, PathText, Reused } from "../../design";
 import type { Change } from "../../machine/change";
 import { NextStep, ReceiptId, type Round } from "../../machine/parts";
@@ -314,7 +314,8 @@ function Write({ profile: r, view: v, change }: Props) {
   }
   if (!p) return <Can method="local.plan" />;
   const changedFiles = p.files.filter((f) => f.change !== "unchanged");
-  const changes = changedFiles.length > 0;
+  const count = filesIn(changedFiles);
+  const changes = count > 0;
   const steps = p.manual_steps
     .filter((s) => !p.kept_packages?.some((k) => s.includes(k.path)))
     .map((s) =>
@@ -345,9 +346,7 @@ function Write({ profile: r, view: v, change }: Props) {
             <PathText path={path} /> 被别的程序改过，留着没动。
           </p>
         ))}
-        {!!done.writes && (
-          <Files files={done.files.map(({ diff: _, ...file }) => file)} />
-        )}
+        {!!done.writes && <FileList files={done.files} brief />}
         <Listed title="还要你自己做" items={steps} />
         <ReceiptId id={done.receipt} />
       </>
@@ -363,12 +362,12 @@ function Write({ profile: r, view: v, change }: Props) {
       </h2>
       <Reused>
         {changes &&
-          (changedFiles.length > 5 && !!p.effects.length ? (
-            <Fold title={`核对 ${changedFiles.length} 处改动`}>
-              <Files files={changedFiles} />
+          (count > 5 && !!p.effects.length ? (
+            <Fold title={`核对 ${count} 处改动`}>
+              <FileList files={changedFiles} />
             </Fold>
           ) : (
-            <Files files={changedFiles} />
+            <FileList files={changedFiles} />
           ))}
         {(!!p.effects.length || changes) && (
           <Effects effects={p.effects} files={p.files} />

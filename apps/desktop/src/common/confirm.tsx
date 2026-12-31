@@ -16,8 +16,10 @@ import {
 } from "../api";
 import { OPERATIONS, terminalCommand, type Method } from "../operations";
 import { CopyLine } from "./CopyLine";
+import type { FileSummary } from "./changes";
 import { Effects, effectWords } from "./EffectGroups";
 import { describeError } from "./errors";
+import { FileList } from "./FileTree";
 import { Modal } from "./Modal";
 
 type Params = Record<string, unknown>;
@@ -311,8 +313,9 @@ function Request({ request }: { request: ConfirmationRequest }) {
       )}
       <details className="confirm-details">
         <summary>详情</summary>
-        {(overview || summary.some((line, i) => line !== original[i])) && (
-          <Lines lines={request.summary} label="全部要做的事" />
+        {(overview ||
+          parts(summary).some((part, i) => part !== original[i])) && (
+          <Lines lines={request.summary} label="全部要做的事" plain />
         )}
         {overview && (
           <>
@@ -336,20 +339,42 @@ function Request({ request }: { request: ConfirmationRequest }) {
   );
 }
 
+const VERBS = { 新建: "create", 修改: "modify", 删除: "remove" } as const;
+/** Core names one file a line; what stands together becomes one tree. Any other line stays. */
+function parts(lines: string[]): (string | FileSummary[])[] {
+  const all: (string | FileSummary[])[] = [];
+  for (const line of lines) {
+    const [, verb, path] = /^(新建|修改|删除) (.*\/.*)$/.exec(line) ?? [];
+    const last = all.at(-1);
+    if (!verb) all.push(line);
+    else {
+      const file = { path, change: VERBS[verb as keyof typeof VERBS] };
+      if (Array.isArray(last)) last.push(file);
+      else all.push([file]);
+    }
+  }
+  return all;
+}
+
 function Lines({
   lines,
   more,
   label = "要做的事",
+  plain,
 }: {
   lines: string[];
   more?: string | null;
   label?: string;
+  /** Core's words as they are, whole paths included. */
+  plain?: boolean;
 }) {
   if (lines.length === 0) return null;
   return (
     <ul className="confirm-summary" aria-label={label}>
-      {lines.map((line, index) => (
-        <li key={index}>{line}</li>
+      {(plain ? lines : parts(lines)).map((part, index) => (
+        <li key={index}>
+          {typeof part === "string" ? part : <FileList files={part} brief />}
+        </li>
       ))}
       {more && <li className="muted">{more}</li>}
     </ul>

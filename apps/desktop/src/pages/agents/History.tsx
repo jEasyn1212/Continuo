@@ -3,7 +3,6 @@ import {
   call,
   Effects,
   ErrorNotice,
-  Files,
   Listed,
   oneLine,
   patient,
@@ -11,6 +10,7 @@ import {
   useLoad,
 } from "../../common";
 import { useConfigName } from "../../data";
+import { FileList } from "../../common/FileTree";
 import { Bones, Button, Empty, PathText, Reused, timeText } from "../../design";
 import type { Change } from "../../machine/change";
 import { ReceiptId } from "../../machine/parts";
@@ -176,7 +176,7 @@ function Rollback({
         <>
           <h2>退回以后，文件会这样变</h2>
           <Reused>
-            <Files files={data.files} />
+            <FileList files={data.files} />
             {!!data.effects.length && <Effects effects={data.effects} />}
             <Listed
               title="退回以后还要你自己做"

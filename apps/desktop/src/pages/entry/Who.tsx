@@ -98,7 +98,7 @@ export function changesOf(
   });
 }
 
-const marksOf = (grid: Grid, row: Pick<Item, "sets">): Mark[] => {
+export const marksOf = (grid: Grid, row: Pick<Item, "sets">): Mark[] => {
   const given = givenCells(grid, row);
   return grid.agents.flatMap((agent) => {
     const all = grid.cells.filter((c) => c.agent === agent);
