@@ -46,6 +46,10 @@ export interface Held extends HeldEntry {
   version?: string;
   /** The other items that accepting this one accepts too: `target:slot:id`. */
   with?: string[];
+  /** Nothing but library code changed for this entry. */
+  only_code?: boolean;
+  /** This connection loads code from the library folder and only follows a code change. */
+  loads?: boolean;
   /** Only of one that cannot be read. */
   broken?: Version | null;
   kept?: Version | null;

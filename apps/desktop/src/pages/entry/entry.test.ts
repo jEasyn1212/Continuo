@@ -126,6 +126,64 @@ describe("存完说到哪一步", () => {
     );
   });
 
+  it("改动技能脚本时，别的配置上只是跟着换的连接不 inflate 保存后的配置份数", () => {
+    const skillKey = (target: string) => ({
+      target,
+      slot: "skill",
+      id: "release-check",
+    });
+    const mcpKey = (target: string) => ({
+      target,
+      slot: "mcp",
+      id: "web-search",
+    });
+    const one = {
+      written: {
+        written: true,
+        version: "v",
+        apply: {
+          applied: [],
+          held: [
+            {
+              item: "claude-work:skill:release-check",
+              key: skillKey("claude-work"),
+              new: true,
+            },
+            {
+              item: "codex/work:skill:release-check",
+              key: skillKey("codex/work"),
+              new: true,
+            },
+            {
+              item: "claude-work:mcp:web-search",
+              key: mcpKey("claude-work"),
+              new: true,
+            },
+            {
+              item: "claude-personal:mcp:web-search",
+              key: mcpKey("claude-personal"),
+              new: true,
+            },
+          ],
+        },
+      } as unknown as Written,
+      preview: {
+        targets: ["claude-work", "codex/work"].map((target) => ({
+          target,
+          items: [`${target}:skill:release-check`],
+          reasons: [],
+        })),
+      } as unknown as Preview,
+    };
+    const lines = outcomeOf([one], name, sync, "1");
+    expect(lines.map((l) => `${l.state} ${l.text}`)).toContain(
+      "you 2 份等你决定",
+    );
+    expect(lines.find((l) => l.state === "you")?.item).toBe(
+      "claude-work:skill:release-check",
+    );
+  });
+
   it("之前选了不再管的那份：说不写、要重新交给 Continuo，不说写进了", () => {
     const one = saved(
       {

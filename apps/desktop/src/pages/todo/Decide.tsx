@@ -14,7 +14,7 @@ import {
   within,
   type LocalOutcome,
 } from "../../common";
-import { useConfigName, useHeld, useTodos } from "../../data";
+import { isFollowing, useConfigName, useHeld, useTodos } from "../../data";
 import {
   Button,
   Check,
@@ -231,17 +231,29 @@ function Details({ rows, paths }: { rows: Held[]; paths?: string[] }) {
           {reasons.map((text) => (
             <p key={text}>{text}</p>
           ))}
-          {effects.map((e, i) => (
-            <p key={i}>
-              <Said text={e.detail} />
-              {(e.path || e.entry) && (
-                <>
-                  {" "}
-                  <PathText path={e.path ?? e.entry!} />
-                </>
-              )}
-            </p>
-          ))}
+          {effects.map((e, i) => {
+            const suffix = e.path ?? e.entry;
+            const sub =
+              e.path && e.entry && e.path.startsWith(`${e.entry}/`)
+                ? e.path.slice(e.entry.length + 1)
+                : "";
+            const shown =
+              !suffix ||
+              e.detail.includes(suffix) ||
+              (sub !== "" && e.detail.includes(sub)) ||
+              (!!e.entry && !e.path && e.detail.includes(`「${e.entry}」`));
+            return (
+              <p key={i}>
+                <Said text={e.detail} />
+                {!shown && suffix && (
+                  <>
+                    {" "}
+                    <PathText path={suffix} />
+                  </>
+                )}
+              </p>
+            );
+          })}
         </section>
       )}
     </>
@@ -294,6 +306,15 @@ export function Decide({ item }: { item: Item<"change"> }) {
   const subject = group
     ? rows
     : [single, ...available.filter((h) => along.includes(h.item))];
+  const changed = subject.filter((h) => !isFollowing(h));
+  const following = changed.length ? subject.filter(isFollowing) : [];
+  const primary = changed.length ? changed : subject;
+  const followKeys = new Set(following.map((h) => h.item));
+  const followEffects = [
+    ...new Map(
+      following.flatMap((r) => r.effects).map((e) => [JSON.stringify(e), e]),
+    ).values(),
+  ];
   const blocked = [
     ...current,
     ...available.filter((h) => along.includes(h.item)),
@@ -389,13 +410,62 @@ export function Decide({ item }: { item: Item<"change"> }) {
         )}
         {group && (
           <section className="block">
-            <h2>同一处代码，影响 {group.items.length} 项</h2>
-            {group.items.map((i) => (
-              <p key={i.item}>
-                {display(i.item)}
-                {i.more && "，还有别的改动"}
-              </p>
-            ))}
+            {following.length > 0 ? (
+              <>
+                {primary.length > 1 && (
+                  <>
+                    <h2>涉及 {primary.length} 项改动</h2>
+                    {group.items
+                      .filter((i) => !followKeys.has(i.item))
+                      .map((i) => (
+                        <p key={i.item}>
+                          {display(i.item)}
+                          {i.more && "，还有别的改动"}
+                        </p>
+                      ))}
+                  </>
+                )}
+                <Fold
+                  title={
+                    item.follow ??
+                    `另有 ${following.length} 项也从库里取代码，会一起换`
+                  }
+                >
+                  {group.items
+                    .filter((i) => followKeys.has(i.item))
+                    .map((i) => (
+                      <p key={i.item}>
+                        {display(i.item)}
+                        {i.more && "，还有别的改动"}
+                      </p>
+                    ))}
+                  {followEffects.map((e, i) => (
+                    <p key={i} className="sub small">
+                      <Said text={e.detail} />
+                    </p>
+                  ))}
+                  <div className="todo-links">
+                    {[
+                      ...new Map(following.map((h) => [entry(h), h])).entries(),
+                    ].map(([href, h]) => (
+                      <a key={href} className="link" href={href}>
+                        打开 {label(h.item).name}
+                      </a>
+                    ))}
+                  </div>
+                </Fold>
+              </>
+            ) : (
+              <>
+                <h2>同一处代码，影响 {group.items.length} 项</h2>
+                {group.items.map((i) => (
+                  <p key={i.item}>
+                    {display(i.item)}
+                    {i.more && "，还有别的改动"}
+                  </p>
+                ))}
+              </>
+            )}
             {code && code.items.length > group.items.length && (
               <p>还有其他配置先停着，不在这次决定里。</p>
             )}
@@ -411,9 +481,9 @@ export function Decide({ item }: { item: Item<"change"> }) {
             </Fold>
           </section>
         )}
-        <Details rows={subject} paths={group?.files.paths} />
+        <Details rows={primary} paths={group?.files.paths} />
         <div className="todo-links">
-          {[...new Map(subject.map((h) => [entry(h), h])).entries()].map(
+          {[...new Map(primary.map((h) => [entry(h), h])).entries()].map(
             ([href, h]) => (
               <a key={href} className="link" href={href}>
                 打开 {label(h.item).name}

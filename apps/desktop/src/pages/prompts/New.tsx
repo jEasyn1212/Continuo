@@ -137,6 +137,13 @@ export function NewPrompt({
           missing || (impact.error !== undefined && "这样还存不了，原因在上面")
         }
         pending={!impact.fresh || !known}
+        revision={JSON.stringify([
+          write,
+          [...placed.given].sort(),
+          [...placed.others].sort(),
+          placed.use,
+          placed.when,
+        ])}
         saving={busy}
         message={
           count

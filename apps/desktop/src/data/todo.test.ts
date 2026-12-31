@@ -310,3 +310,167 @@ it("挡着别的事的排最前，其余按先来后到", () => {
   });
   expect(found[2].title).toBe("两台电脑都改了 2 处");
 });
+
+it("只改了一个技能脚本、两条连接只是跟着换：标题和种类用真的改了的那条，跟着换的放后面一行", () => {
+  const items = [
+    "claude-work:mcp:web-search",
+    "claude-personal:mcp:web-search",
+    "claude-work:mcp:code-review",
+    "claude-work:skill:release-check",
+    "codex/work:skill:release-check",
+  ];
+  const rows: Held[] = [
+    held("claude-work:mcp:web-search", {
+      base: "1",
+      candidate: "1",
+      loads: true,
+      only_code: true,
+      effects: [{ kind: "executable_content", detail: "" }],
+    }),
+    held("claude-personal:mcp:web-search", {
+      base: "1",
+      candidate: "1",
+      loads: true,
+      only_code: true,
+      effects: [{ kind: "executable_content", detail: "" }],
+    }),
+    held("claude-work:mcp:code-review", {
+      base: "1",
+      candidate: "1",
+      loads: true,
+      only_code: true,
+      effects: [{ kind: "executable_content", detail: "" }],
+    }),
+    held("claude-work:skill:release-check", {
+      base: "1",
+      candidate: "2",
+      only_code: true,
+      effects: [{ kind: "executable_content", detail: "" }],
+      changes: [
+        { path: "skills/release-check/scripts/check.sh", change: "modify" },
+      ],
+    }),
+    held("codex/work:skill:release-check", {
+      base: "1",
+      candidate: "2",
+      only_code: true,
+      effects: [{ kind: "executable_content", detail: "" }],
+      changes: [
+        { path: "skills/release-check/scripts/check.sh", change: "modify" },
+      ],
+    }),
+  ];
+  const found = todos({
+    held: list(rows, {
+      code_changes: [
+        {
+          items: items.map((item) => ({ item })),
+          together: [items.slice(0, 3)],
+          connections: ["web-search", "code-review"],
+          skills: ["release-check"],
+          targets: ["claude-work", "claude-personal", "codex/work"],
+          files: { total: 1, paths: ["skills/release-check/scripts/check.sh"] },
+        },
+      ],
+    }),
+  });
+  expect(found).toHaveLength(1);
+  expect(found[0]).toMatchObject({
+    kind: "change",
+    about: "program",
+    title: "「release-check」 里会运行的东西变了",
+  });
+  expect(found[0].from).toContain("claude-work");
+  expect(found[0].from).toContain("codex/work");
+  expect(found[0].from).not.toContain("claude-personal");
+  expect(found[0].kind === "change" && found[0].follow).toBe(
+    "另有 2 条连接也从库里取代码，会一起换",
+  );
+
+  // 真实 sync.held 返回形状：不带 loads 字段、base/candidate 不同，且 changes 里带着技能脚本，
+  // 只有「会从知识库目录加载代码」影响、没有 mcp/<id>.toml 改动。
+  const realRows: Held[] = [
+    held("claude-personal:mcp:web-search", {
+      base: "a1",
+      candidate: "b1",
+      effects: [
+        {
+          kind: "executable_content",
+          entry: "web-search",
+          detail:
+            "连接「web-search」会从知识库目录加载代码，从版本 70a9f9ef851d 到 32367fb971bc 有 1 个文件变了：skills/release-check/scripts/check-tags.sh",
+        },
+        {
+          kind: "secret_destination",
+          entry: "web-search",
+          detail: "密钥会交给变过的代码",
+        },
+      ],
+      changes: [
+        {
+          path: "skills/release-check/scripts/check-tags.sh",
+          change: "modify",
+        },
+      ],
+    }),
+    held("claude-work:mcp:team-wiki", {
+      base: "a2",
+      candidate: "b2",
+      effects: [
+        {
+          kind: "executable_content",
+          entry: "team-wiki",
+          detail:
+            "连接「team-wiki」会从知识库目录加载代码，从版本 70a9f9ef851d 到 32367fb971bc 有 1 个文件变了：skills/release-check/scripts/check-tags.sh",
+        },
+      ],
+      changes: [
+        {
+          path: "skills/release-check/scripts/check-tags.sh",
+          change: "modify",
+        },
+      ],
+    }),
+    held("claude-work:skill:release-check", {
+      base: "a3",
+      candidate: "b3",
+      effects: [
+        {
+          kind: "executable_content",
+          detail: "技能「release-check」新增或改动了脚本",
+        },
+      ],
+      changes: [
+        {
+          path: "skills/release-check/scripts/check-tags.sh",
+          change: "modify",
+        },
+      ],
+    }),
+  ];
+  const realFound = todos({
+    held: list(realRows, {
+      code_changes: [
+        {
+          items: realRows.map(({ item }) => ({ item })),
+          together: [realRows.slice(0, 2).map((r) => r.item)],
+          connections: ["web-search", "team-wiki"],
+          skills: ["release-check"],
+          targets: ["claude-personal", "claude-work"],
+          files: {
+            total: 1,
+            paths: ["skills/release-check/scripts/check-tags.sh"],
+          },
+        },
+      ],
+    }),
+  });
+  expect(realFound).toHaveLength(1);
+  expect(realFound[0]).toMatchObject({
+    kind: "change",
+    about: "program",
+    title: "「release-check」 里会运行的东西变了",
+    from: "影响 claude-work",
+    follow: "另有 2 条连接也从库里取代码，会一起换",
+  });
+});

@@ -707,3 +707,51 @@ test("One place that is in the way is named with what helps there", () => {
     "install_mode",
   );
 });
+
+test("blocked errors carrying targets[].message explain the real reason in plain Chinese with affected configs", () => {
+  const title = (t: string) =>
+    ({ "claude-work": "Claude Code · 工作", "codex/work": "Codex · 工作" })[
+      t
+    ] ?? t;
+  const collide = describeError(
+    new ServiceError(
+      "blocked",
+      "this machine could not render these targets after the edit; nothing was written",
+      {
+        targets: [
+          {
+            target: "claude-work",
+            code: "blocked",
+            message: "same skill name has different content",
+          },
+          {
+            target: "codex/work",
+            code: "blocked",
+            message: "same skill name has different content",
+          },
+        ],
+      },
+    ),
+    title,
+  );
+  expect(collide.title).toContain("同名");
+  expect(collide.title).not.toContain("这一步现在不能做");
+  expect(collide.next).toContain("Claude Code · 工作、Codex · 工作");
+  expect(collide.next).not.toContain("通常是有改动在等你决定");
+  expect(collide.next).toContain("给谁用");
+
+  const cyclic = describeError(
+    new ServiceError("blocked", "raw", {
+      targets: [
+        {
+          target: "claude-work",
+          code: "blocked",
+          message: "cyclic skill dependency",
+        },
+      ],
+    }),
+    title,
+  );
+  expect(cyclic.title).toContain("互相依赖");
+  expect(cyclic.next).toContain("Claude Code · 工作");
+});

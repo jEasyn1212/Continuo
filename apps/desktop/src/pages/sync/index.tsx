@@ -192,7 +192,7 @@ function Overview({ status }: { status: Status }) {
   const { refresh, when } = useRefresh();
   const { connection, can } = useConnection();
   const go = useGo();
-  const { items } = useTodos();
+  const { items, count: todoCount, unread } = useTodos();
   const held = useHeld();
   const machine = useMachine();
   const online = useOnline();
@@ -377,28 +377,25 @@ function Overview({ status }: { status: Status }) {
             "写进 agent",
             machine.error ? (
               "现在读不到"
-            ) : machine.loading && !machine.data ? (
+            ) : todoCount === null || (machine.loading && !machine.data) ? (
               "正在读取…"
+            ) : todoCount > 0 && !status.summary ? (
+              <a className="link" href={to("todo")}>
+                {unread.length ? `至少 ${todoCount}` : todoCount} 件等你处理
+                {unread.length
+                  ? "（还有几样没读到）"
+                  : held.data &&
+                      !mayBeRead(held.data.held) &&
+                      items.some((i) => i.kind === "change")
+                    ? "，你决定之前还用旧的"
+                    : ""}
+              </a>
             ) : (
               <a className="link" title={reload.text} href={to("agents")}>
                 {written.text}
               </a>
             ),
           ],
-          counts?.decide && !status.summary
-            ? [
-                "等你决定",
-                <a className="link" href={to("todo")}>
-                  {counts.times} 处改动
-                  {counts.times < counts.decide
-                    ? `（共 ${counts.decide} 项）`
-                    : ""}
-                  {held.data && !mayBeRead(held.data.held)
-                    ? "，你决定之前还用旧的"
-                    : ""}
-                </a>,
-              ]
-            : null,
           counts?.version
             ? [
                 "agent 版本",
@@ -471,7 +468,9 @@ function Overview({ status }: { status: Status }) {
           <Outcome of={sync} explain={(err) => <Stopped error={err} />} />
         </Reused>
       )}
-      {report && <After report={report} />}
+      {report && (
+        <After report={report} todoCount={todoCount} unread={unread.length} />
+      )}
       {localError && !report?.apply.error && !error && (
         <Reused>
           <ErrorNotice
@@ -504,8 +503,16 @@ function Overview({ status }: { status: Status }) {
     </section>
   );
 }
-function After({ report: { apply, takeover } }: { report: RunReport }) {
-  const { times, decide } = countsOf(apply.held ?? [], apply.code_changes);
+function After({
+  report: { apply, takeover },
+  todoCount,
+  unread,
+}: {
+  report: RunReport;
+  todoCount: number | null;
+  unread: number;
+}) {
+  const { decide } = countsOf(apply.held ?? [], apply.code_changes);
   return (
     <>
       {apply.error && (
@@ -522,9 +529,9 @@ function After({ report: { apply, takeover } }: { report: RunReport }) {
           />
         </Reused>
       )}
-      {decide > 0 && (
+      {decide > 0 && todoCount !== null && todoCount > 0 && !unread && (
         <a className="link" href={to("todo")}>
-          {times} 处改动等你决定
+          {todoCount} 件等你处理
         </a>
       )}
       {!!apply.left?.length && (

@@ -72,9 +72,19 @@ export function outcomeOf(
         [],
     ),
   );
+  const touchedTargets = new Set(
+    kept.flatMap((s) =>
+      (s.preview?.targets ?? [])
+        .filter((t) => t.items.length)
+        .map((t) => t.target),
+    ),
+  );
   const mine = (key: Key) => !seen || items.has(keyOf(key));
   const own = (row: { key: Key; new?: boolean }) =>
-    row.new === undefined ? mine(row.key) : fresh.has(keyOf(row.key));
+    row.new === undefined
+      ? mine(row.key)
+      : fresh.has(keyOf(row.key)) &&
+        (!seen || touchedTargets.has(row.key.target));
 
   const wrote = kept.flatMap((s) => s.written.apply?.applied ?? []);
   const { decide, version, parked } = byWaiting(
@@ -109,7 +119,8 @@ export function outcomeOf(
       detail: `${names(applied)}。开着的对话要重开才会读到。`,
     });
   if (held.length) {
-    const first = decide.find(own)!;
+    const first =
+      decide.find((row) => own(row) && mine(row.key)) ?? decide.find(own)!;
     lines.push({
       state: "you",
       text: `${held.length} 份等你决定`,
@@ -161,7 +172,17 @@ export function outcomeOf(
       state: "note",
       text: `顺带写进了以前没写的 ${caughtUp} 处`,
     });
-  const earlier = decide.filter((row) => !own(row)).length;
+  const bundled = decide.filter((row) => !own(row) && row.new);
+  if (bundled.length) {
+    const entries = list(bundled.map((row) => `${row.key.slot}:${row.key.id}`));
+    const allMcp = bundled.every((row) => row.key.slot === "mcp");
+    lines.push({
+      state: "note",
+      text: `另有 ${entries.length} ${allMcp ? "条连接" : "条"}也从库里取代码，会一起决定`,
+      at: "todo",
+    });
+  }
+  const earlier = decide.filter((row) => !own(row) && !row.new).length;
   if (earlier)
     lines.push({
       state: "note",

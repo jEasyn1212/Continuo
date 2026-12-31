@@ -236,6 +236,16 @@ function Found({
         : "")
     );
   }
+  function wrongFoot(offer: Offer): string {
+    const id = ids[offer.path];
+    if (!id) return `请给 ${nameOf(offer)} 起一个英文名`;
+    if (offer.taken === "deleted" && id === offer.id)
+      return `${nameOf(offer)} 以前删掉过，换一个英文名`;
+    if (taken(id)) return `${nameOf(offer)} 和你已有的重名`;
+    if (picked.some((other) => other !== offer && ids[other.path] === id))
+      return `选中的里面有两个都叫 ${id}`;
+    return `${nameOf(offer)} 的英文名不对`;
+  }
   const unnamed = picked.find(wrong);
   const changes = changesOf(grid, { kind: "skill", sets: [] }, placed);
   // 添加时能一起放进一份组合；还要放进别的，接着一份一份存。
@@ -261,8 +271,15 @@ function Found({
 
   function pick(offer: Offer) {
     const { [offer.path]: had, ...others } = ids;
-    setIds(had === undefined ? { ...others, [offer.path]: offer.id } : others);
-    setAt(offer.path);
+    const next =
+      had === undefined ? { ...others, [offer.path]: offer.id } : others;
+    setIds(next);
+    if (had === undefined) {
+      setAt(offer.path);
+    } else if (at === offer.path) {
+      const remaining = skills.find((s) => s.path in next);
+      if (remaining) setAt(remaining.path);
+    }
   }
   async function add() {
     if (!preview) return;
@@ -353,8 +370,17 @@ function Found({
           {picked.length > 0 && (
             <div className="block">
               <h2>
-                {picked.length > 1 ? `这 ${picked.length} 个给谁用` : "给谁用"}
+                {picked.length === 1
+                  ? `把「${nameOf(picked[0])}」给谁用`
+                  : picked.length === 2
+                    ? `把「${nameOf(picked[0])}」「${nameOf(picked[1])}」给谁用`
+                    : `已选的 ${picked.length} 个技能给谁用`}
               </h2>
+              {picked.length > 2 && (
+                <p className="sub small">
+                  包含：{picked.map(nameOf).join("、")}
+                </p>
+              )}
               <WhoFields
                 kind="skill"
                 value={placed}
@@ -381,7 +407,7 @@ function Found({
                 : !picked.length
                   ? "先勾上要的技能"
                   : unnamed
-                    ? `${nameOf(unnamed)} 的英文名不对`
+                    ? wrongFoot(unnamed)
                     : impact.error !== undefined
                       ? "算不出会改到哪，先加不了"
                       : `${count ? `加好以后给 ${count} 份配置` : "加好以后只存着，不给 agent"}${programs ? `，里面有 ${programs} 个脚本` : ""}。只加你信得过的`}
@@ -462,10 +488,10 @@ function Inside({
           </a>
           ，在「来源和更新」里看。
         </p>
+      ) : offer.problem ? (
+        <p className="mark">不能添加：{oneLine(offer.problem)}</p>
       ) : (
-        offer.problem && (
-          <p className="mark">不能添加：{oneLine(offer.problem)}</p>
-        )
+        id === undefined && <p className="sub">还没勾选，勾上左边才会添加。</p>
       )}
       <Facts
         items={[

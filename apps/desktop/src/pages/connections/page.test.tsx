@@ -112,11 +112,13 @@ const fill = async (name: string, value: string) => {
 };
 async function ready(label: string) {
   await waitFor(
-    () =>
+    () => {
       expect(
         (screen.getByRole("button", { name: label }) as HTMLButtonElement)
           .disabled,
-      ).toBe(false),
+      ).toBe(false);
+      expect(screen.queryByText(/正在算/)).toBeNull();
+    },
     { timeout: 3000 },
   );
 }
@@ -658,4 +660,16 @@ it("权限提醒优先认原因标识，即使后端没有用旧句子", async (
   open("paper/allow");
   const warning = await screen.findByText(/其他账户现在也可以读取配置文件/);
   expect(warning.closest(".mark")).not.toBeNull();
+});
+
+it("改连接后趁预览还没算完就点保存：当场说算完就存，算完接着存", async () => {
+  open();
+  await screen.findByLabelText("网址");
+  fake.slow.add("library.preview");
+  await fill("网址", "https://fast.invalid/mcp");
+  await click(/^保存/);
+  screen.getByText("算完就存");
+  fake.slow.clear();
+  await screen.findByText("存好了");
+  expect(fake.calls("library.write")).toHaveLength(1);
 });

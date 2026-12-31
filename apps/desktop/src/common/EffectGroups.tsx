@@ -2,7 +2,7 @@ import { useId, useState, type ReactNode } from "react";
 import type { Effect, FileSummary } from "./changes";
 import { effectName } from "./effects";
 import { PathText } from "./PathText";
-import { oneLine, visible } from "./visible";
+import { oneLine, place, visible } from "./visible";
 
 const labels = {
   program: "会运行的东西",
@@ -107,9 +107,17 @@ function Items({ rows, group }: { rows: Effect[]; group: Group }) {
     <ul className="impact-list" aria-label="需要留意的影响">
       {[...places].map(([id, items]) => {
         const { path } = items[0];
+        const short = path ? place(path) : "";
+        const repeated =
+          !!path &&
+          items.every(
+            (item) =>
+              item.detail.includes(path) ||
+              (short !== "" && item.detail.includes(short)),
+          );
         return (
           <li key={id} className="impact-line">
-            {path && (
+            {path && !repeated && (
               <small className="impact-place">
                 <PathText path={path} />
               </small>

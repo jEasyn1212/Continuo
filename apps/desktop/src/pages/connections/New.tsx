@@ -156,6 +156,13 @@ export function NewConnection({
         dirty
         blocked={missing || (!!impact.error && "先改好上面的问题")}
         pending={!impact.fresh || !known}
+        revision={JSON.stringify([
+          write,
+          [...placed.given].sort(),
+          [...placed.others].sort(),
+          placed.use,
+          placed.when,
+        ])}
         saving={saving.busy}
         message={
           !known

@@ -13,6 +13,7 @@ export function SaveBar({
   message,
   blocked,
   pending,
+  revision,
   changes,
   code,
   more,
@@ -30,6 +31,8 @@ export function SaveBar({
   message?: ReactNode;
   blocked?: ReactNode;
   pending?: boolean;
+  /** 当前草稿的指纹；等待算完再存时如果内容又变了，就不再替人存。 */
+  revision?: string;
   /** 改了哪几行，`compareLines` 的结果。 */
   changes?: string[];
   code?: boolean;
@@ -46,21 +49,53 @@ export function SaveBar({
   onDrop: () => void;
 }) {
   const [look, setLook] = useState(false);
+  const [queued, setQueued] = useState<string | null>(null);
   useEffect(() => {
     if (!dirty) setLook(false);
   }, [dirty]);
   const save = useRef(onSave);
   save.current = onSave;
-  const ready = dirty && !blocked && !pending && !saving;
+  const rev = revision ?? changes?.join("\n") ?? "";
+  const canQueue = dirty && !blocked && !saving;
+  const ready = canQueue && !pending;
+  const armed = queued !== null && queued === rev && canQueue && !!pending;
+  const trigger = () => {
+    if (document.querySelector("dialog[open]")) return;
+    if (ready) {
+      setQueued(null);
+      save.current();
+    } else if (canQueue && pending && !armed) {
+      setQueued(rev);
+    }
+  };
+  const triggerRef = useRef(trigger);
+  triggerRef.current = trigger;
+  useEffect(() => {
+    if (queued === null) return;
+    if (!canQueue || queued !== rev) {
+      setQueued(null);
+      return;
+    }
+    if (ready) {
+      setQueued(null);
+      if (!document.querySelector("dialog[open]")) save.current();
+    }
+  }, [queued, rev, canQueue, ready]);
   useEffect(() => {
     const press = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.key !== "s") return;
+      if (
+        !(event.metaKey || event.ctrlKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        event.key.toLowerCase() !== "s"
+      )
+        return;
       event.preventDefault();
-      if (ready && !document.querySelector("dialog[open]")) save.current();
+      triggerRef.current();
     };
     window.addEventListener("keydown", press);
     return () => window.removeEventListener("keydown", press);
-  }, [ready]);
+  }, []);
   const count = changes?.filter((line) => /^[+-]/.test(line)).length ?? 0;
   return (
     <>
@@ -76,7 +111,9 @@ export function SaveBar({
             (done ?? idle)
           ) : (
             <span className="line">
-              <span className="clip">{blocked || message}</span>
+              <span className="clip">
+                {blocked || (armed ? "算完就存" : message)}
+              </span>
               {!blocked && count > 0 && (
                 <TextButton
                   className="num"
@@ -91,10 +128,17 @@ export function SaveBar({
         </div>
         {dirty ? (
           <>
-            <Button kind="txt" disabled={saving} onClick={onDrop}>
+            <Button
+              kind="txt"
+              disabled={saving}
+              onClick={() => {
+                setQueued(null);
+                onDrop();
+              }}
+            >
               {dropLabel}
             </Button>
-            <Button kind="pri" disabled={!ready} onClick={onSave}>
+            <Button kind="pri" disabled={!canQueue || armed} onClick={trigger}>
               {saving ? "正在保存…" : saveLabel}
               {!saving && <kbd aria-hidden="true">⌘S</kbd>}
             </Button>

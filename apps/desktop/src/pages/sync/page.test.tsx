@@ -248,3 +248,31 @@ it("手动成功后，下一次后台失败不会被先前的结果挡住", asyn
   await screen.findByText(/最近一次自动同步没有成功/);
   expect(screen.queryByText(/推了 2 次提交/)).toBeNull();
 });
+
+it("同步记录里只改了技能脚本、另有连接跟着换：行标题先说真的改了的那条", async () => {
+  fake.held.records = [
+    {
+      kind: "confirmed",
+      id: "code-1",
+      at: now,
+      entries: [
+        "claude-work:mcp:web-search",
+        "claude-work:mcp:code-review",
+        "claude-work:skill:release-check",
+        "codex:skill:release-check",
+      ],
+      changes: [
+        {
+          path: "skills/release-check/scripts/check.sh",
+          change: "modify",
+          diff: "-echo 1\n+echo 2",
+        },
+      ],
+    },
+  ];
+  start();
+  const row = await screen.findByRole("button", { name: /release-check/ });
+  expect(row.textContent).toContain("release-check");
+  expect(row.textContent).toContain("另有 2 条连接一起换");
+  expect(row.textContent).not.toMatch(/web-search.*release-check/);
+});

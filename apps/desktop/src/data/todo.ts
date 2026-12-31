@@ -75,6 +75,8 @@ export type Todo = Base &
         about: "connection" | "program" | "remove" | "own" | "other";
         rows: Held[];
         change?: CodeChange;
+        /** 只是跟着一起换的连接或条目，放在主标题后面一行说明。 */
+        follow?: string;
       }
     /** 写进去以后在外面被改过的一处。几份配置共用一个文件时只算一处。 */
     | { kind: "edited"; target: string; region: Region }
@@ -435,6 +437,37 @@ function editedPlaces(
   return [...places.values()];
 }
 
+const LOADS_EFFECT = /^连接「[^」]+」会从(?:知识库|库)(?:目录|文件夹)加载代码/;
+
+function ownFileChanged(h: Held): boolean {
+  const { slot, id } = h.key;
+  return (h.changes ?? []).some(({ path }) => {
+    if (slot === "skill")
+      return (
+        path.startsWith(`skills/${id}/`) ||
+        path.startsWith(`vendor/${id}/`) ||
+        path === `skills.d/${id}.toml`
+      );
+    if (slot === "mcp")
+      return path === `mcp/${id}.toml` || path === `mcp/${id}.toml.age`;
+    return path === `notes/${id}.md` || path === `notes/${id}.md.age`;
+  });
+}
+
+/** 本身内容没变、只是因为从库里取代码而被带着一起换的条目。 */
+export function isFollowing(h: Held): boolean {
+  if (h.base === null || h.candidate === null || isMove(h)) return false;
+  if (ownFileChanged(h)) return false;
+  if (h.loads && h.base === h.candidate) return true;
+  if (
+    h.key.slot === "mcp" &&
+    !h.effects.some((e) => e.kind === "mcp_connection") &&
+    h.effects.some((e) => LOADS_EFFECT.test(e.detail))
+  )
+    return true;
+  return h.base === h.candidate && h.key.slot === "mcp" && !h.changes?.length;
+}
+
 /** 同一处改动，只是给不同的配置：同一条、同一版旧的和新的、停下来的原因也一样。 */
 const sameAs = ({ key, base, candidate, reasons, changes }: Held) =>
   JSON.stringify([key.slot, key.id, base, candidate, reasons, changes]);
@@ -477,13 +510,22 @@ function changesOf(
   }
   const used = new Map<string, number>();
   return [...groups.values()].map(({ rows, change }): Todo => {
-    const [{ key }] = rows;
-    const names = unique(rows.map((h) => say.entry(h.key.slot, h.key.id)));
-    const configs = unique(rows.map((h) => h.key.target));
-    const about = aboutOf(rows);
+    const changed = rows.filter((h) => !isFollowing(h));
+    const following = changed.length ? rows.filter(isFollowing) : [];
+    const primary = changed.length ? changed : rows;
+    const ordered = [...primary, ...following];
+    const [{ key }] = primary;
+    const names = unique(primary.map((h) => say.entry(h.key.slot, h.key.id)));
+    const primaryConfigs = unique(primary.map((h) => h.key.target));
+    const configs = unique(ordered.map((h) => h.key.target));
+    const about = aboutOf(primary);
     const id = `${key.slot}:${key.id}`;
     const n = (used.get(id) ?? 0) + 1;
     used.set(id, n);
+    const followIds = unique(following.map((h) => `${h.key.slot}:${h.key.id}`));
+    const follow = followIds.length
+      ? `另有 ${followIds.length} ${following.every((h) => h.key.slot === "mcp") ? "条连接" : "条"}也从库里取代码，会一起换`
+      : undefined;
     return {
       id: n > 1 ? `change:${id}:${n}` : `change:${id}`,
       kind: "change",
@@ -491,13 +533,14 @@ function changesOf(
       title: titleOf(
         about,
         names.length > 1 ? `${names[0]} 等 ${names.length} 条` : `${names[0]} `,
-        rows.every((h) => h.base === null),
-        rows.every((h) => isMove(h) && isSameText(h)),
+        primary.every((h) => h.base === null),
+        primary.every((h) => isMove(h) && isSameText(h)),
       ),
-      from: `影响 ${where(configs)}`,
-      at: Math.min(...rows.map((h) => h.since)),
+      from: `影响 ${where(primaryConfigs)}`,
+      ...(follow && { follow }),
+      at: Math.min(...ordered.map((h) => h.since)),
       configs,
-      rows,
+      rows: ordered,
       ...(change && { change }),
     };
   });

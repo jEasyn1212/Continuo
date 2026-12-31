@@ -74,11 +74,11 @@ it("要人决定的、等版本的、停着的、同一处代码的，各算各�
     apply: { applied: [], held, code_changes: [change] },
   };
   await open("sync");
-  expect(page()).toContain("1 处改动（共 2 项）");
+  expect(page()).toContain("1 件等你处理");
   expect(page()).toContain("1 项改动因为版本先不写，不用你确认");
   expect(todo()).toBe("待处理1");
   await click("立即同步");
-  expect(link(/^1 处改动等你决定$/)).toBe("#/todo");
+  expect(link(/^1 件等你处理$/)).toBe("#/todo");
 });
 
 it("还没读到每一项在等什么，就先不报数", async () => {
@@ -89,7 +89,7 @@ it("还没读到每一项在等什么，就先不报数", async () => {
   expect(page()).not.toMatch(/等你决定|先不写|\d+ 处改动/);
   expect(todo()).toBe("待处理");
   await answer(lists({ held }));
-  expect(page()).toContain("1 处改动");
+  expect(page()).toContain("1 件等你处理");
   expect(page()).toContain("1 项改动因为版本先不写");
   expect(todo()).toBe("待处理1");
 });
@@ -381,7 +381,7 @@ it("服务正忙的读取自己再试，不当成出错", async () => {
   };
   world.answers["sync.status"] = status({ held: [HELD.item] });
   await open("sync");
-  await screen.findByText(/1 处改动/, undefined, { timeout: 3000 });
+  await screen.findByText(/1 件等你处理/, undefined, { timeout: 3000 });
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
@@ -396,4 +396,42 @@ it("这个版本还没有的操作：说没有，不给一个点了没用的按�
   await open("settings/secrets");
   expect(page()).toContain("尚未提供填写密钥。");
   expect(screen.queryByRole("button", { name: "填一个新密钥" })).toBeNull();
+});
+
+it("同步页待处理数字与侧栏一致，手改与等决定合并为一行按件算", async () => {
+  // 1 件手改 + 2 件改动（每件 2 份配置）= 共 3 件待处理，与侧栏一致
+  const held = [
+    one("claude-work", {}, "a"),
+    one("codex", {}, "a"),
+    one("claude-work", {}, "b"),
+    one("codex", {}, "b"),
+  ];
+  waits(held);
+  world.answers["local.status"] = {
+    ...world.fake.machine,
+    targets: [
+      {
+        target: "claude-work",
+        agent: "claude-code",
+        regions: [
+          {
+            region: {
+              target: "claude-work",
+              path: "~/.claude-work/CLAUDE.md",
+              locator: null,
+            },
+            status: "edited",
+            actions: ["reclaim", "restore"],
+            other_targets: [],
+            candidates: [],
+          },
+        ],
+      },
+    ],
+  };
+  await open("sync");
+  expect(todo()).toBe("待处理3");
+  expect(page()).toContain("3 件等你处理");
+  expect(page()).not.toContain("有 1 处要先处理");
+  expect(page()).not.toContain("处改动");
 });

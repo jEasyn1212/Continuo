@@ -50,13 +50,11 @@ export function App() {
     <ThemeContext.Provider value={theme}>
       <ConnectionProvider connection={connection.data}>
         <DraftGuard>
-          <LocalConfirmation>
-            <Toasts>
-              <Router>
-                <Workspace />
-              </Router>
-            </Toasts>
-          </LocalConfirmation>
+          <Toasts>
+            <Router>
+              <Workspace />
+            </Router>
+          </Toasts>
         </DraftGuard>
       </ConnectionProvider>
     </ThemeContext.Provider>
@@ -181,13 +179,17 @@ function Pages({
     <ShellContext.Provider value={shell}>
       {!starting ? (
         <DataProvider list={list} round={round}>
-          <Main />
+          <LocalConfirmation>
+            <Main />
+          </LocalConfirmation>
         </DataProvider>
       ) : (
-        <div className="ui">
-          <Start entry={entry} onDone={done} />
-          <ToastPlace />
-        </div>
+        <LocalConfirmation>
+          <div className="ui">
+            <Start entry={entry} onDone={done} />
+            <ToastPlace />
+          </div>
+        </LocalConfirmation>
       )}
     </ShellContext.Provider>
   );

@@ -39,6 +39,29 @@ import {
 import { About } from "./About";
 
 const kinds = { auto: "自动", confirmed: "你同意的", undo: "撤回" };
+
+/** 同步记录里的条目 `target:slot:id` 或 `slot:id` 对应库里哪一类路径。 */
+function parseEntry(entry: string): { slot: string; id: string } {
+  const parts = entry.split(":");
+  const slots = ["always", "on_demand", "skill", "mcp"];
+  const at = slots.includes(parts[0]) && parts.length < 3 ? 0 : 1;
+  return { slot: parts[at] ?? "", id: parts.slice(at + 1).join(":") };
+}
+function entryMatchesPath(entry: string, path: string): boolean {
+  const { slot, id } = parseEntry(entry);
+  if (!id) return false;
+  if (slot === "skill")
+    return (
+      path.startsWith(`skills/${id}/`) ||
+      path.startsWith(`vendor/${id}/`) ||
+      path === `skills.d/${id}.toml`
+    );
+  if (slot === "mcp")
+    return path === `mcp/${id}.toml` || path === `mcp/${id}.toml.age`;
+  if (slot === "always" || slot === "on_demand")
+    return path === `notes/${id}.md` || path === `notes/${id}.md.age`;
+  return false;
+}
 type Row = {
   id: string;
   at: number;
@@ -241,7 +264,21 @@ function RecordRow({
   const { configs } = useConfigs();
   const title = useConfigName();
   const name = useItemName();
-  const items = entries.map(name);
+  const changedPaths = [
+    ...(record?.changes?.map((c) => c.path) ?? []),
+    ...groups.flatMap((g) => g.files.paths),
+  ];
+  const matched = changedPaths.length
+    ? entries.filter((e) => changedPaths.some((p) => entryMatchesPath(e, p)))
+    : [];
+  const primaryEntries = matched.length ? matched : entries;
+  const followedEntries = matched.length
+    ? entries.filter((e) => !matched.includes(e))
+    : [];
+  const orderedEntries = [...primaryEntries, ...followedEntries];
+  const items = orderedEntries.map(name);
+  const primaryItems = primaryEntries.map(name);
+  const followedItems = followedEntries.map(name);
   const targets = new Set(items.map((i) => i.target).filter(Boolean));
   const given = agents.flatMap((agent) => {
     const matches = configs.filter(
@@ -251,12 +288,18 @@ function RecordRow({
       ? [{ agent, uses: matches.map((c) => c.use).filter(Boolean) }]
       : [];
   });
+  const primaryNames = [...new Set(primaryItems.map((i) => i.name))];
+  const followedNames = [...new Set(followedItems.map((i) => i.name))];
+  const followSuffix = followedNames.length
+    ? `（另有 ${followedNames.length} ${followedEntries.every((e) => parseEntry(e).slot === "mcp") ? "条连接" : "条"}一起换）`
+    : "";
   const names = record?.batch
     ? targets.size
       ? `交接了 ${targets.size} 份配置`
       : "整批交接"
-    : [...new Set(items.map((i) => i.name))].join("、") ||
-      "这次改动没有条目明细";
+    : primaryNames.length
+      ? primaryNames.join("、") + followSuffix
+      : "这次改动没有条目明细";
   const kind = record?.batch
     ? "交接"
     : record
@@ -267,13 +310,18 @@ function RecordRow({
   const undone = record?.kind !== "undo" && !!record?.undo;
   const follow = !!(pins.length || groups.length);
   const busy = stale || change.busy;
-  const details = new Map<string, Set<string>>();
-  for (const item of items) {
-    const label = [item.name, item.slot].filter(Boolean).join(" · ");
-    const set = details.get(label) ?? new Set();
-    if (item.target) set.add(title(item.target));
-    details.set(label, set);
-  }
+  const groupDetails = (list: typeof items) => {
+    const map = new Map<string, Set<string>>();
+    for (const item of list) {
+      const label = [item.name, item.slot].filter(Boolean).join(" · ");
+      const set = map.get(label) ?? new Set();
+      if (item.target) set.add(title(item.target));
+      map.set(label, set);
+    }
+    return [...map];
+  };
+  const primaryDetails = groupDetails(primaryItems);
+  const followedDetails = groupDetails(followedItems);
   return (
     <div>
       <button
@@ -303,11 +351,27 @@ function RecordRow({
       </button>
       {open && (
         <div className="record-detail block">
-          {[...details].map(([label, places]) => (
+          {primaryDetails.map(([label, places]) => (
             <p key={label}>
               {label} <span className="mid">{[...places].join("、")}</span>
             </p>
           ))}
+          {followedDetails.length > 0 && (
+            <div className="tight">
+              <p className="sub small">
+                另有 {followedNames.length}{" "}
+                {followedEntries.every((e) => parseEntry(e).slot === "mcp")
+                  ? "条连接"
+                  : "条"}
+                也从库里取代码，一起换了：
+              </p>
+              {followedDetails.map(([label, places]) => (
+                <p key={label} className="mid">
+                  {label} <span className="sub">{[...places].join("、")}</span>
+                </p>
+              ))}
+            </div>
+          )}
           {record && !record.changes?.length && (
             <p className="sub">当时改了哪些字，这里看不到。</p>
           )}

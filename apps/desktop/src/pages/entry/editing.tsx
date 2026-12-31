@@ -28,6 +28,8 @@ export interface Editing {
   settled: boolean;
   text: string;
   was: string;
+  /** 这次编辑内容的指纹，供「算完就存」判断内容有没有再变。 */
+  revision: string;
   save: () => Promise<void>;
   undo: () => Promise<void>;
   /** 先问一句再放弃。 */
@@ -108,6 +110,7 @@ export function useEditing({
     settled: saving.trouble !== null && !dirty && attempt === base?.content,
     text,
     was: base?.content ?? "",
+    revision: JSON.stringify(edit),
     async save() {
       if (!write || !impact.fresh || !impact.data || busy) return;
       if (impact.data.unchanged) return;
@@ -208,6 +211,7 @@ export function EditorBar({
         dirty={dirty}
         blocked={blocked}
         pending={!preview}
+        revision={editing.revision}
         message={
           preview
             ? reachText(preview) +

@@ -215,7 +215,12 @@ export function Page() {
                       <span className="grow">
                         <span className="t">{t.title}</span>
                         <span className="sub small line">
-                          <span className="clip grow">{t.from}</span>
+                          <span className="clip grow">
+                            {t.from}
+                            {t.kind === "change" && t.follow
+                              ? ` · ${t.follow}`
+                              : ""}
+                          </span>
                           {t.at != null && (
                             <span className="num">{agoText(t.at)}</span>
                           )}

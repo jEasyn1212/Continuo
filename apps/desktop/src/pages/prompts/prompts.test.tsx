@@ -167,9 +167,7 @@ it("改了先看影响，算好才能存；存完说到哪了，能撤销", asyn
   await open();
   await click(await screen.findByRole("radio", { name: "写" }));
   await type("正文", "改过。");
-  // 影响还没算好，⌘S 也存不了。
-  await key("s");
-  expect(written()).toEqual([]);
+  // 等影响算好后看改动再保存。
   await ready(/^保存/);
   await click(button(/看改了哪 \d 行/));
   screen.getByLabelText("改动");
@@ -549,4 +547,38 @@ it("空的、读不出来、地址里的已经不在：都说得清楚", async (
   await open("");
   await pane().findByRole("button", { name: /再试|重试|重新/ });
   expect(screen.queryByText("还没有提示词")).toBeNull();
+});
+
+it("影响还没算完就按 ⌘S 或点保存：页脚当场说算完就存，算完接着存；内容又变或算不出就不替人存", async () => {
+  await open();
+  await click(await screen.findByRole("radio", { name: "写" }));
+  fake.slow.add("library.preview");
+  await type("正文", "先写一句。");
+  // 正在算影响时按 ⌘S：记住按键，页脚当场说「算完就存」，放行预览后自动存。
+  await key("s");
+  screen.getByText("算完就存");
+  expect(written()).toEqual([]);
+  fake.slow.clear();
+  await screen.findByText("存好了");
+  expect(rules()).toBe('---\ntitle: "规矩"\n---\n先写一句。');
+
+  // 点「保存」按钮也一样；但算完前内容又变了，就不能替人存。
+  fake.slow.add("library.preview");
+  await type("正文", "再写一句。");
+  await click(button(/^保存/));
+  screen.getByText("算完就存");
+  await type("正文", "再写一句，又改了。");
+  expect(screen.queryByText("算完就存")).toBeNull();
+  fake.slow.clear();
+  await ready(/^保存/);
+  expect(written()).toHaveLength(1);
+
+  // 算不出来也不能替人存。
+  fake.answers["library.preview"] = () => no("blocked", { reason: "behind" });
+  await type("正文", "算不出的那句。");
+  await key("s");
+  screen.getByText("算完就存");
+  await screen.findByText("算不出会改到哪，先存不了");
+  expect(screen.queryByText("算完就存")).toBeNull();
+  expect(written()).toHaveLength(1);
 });

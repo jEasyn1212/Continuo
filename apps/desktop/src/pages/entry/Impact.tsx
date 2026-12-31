@@ -263,6 +263,7 @@ export function refusal(error: unknown): string {
 }
 /** 边填边算时：填错了、算不出来、正在算。算好了是空的。 */
 export function ImpactState({ impact }: { impact: Asked }) {
+  const nameOf = useConfigName();
   const why = refusal(impact.error);
   if (why)
     return (
@@ -272,7 +273,7 @@ export function ImpactState({ impact }: { impact: Asked }) {
       </p>
     );
   if (impact.error !== undefined) {
-    const { title, next, detail } = describeError(impact.error);
+    const { title, next, detail } = describeError(impact.error, nameOf);
     return (
       <div role="alert" className="block">
         <p className="mark">{title}。</p>

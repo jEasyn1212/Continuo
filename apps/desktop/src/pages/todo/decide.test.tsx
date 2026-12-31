@@ -249,7 +249,7 @@ it("agent 自己已经能读到的，不说成还没给它看", async () => {
     expect(page().includes("它已经读到新内容")).toBe(read);
     cleanup();
     await open("sync");
-    expect(page()).toContain("1 处改动");
+    expect(page()).toContain("1 件等你处理");
     expect(page().includes("你决定之前还用旧的")).toBe(!read);
   }
 });
@@ -491,4 +491,90 @@ it("不止一处连在一起等，用不着人决定的不出现在这里", asyn
   await open("sync");
   expect(page()).toContain("2 项改动因为版本先不写，不用你确认");
   expect(page()).not.toContain("等你决定");
+});
+
+it("只改了技能脚本而连接只是跟着换：标题说技能，跟着换的连接折起来点开再列", async () => {
+  const rows: Held[] = [
+    one("web-search", {
+      key: { target: "claude-work", slot: "mcp", id: "web-search" },
+      base: "1",
+      candidate: "1",
+      loads: true,
+      only_code: true,
+      version: "v0",
+      effects: [
+        {
+          kind: "executable_content",
+          entry: "web-search",
+          detail:
+            "连接「web-search」会从知识库目录加载代码，从版本 f0981932fdd6 到 a1b2c3d4e5f6 有 1 个文件变了：skills/release-check/scripts/check.sh",
+        },
+      ],
+      changes: [],
+    }),
+    one("code-review", {
+      key: { target: "claude-work", slot: "mcp", id: "code-review" },
+      base: "1",
+      candidate: "1",
+      loads: true,
+      only_code: true,
+      version: "v1",
+      effects: [
+        {
+          kind: "executable_content",
+          entry: "code-review",
+          detail:
+            "连接「code-review」会从知识库目录加载代码，从版本 f0981932fdd6 到 a1b2c3d4e5f6 有 1 个文件变了：skills/release-check/scripts/check.sh",
+        },
+      ],
+      changes: [],
+    }),
+    one("release-check", {
+      key: { target: "claude-work", slot: "skill", id: "release-check" },
+      base: "1",
+      candidate: "2",
+      only_code: true,
+      version: "v2",
+      effects: [
+        {
+          kind: "executable_content",
+          entry: "release-check",
+          detail: "技能「release-check」里的脚本 scripts/check.sh 变了",
+        },
+      ],
+      changes: [
+        {
+          path: "skills/release-check/scripts/check.sh",
+          change: "modify",
+          diff: "-echo 1\n+echo 2",
+        },
+      ],
+    }),
+  ];
+  waits(rows, {
+    code_changes: [
+      {
+        items: rows.map(({ item, version }) => ({ item, version })),
+        together: [rows.slice(0, 2).map((r) => r.item)],
+        connections: ["web-search", "code-review"],
+        skills: ["release-check"],
+        targets: ["claude-work"],
+        files: { total: 1, paths: ["skills/release-check/scripts/check.sh"] },
+      },
+    ],
+  });
+  await open("todo");
+  expect(
+    screen.getByRole("heading", {
+      level: 1,
+      name: "release-check 里会运行的东西变了",
+    }),
+  ).toBeTruthy();
+  expect(page()).not.toContain("如果密钥要交给新去处");
+  const fold = screen
+    .getByText("另有 2 条连接也从库里取代码，会一起换")
+    .closest("details")!;
+  expect(fold.open).toBe(false);
+  expect(fold.textContent).toContain("web-search");
+  expect(fold.textContent).toContain("code-review");
 });

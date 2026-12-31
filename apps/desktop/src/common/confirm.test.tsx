@@ -349,3 +349,144 @@ test("新确认说明原样显示，旧说明只换显示词，核对详情仍�
   expect(all.textContent).toContain(current);
   await click("取消");
 });
+
+test("核对框标题说这件事、换成本机配置名、版本号进详情、路径不重复三遍且保留全部安全事实", async () => {
+  const { ConfigNames } = await import("./agents");
+  cleanup();
+  const names = new Map([
+    ["claude-work", "Claude Code · 工作"],
+    ["codex/work", "Codex · 工作"],
+  ]);
+  render(
+    <ConfigNames.Provider value={names}>
+      <LocalConfirmation>
+        <Page />
+      </LocalConfirmation>
+    </ConfigNames.Provider>,
+  );
+
+  // 1) library.write: 标题说「保存 release-check」，替换配置名和路径不重复三遍
+  method = "library.write";
+  params = { kind: "skill", id: "release-check", path: "scripts/check.sh" };
+  invoke.mockResolvedValueOnce(
+    needs({
+      method: "library.write",
+      assurance: "owner",
+      summary: [
+        "保存技能「release-check」的改动",
+        "修改 skills/release-check/scripts/check.sh",
+        "这台电脑上受影响的配置：claude-work、codex/work",
+      ],
+      effects: [
+        {
+          kind: "executable_content",
+          entry: "release-check",
+          path: "skills/release-check/scripts/check.sh",
+          detail:
+            "技能「release-check」里的脚本 skills/release-check/scripts/check.sh 变了",
+        },
+      ],
+    }),
+  );
+  await click("切换");
+  let dlg = screen.getByRole("dialog");
+  expect(dlg.getAttribute("aria-label")).toBe("保存 release-check");
+  let folded = screen.getByRole("group");
+  let visible = dlg.textContent!.replace(folded.textContent!, "");
+  expect(visible).toContain("Claude Code · 工作、Codex · 工作");
+  expect(visible).not.toContain("claude-work");
+  expect(visible).not.toContain("codex/work");
+  expect(
+    visible.split("skills/release-check/scripts/check.sh").length - 1,
+  ).toBeLessThanOrEqual(2);
+  await click("取消");
+
+  // 2) sync.decide: 标题说「把 release-check 换成新的」，版本号进详情，两条取代码连接合说但一条不漏
+  method = "sync.decide";
+  params = {
+    decision: "accept",
+    items: [
+      { item: "claude-work:mcp:web-search", version: "v1" },
+      { item: "claude-work:skill:release-check", version: "v2" },
+    ],
+  };
+  invoke.mockResolvedValueOnce(
+    needs({
+      method: "sync.decide",
+      assurance: "owner",
+      summary: [
+        "知识库目录从版本 f0981932fdd6 换到 a1b2c3d4e5f6，从那里加载代码的连接都跑那一版的代码",
+        "更新技能「release-check」，共 2 份配置：claude-work、codex/work",
+        "重新写入 MCP 连接「web-search」，共 1 份配置：claude-work",
+        "写入 ~/.claude-work/skills/release-check/scripts/check.sh",
+      ],
+      effects: [
+        {
+          kind: "executable_content",
+          entry: "web-search",
+          detail:
+            "连接「web-search」会从知识库目录加载代码，从版本 f0981932fdd6 到 a1b2c3d4e5f6 有 1 个文件变了：skills/release-check/scripts/check.sh",
+        },
+        {
+          kind: "executable_content",
+          entry: "code-review",
+          detail:
+            "连接「code-review」会从知识库目录加载代码，从版本 f0981932fdd6 到 a1b2c3d4e5f6 有 1 个文件变了：skills/release-check/scripts/check.sh",
+        },
+        {
+          kind: "secret_destination",
+          entry: "web-search",
+          detail: "密钥会交给变过的代码",
+        },
+      ],
+    }),
+  );
+  await click("切换");
+  dlg = screen.getByRole("dialog");
+  expect(dlg.getAttribute("aria-label")).toBe("把 release-check 换成新的");
+  folded = screen.getByRole("group");
+  visible = dlg.textContent!.replace(folded.textContent!, "");
+  expect(visible).not.toContain("f0981932fdd6");
+  expect(visible).not.toContain("知识库");
+  expect(visible).toContain("Claude Code · 工作、Codex · 工作");
+  expect(visible).toContain("web-search");
+  expect(visible).toContain("code-review");
+  expect(visible).toContain("密钥会交给变过的代码");
+  const effectsArea = screen.getByRole("region", { name: "影响" });
+  expect(
+    effectsArea.textContent!.split("skills/release-check/scripts/check.sh")
+      .length - 1,
+  ).toBe(1);
+  // 详情里保留完整版本号与原句
+  expect(folded.textContent).toContain("f0981932fdd6");
+  expect(folded.textContent).toContain("a1b2c3d4e5f6");
+  await click("取消");
+
+  // 3) vendor.add: 标题说「添加 audio-to-text」，「分组「common」」换成人话
+  method = "vendor.add";
+  params = {
+    skills: [{ path: "skills/audio-to-text", id: "audio-to-text" }],
+    set: "common",
+  };
+  invoke.mockResolvedValueOnce(
+    needs({
+      method: "vendor.add",
+      assurance: "owner",
+      summary: [
+        "添加别人写的技能「audio-to-text」",
+        "放进分组「common」，给用这个分组的所有 agent",
+        "这台电脑上受影响的配置：claude-work、codex/work",
+      ],
+      effects: [],
+    }),
+  );
+  await click("切换");
+  dlg = screen.getByRole("dialog");
+  expect(dlg.getAttribute("aria-label")).toBe("添加 audio-to-text");
+  folded = screen.getByRole("group");
+  visible = dlg.textContent!.replace(folded.textContent!, "");
+  expect(visible).not.toContain("分组「common」");
+  expect(visible).toContain("给全部 agent 用");
+  expect(visible).toContain("Claude Code · 工作、Codex · 工作");
+  await click("取消");
+});

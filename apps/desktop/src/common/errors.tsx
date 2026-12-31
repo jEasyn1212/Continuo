@@ -2,7 +2,7 @@ import { desktopAvailable, ServiceError } from "../api";
 import { OPERATIONS } from "../operations";
 import type { PageId } from "./shell";
 import { useTitle } from "./agents";
-import { plainText } from "./plain";
+import { plain, plainText } from "./plain";
 import type { Unreached } from "./held";
 import { waitsForAgent } from "./stopped";
 import { oneLine, place } from "./visible";
@@ -437,6 +437,102 @@ function notReleased(
   ];
 }
 
+/** Why a target could not be composed or rendered after an edit (`details.targets[].message`). */
+interface TargetProblem {
+  target: string;
+  code?: string;
+  message: string;
+  skill?: string;
+  note?: string;
+  line?: number;
+}
+const TARGET_REASONS: Record<string, [what: string, fix: string]> = {
+  "same skill name has different content": [
+    "有两个同名、但内容不一样的技能，不能同时给同一份配置",
+    "先改「给谁用」（比如选「都不给」，先只存进库里），或者先不再给这些配置用原来那个同名的技能，再试一次",
+  ],
+  "conflicting note mode or trigger": [
+    "同一条提示词在两处设了不一样的读法或触发条件",
+    "检查「给谁用」，把读法改成一致再试",
+  ],
+  "required skill excluded for target": [
+    "有技能依赖另一个技能，但那个技能没有给这份配置",
+    "把被依赖的技能也给这份配置，或者先把需要它的技能从这份配置里拿掉",
+  ],
+  "cyclic skill dependency": [
+    "有几个技能互相依赖，绕成了一圈",
+    "打开相关技能的设置，解开循环依赖再试",
+  ],
+  "different credentials for the same service": [
+    "同一个连接地址配了不同的密钥",
+    "核对连接的密钥设置，改成一致或者分开给不同配置",
+  ],
+  "conflicting connection settings": [
+    "同一条连接在不同地方的设置冲突",
+    "核对连接和「给谁用」的设置，改成一致再试",
+  ],
+  "missing or unresolved variable": [
+    "还有这台电脑的文件夹变量没有填",
+    "到「设置」的「这台电脑用什么」里把缺少的文件夹填好，再试一次",
+  ],
+  "credential-like variable": [
+    "文件夹变量里像是有密钥，不能直接放这里",
+    "把密钥改填到「设置」的「密钥」里，再试一次",
+  ],
+  "invalid service address": [
+    "连接的地址格式不对",
+    "检查连接的网址写法，改对后再试",
+  ],
+};
+function targetReason(msg: string): [what: string, fix: string] {
+  const known = TARGET_REASONS[msg];
+  if (known) return known;
+  if (/[\u4e00-\u9fff]/.test(msg))
+    return [plainText(msg).replace(/。$/, ""), "改好后再试一次"];
+  const translated = plain(msg);
+  if (!translated.raw)
+    return [translated.text.replace(/。$/, ""), "调整设置或「给谁用」后再试"];
+  return [
+    "这一步和这份配置现在的设置冲突",
+    "先调整改动内容或「给谁用」（比如先选「都不给」），详情见下面的排查信息",
+  ];
+}
+function targetProblems(
+  rows: TargetProblem[],
+  reason: unknown,
+  title: Title,
+): [title: string, next: string] {
+  if (typeof reason === "string" && /[\u4e00-\u9fff]/.test(reason)) {
+    const clean = plainText(reason).replace(/。$/, "");
+    const parts = clean.split("。");
+    return [parts[0], `${parts.slice(1).join("。") || "处理好以后再试一次"}。`];
+  }
+  const byReason = new Map<string, { targets: string[]; fix: string }>();
+  for (const row of rows) {
+    const [what, fix] = targetReason(row.message);
+    const group = byReason.get(what) ?? { targets: [], fix };
+    const who = title(row.target);
+    if (!group.targets.includes(who)) group.targets.push(who);
+    byReason.set(what, group);
+  }
+  const someTargets = (list: string[]) =>
+    list.length > 3
+      ? `${list.slice(0, 3).join("、")} 等 ${list.length} 份配置`
+      : list.join("、");
+  const groups = [...byReason];
+  if (groups.length === 1) {
+    const [[what, { targets, fix }]] = groups;
+    return [what, `涉及 ${someTargets(targets)}。${fix}。`];
+  }
+  const lines = groups.map(
+    ([what, { targets }]) => `${someTargets(targets)}：${what}`,
+  );
+  return [
+    "有几份配置现在算不出来，没有做任何改动",
+    `${lines.join("；")}。${groups[0][1].fix}。`,
+  ];
+}
+
 export function describeError(
   error: unknown,
   title: Title = (landing) => landing,
@@ -627,9 +723,12 @@ export function describeError(
       next: `先看看 ${some(kept)} 里的改动要不要留，再重新预览。`,
       detail: detailOf(code, message, details),
     };
-  const readers = (details.targets as string[] | undefined)
-    ?.map(title)
-    .join("、");
+  const readers = Array.isArray(details.targets)
+    ? details.targets
+        .filter((t): t is string => typeof t === "string")
+        .map(title)
+        .join("、")
+    : undefined;
   if (details.reason === "readers_differ")
     return {
       title: "几份配置共用这条连接，要的内容不一样，没有允许它用密钥",
@@ -841,6 +940,20 @@ export function describeError(
       next: `还要一起选上：${missing.map((item) => entryText(item, title)).join("、")}。`,
       detail: detailOf(code, message, details),
     };
+  // Targets that could not be composed or rendered after an edit (`details.targets[].message`).
+  const brokenTargets = Array.isArray(details.targets)
+    ? (details.targets as unknown[]).filter(
+        (row): row is TargetProblem =>
+          !!row &&
+          typeof row === "object" &&
+          typeof (row as TargetProblem).target === "string" &&
+          typeof (row as TargetProblem).message === "string",
+      )
+    : [];
+  if (code === "blocked" && brokenTargets.length) {
+    const [what, next] = targetProblems(brokenTargets, details.reason, title);
+    return { title: what, next, detail: detailOf(code, message, details) };
+  }
   // Landings that came to use what an earlier write left there.
   const users = names(details.targets).map(title).join("、");
   if (code === "blocked" && users && Array.isArray(details.paths))

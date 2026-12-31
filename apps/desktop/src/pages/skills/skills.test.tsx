@@ -519,7 +519,7 @@ it("从 GitHub 添加：先看，勾上要的，一次存好并给 agent", async
   await click(screen.getByLabelText("要 audio"));
   screen.getByText(/ffmpeg（软件）/);
   await type("audio 的英文名", "pdf-tools");
-  screen.getByText("audio 的英文名不对");
+  screen.getByText("audio 和你已有的重名");
   await type("audio 的英文名", "audio-text");
   await ready("添加 2 个");
   await click(button("添加 2 个"));
@@ -690,4 +690,60 @@ it("开头写坏了的，列表和里面都说；地址里的不在了也说", a
   cleanup();
   await open("/nothing");
   await screen.findByRole("heading", { name: "没有这个技能" });
+});
+
+it("改脚本按早了 ⌘S：当场说算完就存，预览算完接着存", async () => {
+  await open("/release-check/scripts/check.sh");
+  await screen.findByText("agent 能直接运行");
+  fake.slow.add("library.preview");
+  await type("scripts/check.sh 的内容", "#!/bin/sh\necho 3\n");
+  await act(
+    async () => void fireEvent.keyDown(window, { key: "s", metaKey: true }),
+  );
+  screen.getByText("算完就存");
+  fake.slow.clear();
+  await screen.findByText("存好了");
+  expect(at("release-check").files!["scripts/check.sh"].content).toBe(
+    "#!/bin/sh\necho 3\n",
+  );
+});
+
+it("从 GitHub 添加：重名时页脚说和你已有的重名；撞名 blocked 直接说原因；取消勾选切到已选且给谁用写清对象", async () => {
+  fake.answers["vendor.preview_add"] = ({ skills }) =>
+    skills
+      ? no(
+          "blocked",
+          {
+            targets: [
+              {
+                target: "claude-work",
+                code: "blocked",
+                message: "same skill name has different content",
+              },
+            ],
+          },
+          "this machine could not render these targets after the edit; nothing was written",
+        )
+      : ok(seen);
+  await look();
+  await click(screen.getByLabelText("要 notes"));
+  await click(screen.getByLabelText("要 audio"));
+  // 给谁用标题明确写着已勾的技能
+  expect(
+    screen.getByRole("heading", { level: 2, name: /notes.*audio.*给谁用/ }),
+  ).toBeTruthy();
+  // 重名时页脚说「和你已有的重名」
+  await type("audio 的英文名", "pdf-tools");
+  screen.getByText("audio 和你已有的重名");
+  // 取消勾选 audio 后，右边切回还勾着的 notes，给谁用明确说 notes
+  await click(screen.getByLabelText("要 audio"));
+  expect(screen.getByRole("heading", { level: 2, name: "notes" })).toBeTruthy();
+  expect(
+    screen.getByRole("heading", { level: 2, name: /notes.*给谁用/ }),
+  ).toBeTruthy();
+  // 预览返回 targets[].message 的 blocked 时，直接用人话写出原因和涉及配置
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("同名");
+  expect(alert.textContent).toContain("Claude Code · 工作");
+  expect(alert.textContent).not.toContain("通常是有改动在等你决定");
 });
