@@ -272,38 +272,26 @@ export function givenText(
   ].join("、")}`;
 }
 
+/** 上次读到的有哪几格：哪一家、哪种用途，照那时排的先后。 */
+export type Seen = Pick<Cell, "agent" | "set">[];
 /**
- * 还没读到这台电脑有哪几份配置时，先照列表自己画个大概，只给列表分组用：每一份不是共用的组合算一种
- * 用途，每一家都有。真的读到以后，分出来的通常一样，行不会跳。没记住几种用途谁先谁后时是
- * `undefined`：先别画，等读到。
+ * 还没读到这台电脑有哪几份配置时，先照上次的画，只给列表分组、排列用。真的读到以后通常一样，行和列
+ * 都不会跳。没有上次，或者里面的组合已经不在了，是 `undefined`：先别画，等读到。
  */
 export function sketchOf(
-  sets: Pick<Row, "id" | "common" | "layouts">[],
-  rows: Pick<Row, "sets">[],
-  layout: string | undefined,
+  sets: Pick<Row, "id" | "common">[],
   titleOf: (set: string) => string,
-  /** 上次读到时，几种用途是怎么排的。 */
-  order: string[] = [],
+  seen: Seen,
 ): Grid | null | undefined {
   const common = sets.find((s) => s.common)?.id;
   if (!common) return null;
-  const uses = sets.filter(
-    (s) =>
-      !s.common && (layout ? s.layouts.includes(layout) : s.layouts.length > 0),
-  );
-  if (uses.length > 1 && uses.some((s) => !order.includes(s.id)))
+  if (
+    !seen.length ||
+    seen.some((c) => c.set && !sets.some((s) => s.id === c.set))
+  )
     return undefined;
-  uses.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
-  const agents = new Set(
-    rows.flatMap((row) => row.sets.flatMap((s) => s.only ?? [])),
-  );
   return gridOf(
-    [...(agents.size ? agents : ["*"])].flatMap((agent) =>
-      (uses.length ? uses.map((s) => s.id) : [null]).map((set) => ({
-        ...{ id: cellId(agent, set), agent, set },
-        ...{ use: "", name: "" },
-      })),
-    ),
+    seen.map((cell) => ({ ...cell, id: "", use: "", name: "" })),
     common,
     titleOf,
   );

@@ -110,7 +110,12 @@ it("慢的几样还没答时，列表和正文先画出来，后到的补上时�
     "layout.list",
   ];
   late.forEach((method) => fake.slow.add(method));
-  localStorage.setItem("continuo.uses", '["work","personal"]');
+  localStorage.setItem(
+    "continuo.seen",
+    JSON.stringify(
+      ["work", "personal"].map((set) => ({ agent: "claude-code", set })),
+    ),
+  );
   await open();
   await pane().findByText("先问再做。");
   const rows = () =>

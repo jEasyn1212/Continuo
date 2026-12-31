@@ -46,6 +46,7 @@ export function useEditing({
   label,
   problem = "",
   first = null,
+  what = "存好了",
   onSaved,
   onDrop,
 }: {
@@ -54,7 +55,8 @@ export function useEditing({
   dirty?: boolean;
   /** 照现在的样子存，要写什么。 */
   edit: Omit<Write, "expected">;
-  before: Before;
+  /** 原来的样子，撤销时写回去；新加的文件没有。 */
+  before?: Before;
   /** 这一条已经不在库里了。 */
   gone: boolean;
   /** 离开时怎么叫它，例如「护栏」。 */
@@ -63,6 +65,8 @@ export function useEditing({
   problem?: string;
   /** 打开时就要说的：刚新建、刚改名。 */
   first?: After | null;
+  /** 存完怎么说，例如「加好了」。 */
+  what?: string;
   onSaved?: () => void;
   onDrop?: () => void;
 }): Editing {
@@ -114,7 +118,7 @@ export function useEditing({
       if (ran.status !== "done") return;
       draft.saved(ran.saved[0].written.version);
       onSaved?.();
-      setAfter({ what: "存好了", ...ran });
+      setAfter({ what, ...ran });
     },
     async undo() {
       if (!after?.undo) return;

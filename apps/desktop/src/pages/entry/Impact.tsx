@@ -52,7 +52,7 @@ export function reachText(preview: Preview): string {
   ].filter(Boolean);
   const rest = unknown ? `，另有 ${unknown} 份现在算不出` : "";
   return parts.length
-    ? `保存后${inPlace && writes.length ? "" : "会"}${parts.join("，")}${rest}`
+    ? `保存后${writes.length && !inPlace ? "会" : " "}${parts.join("，")}${rest}`
     : unknown
       ? `有 ${unknown} 份配置现在算不出会怎么写`
       : "保存后只存着，没有配置要跟着改";

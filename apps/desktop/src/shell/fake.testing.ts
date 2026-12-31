@@ -7,7 +7,7 @@
  *     beforeEach(() => { fake = new Fake(); invoke.mockImplementation(fake.invoke); });
  */
 import { OPERATIONS } from "../operations";
-import type { Entry, Kind, Row, Use } from "../library/types";
+import type { Entry, Kind, Pin, Row, Use } from "../library/types";
 import type { SetFields } from "../library/words";
 
 type Params = Record<string, unknown>;
@@ -27,6 +27,11 @@ interface Stored {
   encrypted?: boolean;
   description?: string;
   vendor?: boolean;
+  /** 技能里除了 `SKILL.md` 的文件；`null` 是不能当文字看的。 */
+  files?: Record<string, { content: string | null; executable?: boolean }>;
+  pins?: Pin[];
+  unreadable?: string;
+  required_by?: string[];
 }
 const note = (id: string, title: string, body: string, about?: string) => ({
   kind: "note" as const,
@@ -34,6 +39,17 @@ const note = (id: string, title: string, body: string, about?: string) => ({
   title,
   description: about,
   content: `---\ntitle: ${JSON.stringify(title)}\n${about ? `description: ${JSON.stringify(about)}\n` : ""}---\n${body}\n`,
+});
+
+/** 一个技能，要用时放进 `entries`，再在 `sets` 里给谁用。 */
+export const skill = (
+  id: string,
+  about: string,
+  more: Partial<Stored> = {},
+): Stored => ({
+  ...{ kind: "skill" as const, id, title: id, description: about },
+  content: `---\nname: ${id}\ndescription: ${JSON.stringify(about)}\n---\n# ${id}\n\n1. 先看。\n`,
+  ...more,
 });
 
 const LANDINGS = [
@@ -147,11 +163,13 @@ export class Fake {
     id: one.id,
     title: one.encrypted ? one.id : one.title,
     ...(one.description && !one.encrypted && { description: one.description }),
-    version: `${one.id}-${one.content.length}-${one.encrypted ? "x" : ""}`,
+    version: `${one.id}-${one.content.length}-${one.encrypted ? "x" : ""}${one.files ? JSON.stringify(one.files).length : ""}`,
     sets: this.usesOf(one),
     layouts: ["office"],
     encrypted: !!one.encrypted,
     vendor: !!one.vendor,
+    ...(one.unreadable && { unreadable: one.unreadable }),
+    ...(one.required_by && { required_by: one.required_by }),
   });
   private setRow = (id: string): Row => ({
     kind: "set",
@@ -165,7 +183,7 @@ export class Fake {
     ...(id === "common" && { common: true }),
   });
 
-  private read({ kind, id }: Params): Answer {
+  private read({ kind, id, path }: Params): Answer {
     if (kind === "set" && this.sets[id as string])
       return ok({
         ...this.setRow(id as string),
@@ -186,10 +204,29 @@ export class Fake {
       });
     const found = this.entries.find((e) => e.kind === kind && e.id === id);
     if (!found) return no("not_found");
+    const file = path === undefined ? null : found.files?.[path as string];
+    if (file === undefined) return no("not_found");
+    const content = file ? file.content : found.content;
     return ok({
       ...this.row(found),
-      path: `notes/${id}.md${found.encrypted ? ".age" : ""}`,
-      content: found.encrypted ? null : found.content,
+      path: found.vendor
+        ? `vendor/${id}/default/SKILL.md`
+        : `${kind}s/${id}${found.encrypted ? ".age" : ""}`,
+      content: found.encrypted ? null : content,
+      ...(content === null && { unavailable: "binary" }),
+      ...(kind === "skill" && {
+        files: [
+          [
+            found.vendor ? "default/SKILL.md" : "SKILL.md",
+            { content: found.content, executable: false },
+          ] as const,
+          ...Object.entries(found.files ?? {}),
+        ].map(([path, { content, executable }]) => ({
+          ...{ path, sha256: "", len: content?.length ?? 9 },
+          executable: !!executable,
+        })),
+      }),
+      ...(found.pins && { pins: found.pins }),
       ...(found.encrypted && { unavailable: "encrypted" }),
     } satisfies Entry);
   }
@@ -200,21 +237,35 @@ export class Fake {
     return found && this.row(found).version;
   }
   private write(params: Params): Answer {
-    const { kind, id, content, fields, expected } = params;
+    const { kind, id, content, fields, expected, path } = params;
     if ((expected ?? undefined) !== this.versionOf(params))
       return no("plan_changed");
     this.head++;
     if (kind === "set") this.sets[id as string] = fields as SetFields;
-    else {
+    else if (path !== undefined) {
+      const one = this.entries.find((e) => e.kind === kind && e.id === id)!;
+      const { from = path, executable } = params;
+      const { [from as string]: old, ...files } = one.files ?? {};
+      one.files = {
+        ...files,
+        [path as string]: {
+          content: content as string,
+          executable: (executable as boolean) ?? !!old?.executable,
+        },
+      };
+    } else {
       const text = content as string;
       const title = /^title: (.*)$/m.exec(text)?.[1] ?? (id as string);
+      const about = /^description: (.*)$/m.exec(text)?.[1];
+      const at = this.entries.findIndex((e) => e.kind === kind && e.id === id);
       const next: Stored = {
+        ...this.entries[at],
         kind: kind as Kind,
         id: id as string,
         title: title.replace(/^"|"$/g, ""),
         content: text,
+        ...(about && { description: about.replace(/^"|"$/g, "") }),
       };
-      const at = this.entries.findIndex((e) => e.kind === kind && e.id === id);
       if (at < 0) this.entries.push(next);
       else this.entries[at] = next;
     }
@@ -314,7 +365,10 @@ export class Fake {
         return this.write(params);
       case "library.delete": {
         this.head++;
-        this.entries = this.entries.filter((e) => e.id !== params.id);
+        if (params.path) {
+          const one = this.entries.find((e) => e.id === params.id)!;
+          delete one.files![params.path as string];
+        } else this.entries = this.entries.filter((e) => e.id !== params.id);
         return ok({ written: true, version: null, apply: { applied: [] } });
       }
       case "local.status":

@@ -1,7 +1,7 @@
 // 条目页共用的计算：标题怎么从开头的设置里读出来、存完说到哪一步。
 import { describe, expect, it } from "vitest";
 import type { Preview, Written } from "../../library/types";
-import { titleIn, withTitle } from "./heading";
+import { valueIn, withValue } from "./heading";
 import { outcomeOf } from "./outcome";
 import { idProblem, readText } from "./words";
 
@@ -17,14 +17,17 @@ describe("标题", () => {
     ["title: [a, b]", null],
     ["title: a: b", null],
     ['title: "没关上', null],
-  ])("%j → %j", (meta, title) => expect(titleIn(meta)).toBe(title));
+  ])("%j → %j", (meta, title) => expect(valueIn(meta, "title")).toBe(title));
 
   it("只换标题那一行，别的一个字不动", () => {
-    expect(withTitle("a: 1\r\ntitle: 旧\r\nb: 2", "$& 新")).toBe(
+    expect(withValue("a: 1\r\ntitle: 旧\r\nb: 2", "title", "$& 新")).toBe(
       'a: 1\r\ntitle: "$& 新"\r\nb: 2',
     );
-    expect(withTitle("a: 1", "新")).toBe('title: "新"\na: 1');
-    expect(withTitle("", "新")).toBe('title: "新"');
+    expect(withValue("a: 1", "title", "新")).toBe('title: "新"\na: 1');
+    expect(withValue("", "title", "新")).toBe('title: "新"');
+    expect(withValue("name: a", "description", "新")).toBe(
+      'name: a\ndescription: "新"',
+    );
   });
 });
 
@@ -69,6 +72,25 @@ describe("存完说到哪一步", () => {
         "1",
       ),
     ).toEqual(["done 存好了", "done 写进了 2 份配置", "done 推到仓库了"]));
+
+  it("一份配置写进了一条、另一条还在等：算在等的里面", () => {
+    const lines = say(
+      [
+        saved(
+          {
+            applied: [key("work"), key("home")],
+            held: [{ item: "home", key: key("home"), new: true }],
+          },
+          ["work", "home"],
+        ),
+      ],
+      name,
+      sync,
+      "1",
+    );
+    expect(lines).toContain("done 写进了 1 份配置");
+    expect(lines).toContain("you 1 份等你决定");
+  });
 
   it("还没重读到存以后的样子时，不说已经推上去", () =>
     expect(say([saved({ applied: [] })], name, sync, "2").at(-1)).toBe(

@@ -24,6 +24,7 @@ import {
   Fold,
   Icon,
   Popover,
+  Reach,
   type Given as Mark,
 } from "../../design";
 import type { Kind, Use } from "../../library/types";
@@ -97,8 +98,7 @@ export function changesOf(
   });
 }
 
-/** 列表右边「谁在用」那几格要的。 */
-export const marksOf = (grid: Grid, row: Pick<Item, "sets">): Mark[] => {
+const marksOf = (grid: Grid, row: Pick<Item, "sets">): Mark[] => {
   const given = givenCells(grid, row);
   return grid.agents.flatMap((agent) => {
     const all = grid.cells.filter((c) => c.agent === agent);
@@ -115,6 +115,24 @@ export const marksOf = (grid: Grid, row: Pick<Item, "sets">): Mark[] => {
     ];
   });
 };
+
+/**
+ * 列表行右边「谁在用」。这台电脑的配置还没读到时照上次的样子留好位置，不说「没给」，读到再画。
+ * `always`：一家都没给也画空格子（表格里），列表里不画。
+ */
+export function Marks({
+  grid,
+  outline,
+  row,
+  always,
+}: {
+  row: Item;
+  always?: boolean;
+} & Pick<ReturnType<typeof useConfigs>, "grid" | "outline">) {
+  const shape = grid ?? outline;
+  if (!shape || !(always || givenCells(shape, row).size)) return null;
+  return <Reach agents={shape.agents} given={grid && marksOf(grid, row)} />;
+}
 
 /** 名字下面那一句：什么时候读，给了谁。 */
 export function useWhoText() {
@@ -413,8 +431,8 @@ function whatText(
   return said.join("，");
 }
 
-/** 格子、怎么读、这台电脑没用到的。 */
-function WhoFields({
+/** 格子、怎么读、这台电脑没用到的。弹窗和整页里直接摆出来用，一行字的用 `WhoDraft`。 */
+export function WhoFields({
   kind,
   row,
   value,

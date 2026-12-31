@@ -126,6 +126,11 @@ body {
   .wrap {
     overflow-wrap: anywhere;
   }
+  /* 旁边再挤也写全 */
+  .fixed {
+    flex: none;
+    white-space: nowrap;
+  }
   .grow {
     flex: 1;
     min-width: 0;

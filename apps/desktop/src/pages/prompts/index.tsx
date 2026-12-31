@@ -1,7 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ErrorNotice, oneLine, useShell } from "../../common";
 import {
-  givenCells,
   groupsOf,
   useConfigs,
   useLibrary,
@@ -16,7 +15,6 @@ import {
   Group,
   Icon,
   More,
-  Reach,
   Reused,
   Search,
   Split,
@@ -25,7 +23,7 @@ import {
 } from "../../design";
 import { useEditable } from "../../library/EntryView";
 import { to, useGo, useRoute } from "../../shell/route";
-import { Locked, marksOf, placedOf, type After } from "../entry";
+import { Locked, Marks, placedOf, READ_ONLY, type After } from "../entry";
 import { NewPrompt } from "./New";
 import { Prompt } from "./Prompt";
 import "./prompts.css";
@@ -94,6 +92,8 @@ export function Page() {
   if (found) kept.current = found;
   const row = found ?? (kept.current?.id === id ? kept.current : undefined);
   const first = done && done.id === id ? done.after : null;
+  // 离开这一条就不用再说了，再打开时是平常的样子。
+  useEffect(() => setDone((d) => (d?.id === id ? d : null)), [id]);
 
   function show(next: string, after: After) {
     setDone({ id: next, after });
@@ -135,9 +135,7 @@ export function Page() {
                           )}
                         </span>
                       )}
-                      {grid && givenCells(grid, r).size > 0 && (
-                        <Reach agents={grid.agents} given={marksOf(grid, r)} />
-                      )}
+                      <Marks grid={grid} outline={outline} row={r} />
                     </a>
                   </li>
                 ))}
@@ -267,6 +265,3 @@ export function Page() {
     />
   );
 }
-
-export const READ_ONLY =
-  "网页没开保存的权限，这里只能看。重启 Continuo Web 并加上 --allow-writes --allow-admin 就能改。";

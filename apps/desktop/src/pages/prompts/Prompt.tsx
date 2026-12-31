@@ -16,18 +16,20 @@ import {
   charCount,
   Choose,
   EditorBar,
+  emptied,
   Encrypt,
+  READ_ONLY,
   Remove,
   Rename,
-  titleIn,
   useEditing,
+  Settings,
   useView,
+  valueIn,
   ViewSwitch,
   Who,
-  withTitle,
+  withValue,
   type After,
 } from "../entry";
-import { READ_ONLY } from ".";
 
 /** 一条提示词：看、写、保存、给谁用，和「⋯」里不常用的。 */
 export function Prompt({
@@ -61,14 +63,14 @@ export function Prompt({
   const [raw, setRaw] = useState(false);
   const text = draft.base ? draft.text : (entry?.content ?? "");
   const { meta, body } = split(text);
-  const title = titleIn(meta);
+  const title = valueIn(meta, "title");
   const editing = useEditing({
     draft,
     edit: { kind: "note", id, content: draft.text },
     before: { content: draft.base?.content ?? "" },
     gone,
     label: `「${oneLine(row.title)}」`,
-    problem: title?.trim() || !/^title:/m.test(meta) ? "" : "标题不能空着",
+    problem: emptied(meta, "title") ? "标题不能空着" : "",
     first,
   });
   const { busy, dirty, torn } = editing;
@@ -95,7 +97,11 @@ export function Prompt({
               disabled={busy}
               onChange={(event) =>
                 draft.edit(
-                  join(text, withTitle(meta, event.target.value), body),
+                  join(
+                    text,
+                    withValue(meta, "title", event.target.value),
+                    body,
+                  ),
                 )
               }
             />
@@ -165,26 +171,12 @@ export function Prompt({
       ) : (
         <>
           {writing && raw && (
-            <label className="strip top">
-              <span className="sub">开头的设置</span>
-              <span className="grow">
-                <textarea
-                  className="area mono"
-                  aria-label="开头的设置"
-                  rows={Math.min(8, meta.split("\n").length + 1)}
-                  value={meta}
-                  disabled={busy}
-                  spellCheck={false}
-                  onChange={(event) =>
-                    draft.edit(join(text, event.target.value, body))
-                  }
-                />
-                <span className="sub small">
-                  每行一项。title 是标题，description 说明什么时候该读它，paths
-                  是只在哪些文件里用。
-                </span>
-              </span>
-            </label>
+            <Settings
+              meta={meta}
+              note="每行一项。title 是标题，description 说明什么时候该读它，paths 是只在哪些文件里用。"
+              disabled={busy}
+              onChange={(next) => draft.edit(join(text, next, body))}
+            />
           )}
           <div className="body scroll">
             {!entry ? (

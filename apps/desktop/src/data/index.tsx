@@ -37,7 +37,7 @@ import type { DeviceList, HeldList, SecretList } from "../sync/model";
 import { configsOf, type Written } from "./configs";
 import { readFirst, readLater } from "./order";
 import { todosOf, type Todo } from "./todo";
-import { gridOf, sketchOf, type Config, type Grid } from "./who";
+import { gridOf, sketchOf, type Config, type Grid, type Seen } from "./who";
 
 export * from "./configs";
 export * from "./todo";
@@ -59,8 +59,8 @@ interface Data {
   composition: Loaded<Composition>;
   /** 有页面要看每份配置读到什么时才读。 */
   compose: () => void;
-  /** 读过的正文，按 `kind/id@version` 记着。 */
-  texts: Map<string, string | null>;
+  /** 读过的条目，按 `kind/id@version` 记着；`null`：没读到。 */
+  texts: Map<string, Entry | null>;
 }
 const DataContext = createContext<Data | null>(null);
 function useData(): Data {
@@ -85,7 +85,7 @@ export function DataProvider({
   const { can } = useConnection();
   const when = `${sync?.head ?? ""}#${round}`;
   const [composing, setComposing] = useState(false);
-  const texts = useRef(new Map<string, string | null>()).current;
+  const texts = useRef(new Map<string, Entry | null>()).current;
   const id = layout?.id ?? null;
 
   const plan = useKept(id, when, () =>
@@ -146,7 +146,7 @@ export function DataProvider({
   };
   return (
     <DataContext.Provider value={data}>
-      <KeepOrder />
+      <KeepSeen />
       {children}
     </DataContext.Provider>
   );
@@ -177,27 +177,30 @@ export function useLibrary() {
   return { ...sorted, ready: data !== undefined, error, loading, reload };
 }
 
-const ORDER = "continuo.uses";
-function lastOrder(): string[] {
+const SEEN = "continuo.seen";
+function lastSeen(): Seen {
   try {
-    const kept: unknown = JSON.parse(localStorage.getItem(ORDER) ?? "[]");
-    return Array.isArray(kept) ? kept.map(String) : [];
+    const kept: unknown = JSON.parse(localStorage.getItem(SEEN) ?? "[]");
+    return Array.isArray(kept) ? (kept as Seen) : [];
   } catch {
     return [];
   }
 }
-/** 记住几种用途怎么排，下次打开时列表先照它画，配置读到以后组的先后不变。 */
-function KeepOrder() {
+/** 记住有哪几格，下次打开时列表先照它画，配置读到以后组和列都不动。 */
+function KeepSeen() {
   const { grid } = useConfigs();
-  const order =
-    grid && JSON.stringify(grid.columns.flatMap((c) => c.set ?? []));
+  const seen =
+    grid &&
+    JSON.stringify(
+      grid.cells.map(({ agent, set }) => ({ agent, set })) satisfies Seen,
+    );
   useEffect(() => {
     try {
-      if (order) localStorage.setItem(ORDER, order);
+      if (seen) localStorage.setItem(SEEN, seen);
     } catch {
-      /* 记不住就算了，只是第一眼可能换一次先后。 */
+      /* 记不住就算了，下次先画灰条。 */
     }
-  }, [order]);
+  }, [seen]);
   return null;
 }
 
@@ -210,7 +213,7 @@ function KeepOrder() {
 export function useConfigs() {
   const { written } = useData();
   const { layout, layouts, layoutsError, loading, personas } = useAgents();
-  const { sets, entries } = useLibrary();
+  const { sets } = useLibrary();
   const titleOf = useCallback(
     (set: string) => oneLine(sets.find((s) => s.id === set)?.title ?? set),
     [sets],
@@ -235,11 +238,11 @@ export function useConfigs() {
       ? { configs, grid, titleOf, known, outline: grid }
       : {
           ...{ configs: [], grid: null, titleOf, known },
-          outline: sketchOf(sets, entries, layout?.id, titleOf, lastOrder()),
+          outline: sketchOf(sets, titleOf, lastSeen()),
         };
   }, [
     ...[layout, layouts, layoutsError, loading, personas],
-    ...[written, titleOf, common, sets, entries],
+    ...[written, titleOf, common, sets],
   ]);
 }
 /** 一份配置叫什么：「Claude Code · 工作」。不在这一套里的用本机服务给的名字。 */
@@ -317,17 +320,19 @@ export function useTodos(): Todos {
   return { items, count: waiting ? null : items.length, unread };
 }
 
-/** 一条的全部内容。按版本记着：没变的再打开不用再读。 */
-export function useEntry(kind: string, id: string | null) {
+/** 一条的全部内容。`path`：技能里的一个文件，不写就是 `SKILL.md`。 */
+export function useEntry(kind: string, id: string | null, path?: string) {
   const { when } = useData();
-  return useKept(id && `${kind}/${id}`, when, () =>
-    readFirst(() => call<Entry>("library.read", { kind, id })),
+  return useKept(id && [kind, id, path].join("/"), when, () =>
+    readFirst(() =>
+      call<Entry>("library.read", { kind, id, ...(path && { path }) }),
+    ),
   );
 }
 
 /**
- * 正文里有没有某个词。只在真的要搜时逐条读，读过的按版本记着；加密的读不了，当没有。
- * `ready` 以前别说「没找到」。
+ * 列表里没有、要逐条读才知道的：正文、别人写的技能来自哪里。`wanted` 时才读，读过的按版本记着；
+ * 加密的读不了，当没有。`ready` 以前别说「没找到」。
  */
 export function useTexts(rows: Item[], wanted: boolean) {
   const { texts } = useData();
@@ -339,13 +344,14 @@ export function useTexts(rows: Item[], wanted: boolean) {
   useEffect(() => {
     if (!next || !key) return;
     let gone = false;
-    patient(() => call<Entry>("library.read", { kind: next.kind, id: next.id }))
-      .then(
-        ({ content }) => content,
-        () => null,
-      )
-      .then((text) => {
-        texts.set(key, text);
+    readLater(() =>
+      patient(() =>
+        call<Entry>("library.read", { kind: next.kind, id: next.id }),
+      ),
+    )
+      .catch(() => null)
+      .then((entry) => {
+        texts.set(key, entry);
         if (!gone) paint((n) => n + 1);
       });
     return () => {
@@ -354,7 +360,8 @@ export function useTexts(rows: Item[], wanted: boolean) {
   }, [key, texts]);
   return {
     ready: !missing.length,
-    textOf: (row: Item) => texts.get(keyOf(row)) ?? "",
+    textOf: (row: Item) => texts.get(keyOf(row))?.content ?? "",
+    pinsOf: (row: Item) => texts.get(keyOf(row))?.pins ?? [],
   };
 }
 
