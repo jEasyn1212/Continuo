@@ -6,7 +6,13 @@ import {
   useNames,
   visible,
 } from "../../common";
-import { useConfigs, useEntry, useLibrary, useSecrets } from "../../data";
+import {
+  useAllowed,
+  useConfigs,
+  useEntry,
+  useLibrary,
+  useSecrets,
+} from "../../data";
 import { Bones, Fold, PathText, Prose, Reused, TextButton } from "../../design";
 import type { Composed, Kind } from "../../library/types";
 import { split } from "../../library/words";
@@ -128,6 +134,7 @@ function Pieces({ row: c, profile: r }: { row: Composed; profile: Profile }) {
   const { titleOf } = useConfigs();
   const { skills, connections } = useLibrary();
   const { data: secrets } = useSecrets();
+  const allowed = useAllowed();
   const source = (kind: Kind, id: string) => {
     const s = c.sources.find((s) => s.kind === kind && s.id === id);
     return !s
@@ -170,14 +177,16 @@ function Pieces({ row: c, profile: r }: { row: Composed; profile: Profile }) {
         t.kind === "keys" &&
         t.rows.some(
           (k) =>
-            (k.target === r.id || k.row?.with.includes(r.id)) && k.entry === id,
+            k.group !== "unsure" &&
+            (k.target === r.id || k.row?.with.includes(r.id)) &&
+            k.entry === id,
         ),
     );
     const status = changed
       ? "连接改动等你决定"
       : pending
         ? "等你允许用密钥"
-        : uses.some((u) => u.status === "unknown")
+        : uses.some((u) => u.status === "unknown" && !allowed(r.id, id))
           ? "还说不准"
           : uses.some((u) => u.status === "lapsed")
             ? "密钥要重新允许"

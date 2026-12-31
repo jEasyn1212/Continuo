@@ -1,4 +1,5 @@
 // 技能页：找、看、写、文件、给谁用、新建、从 GitHub 添加、看新版本再更新。
+import { readFileSync } from "node:fs";
 import {
   act,
   cleanup,
@@ -102,6 +103,26 @@ it("列表：按给谁用分组，能只看自己写的，搜得到用途和作�
   await type("找名字、用途或作者", "没有这种字");
   screen.getByText("没有找到「没有这种字」。");
   await type("找名字、用途或作者", "");
+});
+
+it("说明特别长时，名字还是整个写着，说明只占自己那一列", async () => {
+  const about = "一段很长的说明".repeat(60);
+  fake.entries.push(skill("long-story", about));
+  await open();
+  const name = await screen.findByTitle("long-story");
+  const row = name.closest("a")!;
+  expect(name.textContent).toBe("long-story");
+  // 名字自己一列、宽度写死；说明在下一列，放不下就截，悬停看全。
+  expect(row.children[0].contains(name)).toBe(true);
+  expect(row.children[1].getAttribute("title")).toBe(about);
+  const css = readFileSync("src/pages/skills/skills.css", "utf8");
+  for (const [, first, second] of css.matchAll(
+    /--cols: (\S+) (minmax\(0, 1fr\)|\S+)/g,
+  ))
+    expect([first, second]).toEqual([
+      expect.stringMatching(/^\d+px$/),
+      "minmax(0, 1fr)",
+    ]);
 });
 
 it("配置还没读到时先画出来，不说没给", async () => {

@@ -163,7 +163,11 @@ export function useOverview() {
           : state.text.replace("已退回接管", "已还原").replace("接管", "交接");
     const keyCount = due.flatMap((t) =>
       t.kind === "keys"
-        ? t.rows.filter((k) => k.target === id || k.row?.with.includes(id))
+        ? t.rows.filter(
+            (k) =>
+              k.group !== "unsure" &&
+              (k.target === id || k.row?.with.includes(id)),
+          )
         : [],
     ).length;
     const text = due.length

@@ -36,7 +36,7 @@ import type { MachineStatus } from "../machine/types";
 import type { DeviceList, HeldList, SecretList } from "../sync/model";
 import { configsOf, type Written } from "./configs";
 import { readFirst, readLater } from "./order";
-import { todosOf, type Todo } from "./todo";
+import { allowedIn, pairOf, todosOf, type Todo } from "./todo";
 import { gridOf, sketchOf, type Config, type Grid, type Seen } from "./who";
 
 export * from "./configs";
@@ -56,6 +56,8 @@ interface Data {
   held: Loaded<HeldList>;
   devices: Loaded<DeviceList>;
   secrets: Loaded<SecretList>;
+  /** 哪几份配置的哪几条连接，上次说得准时已经允许用密钥。 */
+  allowed: string[];
   composition: Loaded<Composition>;
   /** 有页面要看每份配置读到什么时才读。 */
   compose: () => void;
@@ -107,6 +109,7 @@ export function DataProvider({
   const secrets = useKept("secrets", when, () =>
     readLater(() => call<SecretList>("secret.list")),
   );
+  const allowed = useKeptAllowed(secrets.data);
   const composition = useKept(composing ? id : null, when, () =>
     readLater(() => call<Composition>("compose.preview")),
   );
@@ -140,6 +143,7 @@ export function DataProvider({
     held,
     devices,
     secrets,
+    allowed,
     composition,
     compose,
     texts,
@@ -177,15 +181,33 @@ export function useLibrary() {
   return { ...sorted, ready: data !== undefined, error, loading, reload };
 }
 
-const SEEN = "continuo.seen";
-function lastSeen(): Seen {
+function kept<T>(key: string): T[] {
   try {
-    const kept: unknown = JSON.parse(localStorage.getItem(SEEN) ?? "[]");
-    return Array.isArray(kept) ? (kept as Seen) : [];
+    const list: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
+    return Array.isArray(list) ? (list as T[]) : [];
   } catch {
     return [];
   }
 }
+/** 改了东西还没同步时，服务说不准哪些连接已经允许过：用上次说得准的。只记配置和连接的名字。 */
+const ALLOWED = "continuo.allowed";
+function useKeptAllowed(secrets: SecretList | undefined) {
+  const last = useRef<string[] | undefined>(undefined);
+  last.current ??= kept<string>(ALLOWED);
+  const now = secrets && allowedIn(secrets);
+  if (now) last.current = now;
+  const text = now && JSON.stringify(now);
+  useEffect(() => {
+    try {
+      if (text) localStorage.setItem(ALLOWED, text);
+    } catch {
+      /* 记不住就算了，最多说一句「还说不准」。 */
+    }
+  }, [text]);
+  return last.current;
+}
+
+const SEEN = "continuo.seen";
 /** 记住有哪几格，下次打开时列表先照它画，配置读到以后组和列都不动。 */
 function KeepSeen() {
   const { grid } = useConfigs();
@@ -238,7 +260,7 @@ export function useConfigs() {
       ? { configs, grid, titleOf, known, outline: grid }
       : {
           ...{ configs: [], grid: null, titleOf, known },
-          outline: sketchOf(sets, titleOf, lastSeen()),
+          outline: sketchOf(sets, titleOf, kept<Seen[number]>(SEEN)),
         };
   }, [
     ...[layout, layouts, layoutsError, loading, personas],
@@ -259,6 +281,12 @@ export const useMachine = () => useData().machine;
 export const useHeld = () => useData().held;
 export const useDevices = () => useData().devices;
 export const useSecrets = () => useData().secrets;
+/** 这份配置的这条连接允许过用密钥没有。刚改了东西还没同步、服务说不准时，照上次说得准的答。 */
+export function useAllowed() {
+  const { allowed } = useData();
+  return (target: string, entry: string) =>
+    allowed.includes(pairOf(target, entry));
+}
 /** `compose.preview`：每份配置读到哪些。用到的页面才会去读。 */
 export function useComposition() {
   const { composition, compose } = useData();
@@ -286,7 +314,7 @@ export function useTodos(): Todos {
   const { can } = useConnection();
   const entry = useNames();
   const config = useConfigName();
-  const { held, machine, devices, secrets } = data;
+  const { held, machine, devices, secrets, allowed } = data;
   const parts = { held, machine, devices, secrets };
   const items = todosOf(
     {
@@ -295,6 +323,7 @@ export function useTodos(): Todos {
       machine: machine.data,
       devices: devices.data,
       secrets: secrets.data,
+      allowed,
     },
     { entry, config },
   );

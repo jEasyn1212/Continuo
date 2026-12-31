@@ -129,7 +129,9 @@ export function Page() {
                         </span>
                       ) : (
                         <span className="fit">
-                          <span className="t clip">{oneLine(r.title)}</span>
+                          <span className="t clip" title={oneLine(r.title)}>
+                            {oneLine(r.title)}
+                          </span>
                           {later(r) && (
                             <span className="hint">{oneLine(later(r))}</span>
                           )}

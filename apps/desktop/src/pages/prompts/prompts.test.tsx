@@ -1,4 +1,5 @@
 // 提示词页：看和写、保存、撤销、给谁用、确认、出错、没保存就离开、新建、改名、加密、删掉。
+import { readFileSync } from "node:fs";
 import {
   act,
   cleanup,
@@ -143,6 +144,23 @@ it("第一次打开还不知道几种用途谁先谁后：等读到了再画，�
   expect(list().queryAllByRole("link")).toEqual([]);
   fake.slow.clear();
   await waitFor(() => expect(list().getAllByRole("link")).toHaveLength(4));
+});
+
+it("什么时候读写得特别长时，名字还是整个写着", async () => {
+  const when = "写一段很长的话来说明什么时候读它".repeat(30);
+  fake.sets.common.on_demand = [{ note: "weekly", when }];
+  await open();
+  const hint = await list().findByText(when);
+  const [name] = hint.parentElement!.children;
+  expect(name.textContent).toBe("周报怎么写");
+  expect(name.getAttribute("title")).toBe("周报怎么写");
+  // 放不下时整句换到下一行，那一行不显示；名字不跟它分宽度。
+  const css = readFileSync("src/pages/prompts/prompts.css", "utf8");
+  const rule = (of: string) => css.split(`${of} {`)[1].split("}")[0];
+  expect(rule(".prompt-row .fit")).toMatch(
+    /flex-wrap: wrap[\s\S]*overflow: hidden/,
+  );
+  expect(rule(".prompt-row .hint")).toContain("flex: none");
 });
 
 it("改了先看影响，算好才能存；存完说到哪了，能撤销", async () => {

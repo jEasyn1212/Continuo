@@ -130,7 +130,7 @@ export function Records({ status }: { status: Status | null }) {
   return (
     <section>
       <div className="line record-heading">
-        <h2 className="h">从别的电脑来的改动</h2>
+        <h2 className="h">写进 agent 的改动</h2>
         {status && (
           <Segmented
             label="看哪些"
@@ -180,7 +180,7 @@ export function Records({ status }: { status: Status | null }) {
         <Empty
           title={only === "fresh" && status ? "都看过了" : "还没有同步记录"}
         >
-          从别的电脑来的改动写进 agent 以后，会记在这里。
+          改动写进 agent 以后，会记在这里。
         </Empty>
       )}
       {!!filtered.length && (data || !!error || !loading) && (

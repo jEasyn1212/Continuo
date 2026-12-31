@@ -240,7 +240,7 @@ export function List({
                     onClick={() => (kept.last = row.id)}
                   >
                     <span className="line">
-                      <span className="clip firm">
+                      <span className="clip firm" title={oneLine(row.title)}>
                         <Lit text={oneLine(row.title)} words={words} />
                       </span>
                       {row.encrypted && (
@@ -258,7 +258,10 @@ export function List({
                         开头写坏了，先不写进 agent
                       </span>
                     ) : (
-                      <span className="mid clip">
+                      <span
+                        className="mid clip"
+                        title={oneLine(row.description ?? "")}
+                      >
                         <Lit
                           text={oneLine(row.description ?? "")}
                           words={words}

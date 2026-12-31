@@ -52,8 +52,11 @@ export function Waiting({
           .filter((k) => k.target === r.id || k.row?.with.includes(r.id))
           .map((k) => ({
             id: t.id,
-            title: `${name("mcp", k.entry)} 要用密钥`,
-            from: "在本机单独允许，没勾的不会写。",
+            title: `${name("mcp", k.entry)} ${k.group === "unsure" ? "能不能用密钥还说不准" : "要用密钥"}`,
+            from:
+              k.group === "unsure"
+                ? "先同步一次才知道。"
+                : "在本机单独允许，没勾的不会写。",
           }))
       : [
           {

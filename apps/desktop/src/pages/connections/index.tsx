@@ -8,6 +8,7 @@ import {
   useLibrary,
   useMachine,
   useRefresh,
+  useAllowed,
   useSecrets,
   useTodos,
   type Item,
@@ -39,6 +40,16 @@ import { Access } from "./Access";
 import "./connections.css";
 export const ready = true;
 const NEW = "+new";
+const READING = 7;
+/** 上次每条在哪一组。没读全以前先照它摆，读到了多半一样，行不会跳。 */
+const WHERE = "continuo.connections";
+function lastWhere(): Record<string, number> {
+  try {
+    return Object(JSON.parse(localStorage.getItem(WHERE) ?? "{}"));
+  } catch {
+    return {};
+  }
+}
 let last: string | undefined;
 export const READ_ONLY =
   "这里只能看。要保存，请到 App 里，或用 --allow-writes 和 --allow-admin 启动本机网页。";
@@ -109,7 +120,8 @@ export function Page() {
     path: [said, sub],
   } = useRoute();
   const { connections, ready, error, reload } = useLibrary();
-  const { grid, known } = useConfigs();
+  const { grid, outline, known } = useConfigs();
+  const before = useState(lastWhere)[0];
   const { busy } = useRefresh();
   const { openEntry } = useShell();
   const go = useGo(),
@@ -124,6 +136,7 @@ export function Page() {
   const { items, count } = useTodos(),
     machine = useMachine(),
     keys = useSecrets(),
+    allowed = useAllowed(),
     held = useHeld();
   const rows = all
     .map((row) => {
@@ -139,7 +152,9 @@ export function Page() {
       );
       const needs =
         items.some(
-          (t) => t.kind === "keys" && t.rows.some((r) => r.entry === id),
+          (t) =>
+            t.kind === "keys" &&
+            t.rows.some((r) => r.entry === id && r.group !== "unsure"),
         ) ||
         keys.data?.uses?.some((u) => u.entry === id && u.status === "lapsed");
       const given = grid
@@ -166,7 +181,8 @@ export function Page() {
         machine.data?.interrupted ||
         agents.layoutsError ||
         keys.data?.uses?.some(
-          (u) => u.entry === id && u.status === "unknown",
+          (u) =>
+            u.entry === id && u.status === "unknown" && !allowed(u.target, id),
         ) ||
         keys.error ||
         held.error ||
@@ -184,11 +200,13 @@ export function Page() {
               : !known ||
                   count === null ||
                   (!row.encrypted && info === undefined)
-                ? 7
+                ? READING
                 : !grid || !targets.length
                   ? 5
                   : !machine.data || !keys.data || !held.data
-                    ? 6
+                    ? machine.loading || keys.loading || held.loading
+                      ? READING
+                      : 6
                     : written.length === targets.length
                       ? 2
                       : written.length
@@ -196,7 +214,26 @@ export function Page() {
                         : 4;
       return { row, state, info, given, change, needs, targets, written };
     })
-    .sort((a, b) => a.state - b.state);
+    .map((r) => ({
+      ...r,
+      group: r.state === READING ? (before[r.row.id] ?? READING) : r.state,
+    }));
+  // 第一次打开，还不知道谁在哪一组：都读到了再一起分，不一条一条地搬。
+  const settled = rows.every((r) => r.state !== READING);
+  if (!settled && !Object.keys(before).length)
+    for (const r of rows) r.group = READING;
+  rows.sort((a, b) => a.group - b.group);
+  const where =
+    settled && rows.length
+      ? JSON.stringify(Object.fromEntries(rows.map((r) => [r.row.id, r.state])))
+      : "";
+  useEffect(() => {
+    try {
+      if (where) localStorage.setItem(WHERE, where);
+    } catch {
+      /* 记不住就算了，下次读完再分组。 */
+    }
+  }, [where]);
   const find = (id?: string) => rows.find((r) => r.row.id === id);
   // 只在首次载入时按优先级选。后台重排或移除连接不能带走正在写的草稿。
   const initial = useRef<string | undefined>(undefined);
@@ -375,7 +412,7 @@ export function Page() {
         ) : (
           <>
             {groups.map((title, i) => {
-              const part = hit.filter((r) => r.state === i);
+              const part = hit.filter((r) => r.group === i);
               return part.length ? (
                 <Group
                   key={title}
@@ -439,10 +476,10 @@ export function Page() {
                                 </span>
                               </span>
                             </span>
-                            {grid && (
+                            {(grid ?? outline) && (
                               <Reach
-                                agents={grid.agents}
-                                given={given}
+                                agents={(grid ?? outline)!.agents}
+                                given={grid && given}
                                 due={i < 2}
                               />
                             )}

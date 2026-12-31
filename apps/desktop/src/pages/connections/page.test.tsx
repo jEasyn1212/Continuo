@@ -74,6 +74,7 @@ function needs() {
   });
 }
 beforeEach(() => {
+  localStorage.clear();
   fake = new Fake();
   invoke.mockImplementation(fake.invoke);
   fake.entries = [{ ...server }];
@@ -539,6 +540,31 @@ it("新请求头只有 Authorization 默认加 Bearer，普通文字与引用互
   expect((screen.getByLabelText("X-Key的内容") as HTMLInputElement).value).toBe(
     "",
   );
+});
+it("读全以前照上次的分组摆，读到了不跳；第一次打开等读全了再分", async () => {
+  fake.entries.push({ ...server, id: "atlas", title: "atlas" });
+  const at = () =>
+    within(screen.getByRole("region", { name: "MCP 连接" }))
+      .getAllByRole("link")
+      .map((a) => a.getAttribute("href"));
+  const titles = () =>
+    [...document.querySelectorAll(".group")].map((g) => g.textContent);
+  fake.slow.add("local.status");
+  open();
+  await screen.findByTitle("atlas");
+  expect(titles()).toEqual(["正在读取…2"]);
+  fake.slow.clear();
+  await waitFor(() => expect(titles()).not.toContain("正在读取…2"));
+  await waitFor(() =>
+    expect(localStorage.getItem("continuo.connections")).toBeTruthy(),
+  );
+  const [first, groups] = [at(), titles()];
+  cleanup();
+  fake.slow.add("local.status");
+  open();
+  await screen.findByTitle("atlas");
+  expect([at(), titles()]).toEqual([first, groups]);
+  fake.slow.clear();
 });
 it("长说明不替换连接名，名称、说明和命令都有原文可看", async () => {
   const description = "一段很长的说明".repeat(80);
