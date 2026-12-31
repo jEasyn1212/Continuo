@@ -99,6 +99,12 @@ export const nothingToTake = (plan: TakeoverPreview) =>
   plan.ready &&
   !moved(plan).length &&
   plan.resources.every((r) => r.before_sha256 === r.after_sha256);
+/** A file the takeover changes: what happens to it, what it takes the place of, and in
+ * `targets` which landings read it. */
+export type PlanFile = TakeoverPreview["resources"][number] & {
+  change: "create" | "modify" | "remove";
+  note: string;
+};
 /** `local.takeover`. */
 export interface TakenOver {
   batch_id: string;
@@ -109,13 +115,13 @@ export interface TakenOver {
   unverified_native_capabilities: { agent: string; reason: string }[];
 }
 
-const LEGACY: Record<LegacyEntry["state"], string> = {
+const legacy = (takeover: string): Record<LegacyEntry["state"], string> => ({
   manual_only: "要你自己停用",
-  active: "接管时会暂停",
+  active: `${takeover}时会暂停`,
   writing: "正在写，等它结束",
   paused: "已经停了",
   unknown: "看不出停没停",
-};
+});
 
 /** The agents the person leaves out of this one takeover, and how to change that. */
 export interface Skip {
@@ -157,11 +163,14 @@ export function Skipped({ plan, skip }: { plan: TakeoverPreview; skip: Skip }) {
 }
 
 /** Which old content of a file the managed text takes the place of. */
-const replacedIn = (r: TakeoverPreview["resources"][number]) =>
+const replacedIn = (
+  r: TakeoverPreview["resources"][number],
+  imported: string,
+) =>
   [
     ...r.legacy_blocks_replaced.map((b) => `${oneLine(b.tool)} 写的一段`),
     ...(r.imported_duplicates_removed
-      ? [`${r.imported_duplicates_removed} 处已经导入知识库的原文`]
+      ? [`${r.imported_duplicates_removed} 处${imported}的原文`]
       : []),
   ].join("、");
 
@@ -203,6 +212,13 @@ export function TakeoverPlan({
   retry,
   why,
   renderEffects = (effects) => <Effects effects={effects} />,
+  renderFiles = (files) => (
+    // Dozens of skills are hundreds of files; the button below stays within reach.
+    <div className="plan-files">
+      <Files files={files} />
+    </div>
+  ),
+  handover = false,
 }: {
   plan: TakeoverPreview;
   skip: Skip;
@@ -212,12 +228,17 @@ export function TakeoverPlan({
   why?: ReactNode;
   /** Draws the effects that are left in their place, e.g. grouped by landing. */
   renderEffects?: (effects: Effect[]) => ReactNode;
+  /** Draws the files that change, e.g. grouped by the configurations in `targets`. */
+  renderFiles?: (files: PlanFile[]) => ReactNode;
+  /** Says it in the words of the new pages: 交接, and 收进来. */
+  handover?: boolean;
 }) {
+  const takeover = handover ? "交接" : "接管";
   const reopen = useReopen();
   const replaced = plan.replaced_links ?? [];
   const kept = plan.kept_links ?? [];
   const chosen = new Set(replaced.map((link) => link.path));
-  const files = plan.resources
+  const files: PlanFile[] = plan.resources
     .filter((r) => r.before_sha256 !== r.after_sha256 && !chosen.has(r.path))
     .map((r) => ({
       ...r,
@@ -226,7 +247,7 @@ export function TakeoverPlan({
         : !r.after_sha256
           ? ("remove" as const)
           : ("modify" as const),
-      note: replacedIn(r),
+      note: replacedIn(r, handover ? "已经收进来" : "已经导入知识库"),
     }));
   const repeats = plan.resources.flatMap((r) =>
     (r.imported_duplicates ?? []).map((d) => ({ ...d, path: r.path })),
@@ -256,10 +277,12 @@ export function TakeoverPlan({
       (e.kind !== "deletion" || !e.path || !chosen.has(e.path)),
   );
   return (
-    <section className="plan" aria-label="接管计划">
+    <section className="plan" aria-label={`${takeover}计划`}>
       {!plan.ready && (blockers.length > 0 || !plan.blockers.length) && (
         <div className="notice error" role="alert">
-          <strong>还不能接管，先解决这 {blockers.length} 处</strong>
+          <strong>
+            还不能{takeover}，先解决这 {blockers.length} 处
+          </strong>
           <Bullets
             items={blockers.map((blocker) => (
               <>
@@ -275,7 +298,8 @@ export function TakeoverPlan({
           {skippable.length > 0 && (
             <>
               <p>
-                也可以这次先跳过它：它的文件一个字不动，知识库也不写它，其他的照常接管。以后能用了，再接管一次。
+                也可以这次先跳过它：它的文件一个字不动，知识库也不写它，其他的照常
+                {takeover}。以后能用了，再{takeover}一次。
               </p>
               <div className="actions">
                 {skippable.map((agent) => (
@@ -296,7 +320,11 @@ export function TakeoverPlan({
           {retry}
         </div>
       )}
-      <h3>一起接管 {plan.targets.length} 个</h3>
+      <h3>
+        {handover
+          ? `一起交接 ${plan.targets.length} 份配置`
+          : `一起接管 ${plan.targets.length} 个`}
+      </h3>
       <ul className="rows">
         {plan.targets.map((target) => (
           <li key={target.id}>
@@ -313,10 +341,7 @@ export function TakeoverPlan({
       <Skipped plan={plan} skip={skip} />
       <h3>会改这些文件</h3>
       {plan.ready || files.length > 0 ? (
-        // Dozens of skills are hundreds of files; the button below stays within reach.
-        <div className="plan-files">
-          <Files files={files} />
-        </div>
+        renderFiles(files)
       ) : (
         <p className="muted">上面的都解决以后，才能列出会改哪些文件。</p>
       )}
@@ -395,8 +420,9 @@ export function TakeoverPlan({
         </Fold>
       )}
       <p className="muted">
-        文件里不归 Continuo
-        管的设置原样保留。已经导入的原文会换成受管的那一份，不会出现两遍。
+        文件里不归 Continuo 管的设置原样保留。
+        {handover ? "已经收进来" : "已经导入"}
+        的原文会换成受管的那一份，不会出现两遍。
       </p>
       {plan.ready &&
         (effects.length > 0 || !plan.effects.length) &&
@@ -404,8 +430,8 @@ export function TakeoverPlan({
       {waiting.length > 0 && (
         <>
           <p className="warn-text">
-            接管后，{waiting.join("、")}{" "}
-            会先断开：这些文件里先不写密钥，接管以后放行了才能再用。
+            {takeover}后，{waiting.join("、")} 会先断开：这些文件里先不写密钥，
+            {takeover}以后放行了才能再用。
           </p>
           <ul className="files">
             {without.map((path) => (
@@ -445,7 +471,7 @@ export function TakeoverPlan({
                 <span
                   className={entry.state === "paused" ? "tag done" : "tag warn"}
                 >
-                  {LEGACY[entry.state]}
+                  {legacy(takeover)[entry.state]}
                 </span>
               </li>
             ))}
@@ -454,7 +480,7 @@ export function TakeoverPlan({
       )}
       <Listed title="要你自己做的" items={steps} />
       <Listed
-        title="接管后要重新加载"
+        title={`${takeover}后要重新加载`}
         items={plan.reload_required.map(reopen)}
       />
       {plan.unverified_native_capabilities.length > 0 && (
